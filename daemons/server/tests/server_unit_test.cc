@@ -1403,5 +1403,152 @@ TEST(StreamingSessionRuntimeTest, ScreenStatePreservesUserBypassFloatClampAndShu
   std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
 }
 
+TEST(StreamingSessionRuntimeTest, OversizedBgraDownscaleNearestPreservesExactPixelMapping) {
+  auto tq = std::make_shared<base::TaskQueue>("rsi4-scale-tq");
+  tq->Start();
+
+  struct CapturedFrame {
+    uint32_t w = 0U;
+    uint32_t h = 0U;
+    uint32_t stride = 0U;
+    std::vector<uint8_t> pixels;
+  };
+  auto captured = std::make_shared<CapturedFrame>();
+
+  class PixelCaptureEncoder final : public media::video::IVideoEncoder {
+   public:
+    explicit PixelCaptureEncoder(std::shared_ptr<CapturedFrame> dst) : dst_(std::move(dst)) {}
+    media::video::EncoderBackendType BackendType() const noexcept override {
+      return media::video::EncoderBackendType::kMock;
+    }
+    std::string DeviceName() const override { return "PixelCaptureMock"; }
+    common::Result Initialize(const media::video::VideoEncoderParams&) override {
+      return common::Result::Ok();
+    }
+    std::expected<media::video::EncodedVideoFrame, common::Result> Encode(
+        const media::video::RawVideoSurface& input, bool /*force_idr*/) override {
+      dst_->w = input.width;
+      dst_->h = input.height;
+      dst_->stride = input.stride[0];
+      const size_t bytes = static_cast<size_t>(input.stride[0]) * input.height;
+      dst_->pixels.assign(input.plane_data[0], input.plane_data[0] + bytes);
+      media::video::EncodedVideoFrame out{};
+      out.frame_index = input.frame_index;
+      out.is_closed_rap = true;
+      out.is_keyframe = true;
+      out.nal_flags_verified = true;
+      out.bitstream = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                       std::byte{0x65}, std::byte{0x88}};
+      return out;
+    }
+    void RequestKeyframe() override {}
+    common::Result UpdateBitrate(uint32_t, uint32_t) override { return common::Result::Ok(); }
+    void Shutdown() override {}
+
+   private:
+    std::shared_ptr<CapturedFrame> dst_;
+  };
+
+  class NoopSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 10011}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 10012}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver>) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t, std::vector<std::byte>,
+                  const base::TransportMediaMetadata&) override {
+      return true;
+    }
+  };
+
+  auto sess = std::make_shared<NoopSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(sess, pcfg, tq);
+
+  SessionRuntimeConfig rt_cfg{};
+  rt_cfg.enable_pipewire = false;
+  rt_cfg.enable_udp_probe = false;
+  rt_cfg.allow_software_fallback = true;
+  rt_cfg.custom_encoder_factory = [captured](const media::video::VideoEncoderParams&) {
+    return std::make_unique<PixelCaptureEncoder>(captured);
+  };
+  rt_cfg.audio_device_options.restore_state_path =
+      UniqueTempPath("openpico_rsi4_scale_restore", ".json");
+
+  StreamingSessionRuntime runtime(rt_cfg, tq);
+  ASSERT_TRUE(runtime.Init().ok());
+
+  SessionStartOptions opts{};
+  opts.description = "desktop";
+  opts.enable_audio_send = false;
+  opts.enable_audio_recv = false;
+  opts.enable_event_stream = false;
+  opts.enable_udp_probe = false;
+  opts.displays.push_back(
+      VideoDisplayRequest{.display_id = "d_scale", .width = 64U, .height = 64U});
+  ASSERT_TRUE(runtime.StartSession(conn, opts).has_value());
+
+  // Oversized 195x111 BGRA source with padded stride triggers DownscaleBgraNearest -> 64x64.
+  constexpr uint32_t kSrcW = 195U;
+  constexpr uint32_t kSrcH = 111U;
+  constexpr uint32_t kSrcStride = kSrcW * 4U + 16U;
+  std::vector<uint8_t> src(static_cast<size_t>(kSrcStride) * kSrcH, 0U);
+  for (uint32_t y = 0U; y < kSrcH; ++y) {
+    uint8_t* row = src.data() + static_cast<size_t>(y) * kSrcStride;
+    for (uint32_t x = 0U; x < kSrcW; ++x) {
+      row[x * 4U + 0U] = static_cast<uint8_t>(x & 0xFFU);
+      row[x * 4U + 1U] = static_cast<uint8_t>(y & 0xFFU);
+      row[x * 4U + 2U] = static_cast<uint8_t>((x ^ y) & 0xFFU);
+      row[x * 4U + 3U] = 0xFFU;
+    }
+  }
+
+  media::video::RawVideoSurface surf{};
+  surf.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+  surf.plane_data[0] = src.data();
+  surf.stride[0] = kSrcStride;
+  surf.width = kSrcW;
+  surf.height = kSrcH;
+  surf.frame_index = 1U;
+  // SubmitVideoFrame downscales into PixelCaptureEncoder before attempting switch TX.
+  (void)runtime.SubmitVideoFrame("d_scale", surf, {});
+
+  ASSERT_EQ(captured->w, 64U);
+  ASSERT_EQ(captured->h, 64U);
+  ASSERT_EQ(captured->stride, 64U * 4U);
+  ASSERT_EQ(captured->pixels.size(), 64U * 64U * 4U);
+  for (uint32_t dy = 0U; dy < 64U; ++dy) {
+    const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(dy) * kSrcH) / 64U);
+    for (uint32_t dx = 0U; dx < 64U; ++dx) {
+      const uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(dx) * kSrcW) / 64U);
+      const size_t off = (static_cast<size_t>(dy) * 64U + dx) * 4U;
+      EXPECT_EQ(captured->pixels[off + 0U], static_cast<uint8_t>(sx & 0xFFU));
+      EXPECT_EQ(captured->pixels[off + 1U], static_cast<uint8_t>(sy & 0xFFU));
+      EXPECT_EQ(captured->pixels[off + 2U], static_cast<uint8_t>((sx ^ sy) & 0xFFU));
+      EXPECT_EQ(captured->pixels[off + 3U], 0xFFU);
+    }
+  }
+
+  // Also test unaligned source pointer (src + 1 byte offset) exercising memcpy fallback path.
+  std::vector<uint8_t> unaligned_backing(src.size() + 4U, 0U);
+  std::memcpy(unaligned_backing.data() + 1U, src.data(), src.size());
+  const std::vector<uint8_t> aligned_pixels = captured->pixels;
+  captured->pixels.clear();
+  surf.plane_data[0] = unaligned_backing.data() + 1U;
+  surf.frame_index = 2U;
+  (void)runtime.SubmitVideoFrame("d_scale", surf, {});
+  EXPECT_EQ(captured->pixels, aligned_pixels);
+
+  runtime.Shutdown();
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
+}
+
 }  // namespace
 }  // namespace openpico::server

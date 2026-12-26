@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { memo, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   OptimalConfigChange,
@@ -153,7 +153,7 @@ function formatChangeValue(
  * Borderless frosted surface, tonal hardware summary bar, hairline diff list,
  * and serene already-optimal confirmation state.
  */
-export function AutoOptimizeModal({
+export const AutoOptimizeModal = memo(function AutoOptimizeModal({
   visible,
   loading,
   applying,
@@ -250,4 +250,4 @@ export function AutoOptimizeModal({
       )}
     </PicoModal>
   );
-}
+});

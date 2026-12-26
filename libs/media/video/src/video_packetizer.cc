@@ -1,6 +1,7 @@
 #include "openpico/media/video/video_packetizer.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -77,121 +78,126 @@ float ReadLeFloat(const std::byte* src) noexcept {
   return std::bit_cast<float>(bits);
 }
 
-void AppendBe16(std::vector<std::byte>& out, uint16_t v) {
-  const size_t pos = out.size();
-  out.resize(pos + 2U);
-  WriteBe16(out.data() + pos, v);
-}
-
-void AppendBe32(std::vector<std::byte>& out, uint32_t v) {
-  const size_t pos = out.size();
-  out.resize(pos + 4U);
-  WriteBe32(out.data() + pos, v);
-}
-
-void AppendBe64(std::vector<std::byte>& out, uint64_t v) {
-  const size_t pos = out.size();
-  out.resize(pos + 8U);
-  WriteBe64(out.data() + pos, v);
-}
-
-void AppendLeFloat(std::vector<std::byte>& out, float v) {
-  const size_t pos = out.size();
-  out.resize(pos + 4U);
-  WriteLeFloat(out.data() + pos, v);
-}
-
-// Serializes wire-eligible VideoFrameExtension into TLV record; returns true if emitted.
-bool AppendExtensionTlv(std::vector<std::byte>& out, const common::VideoFrameExtension& ext) {
+// Returns exact TLV byte size for a wire-eligible VideoFrameExtension, or 0 if local-only/invalid.
+size_t ExtensionTlvSize(const common::VideoFrameExtension& ext) noexcept {
   switch (ext.ExtensionType()) {
-    case common::VideoFrameExtensionType::kLayerInfo: {
-      const auto& li = static_cast<const common::VideoFrameExtensionLayerInfo&>(ext);
-      AppendBe16(out, kExtTypeLayerInfo);
-      AppendBe32(out, 28U);
-      AppendLeFloat(out, li.pose.orientation.x);
-      AppendLeFloat(out, li.pose.orientation.y);
-      AppendLeFloat(out, li.pose.orientation.z);
-      AppendLeFloat(out, li.pose.orientation.w);
-      AppendLeFloat(out, li.pose.position.x);
-      AppendLeFloat(out, li.pose.position.y);
-      AppendLeFloat(out, li.pose.position.z);
-      return true;
-    }
-    case common::VideoFrameExtensionType::kTimeStatics: {
-      const auto& ts = static_cast<const common::VideoFrameExtensionTimeStatics&>(ext);
-      AppendBe16(out, kExtTypeTimeStatics);
-      AppendBe32(out, 24U);
-      AppendBe64(out, static_cast<uint64_t>(ts.pose_generated_timestamp_ns));
-      AppendBe64(out, static_cast<uint64_t>(ts.capture_start_timestamp_ns));
-      AppendBe64(out, static_cast<uint64_t>(ts.gpu_render_time_ns));
-      return true;
-    }
-    case common::VideoFrameExtensionType::kCodecInfo: {
-      const auto& ci = static_cast<const common::VideoFrameExtensionCodecInfo&>(ext);
-      AppendBe16(out, kExtTypeCodecInfo);
-      AppendBe32(out, 16U);
-      AppendBe64(out, static_cast<uint64_t>(ci.start_timestamp_ms));
-      AppendBe64(out, static_cast<uint64_t>(ci.finish_timestamp_ms));
-      return true;
-    }
-    case common::VideoFrameExtensionType::kAlphaBlend: {
-      const auto& ab = static_cast<const common::VideoFrameExtensionAlphaBlend&>(ext);
-      AppendBe16(out, kExtTypeAlphaBlend);
-      AppendBe32(out, 17U);
-      AppendBe64(out, static_cast<uint64_t>(ab.environment_blend_mode));
-      AppendBe64(out, static_cast<uint64_t>(ab.composition_layer_flags));
-      out.push_back(static_cast<std::byte>(ab.use_alpha_blend_fb_extension ? 1U : 0U));
-      return true;
-    }
+    case common::VideoFrameExtensionType::kLayerInfo:
+      return 6U + 28U;
+    case common::VideoFrameExtensionType::kTimeStatics:
+      return 6U + 24U;
+    case common::VideoFrameExtensionType::kCodecInfo:
+      return 6U + 16U;
+    case common::VideoFrameExtensionType::kAlphaBlend:
+      return 6U + 17U;
     case common::VideoFrameExtensionType::kPassthroughLayers: {
       const auto& pl = static_cast<const common::VideoFrameExtensionPassthroughLayers&>(ext);
       if (pl.passthroughlayers.size() > (std::numeric_limits<uint32_t>::max() - 4U) / 8U) {
-        return false;
+        return 0U;
       }
-      const uint32_t count = static_cast<uint32_t>(pl.passthroughlayers.size());
-      const uint32_t payload_len = 4U + count * 8U;
-      AppendBe16(out, kExtTypePassthroughLayers);
-      AppendBe32(out, payload_len);
-      AppendBe32(out, count);
-      for (const uint64_t layer_id : pl.passthroughlayers) {
-        AppendBe64(out, layer_id);
-      }
-      return true;
+      return 6U + 4U + pl.passthroughlayers.size() * 8U;
     }
     case common::VideoFrameExtensionType::kDepth: {
       const auto& d = static_cast<const common::VideoFrameExtensionDepth&>(ext);
       if (d.rawdata.size() > std::numeric_limits<uint32_t>::max() - 20U) {
-        return false;
+        return 0U;
       }
+      return 6U + 20U + d.rawdata.size();
+    }
+    case common::VideoFrameExtensionType::kGazePoint2D:
+      return 6U + 8U;
+    case common::VideoFrameExtensionType::kView:
+    case common::VideoFrameExtensionType::kDisplayInfo:
+    case common::VideoFrameExtensionType::kExternalOffscreenFrameMetadata:
+    default:
+      return 0U;
+  }
+}
+
+// Writes wire-eligible VideoFrameExtension TLV directly into a pre-sized buffer.
+// Caller guarantees dst has at least ExtensionTlvSize(ext) bytes available.
+size_t WriteExtensionTlv(std::byte* dst, const common::VideoFrameExtension& ext) noexcept {
+  switch (ext.ExtensionType()) {
+    case common::VideoFrameExtensionType::kLayerInfo: {
+      const auto& li = static_cast<const common::VideoFrameExtensionLayerInfo&>(ext);
+      WriteBe16(dst + 0U, kExtTypeLayerInfo);
+      WriteBe32(dst + 2U, 28U);
+      WriteLeFloat(dst + 6U, li.pose.orientation.x);
+      WriteLeFloat(dst + 10U, li.pose.orientation.y);
+      WriteLeFloat(dst + 14U, li.pose.orientation.z);
+      WriteLeFloat(dst + 18U, li.pose.orientation.w);
+      WriteLeFloat(dst + 22U, li.pose.position.x);
+      WriteLeFloat(dst + 26U, li.pose.position.y);
+      WriteLeFloat(dst + 30U, li.pose.position.z);
+      return 34U;
+    }
+    case common::VideoFrameExtensionType::kTimeStatics: {
+      const auto& ts = static_cast<const common::VideoFrameExtensionTimeStatics&>(ext);
+      WriteBe16(dst + 0U, kExtTypeTimeStatics);
+      WriteBe32(dst + 2U, 24U);
+      WriteBe64(dst + 6U, static_cast<uint64_t>(ts.pose_generated_timestamp_ns));
+      WriteBe64(dst + 14U, static_cast<uint64_t>(ts.capture_start_timestamp_ns));
+      WriteBe64(dst + 22U, static_cast<uint64_t>(ts.gpu_render_time_ns));
+      return 30U;
+    }
+    case common::VideoFrameExtensionType::kCodecInfo: {
+      const auto& ci = static_cast<const common::VideoFrameExtensionCodecInfo&>(ext);
+      WriteBe16(dst + 0U, kExtTypeCodecInfo);
+      WriteBe32(dst + 2U, 16U);
+      WriteBe64(dst + 6U, static_cast<uint64_t>(ci.start_timestamp_ms));
+      WriteBe64(dst + 14U, static_cast<uint64_t>(ci.finish_timestamp_ms));
+      return 22U;
+    }
+    case common::VideoFrameExtensionType::kAlphaBlend: {
+      const auto& ab = static_cast<const common::VideoFrameExtensionAlphaBlend&>(ext);
+      WriteBe16(dst + 0U, kExtTypeAlphaBlend);
+      WriteBe32(dst + 2U, 17U);
+      WriteBe64(dst + 6U, static_cast<uint64_t>(ab.environment_blend_mode));
+      WriteBe64(dst + 14U, static_cast<uint64_t>(ab.composition_layer_flags));
+      dst[22] = static_cast<std::byte>(ab.use_alpha_blend_fb_extension ? 1U : 0U);
+      return 23U;
+    }
+    case common::VideoFrameExtensionType::kPassthroughLayers: {
+      const auto& pl = static_cast<const common::VideoFrameExtensionPassthroughLayers&>(ext);
+      const uint32_t count = static_cast<uint32_t>(pl.passthroughlayers.size());
+      const uint32_t payload_len = 4U + count * 8U;
+      WriteBe16(dst + 0U, kExtTypePassthroughLayers);
+      WriteBe32(dst + 2U, payload_len);
+      WriteBe32(dst + 6U, count);
+      std::byte* cur = dst + 10U;
+      for (const uint64_t layer_id : pl.passthroughlayers) {
+        WriteBe64(cur, layer_id);
+        cur += 8U;
+      }
+      return static_cast<size_t>(cur - dst);
+    }
+    case common::VideoFrameExtensionType::kDepth: {
+      const auto& d = static_cast<const common::VideoFrameExtensionDepth&>(ext);
       const uint32_t raw_len = static_cast<uint32_t>(d.rawdata.size());
-      AppendBe16(out, kExtTypeDepth);
-      AppendBe32(out, 20U + raw_len);
-      AppendLeFloat(out, d.near_z);
-      AppendLeFloat(out, d.far_z);
-      AppendLeFloat(out, d.minz);
-      AppendLeFloat(out, d.maxz);
-      AppendBe32(out, raw_len);
+      WriteBe16(dst + 0U, kExtTypeDepth);
+      WriteBe32(dst + 2U, 20U + raw_len);
+      WriteLeFloat(dst + 6U, d.near_z);
+      WriteLeFloat(dst + 10U, d.far_z);
+      WriteLeFloat(dst + 14U, d.minz);
+      WriteLeFloat(dst + 18U, d.maxz);
+      WriteBe32(dst + 22U, raw_len);
       if (raw_len > 0U) {
-        const size_t pos = out.size();
-        out.resize(pos + raw_len);
-        std::memcpy(out.data() + pos, d.rawdata.data(), raw_len);
+        std::memcpy(dst + 26U, d.rawdata.data(), raw_len);
       }
-      return true;
+      return 26U + raw_len;
     }
     case common::VideoFrameExtensionType::kGazePoint2D: {
       const auto& gp = static_cast<const common::VideoFrameExtensionGazePoint2D&>(ext);
-      AppendBe16(out, kExtTypeGazePoint2D);
-      AppendBe32(out, 8U);
-      AppendLeFloat(out, gp.x);
-      AppendLeFloat(out, gp.y);
-      return true;
+      WriteBe16(dst + 0U, kExtTypeGazePoint2D);
+      WriteBe32(dst + 2U, 8U);
+      WriteLeFloat(dst + 6U, gp.x);
+      WriteLeFloat(dst + 10U, gp.y);
+      return 14U;
     }
     case common::VideoFrameExtensionType::kView:
     case common::VideoFrameExtensionType::kDisplayInfo:
     case common::VideoFrameExtensionType::kExternalOffscreenFrameMetadata:
     default:
-      // Local-only extensions are intentionally skipped without incrementing extension_count.
-      return false;
+      return 0U;
   }
 }
 
@@ -344,7 +350,9 @@ std::vector<std::byte> SerializeVideoPacket(
     case common::PackageType::kRaw: {
       std::vector<std::byte> out;
       out.reserve(kRawVideoHeaderSize + bitstream.size());
-      AppendBe32(out, frame_index);
+      out.resize(kRawVideoHeaderSize);
+      if (out.data() == nullptr) return {};
+      WriteBe32(out.data(), frame_index);
       out.insert(out.end(), bitstream.begin(), bitstream.end());
       return out;
     }
@@ -386,33 +394,46 @@ std::vector<std::byte> SerializeVideoPacket(
     }
 
     case common::PackageType::kDynamicExtension: {
-      std::vector<std::byte> out;
-      out.reserve(kExtensionVideoMinHeaderSize + 128U + bitstream.size());
-      AppendBe32(out, frame_index);
-      out.push_back(std::byte{0});  // Placeholder for extension_count
-
+      // Pre-compute exact TLV payload size so output is constructed in a single allocation
+      // without zero-filling the bitstream payload twice.
+      std::array<const common::VideoFrameExtension*, 255> wire_exts{};
       uint8_t ext_count = 0U;
+      size_t tlv_bytes = 0U;
       bool emitted_codec_info = false;
       for (const auto& ext_ptr : extensions.Items()) {
         if (!ext_ptr || ext_count == 255U) continue;
+        const common::VideoFrameExtension* candidate = ext_ptr.get();
         if (codec_info_override != nullptr &&
             ext_ptr->ExtensionType() == common::VideoFrameExtensionType::kCodecInfo) {
-          if (AppendExtensionTlv(out, *codec_info_override)) {
-            ++ext_count;
-            emitted_codec_info = true;
-          }
-          continue;
+          candidate = codec_info_override;
+          emitted_codec_info = true;
         }
-        if (AppendExtensionTlv(out, *ext_ptr)) {
-          ++ext_count;
+        const size_t sz = ExtensionTlvSize(*candidate);
+        if (sz > 0U) {
+          wire_exts[ext_count++] = candidate;
+          tlv_bytes += sz;
         }
       }
       if (codec_info_override != nullptr && !emitted_codec_info && ext_count < 255U) {
-        if (AppendExtensionTlv(out, *codec_info_override)) {
-          ++ext_count;
+        const size_t sz = ExtensionTlvSize(*codec_info_override);
+        if (sz > 0U) {
+          wire_exts[ext_count++] = codec_info_override;
+          tlv_bytes += sz;
         }
       }
-      out[4] = static_cast<std::byte>(ext_count);
+
+      const size_t header_bytes = kExtensionVideoMinHeaderSize + tlv_bytes;
+      std::vector<std::byte> out;
+      out.reserve(header_bytes + bitstream.size());
+      out.resize(header_bytes);
+      std::byte* cur = out.data();
+      if (cur == nullptr) return {};
+      WriteBe32(cur, frame_index);
+      cur[4] = static_cast<std::byte>(ext_count);
+      cur += kExtensionVideoMinHeaderSize;
+      for (uint8_t i = 0U; i < ext_count; ++i) {
+        cur += WriteExtensionTlv(cur, *wire_exts[i]);
+      }
       out.insert(out.end(), bitstream.begin(), bitstream.end());
       return out;
     }

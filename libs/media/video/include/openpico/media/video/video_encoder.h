@@ -54,7 +54,8 @@ struct EncodedVideoFrame {
   int64_t encode_duration_us = 0;
   bool is_keyframe = false;
   bool is_closed_rap = false;
-  int32_t full_range_flag = -1;  // -1 unknown, 0 limited, 1 full
+  bool nal_flags_verified = false;  // Set by HW encoders after parsing RAP/keyframe flags
+  int32_t full_range_flag = -1;     // -1 unknown, 0 limited, 1 full
 };
 
 // Encoder configuration matching WP-5 §4.3-4.4 & DESIGN-0001 §4.4.

@@ -1,7 +1,9 @@
 #include "openpico/server/streaming_session_runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
@@ -42,15 +44,42 @@ std::shared_ptr<media::audio::IAudioBackend> BuildAudioBackend(const SessionRunt
 
 void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
                           uint8_t* dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  if (src == nullptr || dst == nullptr || src_w == 0U || src_h == 0U || dst_w == 0U ||
+      dst_h == 0U) {
+    return;
+  }
   const uint32_t eff_stride = (src_stride >= src_w * 4U) ? src_stride : (src_w * 4U);
+
+  // Precompute horizontal nearest-neighbor LUT once per frame (zero inner-loop 64-bit divisions).
+  std::array<uint32_t, 4096> stack_lut{};
+  std::vector<uint32_t> heap_lut;
+  uint32_t* x_lut = stack_lut.data();
+  if (dst_w > stack_lut.size()) {
+    heap_lut.resize(dst_w);
+    x_lut = heap_lut.data();
+  }
+  for (uint32_t x = 0U; x < dst_w; ++x) {
+    x_lut[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
+  }
+
+  const bool aligned_u32 =
+      ((reinterpret_cast<uintptr_t>(src) & 3U) == 0U) && ((eff_stride & 3U) == 0U) &&
+      ((reinterpret_cast<uintptr_t>(dst) & 3U) == 0U);
   for (uint32_t y = 0U; y < dst_h; ++y) {
     const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / dst_h);
     const uint8_t* src_row = src + static_cast<size_t>(sy) * eff_stride;
     uint8_t* dst_row = dst + static_cast<size_t>(y) * dst_w * 4U;
-    for (uint32_t x = 0U; x < dst_w; ++x) {
-      const uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
-      std::memcpy(dst_row + static_cast<size_t>(x) * 4U, src_row + static_cast<size_t>(sx) * 4U,
-                  4U);
+    if (aligned_u32) {
+      const auto* src_px = reinterpret_cast<const uint32_t*>(src_row);
+      auto* dst_px = reinterpret_cast<uint32_t*>(dst_row);
+      for (uint32_t x = 0U; x < dst_w; ++x) {
+        dst_px[x] = src_px[x_lut[x]];
+      }
+    } else {
+      for (uint32_t x = 0U; x < dst_w; ++x) {
+        std::memcpy(dst_row + static_cast<size_t>(x) * 4U,
+                    src_row + static_cast<size_t>(x_lut[x]) * 4U, 4U);
+      }
     }
   }
 }

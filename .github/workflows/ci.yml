@@ -15,15 +15,17 @@ jobs:
     name: Repo Lint & Hygiene
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install lint tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            libprotobuf-dev \
             protobuf-compiler \
             desktop-file-utils \
             udev \
-            shellcheck
+            shellcheck \
+            clang-format
       - name: Run scripts/lint.sh
         run: ./scripts/lint.sh
 
@@ -34,11 +36,11 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -55,12 +57,33 @@ jobs:
         run: pnpm test -- --run
       - name: Production bundle build
         run: pnpm build
+      - name: Enforce CSS budget (<= 35 KiB / 35840 bytes)
+        run: |
+          total_css_bytes=$(
+            find dist/assets -name '*.css' -type f -exec stat -c '%s' {} + \
+              | awk '{sum += $1} END {print sum + 0}'
+          )
+          echo "Built UI CSS total: ${total_css_bytes} bytes (budget: <= 35840 bytes)"
+          if [[ "${total_css_bytes}" -le 0 || "${total_css_bytes}" -gt 35840 ]]; then
+            echo "ERROR: Built CSS size ${total_css_bytes} bytes violates <= 35840 byte budget" >&2
+            exit 1
+          fi
+      - name: Upload built UI dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpico-ui-dist
+          path: ui/dist
+          if-no-files-found: error
 
   cpp:
-    name: C++23 Build & Tests (Ubuntu 24.04)
+    name: C++23 Build & Tests (${{ matrix.preset }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, release, asan-ubsan]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install C++23 & Linux platform dependencies
         run: |
           sudo apt-get update
@@ -70,16 +93,22 @@ jobs:
             cmake \
             ninja-build \
             pkg-config \
+            ccache \
+            xvfb \
+            xauth \
+            zlib1g-dev \
             libboost-dev \
             libprotobuf-dev \
             protobuf-compiler \
             libpipewire-0.3-dev \
             libpulse-dev \
             libasound2-dev \
+            libvulkan-dev \
             libva-dev \
             libdrm-dev \
             libgbm-dev \
             libwayland-dev \
+            libei-dev \
             libevdev-dev \
             libx11-dev \
             libxtst-dev \
@@ -95,12 +124,160 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             ffmpeg
-      - name: Configure (Debug, C++23, -Werror)
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-${{ matrix.preset }}-
+      - name: Configure (${{ matrix.preset }}, C++23, -Werror)
         run: |
-          cmake --preset debug \
+          ccache --zero-stats --max-size=1G
+          cmake --preset "${{ matrix.preset }}" \
             -DCMAKE_C_COMPILER=gcc-14 \
-            -DCMAKE_CXX_COMPILER=g++-14
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
-        run: cmake --build --preset debug -j"$(nproc)"
+        run: |
+          cmake --build --preset "${{ matrix.preset }}" -j"$(nproc)"
+          ccache --show-stats
       - name: Run CTest suite
-        run: ctest --preset debug --output-on-failure
+        env:
+          ASAN_OPTIONS: ${{ matrix.preset == 'asan-ubsan' && 'detect_container_overflow=0' || '' }}
+        run: xvfb-run -a ctest --preset "${{ matrix.preset }}" --output-on-failure
+
+  package:
+    name: Linux Package (.deb, .tar.gz) & Smoke Test
+    runs-on: ubuntu-24.04
+    needs: [ui, cpp]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download built UI dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: openpico-ui-dist
+          path: ui/dist
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-14 \
+            gcc-14 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            ccache \
+            dpkg-dev \
+            file \
+            xvfb \
+            xauth \
+            zlib1g-dev \
+            libboost-dev \
+            libprotobuf-dev \
+            protobuf-compiler \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libva-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libwayland-dev \
+            libei-dev \
+            libevdev-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxdamage-dev \
+            libglib2.0-dev \
+            libdbus-1-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            ffmpeg
+      - name: Restore Release ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-package-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-release-
+            ccache-${{ runner.os }}-package-
+      - name: Configure & Build Release (/usr prefix)
+        run: |
+          ccache --zero-stats --max-size=1G
+          cmake --preset release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ccache --show-stats
+      - name: Run headless desktop smoke test
+        run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
+      - name: Build & Verify CPack DEB/TGZ payloads and checksums
+        run: |
+          mkdir -p dist-artifacts
+          (
+            cd build/release
+            cpack -G "DEB;TGZ"
+          )
+
+          deb_file=$(find build/release -maxdepth 1 -name 'openpicoconnect_*.deb' -type f | head -n 1)
+          tgz_file=$(find build/release -maxdepth 1 -name 'openpicoconnect-*.tar.gz' -type f | head -n 1)
+          if [[ -z "${deb_file}" || -z "${tgz_file}" ]]; then
+            echo "ERROR: CPack failed to generate .deb and .tar.gz" >&2
+            exit 1
+          fi
+
+          required_entries=(
+            "bin/openpico-server"
+            "bin/openpico-cli"
+            "bin/openpico-connect"
+            "lib/systemd/user/openpico-server.service"
+            "lib/udev/rules.d/99-pico-vr.rules"
+            "share/applications/openpico-connect.desktop"
+            "share/icons/hicolor/scalable/apps/openpico-connect.svg"
+            "share/openpicoconnect/ui/index.html"
+            "share/doc/openpicoconnect/LICENSE"
+          )
+          deb_listing="$(dpkg-deb -c "${deb_file}")"
+          tgz_listing="$(tar -tzf "${tgz_file}")"
+          for entry in "${required_entries[@]}"; do
+            grep -Fq "${entry}" <<<"${deb_listing}" || { echo "Missing ${entry} in DEB" >&2; exit 1; }
+            grep -Fq "${entry}" <<<"${tgz_listing}" || { echo "Missing ${entry} in TGZ" >&2; exit 1; }
+          done
+
+          deb_info="$(LC_ALL=C dpkg-deb -I "${deb_file}")"
+          deb_ctrl="$(dpkg-deb --ctrl-tarfile "${deb_file}" | tar -t)"
+          for field in "Package: openpicoconnect" "Version:" "Architecture:" "Depends:" "Recommends:"; do
+            grep -Fq "${field}" <<<"${deb_info}" || { echo "Missing metadata ${field}" >&2; exit 1; }
+          done
+          for ctrl_file in "control" "postinst" "postrm"; do
+            grep -Eq "(^|/)${ctrl_file}$" <<<"${deb_ctrl}" || { echo "Missing control/${ctrl_file}" >&2; exit 1; }
+          done
+
+          cp "${deb_file}" "${tgz_file}" dist-artifacts/
+          (
+            cd dist-artifacts
+            sha256sum openpicoconnect_*.deb openpicoconnect-*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+      - name: Upload Linux release packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpicoconnect-linux-amd64
+          path: |
+            dist-artifacts/openpicoconnect_*.deb
+            dist-artifacts/openpicoconnect-*.tar.gz
+            dist-artifacts/SHA256SUMS.txt
+          if-no-files-found: error

@@ -113,8 +113,8 @@ void HandleUriSchemeRequestWithContext(const UriSchemeContext& ctx,
   const gchar* uri_cstr = webkit_uri_scheme_request_get_uri(request);
   const std::string_view uri = (uri_cstr != nullptr) ? std::string_view(uri_cstr) : "";
 
-  const auto asset = ctx.resolver.LoadUri(uri);
-  if (!asset.has_value()) {
+  const auto asset = ctx.resolver.LoadUriShared(uri);
+  if (!asset) {
     GError* err = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Asset not found: %s",
                               uri_cstr != nullptr ? uri_cstr : "");
     webkit_uri_scheme_request_finish_error(request, err);
@@ -280,11 +280,24 @@ void WebKitBridge::Dispose() {
 }
 
 void WebKitBridge::EvaluateJsOnMainThread(std::string script) {
+  const bool on_main = (g_main_context_is_owner(g_main_context_default()) != FALSE);
+  WebKitWebView* view = nullptr;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->alive || state_->web_view == nullptr) {
       return;
     }
+    if (on_main) {
+      view = state_->web_view;
+      g_object_ref(view);
+    }
+  }
+  if (on_main && view != nullptr) {
+    webkit_web_view_evaluate_javascript(view, script.c_str(),
+                                        static_cast<gssize>(script.size()), nullptr, nullptr,
+                                        nullptr, nullptr, nullptr);
+    g_object_unref(view);
+    return;
   }
   auto task = std::make_unique<EvalTask>(EvalTask{state_, std::move(script)});
   g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, &RunEvalTaskOnMainThread, task.release(),

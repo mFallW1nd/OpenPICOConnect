@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
+import { memo, useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { DiscoveredDevice, ServiceStatePayload } from '../../bridge/contract';
 import {
@@ -35,7 +35,7 @@ interface ConnectViewProps {
  * - Discovered devices shown progressively ONLY when discoveredDevices.length > 0.
  * - Bottom 3 exact 200 × 150 borderless guide cards (Wi-Fi w/ IP & Manual IP modal, DP, USB).
  */
-export function ConnectView(props: ConnectViewProps): ReactElement {
+export const ConnectView = memo(function ConnectView(props: ConnectViewProps): ReactElement {
   const { t } = useTranslation();
   const [activeDot, setActiveDot] = useState(0);
   const [wifiModalMode, setWifiModalMode] = useState<'closed' | 'ips' | 'manual'>('closed');
@@ -315,4 +315,4 @@ export function ConnectView(props: ConnectViewProps): ReactElement {
       </PicoModal>
     </div>
   );
-}
+});

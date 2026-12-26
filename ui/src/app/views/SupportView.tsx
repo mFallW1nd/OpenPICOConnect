@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { memo, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRightIcon } from '../../components/Icons';
 
@@ -14,7 +14,7 @@ interface SupportViewProps {
  * Serene Support View (ORIGINAL_UI_DESIGN_SPEC §4.5):
  * ZERO page header, ZERO scrollbar — starts directly with 622×72 borderless rows.
  */
-export function SupportView(props: SupportViewProps): ReactElement {
+export const SupportView = memo(function SupportView(props: SupportViewProps): ReactElement {
   const { t } = useTranslation();
 
   return (
@@ -52,4 +52,4 @@ export function SupportView(props: SupportViewProps): ReactElement {
       </div>
     </div>
   );
-}
+});

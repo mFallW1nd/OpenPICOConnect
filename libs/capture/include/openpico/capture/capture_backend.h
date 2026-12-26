@@ -52,7 +52,7 @@ enum class PixelFormat32 : uint32_t {
 // DRM_FORMAT_ARGB8888 ('A','R','2','4' = little-endian BGRA8888).
 inline constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;
 
-// Reusable fixed-point horizontal LUT scratch space for zero-allocation steady-state resizes.
+// Reusable fixed-point LUT & sliding-row scratch space for zero-allocation steady-state resizes.
 struct BgraResizeScratch {
   struct AxisSample {
     uint32_t i0 = 0;
@@ -61,13 +61,36 @@ struct BgraResizeScratch {
   };
   uint32_t cached_src_width = 0;
   uint32_t cached_dst_width = 0;
+  uint32_t cached_src_height = 0;
+  uint32_t cached_dst_height = 0;
+  uint32_t simd_x_limit = 0;
   std::vector<AxisSample> x_lut;
+  std::vector<AxisSample> y_lut;
+  std::vector<uint16_t> x_fx_u16;
+  std::vector<uint16_t> x_ifx_u16;
+  std::vector<uint16_t> row_buf_a;
+  std::vector<uint16_t> row_buf_b;
 };
+
+// Converts strided 32-bit pixels directly into a caller-provided BGRA buffer (zero temp vector).
+// When dst_stride == 0, writes tightly-packed rows of width * 4 bytes.
+[[nodiscard]] bool NormalizeRowMajorToBgraInto(const uint8_t* src, uint32_t width, uint32_t height,
+                                               uint32_t src_stride, PixelFormat32 src_format,
+                                               uint8_t* dst, uint32_t dst_stride = 0u);
 
 // Converts strided 32-bit pixels into tightly-packed BGRA (stride == width * 4).
 [[nodiscard]] bool NormalizeRowMajorToBgra(const uint8_t* src, uint32_t width, uint32_t height,
                                            uint32_t src_stride, PixelFormat32 src_format,
                                            std::vector<uint8_t>* out_bgra);
+
+// Single-pass format conversion (BGRA/BGRx/RGBA/RGBx -> BGRA) and fixed-point bilinear resize
+// directly into a caller-provided BGRA buffer (zero temp vector; dst_stride==0 -> dst_width*4).
+[[nodiscard]] bool ConvertAndResizeToBgraInto(const uint8_t* src, uint32_t src_width,
+                                              uint32_t src_height, uint32_t src_stride,
+                                              PixelFormat32 src_format, uint32_t dst_width,
+                                              uint32_t dst_height, uint8_t* dst,
+                                              BgraResizeScratch* scratch = nullptr,
+                                              uint32_t dst_stride = 0u);
 
 // Single-pass format conversion (BGRA/BGRx/RGBA/RGBx -> BGRA) and fixed-point bilinear resize
 // to tightly-packed dst_width x dst_height BGRA (exact 2x2 box average on 2x downscales).
@@ -78,6 +101,23 @@ struct BgraResizeScratch {
                                           uint32_t dst_height, std::vector<uint8_t>* out_bgra,
                                           BgraResizeScratch* scratch = nullptr);
 
+namespace detail {
+
+// Internal scalar-reference entry points for bit-exact / <= 1 LSB SIMD parity testing.
+[[nodiscard]] bool NormalizeRowMajorToBgraScalarInto(const uint8_t* src, uint32_t width,
+                                                     uint32_t height, uint32_t src_stride,
+                                                     PixelFormat32 src_format, uint8_t* dst,
+                                                     uint32_t dst_stride = 0u);
+[[nodiscard]] bool ConvertAndResizeToBgraScalarInto(const uint8_t* src, uint32_t src_width,
+                                                    uint32_t src_height, uint32_t src_stride,
+                                                    PixelFormat32 src_format, uint32_t dst_width,
+                                                    uint32_t dst_height, uint8_t* dst,
+                                                    BgraResizeScratch* scratch = nullptr,
+                                                    uint32_t dst_stride = 0u);
+[[nodiscard]] bool HasCaptureAvx2Runtime() noexcept;
+
+}  // namespace detail
+
 // Validates SPA_META_Cursor bitmap offsets, stride, and bounds against meta_size (prevents OOB).
 [[nodiscard]] bool ValidateCursorBitmapMetaBounds(size_t meta_size, size_t cursor_struct_size,
                                                   uint32_t bitmap_offset,
@@ -85,6 +125,14 @@ struct BgraResizeScratch {
                                                   uint32_t bitmap_data_offset, uint32_t width,
                                                   uint32_t height, int32_t stride,
                                                   size_t* out_copy_bytes = nullptr) noexcept;
+
+// Alpha-composites a 32-bit cursor bitmap onto a caller-provided BGRA buffer (dst_stride==0 ->
+// dst_w * 4) scaled from src_w x src_h into dst_w x dst_h.
+[[nodiscard]] bool CompositeCursorBitmapToBgraRaw(
+    const uint8_t* cursor_pixels, uint32_t cursor_w, uint32_t cursor_h, uint32_t cursor_stride,
+    PixelFormat32 cursor_format, int32_t cursor_x, int32_t cursor_y, int32_t hotspot_x,
+    int32_t hotspot_y, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+    uint8_t* dst_bgra, uint32_t dst_stride = 0u);
 
 // Alpha-composites a 32-bit cursor bitmap onto a tightly-packed BGRA frame (scaled from
 // src_w x src_h into dst_w x dst_h) when a compositor uses metadata-only cursor mode.

@@ -30,6 +30,13 @@
 #include "openpico/base/time_util.h"
 #include "openpico/common/enums.h"
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define OPENPICO_HAS_X86_AVX2_DISPATCH 1
+#else
+#define OPENPICO_HAS_X86_AVX2_DISPATCH 0
+#endif
+
 #if defined(OPENPICO_HAS_GIO) && defined(OPENPICO_HAS_PIPEWIRE)
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -199,10 +206,262 @@ bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json
   return true;
 }
 
+bool HasAvx2Runtime() noexcept {
+#if OPENPICO_HAS_X86_AVX2_DISPATCH
+  static const bool kSupported = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kSupported;
+#else
+  return false;
+#endif
+}
+
+void NormalizeRowScalar(const uint8_t* s_row, uint8_t* d_row, size_t pixels,
+                        PixelFormat32 src_format) noexcept {
+  switch (src_format) {
+    case PixelFormat32::kBgra:
+      std::memcpy(d_row, s_row, pixels * 4u);
+      return;
+    case PixelFormat32::kBgrx:
+      for (size_t x = 0; x < pixels; ++x) {
+        const size_t off = x * 4u;
+        d_row[off + 0u] = s_row[off + 0u];
+        d_row[off + 1u] = s_row[off + 1u];
+        d_row[off + 2u] = s_row[off + 2u];
+        d_row[off + 3u] = 0xFFu;
+      }
+      return;
+    case PixelFormat32::kRgba:
+      for (size_t x = 0; x < pixels; ++x) {
+        const size_t off = x * 4u;
+        d_row[off + 0u] = s_row[off + 2u];
+        d_row[off + 1u] = s_row[off + 1u];
+        d_row[off + 2u] = s_row[off + 0u];
+        d_row[off + 3u] = s_row[off + 3u];
+      }
+      return;
+    case PixelFormat32::kRgbx:
+      for (size_t x = 0; x < pixels; ++x) {
+        const size_t off = x * 4u;
+        d_row[off + 0u] = s_row[off + 2u];
+        d_row[off + 1u] = s_row[off + 1u];
+        d_row[off + 2u] = s_row[off + 0u];
+        d_row[off + 3u] = 0xFFu;
+      }
+      return;
+  }
+}
+
+#if OPENPICO_HAS_X86_AVX2_DISPATCH
+
+__attribute__((target("avx2"))) void NormalizeRowBgrxAvx2(const uint8_t* src, uint8_t* dst,
+                                                          size_t pixels) noexcept {
+  const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+  size_t i = 0;
+  // For large contiguous frames (>= 16 MiB, e.g. 4K), bypass write-allocate RFO via aligned
+  // non-temporal stores so DRAM traffic drops from 3x (read src + RFO dst + write dst) to 2x.
+  if (pixels >= 4000000u && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+    while (i < pixels && (reinterpret_cast<uintptr_t>(dst + i * 4u) & 31u) != 0u) {
+      const size_t off = i * 4u;
+      dst[off + 0u] = src[off + 0u];
+      dst[off + 1u] = src[off + 1u];
+      dst[off + 2u] = src[off + 2u];
+      dst[off + 3u] = 0xFFu;
+      ++i;
+    }
+    for (; i + 32u <= pixels; i += 32u) {
+      const uint8_t* sp = src + i * 4u;
+      uint8_t* dp = dst + i * 4u;
+      const __m256i v0 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), alpha);
+      const __m256i v1 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), alpha);
+      const __m256i v2 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), alpha);
+      const __m256i v3 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), alpha);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+    }
+    _mm_sfence();
+  } else {
+    for (; i + 32u <= pixels; i += 32u) {
+      const uint8_t* sp = src + i * 4u;
+      uint8_t* dp = dst + i * 4u;
+      const __m256i v0 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), alpha);
+      const __m256i v1 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), alpha);
+      const __m256i v2 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), alpha);
+      const __m256i v3 =
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), alpha);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+    }
+  }
+  for (; i + 8u <= pixels; i += 8u) {
+    const __m256i v =
+        _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 4u)), alpha);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i * 4u), v);
+  }
+  if (i < pixels) {
+    NormalizeRowScalar(src + i * 4u, dst + i * 4u, pixels - i, PixelFormat32::kBgrx);
+  }
+}
+
+template <bool kForceOpaque>
+__attribute__((target("avx2"))) void NormalizeRowRgbaAvx2(const uint8_t* src, uint8_t* dst,
+                                                          size_t pixels) noexcept {
+  const __m256i shuf = _mm256_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1,
+                                        0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+  const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+
+  size_t i = 0;
+  if (pixels >= 4000000u && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+    while (i < pixels && (reinterpret_cast<uintptr_t>(dst + i * 4u) & 31u) != 0u) {
+      NormalizeRowScalar(src + i * 4u, dst + i * 4u, 1u,
+                         kForceOpaque ? PixelFormat32::kRgbx : PixelFormat32::kRgba);
+      ++i;
+    }
+    for (; i + 32u <= pixels; i += 32u) {
+      const uint8_t* sp = src + i * 4u;
+      uint8_t* dp = dst + i * 4u;
+      __m256i v0 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), shuf);
+      __m256i v1 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), shuf);
+      __m256i v2 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), shuf);
+      __m256i v3 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), shuf);
+      if constexpr (kForceOpaque) {
+        v0 = _mm256_or_si256(v0, alpha);
+        v1 = _mm256_or_si256(v1, alpha);
+        v2 = _mm256_or_si256(v2, alpha);
+        v3 = _mm256_or_si256(v3, alpha);
+      }
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+    }
+    _mm_sfence();
+  } else {
+    for (; i + 32u <= pixels; i += 32u) {
+      const uint8_t* sp = src + i * 4u;
+      uint8_t* dp = dst + i * 4u;
+      __m256i v0 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), shuf);
+      __m256i v1 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), shuf);
+      __m256i v2 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), shuf);
+      __m256i v3 =
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), shuf);
+      if constexpr (kForceOpaque) {
+        v0 = _mm256_or_si256(v0, alpha);
+        v1 = _mm256_or_si256(v1, alpha);
+        v2 = _mm256_or_si256(v2, alpha);
+        v3 = _mm256_or_si256(v3, alpha);
+      }
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+    }
+  }
+  for (; i + 8u <= pixels; i += 8u) {
+    __m256i v =
+        _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 4u)),
+                            shuf);
+    if constexpr (kForceOpaque) {
+      v = _mm256_or_si256(v, alpha);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i * 4u), v);
+  }
+  if (i < pixels) {
+    NormalizeRowScalar(src + i * 4u, dst + i * 4u, pixels - i,
+                       kForceOpaque ? PixelFormat32::kRgbx : PixelFormat32::kRgba);
+  }
+}
+
+#endif
+
+void PrepareResizeScratch(BgraResizeScratch* s, uint32_t src_width, uint32_t src_height,
+                          uint32_t dst_width, uint32_t dst_height) {
+  if (s->cached_src_width != src_width || s->cached_dst_width != dst_width ||
+      s->x_lut.size() != dst_width) {
+    s->x_lut.resize(dst_width);
+    const size_t lanes = static_cast<size_t>(dst_width) * 4u;
+    s->x_fx_u16.resize(lanes);
+    s->x_ifx_u16.resize(lanes);
+    s->row_buf_a.resize(lanes);
+    s->row_buf_b.resize(lanes);
+
+    const double scale_x = static_cast<double>(src_width) / static_cast<double>(dst_width);
+    const double max_x = static_cast<double>(src_width - 1u);
+    uint32_t simd_limit = 0;
+    bool prefix_safe = true;
+    for (uint32_t dx = 0; dx < dst_width; ++dx) {
+      const double pos = (static_cast<double>(dx) + 0.5) * scale_x - 0.5;
+      const double clamped = std::clamp(pos, 0.0, max_x);
+      const auto i0 = static_cast<uint32_t>(clamped);
+      const uint32_t i1 = std::min(i0 + 1u, src_width - 1u);
+      const uint32_t fx = std::min(
+          static_cast<uint32_t>(std::lround((clamped - static_cast<double>(i0)) * 256.0)), 256u);
+      s->x_lut[dx] = BgraResizeScratch::AxisSample{i0 * 4u, i1 * 4u, fx};
+      const auto fx16 = static_cast<uint16_t>(fx);
+      const auto ifx16 = static_cast<uint16_t>(256u - fx);
+      const size_t base = static_cast<size_t>(dx) * 4u;
+      s->x_fx_u16[base + 0u] = fx16;
+      s->x_fx_u16[base + 1u] = fx16;
+      s->x_fx_u16[base + 2u] = fx16;
+      s->x_fx_u16[base + 3u] = fx16;
+      s->x_ifx_u16[base + 0u] = ifx16;
+      s->x_ifx_u16[base + 1u] = ifx16;
+      s->x_ifx_u16[base + 2u] = ifx16;
+      s->x_ifx_u16[base + 3u] = ifx16;
+      if (prefix_safe && i0 + 1u < src_width) {
+        simd_limit = dx + 1u;
+      } else {
+        prefix_safe = false;
+      }
+    }
+    s->simd_x_limit = simd_limit;
+    s->cached_src_width = src_width;
+    s->cached_dst_width = dst_width;
+  }
+
+  if (s->cached_src_height != src_height || s->cached_dst_height != dst_height ||
+      s->y_lut.size() != dst_height) {
+    s->y_lut.resize(dst_height);
+    const double scale_y = static_cast<double>(src_height) / static_cast<double>(dst_height);
+    const double max_y = static_cast<double>(src_height - 1u);
+    for (uint32_t dy = 0; dy < dst_height; ++dy) {
+      const double pos_y = (static_cast<double>(dy) + 0.5) * scale_y - 0.5;
+      const double clamped_y = std::clamp(pos_y, 0.0, max_y);
+      const auto y0 = static_cast<uint32_t>(clamped_y);
+      const uint32_t y1 = std::min(y0 + 1u, src_height - 1u);
+      const uint32_t fy = std::min(
+          static_cast<uint32_t>(std::lround((clamped_y - static_cast<double>(y0)) * 256.0)), 256u);
+      s->y_lut[dy] = BgraResizeScratch::AxisSample{y0, y1, fy};
+    }
+    s->cached_src_height = src_height;
+    s->cached_dst_height = dst_height;
+  }
+}
+
 template <bool kSwapRb, bool kForceOpaque>
-void BilinearResizeImpl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
-                        uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
-                        uint8_t* dst, BgraResizeScratch* scratch) {
+void BilinearResizeScalarImpl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                              uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
+                              uint8_t* dst, uint32_t dst_stride, BgraResizeScratch* scratch) {
   constexpr size_t kIdxB = kSwapRb ? 2u : 0u;
   constexpr size_t kIdxG = 1u;
   constexpr size_t kIdxR = kSwapRb ? 0u : 2u;
@@ -210,41 +469,18 @@ void BilinearResizeImpl(const uint8_t* src, uint32_t src_width, uint32_t src_hei
 
   BgraResizeScratch local_scratch;
   BgraResizeScratch* s = scratch != nullptr ? scratch : &local_scratch;
-  if (s->cached_src_width != src_width || s->cached_dst_width != dst_width ||
-      s->x_lut.size() != dst_width) {
-    s->x_lut.resize(dst_width);
-    const double scale_x = static_cast<double>(src_width) / static_cast<double>(dst_width);
-    const double max_x = static_cast<double>(src_width - 1u);
-    for (uint32_t dx = 0; dx < dst_width; ++dx) {
-      const double pos = (static_cast<double>(dx) + 0.5) * scale_x - 0.5;
-      const double clamped = std::clamp(pos, 0.0, max_x);
-      const auto i0 = static_cast<uint32_t>(clamped);
-      const uint32_t i1 = std::min(i0 + 1u, src_width - 1u);
-      const auto frac =
-          static_cast<uint32_t>(std::lround((clamped - static_cast<double>(i0)) * 256.0));
-      s->x_lut[dx] = BgraResizeScratch::AxisSample{i0 * 4u, i1 * 4u, std::min(frac, 256u)};
-    }
-    s->cached_src_width = src_width;
-    s->cached_dst_width = dst_width;
-  }
+  PrepareResizeScratch(s, src_width, src_height, dst_width, dst_height);
   const auto& x_lut = s->x_lut;
-
-  const double scale_y = static_cast<double>(src_height) / static_cast<double>(dst_height);
-  const double max_y = static_cast<double>(src_height - 1u);
-  const size_t dst_stride = static_cast<size_t>(dst_width) * 4u;
+  const auto& y_lut = s->y_lut;
 
   for (uint32_t dy = 0; dy < dst_height; ++dy) {
-    const double pos_y = (static_cast<double>(dy) + 0.5) * scale_y - 0.5;
-    const double clamped_y = std::clamp(pos_y, 0.0, max_y);
-    const auto y0 = static_cast<uint32_t>(clamped_y);
-    const uint32_t y1 = std::min(y0 + 1u, src_height - 1u);
-    const uint32_t fy = std::min(
-        static_cast<uint32_t>(std::lround((clamped_y - static_cast<double>(y0)) * 256.0)), 256u);
+    const auto& sy = y_lut[dy];
+    const uint32_t fy = sy.frac;
     const uint32_t inv_fy = 256u - fy;
 
-    const uint8_t* row0 = src + static_cast<size_t>(y0) * static_cast<size_t>(src_stride);
-    const uint8_t* row1 = src + static_cast<size_t>(y1) * static_cast<size_t>(src_stride);
-    uint8_t* out_row = dst + static_cast<size_t>(dy) * dst_stride;
+    const uint8_t* row0 = src + static_cast<size_t>(sy.i0) * static_cast<size_t>(src_stride);
+    const uint8_t* row1 = src + static_cast<size_t>(sy.i1) * static_cast<size_t>(src_stride);
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
 
     for (uint32_t dx = 0; dx < dst_width; ++dx) {
       const auto& sx = x_lut[dx];
@@ -286,6 +522,519 @@ void BilinearResizeImpl(const uint8_t* src, uint32_t src_width, uint32_t src_hei
       }
     }
   }
+}
+
+#if OPENPICO_HAS_X86_AVX2_DISPATCH
+
+template <bool kSwapRb>
+__attribute__((target("avx2"))) __m256i MakePairExtractMask0() noexcept {
+  constexpr char kZ = -1;
+  if constexpr (kSwapRb) {
+    return _mm256_setr_epi8(2, kZ, 1, kZ, 0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ, 2, kZ, 1, kZ,
+                            0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ);
+  } else {
+    return _mm256_setr_epi8(0, kZ, 1, kZ, 2, kZ, 3, kZ, 8, kZ, 9, kZ, 10, kZ, 11, kZ, 0, kZ, 1, kZ,
+                            2, kZ, 3, kZ, 8, kZ, 9, kZ, 10, kZ, 11, kZ);
+  }
+}
+
+template <bool kSwapRb>
+__attribute__((target("avx2"))) __m256i MakePairExtractMask1() noexcept {
+  constexpr char kZ = -1;
+  if constexpr (kSwapRb) {
+    return _mm256_setr_epi8(6, kZ, 5, kZ, 4, kZ, 7, kZ, 14, kZ, 13, kZ, 12, kZ, 15, kZ, 6, kZ, 5,
+                            kZ, 4, kZ, 7, kZ, 14, kZ, 13, kZ, 12, kZ, 15, kZ);
+  } else {
+    return _mm256_setr_epi8(4, kZ, 5, kZ, 6, kZ, 7, kZ, 12, kZ, 13, kZ, 14, kZ, 15, kZ, 4, kZ, 5,
+                            kZ, 6, kZ, 7, kZ, 12, kZ, 13, kZ, 14, kZ, 15, kZ);
+  }
+}
+
+template <bool kSwapRb, bool kForceOpaque>
+__attribute__((target("avx2"))) void Box2x2DownscaleAvx2(const uint8_t* src, uint32_t src_stride,
+                                                         uint32_t dst_width, uint32_t dst_height,
+                                                         uint8_t* dst,
+                                                         uint32_t dst_stride) noexcept {
+  constexpr size_t kIdxB = kSwapRb ? 2u : 0u;
+  constexpr size_t kIdxG = 1u;
+  constexpr size_t kIdxR = kSwapRb ? 0u : 2u;
+  constexpr size_t kIdxA = 3u;
+
+  const __m256i mask0 = MakePairExtractMask0<kSwapRb>();
+  const __m256i mask1 = MakePairExtractMask1<kSwapRb>();
+  const __m256i two = _mm256_set1_epi16(2);
+  const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+  const bool use_stream = (static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height) >=
+                           2000000u);
+  bool did_stream = false;
+
+  for (uint32_t dy = 0; dy < dst_height; ++dy) {
+    const uint8_t* row0 = src + static_cast<size_t>(dy * 2u) * static_cast<size_t>(src_stride);
+    const uint8_t* row1 = row0 + src_stride;
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
+    const bool row_stream = use_stream && ((reinterpret_cast<uintptr_t>(out_row) & 31u) == 0u);
+
+    uint32_t dx = 0;
+    for (; dx + 8u <= dst_width; dx += 8u) {
+      const size_t soff = static_cast<size_t>(dx) * 8u;
+      const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row0 + soff));
+      const __m256i r1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row1 + soff));
+      const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row0 + soff + 32u));
+      const __m256i r1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row1 + soff + 32u));
+
+      const __m256i s0a =
+          _mm256_add_epi16(_mm256_shuffle_epi8(r0a, mask0), _mm256_shuffle_epi8(r0a, mask1));
+      const __m256i s1a =
+          _mm256_add_epi16(_mm256_shuffle_epi8(r1a, mask0), _mm256_shuffle_epi8(r1a, mask1));
+      const __m256i avga = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(s0a, s1a), two), 2);
+
+      const __m256i s0b =
+          _mm256_add_epi16(_mm256_shuffle_epi8(r0b, mask0), _mm256_shuffle_epi8(r0b, mask1));
+      const __m256i s1b =
+          _mm256_add_epi16(_mm256_shuffle_epi8(r1b, mask0), _mm256_shuffle_epi8(r1b, mask1));
+      const __m256i avgb = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(s0b, s1b), two), 2);
+
+      __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(avga, avgb), 0xD8);
+      if constexpr (kForceOpaque) {
+        packed = _mm256_or_si256(packed, alpha);
+      }
+      auto* dst_vec = reinterpret_cast<__m256i*>(out_row + static_cast<size_t>(dx) * 4u);
+      if (row_stream) {
+        _mm256_stream_si256(dst_vec, packed);
+        did_stream = true;
+      } else {
+        _mm256_storeu_si256(dst_vec, packed);
+      }
+    }
+    for (; dx < dst_width; ++dx) {
+      const uint8_t* p00 = row0 + static_cast<size_t>(dx) * 8u;
+      const uint8_t* p10 = p00 + 4u;
+      const uint8_t* p01 = row1 + static_cast<size_t>(dx) * 8u;
+      const uint8_t* p11 = p01 + 4u;
+      uint8_t* out_px = out_row + static_cast<size_t>(dx) * 4u;
+      out_px[0] = static_cast<uint8_t>((static_cast<uint32_t>(p00[kIdxB]) + p10[kIdxB] +
+                                        p01[kIdxB] + p11[kIdxB] + 2u) >>
+                                       2u);
+      out_px[1] = static_cast<uint8_t>((static_cast<uint32_t>(p00[kIdxG]) + p10[kIdxG] +
+                                        p01[kIdxG] + p11[kIdxG] + 2u) >>
+                                       2u);
+      out_px[2] = static_cast<uint8_t>((static_cast<uint32_t>(p00[kIdxR]) + p10[kIdxR] +
+                                        p01[kIdxR] + p11[kIdxR] + 2u) >>
+                                       2u);
+      out_px[3] = kForceOpaque
+                      ? 0xFFu
+                      : static_cast<uint8_t>((static_cast<uint32_t>(p00[kIdxA]) + p10[kIdxA] +
+                                              p01[kIdxA] + p11[kIdxA] + 2u) >>
+                                             2u);
+    }
+  }
+  if (did_stream) {
+    _mm_sfence();
+  }
+}
+
+template <bool kSwapRb>
+__attribute__((target("avx2"))) __m256i MakeTripletMajorMask() noexcept {
+  constexpr char kZ = -1;
+  if constexpr (kSwapRb) {
+    return _mm256_setr_epi8(2, kZ, 1, kZ, 0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ, 2, kZ, 1, kZ,
+                            0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ);
+  } else {
+    return _mm256_setr_epi8(0, kZ, 1, kZ, 2, kZ, 3, kZ, 8, kZ, 9, kZ, 10, kZ, 11, kZ, 0, kZ, 1, kZ,
+                            2, kZ, 3, kZ, 8, kZ, 9, kZ, 10, kZ, 11, kZ);
+  }
+}
+
+template <bool kSwapRb>
+__attribute__((target("avx2"))) __m256i MakeTripletMidMask() noexcept {
+  constexpr char kZ = -1;
+  if constexpr (kSwapRb) {
+    return _mm256_setr_epi8(6, kZ, 5, kZ, 4, kZ, 7, kZ, 6, kZ, 5, kZ, 4, kZ, 7, kZ, 6, kZ, 5, kZ,
+                            4, kZ, 7, kZ, 6, kZ, 5, kZ, 4, kZ, 7, kZ);
+  } else {
+    return _mm256_setr_epi8(4, kZ, 5, kZ, 6, kZ, 7, kZ, 4, kZ, 5, kZ, 6, kZ, 7, kZ, 4, kZ, 5, kZ,
+                            6, kZ, 7, kZ, 4, kZ, 5, kZ, 6, kZ, 7, kZ);
+  }
+}
+
+// Fused 3:2 bilinear downscale (e.g. 4K 3840x2160 -> 1440p 2560x1440, 1080p -> 720p).
+// Processes 3 source rows -> 2 dst rows and 12 source px -> 8 dst px directly in registers with
+// zero LUT reads, zero intermediate row buffers, and 0-LSB bit-exact fixed-point bilinear parity.
+template <bool kSwapRb, bool kForceOpaque>
+__attribute__((target("avx2"))) void Box3x2DownscaleAvx2(const uint8_t* src, uint32_t src_stride,
+                                                         uint32_t dst_width, uint32_t dst_height,
+                                                         uint8_t* dst,
+                                                         uint32_t dst_stride) noexcept {
+  constexpr size_t kIdxB = kSwapRb ? 2u : 0u;
+  constexpr size_t kIdxG = 1u;
+  constexpr size_t kIdxR = kSwapRb ? 0u : 2u;
+  constexpr size_t kIdxA = 3u;
+
+  const __m256i m_major = MakeTripletMajorMask<kSwapRb>();
+  const __m256i m_mid = MakeTripletMidMask<kSwapRb>();
+  const __m256i eight = _mm256_set1_epi16(8);
+  const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+  const bool use_stream = (static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height) >=
+                           3000000u);
+  bool did_stream = false;
+
+  for (uint32_t dy = 0; dy < dst_height; dy += 2u) {
+    const size_t sy = static_cast<size_t>(dy / 2u) * 3u;
+    const uint8_t* row0 = src + sy * static_cast<size_t>(src_stride);
+    const uint8_t* row1 = row0 + src_stride;
+    const uint8_t* row2 = row1 + src_stride;
+    uint8_t* out0 = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
+    uint8_t* out1 = out0 + dst_stride;
+    const bool row_stream =
+        use_stream &&
+        (((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out1)) & 31u) == 0u);
+
+    uint32_t dx = 0;
+    // dx + 10 <= dst_width guarantees (dx/2)*12 + 52 <= src_width*4 (zero OOB 16-byte loads).
+    for (; dx + 10u <= dst_width; dx += 8u) {
+      const size_t sx = static_cast<size_t>(dx / 2u) * 12u;
+
+      // Group A: 6 source px (row[sx..sx+27]) -> 4 horizontal sums [dx+0..dx+3].
+      const __m256i r0a = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx)));
+      const __m256i r1a = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx)));
+      const __m256i r2a = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx)));
+
+      const __m256i ac0a = _mm256_shuffle_epi8(r0a, m_major);
+      const __m256i h0a = _mm256_add_epi16(
+          _mm256_add_epi16(ac0a, _mm256_slli_epi16(ac0a, 1)), _mm256_shuffle_epi8(r0a, m_mid));
+      const __m256i ac1a = _mm256_shuffle_epi8(r1a, m_major);
+      const __m256i h1a = _mm256_add_epi16(
+          _mm256_add_epi16(ac1a, _mm256_slli_epi16(ac1a, 1)), _mm256_shuffle_epi8(r1a, m_mid));
+      const __m256i ac2a = _mm256_shuffle_epi8(r2a, m_major);
+      const __m256i h2a = _mm256_add_epi16(
+          _mm256_add_epi16(ac2a, _mm256_slli_epi16(ac2a, 1)), _mm256_shuffle_epi8(r2a, m_mid));
+
+      const __m256i y0a = _mm256_srli_epi16(
+          _mm256_add_epi16(
+              _mm256_add_epi16(_mm256_add_epi16(h0a, _mm256_slli_epi16(h0a, 1)), h1a), eight),
+          4);
+      const __m256i y1a = _mm256_srli_epi16(
+          _mm256_add_epi16(
+              _mm256_add_epi16(_mm256_add_epi16(h2a, _mm256_slli_epi16(h2a, 1)), h1a), eight),
+          4);
+
+      // Group B: next 6 source px (row[sx+24..sx+51]) -> 4 horizontal sums [dx+4..dx+7].
+      const __m256i r0b = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 24u)));
+      const __m256i r1b = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 24u)));
+      const __m256i r2b = _mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 24u)));
+
+      const __m256i ac0b = _mm256_shuffle_epi8(r0b, m_major);
+      const __m256i h0b = _mm256_add_epi16(
+          _mm256_add_epi16(ac0b, _mm256_slli_epi16(ac0b, 1)), _mm256_shuffle_epi8(r0b, m_mid));
+      const __m256i ac1b = _mm256_shuffle_epi8(r1b, m_major);
+      const __m256i h1b = _mm256_add_epi16(
+          _mm256_add_epi16(ac1b, _mm256_slli_epi16(ac1b, 1)), _mm256_shuffle_epi8(r1b, m_mid));
+      const __m256i ac2b = _mm256_shuffle_epi8(r2b, m_major);
+      const __m256i h2b = _mm256_add_epi16(
+          _mm256_add_epi16(ac2b, _mm256_slli_epi16(ac2b, 1)), _mm256_shuffle_epi8(r2b, m_mid));
+
+      const __m256i y0b = _mm256_srli_epi16(
+          _mm256_add_epi16(
+              _mm256_add_epi16(_mm256_add_epi16(h0b, _mm256_slli_epi16(h0b, 1)), h1b), eight),
+          4);
+      const __m256i y1b = _mm256_srli_epi16(
+          _mm256_add_epi16(
+              _mm256_add_epi16(_mm256_add_epi16(h2b, _mm256_slli_epi16(h2b, 1)), h1b), eight),
+          4);
+
+      __m256i p0 = _mm256_permute4x64_epi64(_mm256_packus_epi16(y0a, y0b), 0xD8);
+      __m256i p1 = _mm256_permute4x64_epi64(_mm256_packus_epi16(y1a, y1b), 0xD8);
+      if constexpr (kForceOpaque) {
+        p0 = _mm256_or_si256(p0, alpha);
+        p1 = _mm256_or_si256(p1, alpha);
+      }
+      const size_t doff = static_cast<size_t>(dx) * 4u;
+      if (row_stream) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out0 + doff), p0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out1 + doff), p1);
+        did_stream = true;
+      } else {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out0 + doff), p0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out1 + doff), p1);
+      }
+    }
+
+    // Exact scalar tail for final <= 8 pixels (2 dst px per 3 src px).
+    for (; dx < dst_width; dx += 2u) {
+      const size_t sx = static_cast<size_t>(dx / 2u) * 12u;
+      const uint8_t* a0 = row0 + sx;
+      const uint8_t* b0 = a0 + 4u;
+      const uint8_t* c0 = a0 + 8u;
+      const uint8_t* a1 = row1 + sx;
+      const uint8_t* b1 = a1 + 4u;
+      const uint8_t* c1 = a1 + 8u;
+      const uint8_t* a2 = row2 + sx;
+      const uint8_t* b2 = a2 + 4u;
+      const uint8_t* c2 = a2 + 8u;
+
+      uint8_t* d0_e = out0 + static_cast<size_t>(dx) * 4u;
+      uint8_t* d0_o = d0_e + 4u;
+      uint8_t* d1_e = out1 + static_cast<size_t>(dx) * 4u;
+      uint8_t* d1_o = d1_e + 4u;
+
+      const size_t idx[4] = {kIdxB, kIdxG, kIdxR, kIdxA};
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        if constexpr (kForceOpaque) {
+          if (ch == 3u) {
+            d0_e[3] = 0xFFu;
+            d0_o[3] = 0xFFu;
+            d1_e[3] = 0xFFu;
+            d1_o[3] = 0xFFu;
+            continue;
+          }
+        }
+        const size_t sc = idx[ch];
+        const uint32_t h0e = static_cast<uint32_t>(a0[sc]) * 3u + b0[sc];
+        const uint32_t h1e = static_cast<uint32_t>(a1[sc]) * 3u + b1[sc];
+        const uint32_t h2e = static_cast<uint32_t>(a2[sc]) * 3u + b2[sc];
+        d0_e[ch] = static_cast<uint8_t>((h0e * 3u + h1e + 8u) >> 4u);
+        d1_e[ch] = static_cast<uint8_t>((h1e + h2e * 3u + 8u) >> 4u);
+
+        const uint32_t h0o = static_cast<uint32_t>(b0[sc]) + static_cast<uint32_t>(c0[sc]) * 3u;
+        const uint32_t h1o = static_cast<uint32_t>(b1[sc]) + static_cast<uint32_t>(c1[sc]) * 3u;
+        const uint32_t h2o = static_cast<uint32_t>(b2[sc]) + static_cast<uint32_t>(c2[sc]) * 3u;
+        d0_o[ch] = static_cast<uint8_t>((h0o * 3u + h1o + 8u) >> 4u);
+        d1_o[ch] = static_cast<uint8_t>((h1o + h2o * 3u + 8u) >> 4u);
+      }
+    }
+  }
+  if (did_stream) {
+    _mm_sfence();
+  }
+}
+
+template <bool kSwapRb>
+__attribute__((target("avx2"))) void HorizontalBlendRowAvx2(
+    const uint8_t* src_row, uint32_t dst_width, uint32_t simd_x_limit,
+    const BgraResizeScratch::AxisSample* x_lut, const uint16_t* x_fx_u16,
+    uint16_t* out_u16) noexcept {
+  constexpr size_t kIdxB = kSwapRb ? 2u : 0u;
+  constexpr size_t kIdxG = 1u;
+  constexpr size_t kIdxR = kSwapRb ? 0u : 2u;
+  constexpr size_t kIdxA = 3u;
+
+  const __m256i mask0 = MakePairExtractMask0<kSwapRb>();
+  const __m256i mask1 = MakePairExtractMask1<kSwapRb>();
+  const __m256i c256 = _mm256_set1_epi16(256);
+
+  uint32_t dx = 0;
+  for (; dx + 4u <= simd_x_limit; dx += 4u) {
+    long long q0 = 0;
+    long long q1 = 0;
+    long long q2 = 0;
+    long long q3 = 0;
+    std::memcpy(&q0, src_row + x_lut[dx + 0u].i0, 8u);
+    std::memcpy(&q1, src_row + x_lut[dx + 1u].i0, 8u);
+    std::memcpy(&q2, src_row + x_lut[dx + 2u].i0, 8u);
+    std::memcpy(&q3, src_row + x_lut[dx + 3u].i0, 8u);
+    const __m128i lo = _mm_set_epi64x(q1, q0);
+    const __m128i hi = _mm_set_epi64x(q3, q2);
+    const __m256i pairs = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+
+    const __m256i p00 = _mm256_shuffle_epi8(pairs, mask0);
+    const __m256i p10 = _mm256_shuffle_epi8(pairs, mask1);
+    const size_t base = static_cast<size_t>(dx) * 4u;
+    const __m256i fx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_fx_u16 + base));
+    const __m256i ifx = _mm256_sub_epi16(c256, fx);
+    const __m256i h =
+        _mm256_add_epi16(_mm256_mullo_epi16(p00, ifx), _mm256_mullo_epi16(p10, fx));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_u16 + base), h);
+  }
+  for (; dx < dst_width; ++dx) {
+    const auto& sx = x_lut[dx];
+    const uint32_t fx = sx.frac;
+    const uint32_t ifx = 256u - fx;
+    const uint8_t* p0 = src_row + sx.i0;
+    const uint8_t* p1 = src_row + sx.i1;
+    uint16_t* dst_px = out_u16 + static_cast<size_t>(dx) * 4u;
+    dst_px[0] = static_cast<uint16_t>(p0[kIdxB] * ifx + p1[kIdxB] * fx);
+    dst_px[1] = static_cast<uint16_t>(p0[kIdxG] * ifx + p1[kIdxG] * fx);
+    dst_px[2] = static_cast<uint16_t>(p0[kIdxR] * ifx + p1[kIdxR] * fx);
+    dst_px[3] = static_cast<uint16_t>(p0[kIdxA] * ifx + p1[kIdxA] * fx);
+  }
+}
+
+template <bool kForceOpaque>
+__attribute__((target("avx2"))) void VerticalBlendRowAvx2(const uint16_t* hb0, const uint16_t* hb1,
+                                                          uint32_t dst_width, uint32_t fy,
+                                                          uint8_t* dst_row) noexcept {
+  const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+  uint32_t dx = 0;
+
+  if (fy == 0u || fy == 256u) {
+    const uint16_t* hb = (fy == 0u) ? hb0 : hb1;
+    const __m256i half = _mm256_set1_epi16(128);
+    for (; dx + 8u <= dst_width; dx += 8u) {
+      const size_t base = static_cast<size_t>(dx) * 4u;
+      const __m256i v0 = _mm256_srli_epi16(
+          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb + base)), half),
+          8);
+      const __m256i v1 = _mm256_srli_epi16(
+          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb + base + 16u)),
+                           half),
+          8);
+      __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), 0xD8);
+      if constexpr (kForceOpaque) {
+        packed = _mm256_or_si256(packed, alpha);
+      }
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row + base), packed);
+    }
+    for (; dx < dst_width; ++dx) {
+      const size_t base = static_cast<size_t>(dx) * 4u;
+      dst_row[base + 0u] = static_cast<uint8_t>((hb[base + 0u] + 128u) >> 8u);
+      dst_row[base + 1u] = static_cast<uint8_t>((hb[base + 1u] + 128u) >> 8u);
+      dst_row[base + 2u] = static_cast<uint8_t>((hb[base + 2u] + 128u) >> 8u);
+      dst_row[base + 3u] =
+          kForceOpaque ? 0xFFu : static_cast<uint8_t>((hb[base + 3u] + 128u) >> 8u);
+    }
+    return;
+  }
+
+  const __m256i v_fy = _mm256_set1_epi16(static_cast<short>(fy << 8u));
+  const __m256i v_ify = _mm256_set1_epi16(static_cast<short>((256u - fy) << 8u));
+  const __m256i v_round = _mm256_set1_epi16(129);
+  for (; dx + 8u <= dst_width; dx += 8u) {
+    const size_t base = static_cast<size_t>(dx) * 4u;
+    const __m256i h0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb0 + base));
+    const __m256i h1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb1 + base));
+    const __m256i h0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb0 + base + 16u));
+    const __m256i h1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb1 + base + 16u));
+
+    const __m256i t0a = _mm256_mulhi_epu16(h0a, v_ify);
+    const __m256i t1a = _mm256_mulhi_epu16(h1a, v_fy);
+    const __m256i va = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(t0a, t1a), v_round), 8);
+
+    const __m256i t0b = _mm256_mulhi_epu16(h0b, v_ify);
+    const __m256i t1b = _mm256_mulhi_epu16(h1b, v_fy);
+    const __m256i vb = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(t0b, t1b), v_round), 8);
+
+    __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(va, vb), 0xD8);
+    if constexpr (kForceOpaque) {
+      packed = _mm256_or_si256(packed, alpha);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row + base), packed);
+  }
+  const uint32_t ify = 256u - fy;
+  for (; dx < dst_width; ++dx) {
+    const size_t base = static_cast<size_t>(dx) * 4u;
+    dst_row[base + 0u] = static_cast<uint8_t>(
+        (static_cast<uint32_t>(hb0[base + 0u]) * ify + hb1[base + 0u] * fy + 32768u) >> 16u);
+    dst_row[base + 1u] = static_cast<uint8_t>(
+        (static_cast<uint32_t>(hb0[base + 1u]) * ify + hb1[base + 1u] * fy + 32768u) >> 16u);
+    dst_row[base + 2u] = static_cast<uint8_t>(
+        (static_cast<uint32_t>(hb0[base + 2u]) * ify + hb1[base + 2u] * fy + 32768u) >> 16u);
+    dst_row[base + 3u] =
+        kForceOpaque
+            ? 0xFFu
+            : static_cast<uint8_t>(
+                  (static_cast<uint32_t>(hb0[base + 3u]) * ify + hb1[base + 3u] * fy + 32768u) >>
+                  16u);
+  }
+}
+
+template <bool kSwapRb, bool kForceOpaque>
+__attribute__((target("avx2"))) void BilinearResizeAvx2Impl(
+    const uint8_t* src, uint32_t src_width, uint32_t src_height, uint32_t src_stride,
+    uint32_t dst_width, uint32_t dst_height, uint8_t* dst, uint32_t dst_stride,
+    BgraResizeScratch* scratch) {
+  BgraResizeScratch local_scratch;
+  BgraResizeScratch* s = scratch != nullptr ? scratch : &local_scratch;
+  PrepareResizeScratch(s, src_width, src_height, dst_width, dst_height);
+
+  // Fast exact 2x2 box downscale path (e.g. 4K -> 1080p, 1440p -> 720p): 100% contiguous loads.
+  if (src_width == dst_width * 2u && src_height == dst_height * 2u) {
+    Box2x2DownscaleAvx2<kSwapRb, kForceOpaque>(src, src_stride, dst_width, dst_height, dst,
+                                               dst_stride);
+    return;
+  }
+
+  // Fast exact 3:2 bilinear downscale path (e.g. 4K -> 1440p, 1080p -> 720p): register-fused.
+  if (src_width * 2u == dst_width * 3u && src_height * 2u == dst_height * 3u &&
+      (dst_width & 1u) == 0u && (dst_height & 1u) == 0u) {
+    Box3x2DownscaleAvx2<kSwapRb, kForceOpaque>(src, src_stride, dst_width, dst_height, dst,
+                                               dst_stride);
+    return;
+  }
+
+  const auto* x_lut = s->x_lut.data();
+  const auto* x_fx = s->x_fx_u16.data();
+  const uint32_t simd_limit = s->simd_x_limit;
+  const auto& y_lut = s->y_lut;
+
+  uint16_t* buf_a = s->row_buf_a.data();
+  uint16_t* buf_b = s->row_buf_b.data();
+  uint32_t cached_a = std::numeric_limits<uint32_t>::max();
+  uint32_t cached_b = std::numeric_limits<uint32_t>::max();
+
+  auto ensure_row = [&](uint32_t y, uint16_t* target_buf, uint32_t* target_tag) noexcept {
+    if (*target_tag == y) return;
+    const uint8_t* srow = src + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
+    HorizontalBlendRowAvx2<kSwapRb>(srow, dst_width, simd_limit, x_lut, x_fx, target_buf);
+    *target_tag = y;
+  };
+
+  for (uint32_t dy = 0; dy < dst_height; ++dy) {
+    const auto& sy = y_lut[dy];
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
+
+    if (sy.frac == 0u || sy.i0 == sy.i1) {
+      if (cached_b == sy.i0) {
+        std::swap(buf_a, buf_b);
+        std::swap(cached_a, cached_b);
+      }
+      ensure_row(sy.i0, buf_a, &cached_a);
+      VerticalBlendRowAvx2<kForceOpaque>(buf_a, buf_a, dst_width, 0u, out_row);
+    } else if (sy.frac == 256u) {
+      if (cached_b == sy.i1) {
+        std::swap(buf_a, buf_b);
+        std::swap(cached_a, cached_b);
+      }
+      ensure_row(sy.i1, buf_a, &cached_a);
+      VerticalBlendRowAvx2<kForceOpaque>(buf_a, buf_a, dst_width, 0u, out_row);
+    } else {
+      if (cached_b == sy.i0) {
+        std::swap(buf_a, buf_b);
+        std::swap(cached_a, cached_b);
+      }
+      ensure_row(sy.i0, buf_a, &cached_a);
+      ensure_row(sy.i1, buf_b, &cached_b);
+      VerticalBlendRowAvx2<kForceOpaque>(buf_a, buf_b, dst_width, sy.frac, out_row);
+    }
+  }
+}
+
+#endif
+
+template <bool kSwapRb, bool kForceOpaque>
+void BilinearResizeImpl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                        uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
+                        uint8_t* dst, uint32_t dst_stride, BgraResizeScratch* scratch) {
+#if OPENPICO_HAS_X86_AVX2_DISPATCH
+  if (HasAvx2Runtime()) {
+    BilinearResizeAvx2Impl<kSwapRb, kForceOpaque>(src, src_width, src_height, src_stride,
+                                                  dst_width, dst_height, dst, dst_stride, scratch);
+    return;
+  }
+#endif
+  BilinearResizeScalarImpl<kSwapRb, kForceOpaque>(src, src_width, src_height, src_stride,
+                                                  dst_width, dst_height, dst, dst_stride, scratch);
 }
 
 #if defined(OPENPICO_HAS_GIO) && defined(OPENPICO_HAS_PIPEWIRE)
@@ -1159,37 +1908,20 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       frame.timestamp_ms = now_us / 1000;
       frame.drm_fourcc = kDrmFormatArgb8888;
       frame.drm_modifier = 0;
+      frame.borrowed_src_pixels = nullptr;
+      frame.borrowed_src_width = 0u;
+      frame.borrowed_src_height = 0u;
+      frame.borrowed_src_stride = 0u;
+      frame.borrowed_src_format = 0u;
       frame.cursor_style.reset();
 
-      bool have_frame_data = false;
-      if (d.data != nullptr && d.chunk != nullptr && d.chunk->size > 0 &&
-          d.chunk->offset <= d.maxsize && d.chunk->size <= (d.maxsize - d.chunk->offset)) {
-        const uint64_t needed = static_cast<uint64_t>(src_stride) * static_cast<uint64_t>(src_h);
-        if (needed <= static_cast<uint64_t>(d.chunk->size)) {
-          const auto* base_ptr = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
-          if (ConvertAndResizeToBgra(base_ptr, src_w, src_h, src_stride, pix_fmt, out_w, out_h,
-                                     &frame.bgra_pixels, &ctx->resize_scratch)) {
-            frame.width = out_w;
-            frame.height = out_h;
-            frame.stride = out_w * 4u;
-            frame.image.type = common::GraphicsImageType::kInvalid;
-            frame.image.handle = 0;
-            have_frame_data = true;
-          }
-        }
-      } else if (d.type == SPA_DATA_DmaBuf && d.fd >= 0 && ctx->video_info.modifier == 0u &&
-                 src_w == out_w && src_h == out_h &&
-                 (pix_fmt == PixelFormat32::kBgra || pix_fmt == PixelFormat32::kBgrx)) {
-        frame.bgra_pixels.clear();
-        frame.width = src_w;
-        frame.height = src_h;
-        frame.stride = src_stride;
-        frame.image.type = common::GraphicsImageType::kVulkanMemoryFd;
-        frame.image.handle = static_cast<uint64_t>(d.fd);
-        have_frame_data = true;
-      }
-
-      // Extract SPA_META_Cursor metadata with full meta->size bounds checking (prevents OOB).
+      // Extract SPA_META_Cursor metadata first (with full meta->size bounds checking) so we know
+      // whether OS cursor compositing is needed before touching the pixel payload.
+      bool need_cursor_composite = false;
+      int32_t cursor_pos_x = 0;
+      int32_t cursor_pos_y = 0;
+      int32_t cursor_hot_x = 0;
+      int32_t cursor_hot_y = 0;
       if (spa_meta* cursor_meta = spa_buffer_find_meta(spa_buf, SPA_META_Cursor);
           cursor_meta != nullptr && cursor_meta->data != nullptr &&
           cursor_meta->size >= sizeof(spa_meta_cursor)) {
@@ -1221,16 +1953,67 @@ class PortalPipeWireCapture final : public ICaptureBackend {
           }
           const bool want_cursor =
               ctx->show_cursor == nullptr || ctx->show_cursor->load(std::memory_order_acquire);
-          if (have_frame_data && ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
-              !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty() &&
-              cursor->id == ctx->cached_cursor_id) {
-            (void)CompositeCursorBitmapToBgra(
-                ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
-                ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor->position.x,
-                cursor->position.y, cursor->hotspot.x, cursor->hotspot.y, src_w, src_h, frame.width,
-                frame.height, &frame.bgra_pixels);
+          if (ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
+              !ctx->cached_cursor_pixels.empty() && cursor->id == ctx->cached_cursor_id) {
+            need_cursor_composite = true;
+            cursor_pos_x = cursor->position.x;
+            cursor_pos_y = cursor->position.y;
+            cursor_hot_x = cursor->hotspot.x;
+            cursor_hot_y = cursor->hotspot.y;
           }
         }
+      }
+
+      bool have_frame_data = false;
+      if (d.data != nullptr && d.chunk != nullptr && d.chunk->size > 0 &&
+          d.chunk->offset <= d.maxsize && d.chunk->size <= (d.maxsize - d.chunk->offset)) {
+        const uint64_t min_src_stride = static_cast<uint64_t>(src_w) * 4ULL;
+        const uint64_t needed = static_cast<uint64_t>(src_stride) * static_cast<uint64_t>(src_h);
+        if (src_w > 0u && src_h > 0u && out_w > 0u && out_h > 0u && src_w <= kMaxSupportedDim &&
+            src_h <= kMaxSupportedDim && out_w <= kMaxSupportedDim && out_h <= kMaxSupportedDim &&
+            static_cast<uint64_t>(src_stride) >= min_src_stride &&
+            needed <= static_cast<uint64_t>(d.chunk->size)) {
+          const auto* base_ptr = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
+          if (!need_cursor_composite) {
+            // Single-pass zero-intermediate-copy path (100% of active HMD control): expose the
+            // mapped PipeWire buffer directly so bridges convert/resize straight into SHM.
+            frame.bgra_pixels.clear();
+            frame.width = out_w;
+            frame.height = out_h;
+            frame.stride = out_w * 4u;
+            frame.image.type = common::GraphicsImageType::kInvalid;
+            frame.image.handle = 0;
+            frame.borrowed_src_pixels = base_ptr;
+            frame.borrowed_src_width = src_w;
+            frame.borrowed_src_height = src_h;
+            frame.borrowed_src_stride = src_stride;
+            frame.borrowed_src_format = static_cast<uint32_t>(pix_fmt);
+            have_frame_data = true;
+          } else if (ConvertAndResizeToBgra(base_ptr, src_w, src_h, src_stride, pix_fmt, out_w,
+                                            out_h, &frame.bgra_pixels, &ctx->resize_scratch)) {
+            frame.width = out_w;
+            frame.height = out_h;
+            frame.stride = out_w * 4u;
+            frame.image.type = common::GraphicsImageType::kInvalid;
+            frame.image.handle = 0;
+            (void)CompositeCursorBitmapToBgra(
+                ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
+                ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor_pos_x, cursor_pos_y,
+                cursor_hot_x, cursor_hot_y, src_w, src_h, frame.width, frame.height,
+                &frame.bgra_pixels);
+            have_frame_data = true;
+          }
+        }
+      } else if (d.type == SPA_DATA_DmaBuf && d.fd >= 0 && ctx->video_info.modifier == 0u &&
+                 src_w == out_w && src_h == out_h &&
+                 (pix_fmt == PixelFormat32::kBgra || pix_fmt == PixelFormat32::kBgrx)) {
+        frame.bgra_pixels.clear();
+        frame.width = src_w;
+        frame.height = src_h;
+        frame.stride = src_stride;
+        frame.image.type = common::GraphicsImageType::kVulkanMemoryFd;
+        frame.image.handle = static_cast<uint64_t>(d.fd);
+        have_frame_data = true;
       }
 
       if (have_frame_data) {
@@ -1239,6 +2022,12 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         frame.ring_slot = ctx->ring_index;
         ctx->ring_index = (ctx->ring_index + 1u) % kCaptureFrameRingSlots;
         ctx->on_frame(frame);
+        // Never retain a borrowed pointer past pw_stream_queue_buffer().
+        frame.borrowed_src_pixels = nullptr;
+        frame.borrowed_src_width = 0u;
+        frame.borrowed_src_height = 0u;
+        frame.borrowed_src_stride = 0u;
+        frame.borrowed_src_format = 0u;
       } else {
         const uint64_t drops = ++ctx->unmapped_drop_count;
         if (drops <= 5u || (drops % 60u) == 0u) {
@@ -1649,6 +2438,70 @@ class PortalPipeWireCapture final : public ICaptureBackend {
 
 }  // namespace
 
+bool NormalizeRowMajorToBgraInto(const uint8_t* src, uint32_t width, uint32_t height,
+                                 uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
+                                 uint32_t dst_stride) {
+  if (src == nullptr || dst == nullptr || width == 0 || height == 0 ||
+      width > kMaxSupportedDim || height > kMaxSupportedDim) {
+    return false;
+  }
+  const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(row_bytes64) : dst_stride;
+  if (static_cast<uint64_t>(src_stride) < row_bytes64 ||
+      static_cast<uint64_t>(eff_dst_stride) < row_bytes64) {
+    return false;
+  }
+
+  const size_t row_bytes = static_cast<size_t>(row_bytes64);
+  const bool contiguous = (src_stride == row_bytes && eff_dst_stride == row_bytes);
+  if (src_format == PixelFormat32::kBgra) {
+    if (contiguous) {
+      std::memcpy(dst, src, row_bytes * static_cast<size_t>(height));
+    } else {
+      for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(eff_dst_stride),
+                    src + static_cast<size_t>(y) * static_cast<size_t>(src_stride), row_bytes);
+      }
+    }
+    return true;
+  }
+
+  auto dispatch_span = [&](const uint8_t* s_ptr, uint8_t* d_ptr, size_t pixels) noexcept {
+#if OPENPICO_HAS_X86_AVX2_DISPATCH
+    if (HasAvx2Runtime()) {
+      switch (src_format) {
+        case PixelFormat32::kBgrx:
+          NormalizeRowBgrxAvx2(s_ptr, d_ptr, pixels);
+          return;
+        case PixelFormat32::kRgba:
+          NormalizeRowRgbaAvx2<false>(s_ptr, d_ptr, pixels);
+          return;
+        case PixelFormat32::kRgbx:
+          NormalizeRowRgbaAvx2<true>(s_ptr, d_ptr, pixels);
+          return;
+        case PixelFormat32::kBgra:
+          std::memcpy(d_ptr, s_ptr, pixels * 4u);
+          return;
+      }
+    }
+#endif
+    NormalizeRowScalar(s_ptr, d_ptr, pixels, src_format);
+  };
+
+  if (contiguous) {
+    dispatch_span(src, dst, static_cast<size_t>(width) * static_cast<size_t>(height));
+    return true;
+  }
+
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t* s_row = src + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
+    uint8_t* d_row = dst + static_cast<size_t>(y) * static_cast<size_t>(eff_dst_stride);
+    dispatch_span(s_row, d_row, static_cast<size_t>(width));
+  }
+  return true;
+}
+
 bool NormalizeRowMajorToBgra(const uint8_t* src, uint32_t width, uint32_t height,
                              uint32_t src_stride, PixelFormat32 src_format,
                              std::vector<uint8_t>* out_bgra) {
@@ -1660,59 +2513,52 @@ bool NormalizeRowMajorToBgra(const uint8_t* src, uint32_t width, uint32_t height
   if (static_cast<uint64_t>(src_stride) < row_bytes64) {
     return false;
   }
-  const size_t row_bytes = static_cast<size_t>(row_bytes64);
-  const size_t total_bytes = row_bytes * static_cast<size_t>(height);
+  const size_t total_bytes = static_cast<size_t>(row_bytes64) * static_cast<size_t>(height);
   out_bgra->resize(total_bytes);
-  uint8_t* dst = out_bgra->data();
+  return NormalizeRowMajorToBgraInto(src, width, height, src_stride, src_format, out_bgra->data(),
+                                     static_cast<uint32_t>(row_bytes64));
+}
 
-  if (src_format == PixelFormat32::kBgra) {
-    if (src_stride == row_bytes) {
-      std::memcpy(dst, src, total_bytes);
-    } else {
-      for (uint32_t y = 0; y < height; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                    src + static_cast<size_t>(y) * static_cast<size_t>(src_stride), row_bytes);
-      }
-    }
-    return true;
+bool ConvertAndResizeToBgraInto(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                                uint32_t src_stride, PixelFormat32 src_format, uint32_t dst_width,
+                                uint32_t dst_height, uint8_t* dst, BgraResizeScratch* scratch,
+                                uint32_t dst_stride) {
+  if (src == nullptr || dst == nullptr || src_width == 0 || src_height == 0 || dst_width == 0 ||
+      dst_height == 0 || src_width > kMaxSupportedDim || src_height > kMaxSupportedDim ||
+      dst_width > kMaxSupportedDim || dst_height > kMaxSupportedDim) {
+    return false;
+  }
+  const uint64_t min_dst_stride = static_cast<uint64_t>(dst_width) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(min_dst_stride) : dst_stride;
+  if (static_cast<uint64_t>(src_stride) < static_cast<uint64_t>(src_width) * 4ULL ||
+      static_cast<uint64_t>(eff_dst_stride) < min_dst_stride) {
+    return false;
+  }
+  if (src_width == dst_width && src_height == dst_height) {
+    return NormalizeRowMajorToBgraInto(src, src_width, src_height, src_stride, src_format, dst,
+                                       eff_dst_stride);
   }
 
-  for (uint32_t y = 0; y < height; ++y) {
-    const uint8_t* s_row = src + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
-    uint8_t* d_row = dst + static_cast<size_t>(y) * row_bytes;
-    switch (src_format) {
-      case PixelFormat32::kBgrx:
-        for (uint32_t x = 0; x < width; ++x) {
-          const size_t off = static_cast<size_t>(x) * 4u;
-          d_row[off + 0u] = s_row[off + 0u];
-          d_row[off + 1u] = s_row[off + 1u];
-          d_row[off + 2u] = s_row[off + 2u];
-          d_row[off + 3u] = 0xFFu;
-        }
-        break;
-      case PixelFormat32::kRgba:
-        for (uint32_t x = 0; x < width; ++x) {
-          const size_t off = static_cast<size_t>(x) * 4u;
-          d_row[off + 0u] = s_row[off + 2u];
-          d_row[off + 1u] = s_row[off + 1u];
-          d_row[off + 2u] = s_row[off + 0u];
-          d_row[off + 3u] = s_row[off + 3u];
-        }
-        break;
-      case PixelFormat32::kRgbx:
-        for (uint32_t x = 0; x < width; ++x) {
-          const size_t off = static_cast<size_t>(x) * 4u;
-          d_row[off + 0u] = s_row[off + 2u];
-          d_row[off + 1u] = s_row[off + 1u];
-          d_row[off + 2u] = s_row[off + 0u];
-          d_row[off + 3u] = 0xFFu;
-        }
-        break;
-      case PixelFormat32::kBgra:
-        break;
-    }
+  switch (src_format) {
+    case PixelFormat32::kBgra:
+      BilinearResizeImpl<false, false>(src, src_width, src_height, src_stride, dst_width,
+                                       dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kBgrx:
+      BilinearResizeImpl<false, true>(src, src_width, src_height, src_stride, dst_width,
+                                      dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kRgba:
+      BilinearResizeImpl<true, false>(src, src_width, src_height, src_stride, dst_width,
+                                      dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kRgbx:
+      BilinearResizeImpl<true, true>(src, src_width, src_height, src_stride, dst_width, dst_height,
+                                     dst, eff_dst_stride, scratch);
+      return true;
   }
-  return true;
+  return false;
 }
 
 bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width, uint32_t src_height,
@@ -1728,35 +2574,83 @@ bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width, uint32_t src
   if (static_cast<uint64_t>(src_stride) < static_cast<uint64_t>(src_width) * 4ULL) {
     return false;
   }
-  if (src_width == dst_width && src_height == dst_height) {
-    return NormalizeRowMajorToBgra(src, src_width, src_height, src_stride, src_format, out_bgra);
-  }
-
-  const size_t total_bytes =
-      static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height) * 4u;
+  const uint32_t dst_stride = dst_width * 4u;
+  const size_t total_bytes = static_cast<size_t>(dst_stride) * static_cast<size_t>(dst_height);
   out_bgra->resize(total_bytes);
-  uint8_t* dst = out_bgra->data();
+  return ConvertAndResizeToBgraInto(src, src_width, src_height, src_stride, src_format, dst_width,
+                                    dst_height, out_bgra->data(), scratch, dst_stride);
+}
 
+namespace detail {
+
+bool NormalizeRowMajorToBgraScalarInto(const uint8_t* src, uint32_t width, uint32_t height,
+                                       uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
+                                       uint32_t dst_stride) {
+  if (src == nullptr || dst == nullptr || width == 0 || height == 0 ||
+      width > kMaxSupportedDim || height > kMaxSupportedDim) {
+    return false;
+  }
+  const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(row_bytes64) : dst_stride;
+  if (static_cast<uint64_t>(src_stride) < row_bytes64 ||
+      static_cast<uint64_t>(eff_dst_stride) < row_bytes64) {
+    return false;
+  }
+  for (uint32_t y = 0; y < height; ++y) {
+    NormalizeRowScalar(src + static_cast<size_t>(y) * static_cast<size_t>(src_stride),
+                       dst + static_cast<size_t>(y) * static_cast<size_t>(eff_dst_stride),
+                       static_cast<size_t>(width), src_format);
+  }
+  return true;
+}
+
+bool ConvertAndResizeToBgraScalarInto(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                                      uint32_t src_stride, PixelFormat32 src_format,
+                                      uint32_t dst_width, uint32_t dst_height, uint8_t* dst,
+                                      BgraResizeScratch* scratch, uint32_t dst_stride) {
+  if (src == nullptr || dst == nullptr || src_width == 0 || src_height == 0 || dst_width == 0 ||
+      dst_height == 0 || src_width > kMaxSupportedDim || src_height > kMaxSupportedDim ||
+      dst_width > kMaxSupportedDim || dst_height > kMaxSupportedDim) {
+    return false;
+  }
+  const uint64_t min_dst_stride = static_cast<uint64_t>(dst_width) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(min_dst_stride) : dst_stride;
+  if (static_cast<uint64_t>(src_stride) < static_cast<uint64_t>(src_width) * 4ULL ||
+      static_cast<uint64_t>(eff_dst_stride) < min_dst_stride) {
+    return false;
+  }
+  if (src_width == dst_width && src_height == dst_height) {
+    return NormalizeRowMajorToBgraScalarInto(src, src_width, src_height, src_stride, src_format,
+                                             dst, eff_dst_stride);
+  }
   switch (src_format) {
     case PixelFormat32::kBgra:
-      BilinearResizeImpl<false, false>(src, src_width, src_height, src_stride, dst_width,
-                                       dst_height, dst, scratch);
+      BilinearResizeScalarImpl<false, false>(src, src_width, src_height, src_stride, dst_width,
+                                             dst_height, dst, eff_dst_stride, scratch);
       return true;
     case PixelFormat32::kBgrx:
-      BilinearResizeImpl<false, true>(src, src_width, src_height, src_stride, dst_width,
-                                      dst_height, dst, scratch);
+      BilinearResizeScalarImpl<false, true>(src, src_width, src_height, src_stride, dst_width,
+                                            dst_height, dst, eff_dst_stride, scratch);
       return true;
     case PixelFormat32::kRgba:
-      BilinearResizeImpl<true, false>(src, src_width, src_height, src_stride, dst_width,
-                                      dst_height, dst, scratch);
+      BilinearResizeScalarImpl<true, false>(src, src_width, src_height, src_stride, dst_width,
+                                            dst_height, dst, eff_dst_stride, scratch);
       return true;
     case PixelFormat32::kRgbx:
-      BilinearResizeImpl<true, true>(src, src_width, src_height, src_stride, dst_width, dst_height,
-                                     dst, scratch);
+      BilinearResizeScalarImpl<true, true>(src, src_width, src_height, src_stride, dst_width,
+                                           dst_height, dst, eff_dst_stride, scratch);
       return true;
   }
   return false;
 }
+
+bool HasCaptureAvx2Runtime() noexcept {
+  return HasAvx2Runtime();
+}
+
+}  // namespace detail
 
 bool ValidateCursorBitmapMetaBounds(size_t meta_size, size_t cursor_struct_size,
                                     uint32_t bitmap_offset, size_t bitmap_struct_size,
@@ -1790,12 +2684,12 @@ bool ValidateCursorBitmapMetaBounds(size_t meta_size, size_t cursor_struct_size,
   return true;
 }
 
-bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w,
-                                 uint32_t cursor_h, uint32_t cursor_stride,
-                                 PixelFormat32 cursor_format, int32_t cursor_x, int32_t cursor_y,
-                                 int32_t hotspot_x, int32_t hotspot_y, uint32_t src_w,
-                                 uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
-                                 std::vector<uint8_t>* dst_bgra) {
+bool CompositeCursorBitmapToBgraRaw(const uint8_t* cursor_pixels, uint32_t cursor_w,
+                                    uint32_t cursor_h, uint32_t cursor_stride,
+                                    PixelFormat32 cursor_format, int32_t cursor_x,
+                                    int32_t cursor_y, int32_t hotspot_x, int32_t hotspot_y,
+                                    uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                    uint8_t* dst_bgra, uint32_t dst_stride) {
   if (cursor_pixels == nullptr || dst_bgra == nullptr || cursor_w == 0 || cursor_h == 0 ||
       src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || cursor_w > kMaxSupportedDim ||
       cursor_h > kMaxSupportedDim || src_w > kMaxSupportedDim || src_h > kMaxSupportedDim ||
@@ -1803,8 +2697,10 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
       static_cast<uint64_t>(cursor_stride) < static_cast<uint64_t>(cursor_w) * 4ULL) {
     return false;
   }
-  const size_t expected_dst = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
-  if (dst_bgra->size() < expected_dst) return false;
+  const uint64_t min_dst_stride = static_cast<uint64_t>(dst_w) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(min_dst_stride) : dst_stride;
+  if (static_cast<uint64_t>(eff_dst_stride) < min_dst_stride) return false;
 
   const double scale_x = static_cast<double>(dst_w) / static_cast<double>(src_w);
   const double scale_y = static_cast<double>(dst_h) / static_cast<double>(src_h);
@@ -1837,14 +2733,13 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
   const size_t idx_b = swap_rb ? 2u : 0u;
   const size_t idx_r = swap_rb ? 0u : 2u;
 
-  uint8_t* dst = dst_bgra->data();
   for (int64_t dy = y_start; dy < y_end; ++dy) {
     const uint64_t rel_y = static_cast<uint64_t>(dy - top_left_y);
     const uint32_t cy = std::min<uint32_t>(
         cursor_h - 1u, static_cast<uint32_t>((rel_y * static_cast<uint64_t>(cursor_h)) /
                                              static_cast<uint64_t>(scaled_h)));
     const uint8_t* crow = cursor_pixels + static_cast<size_t>(cy) * cursor_stride;
-    uint8_t* drow = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_w) * 4u;
+    uint8_t* drow = dst_bgra + static_cast<size_t>(dy) * static_cast<size_t>(eff_dst_stride);
     for (int64_t dx = x_start; dx < x_end; ++dx) {
       const uint64_t rel_x = static_cast<uint64_t>(dx - top_left_x);
       const uint32_t cx = std::min<uint32_t>(
@@ -1875,6 +2770,23 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
     }
   }
   return true;
+}
+
+bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w,
+                                 uint32_t cursor_h, uint32_t cursor_stride,
+                                 PixelFormat32 cursor_format, int32_t cursor_x, int32_t cursor_y,
+                                 int32_t hotspot_x, int32_t hotspot_y, uint32_t src_w,
+                                 uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                 std::vector<uint8_t>* dst_bgra) {
+  if (dst_bgra == nullptr || dst_w == 0 || dst_h == 0 || dst_w > kMaxSupportedDim ||
+      dst_h > kMaxSupportedDim) {
+    return false;
+  }
+  const size_t expected_dst = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
+  if (dst_bgra->size() < expected_dst) return false;
+  return CompositeCursorBitmapToBgraRaw(cursor_pixels, cursor_w, cursor_h, cursor_stride,
+                                        cursor_format, cursor_x, cursor_y, hotspot_x, hotspot_y,
+                                        src_w, src_h, dst_w, dst_h, dst_bgra->data(), dst_w * 4u);
 }
 
 uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept {

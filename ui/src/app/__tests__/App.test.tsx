@@ -1,11 +1,16 @@
 import '../../i18n';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { StrictMode } from 'react';
+import { Profiler, StrictMode, useCallback, useState, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installCustomMockBridge, resetBridgeForTests } from '../../bridge/apis';
 import { createMockBridge, type MockBridgeController } from '../../bridge/mockApis';
-import { applyAppLanguage } from '../../i18n';
+import * as settingsDomain from '../../domain/settings';
+import i18n, { applyAppLanguage } from '../../i18n';
 import { App } from '../App';
+import { AutoOptimizeModal } from '../components/AutoOptimizeModal';
+import { GlobalModals } from '../components/GlobalModals';
+import { ConnectedView } from '../views/ConnectedView';
+import { SettingsView } from '../views/SettingsView';
 
 function selectPicoDropdownOption(comboboxLabel: string, optionName: string | RegExp): void {
   const trigger = screen.getByRole('combobox', { name: comboboxLabel });
@@ -660,5 +665,253 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(screen.getByTestId('desktop-perf-panel')).toBeInTheDocument();
     expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('45 Mbps');
     expect(screen.getByTestId('perf-total-latency')).toHaveTextContent('15 ms');
+  });
+
+  it('skips React re-renders on identical telemetry ticks and isolates memoized views from unrelated parent state updates', async () => {
+    const appRenders = vi.fn();
+    render(
+      <Profiler id="app-root" onRender={appRenders}>
+        <App />
+      </Profiler>,
+    );
+    await waitFor(() => {
+      expect(bridge.getSentLog().some((e) => e.channel === 'start-connecting')).toBe(true);
+    });
+
+    const steadyStats = {
+      bitrate_kbps: '51200',
+      frame_rate: '90',
+      encode_time_cost: '4',
+      transport_delay: '5',
+      decode_time_cost: '6',
+      total_delay: '15',
+      content_type: 'kStreamingContentDesktop',
+      gpu_device_type: 'NVIDIA GeForce RTX 3060',
+      video_stream_stats: [
+        {
+          description: 'DP-1',
+          width: '3840',
+          height: '2160',
+          frame_rate: '90',
+          bitrate_kbps: '51200',
+        },
+      ],
+    };
+    const steadyHmd = {
+      usb_speed: '5 Gbps',
+      usb_type: 'USB 3.2',
+      display_names: ['Primary Monitor'],
+      display_id: ['DP-1'],
+    };
+
+    const normalizeSpy = vi.spyOn(settingsDomain, 'normalizeDeviceName');
+    const dirtySpy = vi.spyOn(settingsDomain, 'isSettingsDirty');
+
+    act(() => {
+      bridge.emit('hmd-connect', 3, 'swan');
+      bridge.emit('update-battery-info', 'kDeviceTypeHead', '', 88);
+      bridge.emit('update-desktop-streaming-statistics', steadyStats);
+      bridge.emit('update-desktop-streaming-hmd-event', steadyHmd);
+    });
+    expect(await screen.findByTestId('perf-current-bitrate')).toHaveTextContent('50 Mbps');
+
+    const appCountBefore = appRenders.mock.calls.length;
+    const connectedCountBefore = normalizeSpy.mock.calls.length;
+    for (let i = 0; i < 8; i += 1) {
+      act(() => {
+        bridge.emit('update-battery-info', 'kDeviceTypeHead', '', 88);
+        bridge.emit('update-desktop-streaming-statistics', {
+          ...steadyStats,
+          bitrate_kbps: 51200,
+          video_stream_stats: i % 2 === 0 ? [] : steadyStats.video_stream_stats,
+        });
+        bridge.emit('update-desktop-streaming-hmd-event', { ...steadyHmd });
+      });
+    }
+    expect(appRenders.mock.calls.length).toBe(appCountBefore);
+    expect(normalizeSpy.mock.calls.length).toBe(connectedCountBefore);
+
+    // Changing bitrate actually triggers a render and updates DOM
+    act(() => {
+      bridge.emit('update-desktop-streaming-statistics', { bitrate_kbps: '61440' });
+    });
+    expect(appRenders.mock.calls.length).toBeGreaterThan(appCountBefore);
+    expect(normalizeSpy.mock.calls.length).toBeGreaterThan(connectedCountBefore);
+    expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('60 Mbps');
+
+    // Subsequent steady ticks stay at 0 renders, and a follow-up bitrate change renders strictly 1x
+    const appAfter60 = appRenders.mock.calls.length;
+    const connectedAfter60 = normalizeSpy.mock.calls.length;
+    for (let i = 0; i < 4; i += 1) {
+      act(() => {
+        bridge.emit('update-desktop-streaming-statistics', { bitrate_kbps: 61440 });
+      });
+    }
+    expect(appRenders.mock.calls.length).toBe(appAfter60);
+    expect(normalizeSpy.mock.calls.length).toBe(connectedAfter60);
+
+    act(() => {
+      bridge.emit('update-desktop-streaming-statistics', { bitrate_kbps: '71680' });
+    });
+    expect(normalizeSpy.mock.calls.length).toBe(connectedAfter60 + 1);
+    expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('70 Mbps');
+
+    // Memoized child views & modals must NOT re-render on unrelated parent state churn
+    const stableBattery: settingsDomain.BatteryState = {
+      headset: 88,
+      leftController: 74,
+      rightController: 72,
+    };
+    const stableDisplays = [] as const;
+    const stableSettings = settingsDomain.createDefaultSettings('linux', 'en-US');
+    const stableWireless = { visible: false, deviceName: 'PICO Space Pro' };
+    const stableProgress = { downloadedMB: 0, percentage: 0 };
+
+    function MemoHarness(): ReactElement {
+      const [unrelatedTick, setUnrelatedTick] = useState(0);
+      const noop = useCallback(() => undefined, []);
+      const noopXr = useCallback(() => Promise.resolve(true), []);
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="bump-unrelated"
+            onClick={() => setUnrelatedTick((n) => n + 1)}
+          >
+            {unrelatedTick}
+          </button>
+          <ConnectedView
+            platform="linux"
+            connectType={3}
+            deviceName="swan"
+            battery={stableBattery}
+            autoBitrate
+            perfPanelEnabled={false}
+            stats={steadyStats}
+            hmdEvent={steadyHmd}
+            wiredNetworkFlag
+            localGpuModel="RTX 3060"
+            localCpuModel="Ryzen"
+            virtualDisplays={stableDisplays}
+            onDisconnect={noop}
+            onTogglePerfPanel={noop}
+            onAddVirtualDisplay={noop}
+            onRemoveVirtualDisplay={noop}
+            onArrangeDisplays={noop}
+          />
+          <SettingsView
+            platform="linux"
+            settings={stableSettings}
+            activeTab="game"
+            theme="light"
+            discoveryMode="public"
+            appVersion="20.6.7"
+            hasUpdate={false}
+            av1Supported
+            hevc10Supported
+            ftEnabled
+            dpvrVisible={false}
+            dpvrControlsEnabled
+            steamvrRunning={false}
+            steamvrConfig={null}
+            onTabChange={noop}
+            onThemeChange={noop}
+            onDiscoveryModeChange={noop}
+            onMutateSetting={noop}
+            onResetScope={noop}
+            onOpenAutoOptimize={noop}
+            onRestartSteamVR={noop}
+            onCheckUpdate={noop}
+            onUpdateXrRuntime={noopXr}
+          />
+          <GlobalModals
+            platform="linux"
+            appVersion="20.6.7"
+            wirelessConfirm={stableWireless}
+            onWirelessConfirmResult={noop}
+            closeToTrayVisible={false}
+            onCloseToTrayResult={noop}
+            quitConfirmVisible={false}
+            onQuitConfirmCancel={noop}
+            onQuitConfirmAgree={noop}
+            versionMismatchVisible={false}
+            onVersionMismatchClose={noop}
+            onVersionMismatchUpdate={noop}
+            upgradeModalVisible={false}
+            upgradePhase="no-upgrade"
+            upgradeProgress={stableProgress}
+            upgradeInfo={null}
+            grayUpgradeInfo={null}
+            onUpgradeClose={noop}
+            onDownloadUpdate={noop}
+            onInstallUpdate={noop}
+            onRedownloadUpdate={noop}
+          />
+          <AutoOptimizeModal
+            visible={false}
+            loading={false}
+            applying={false}
+            error={null}
+            recommendation={null}
+            onClose={noop}
+            onApply={noop}
+          />
+        </div>
+      );
+    }
+
+    const tSpy = vi.spyOn(i18n, 't');
+    render(<MemoHarness />);
+    const normAfterMount = normalizeSpy.mock.calls.length;
+    const dirtyAfterMount = dirtySpy.mock.calls.length;
+    const tAfterMount = tSpy.mock.calls.length;
+    expect(normAfterMount).toBeGreaterThan(connectedCountBefore);
+    expect(dirtyAfterMount).toBeGreaterThan(0);
+    expect(tAfterMount).toBeGreaterThan(0);
+
+    const bumpBtn = screen.getByTestId('bump-unrelated');
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.click(bumpBtn);
+    }
+    expect(bumpBtn).toHaveTextContent('5');
+    expect(normalizeSpy.mock.calls.length).toBe(normAfterMount);
+    expect(dirtySpy.mock.calls.length).toBe(dirtyAfterMount);
+    expect(tSpy.mock.calls.length).toBe(tAfterMount);
+
+    normalizeSpy.mockRestore();
+    dirtySpy.mockRestore();
+    tSpy.mockRestore();
+  });
+
+  it('supports keyboard accessibility across sidebar aria-current, dropdown Escape/activedescendant, and modal Escape/focus-restore', async () => {
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
+
+    const devicesNav = screen.getByRole('button', { name: 'Devices' });
+    const settingsNav = screen.getByRole('button', { name: 'Settings' });
+    expect(devicesNav).toHaveAttribute('aria-current', 'page');
+    expect(settingsNav).not.toHaveAttribute('aria-current');
+
+    // View IP modal: Escape closes and restores focus to trigger button
+    const viewIpBtn = screen.getByRole('button', { name: 'View IP' });
+    viewIpBtn.focus();
+    fireEvent.click(viewIpBtn);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(viewIpBtn);
+
+    // Settings dropdown: ArrowDown opens w/ aria-activedescendant, Escape closes & restores focus
+    fireEvent.click(settingsNav);
+    expect(settingsNav).toHaveAttribute('aria-current', 'page');
+    const codecCombo = await screen.findByRole('combobox', { name: 'Video Codec' });
+    codecCombo.focus();
+    fireEvent.keyDown(codecCombo, { key: 'ArrowDown' });
+    expect(codecCombo).toHaveAttribute('aria-expanded', 'true');
+    expect(codecCombo.getAttribute('aria-activedescendant')).toMatch(/-opt-\d+$/);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(codecCombo).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(codecCombo);
   });
 });

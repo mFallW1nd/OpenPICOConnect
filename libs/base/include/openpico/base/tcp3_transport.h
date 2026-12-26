@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -44,6 +45,10 @@ inline constexpr uint32_t kTcp3MaxSendBufferBytes = 524288U;
 inline constexpr size_t kTcp3MaxPendingSockets = 64U;
 inline constexpr size_t kTcp3MaxControlQueueBytes = 4U * 1024U * 1024U;
 inline constexpr size_t kTcp3MaxVideoQueueBytes = 16U * 1024U * 1024U;
+inline constexpr size_t kTcp3MaxBatchFrames = 16U;
+inline constexpr size_t kTcp3MaxBatchBuffers = kTcp3MaxBatchFrames * 2U;
+inline constexpr size_t kTcp3MaxVideoBatchBytes = 256U * 1024U;
+inline constexpr size_t kTcp3MaxControlBatchBytes = 256U * 1024U;
 
 // Applies TCP_NODELAY, TCP_NOTSENT_LOWAT, bounded SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, and DSCP.
 void ApplyTcp3SocketOptions(int fd, bool is_ipv6, uint32_t send_buffer_bytes,
@@ -97,7 +102,8 @@ class TransportSessionTcp3 : public ITransportSession,
   void ArmFirstByteWatchdog();
   void TryRecoverFromNetworkError(const boost::system::error_code& ec, uint64_t gen);
   void FailAndClose(int32_t error_code, std::string_view reason);
-  void UpdateQueuedStatsLocked();
+  void PublishQueuedAtomicsLocked() noexcept;
+  void RecalculateQueuedStatsLocked();
   void CloseSocketQuietly();
   void CloseSocketQuietlyLocked();
 
@@ -124,13 +130,34 @@ class TransportSessionTcp3 : public ITransportSession,
     kVideo = 2,
   };
 
+  struct InflightSendBatch {
+    std::array<TcpPendingSend, kTcp3MaxBatchFrames> entries{};
+    size_t count = 0U;
+    size_t total_bytes = 0U;
+    ActiveSendLane lane = ActiveSendLane::kNone;
+
+    void Clear() noexcept {
+      for (size_t i = 0U; i < count; ++i) {
+        entries[i] = TcpPendingSend{};
+      }
+      count = 0U;
+      total_bytes = 0U;
+      lane = ActiveSendLane::kNone;
+    }
+  };
+
   mutable std::mutex queue_mutex_;
   std::deque<TcpPendingSend> control_send_queue_;
   std::deque<TcpPendingSend> video_send_queue_;
   size_t control_queued_bytes_ = 0U;
   size_t video_queued_bytes_ = 0U;
+  size_t inflight_queued_bytes_ = 0U;
+  int64_t inflight_oldest_video_ts_ms_ = 0;
+  std::shared_ptr<InflightSendBatch> inflight_batch_pool_;
+  std::shared_ptr<InflightSendBatch> active_inflight_batch_;
   uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
+  bool send_kick_pending_ = false;
   ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
   std::atomic<int64_t> oldest_queued_ts_ms_{0};
@@ -245,7 +272,8 @@ class TransportClientTcp3 : public ITransportClient,
   void AttemptReconnect();
   void HandleReconnectConnect(const boost::system::error_code& ec, uint64_t gen);
   void FailAndClose(int32_t error_code, std::string_view reason);
-  void UpdateQueuedStatsLocked();
+  void PublishQueuedAtomicsLocked() noexcept;
+  void RecalculateQueuedStatsLocked();
   void CloseSocketQuietly();
   void CloseSocketQuietlyLocked();
 
@@ -273,13 +301,34 @@ class TransportClientTcp3 : public ITransportClient,
     kVideo = 2,
   };
 
+  struct InflightSendBatch {
+    std::array<TcpPendingSend, kTcp3MaxBatchFrames> entries{};
+    size_t count = 0U;
+    size_t total_bytes = 0U;
+    ActiveSendLane lane = ActiveSendLane::kNone;
+
+    void Clear() noexcept {
+      for (size_t i = 0U; i < count; ++i) {
+        entries[i] = TcpPendingSend{};
+      }
+      count = 0U;
+      total_bytes = 0U;
+      lane = ActiveSendLane::kNone;
+    }
+  };
+
   mutable std::mutex queue_mutex_;
   std::deque<TcpPendingSend> control_send_queue_;
   std::deque<TcpPendingSend> video_send_queue_;
   size_t control_queued_bytes_ = 0U;
   size_t video_queued_bytes_ = 0U;
+  size_t inflight_queued_bytes_ = 0U;
+  int64_t inflight_oldest_video_ts_ms_ = 0;
+  std::shared_ptr<InflightSendBatch> inflight_batch_pool_;
+  std::shared_ptr<InflightSendBatch> active_inflight_batch_;
   uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
+  bool send_kick_pending_ = false;
   ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
   std::atomic<int64_t> oldest_queued_ts_ms_{0};

@@ -21,9 +21,63 @@
 #include "openpico/base/log.h"
 #include "openpico/common/desktop_stream_params.h"
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define OPENPICO_COMMON_HAS_AVX2_DISPATCH 1
+#else
+#define OPENPICO_COMMON_HAS_AVX2_DISPATCH 0
+#endif
+
 namespace openpico::common {
 
 namespace {
+
+#if OPENPICO_COMMON_HAS_AVX2_DISPATCH
+bool HasIpcAvx2Runtime() noexcept {
+  static const bool kSupported = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kSupported;
+}
+
+__attribute__((target("avx2"))) void CopyFrameBytesStreamingAvx2(uint8_t* dst, const uint8_t* src,
+                                                                 size_t bytes) noexcept {
+  size_t off = 0U;
+  const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 31U;
+  if (misalign != 0U) {
+    const size_t head = std::min(32U - misalign, bytes);
+    std::memcpy(dst, src, head);
+    off += head;
+  }
+  for (; off + 128U <= bytes; off += 128U) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 0U));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 32U));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 64U));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 96U));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 0U), v0);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 32U), v1);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 64U), v2);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 96U), v3);
+  }
+  _mm_sfence();
+  if (off < bytes) {
+    std::memcpy(dst + off, src + off, bytes - off);
+  }
+}
+#endif
+
+// Uses non-temporal AVX2 streaming stores for large (>= 4 MiB) SHM frames so writing into a
+// multi-slot 128 MiB 4K pool bypasses RFO cache-line fills without evicting L3 working sets.
+void CopyFrameBytesFast(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
+#if OPENPICO_COMMON_HAS_AVX2_DISPATCH
+  if (bytes >= 4U * 1024U * 1024U && HasIpcAvx2Runtime()) {
+    CopyFrameBytesStreamingAvx2(dst, src, bytes);
+    return;
+  }
+#endif
+  std::memcpy(dst, src, bytes);
+}
 
 constexpr size_t kMaxClients = 16U;
 constexpr size_t kMaxPoolsPerClient = 16U;
@@ -461,12 +515,19 @@ bool DesktopFrameIpcClient::EnsurePoolReadyLocked(uint64_t display_id, uint32_t 
       OPENPICO_LOG_WARN("DesktopFrameIpcClient ftruncate({}) failed: errno={}", total_bytes, errno);
       return false;
     }
+    // Pre-allocate backing pages once before sealing so the first 4K frames do not stall on
+    // thousands of kernel minor page faults in the hot streaming path.
+    (void)::fallocate(fd.Get(), 0, 0, static_cast<off_t>(total_bytes));
     if (::fcntl(fd.Get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
       OPENPICO_LOG_WARN("DesktopFrameIpcClient F_ADD_SEALS failed: errno={}", errno);
       return false;
     }
     void* ptr = ::mmap(nullptr, static_cast<size_t>(total_bytes), PROT_READ | PROT_WRITE,
-                       MAP_SHARED, fd.Get(), 0);
+                       MAP_SHARED | MAP_POPULATE, fd.Get(), 0);
+    if (ptr == MAP_FAILED) {
+      ptr = ::mmap(nullptr, static_cast<size_t>(total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED,
+                   fd.Get(), 0);
+    }
     if (ptr == MAP_FAILED) {
       OPENPICO_LOG_WARN("DesktopFrameIpcClient mmap({}) failed: errno={}", total_bytes, errno);
       return false;
@@ -504,12 +565,12 @@ bool DesktopFrameIpcClient::EnsurePoolReadyLocked(uint64_t display_id, uint32_t 
   return true;
 }
 
-bool DesktopFrameIpcClient::SubmitBgraFrame(uint64_t display_id, uint64_t timestamp_ms,
-                                            uint64_t frame_index, uint32_t width, uint32_t height,
-                                            uint32_t stride, std::span<const uint8_t> bgra,
-                                            uint32_t fourcc) {
+bool DesktopFrameIpcClient::SubmitFrameInPlace(
+    uint64_t display_id, uint64_t timestamp_ms, uint64_t frame_index, uint32_t width,
+    uint32_t height, uint32_t stride, uint32_t fourcc,
+    const std::function<bool(std::span<uint8_t>)>& writer) {
   uint64_t needed = 0U;
-  if (!ComputeFrameByteSize(width, height, stride, &needed) || bgra.size() < needed) {
+  if (!writer || !ComputeFrameByteSize(width, height, stride, &needed)) {
     RecordDrop("invalid_bgra_frame_dims");
     return false;
   }
@@ -586,11 +647,17 @@ bool DesktopFrameIpcClient::SubmitBgraFrame(uint64_t display_id, uint64_t timest
     return false;
   }
 
+  FramePoolSlotControl& slot_ctrl = header->slots[chosen_slot];
   const uint64_t offset =
       kFramePoolHeaderBytes + static_cast<uint64_t>(chosen_slot) * pool->slot_size;
-  std::memcpy(pool->mapped + offset, bgra.data(), static_cast<size_t>(needed));
+  std::span<uint8_t> slot_span(pool->mapped + offset, static_cast<size_t>(needed));
+  if (!writer(slot_span)) {
+    const uint64_t free_ctrl = MakeSlotCtrl(chosen_gen, FrameSlotState::kFree);
+    std::atomic_ref<uint64_t>(slot_ctrl.ctrl).store(free_ctrl, std::memory_order_release);
+    RecordDrop("in_place_writer_failed");
+    return false;
+  }
 
-  FramePoolSlotControl& slot_ctrl = header->slots[chosen_slot];
   slot_ctrl.frame_index = frame_index;
   slot_ctrl.width = width;
   slot_ctrl.height = height;
@@ -616,6 +683,23 @@ bool DesktopFrameIpcClient::SubmitBgraFrame(uint64_t display_id, uint64_t timest
   }
   sent_frames_.fetch_add(1U, std::memory_order_relaxed);
   return true;
+}
+
+bool DesktopFrameIpcClient::SubmitBgraFrame(uint64_t display_id, uint64_t timestamp_ms,
+                                            uint64_t frame_index, uint32_t width, uint32_t height,
+                                            uint32_t stride, std::span<const uint8_t> bgra,
+                                            uint32_t fourcc) {
+  uint64_t needed = 0U;
+  if (!ComputeFrameByteSize(width, height, stride, &needed) || bgra.size() < needed) {
+    RecordDrop("invalid_bgra_frame_dims");
+    return false;
+  }
+  return SubmitFrameInPlace(display_id, timestamp_ms, frame_index, width, height, stride, fourcc,
+                            [&](std::span<uint8_t> dst) {
+                              CopyFrameBytesFast(dst.data(), bgra.data(),
+                                                 static_cast<size_t>(needed));
+                              return true;
+                            });
 }
 
 bool DesktopFrameIpcClient::SubmitDmaBufFrame(uint64_t display_id, uint64_t timestamp_ms,

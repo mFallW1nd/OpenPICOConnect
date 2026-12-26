@@ -46,17 +46,50 @@ export function PicoModal({
   }, [visible]);
 
   useEffect(() => {
-    if (!visible || !dismissible || !onClose) {
+    if (!visible) {
       return;
     }
     const handleKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && dismissible && onClose) {
+        event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const cardEl = cardRef.current;
+        if (!cardEl) {
+          return;
+        }
+        const focusable = Array.from(
+          cardEl.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) {
+          event.preventDefault();
+          cardEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (!first || !last) {
+          return;
+        }
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || active === cardEl || !cardEl.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !cardEl.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     const backdropEl = backdropRef.current;
     const handleBackdropClick = (event: MouseEvent): void => {
-      if (event.target === backdropEl) {
+      if (dismissible && onClose && event.target === backdropEl) {
         onClose();
       }
     };
@@ -78,7 +111,7 @@ export function PicoModal({
       className="pico-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-labelledby={titleId}
+      aria-labelledby={title ? titleId : undefined}
     >
       <div ref={cardRef} tabIndex={-1} className={`pico-modal-card${compact ? ' compact' : ''}`}>
         {title ? (

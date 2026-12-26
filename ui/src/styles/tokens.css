@@ -147,6 +147,9 @@ textarea {
 
 button {
   font-family: var(--font-sans);
+  border: none;
+  color: inherit;
+  cursor: pointer;
 }
 
 button:focus-visible {

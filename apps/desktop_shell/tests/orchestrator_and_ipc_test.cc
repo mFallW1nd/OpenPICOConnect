@@ -1133,6 +1133,134 @@ TEST(ClientSdkServiceBridgeTest, SubmitCapturedFrameDeliversByteIdenticalBgraAnd
   std::filesystem::remove(sock_path, ec);
 }
 
+TEST(ClientSdkServiceBridgeTest, SubmitCapturedFrameBorrowedSourceWritesBitExactDirectToShm) {
+  static std::atomic<uint64_t> sock_seq{0};
+  const std::string sock_path =
+      "/tmp/openpico_shell_borrowed_" + std::to_string(static_cast<long long>(::getpid())) + "_" +
+      std::to_string(sock_seq.fetch_add(1U, std::memory_order_relaxed)) + ".sock";
+
+  struct ReceivedFrameCopy {
+    uint64_t frame_index = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    std::vector<uint8_t> bytes;
+  };
+
+  std::mutex rx_mu;
+  std::condition_variable rx_cv;
+  std::vector<ReceivedFrameCopy> received;
+
+  common::DesktopFrameIpcServer server(sock_path);
+  ASSERT_TRUE(server.Start([&](const common::ReceivedDesktopFrame& f) {
+    ReceivedFrameCopy copy{};
+    copy.frame_index = f.frame_index;
+    copy.width = f.width;
+    copy.height = f.height;
+    copy.stride = f.stride;
+    copy.bytes.assign(f.bgra_view.begin(), f.bgra_view.end());
+    {
+      std::lock_guard<std::mutex> lk(rx_mu);
+      received.push_back(std::move(copy));
+    }
+    rx_cv.notify_all();
+  }));
+
+  auto wait_for_count = [&](size_t target) {
+    std::unique_lock<std::mutex> lk(rx_mu);
+    return rx_cv.wait_for(lk, std::chrono::seconds(2), [&] { return received.size() >= target; });
+  };
+
+  ClientSdkServiceBridge bridge("/tmp/openpico_unused_ctl2.sock", sock_path);
+  const uint64_t disp_id = capture::MakeCaptureObjectId(77, capture::DisplayType::kPhysical);
+
+  // 1) Same-size padded RGBA borrowed source (empty bgra_pixels) -> direct RGBA->BGRA in SHM.
+  constexpr uint32_t kW1 = 64U;
+  constexpr uint32_t kH1 = 32U;
+  constexpr uint32_t kSrcStride1 = 288U;
+  std::vector<uint8_t> rgba_src(static_cast<size_t>(kSrcStride1) * kH1, 0U);
+  for (uint32_t y = 0; y < kH1; ++y) {
+    for (uint32_t x = 0; x < kW1; ++x) {
+      const size_t off = static_cast<size_t>(y) * kSrcStride1 + static_cast<size_t>(x) * 4U;
+      rgba_src[off + 0U] = static_cast<uint8_t>((x * 7U + y) & 0xFFU);
+      rgba_src[off + 1U] = static_cast<uint8_t>((y * 11U + x) & 0xFFU);
+      rgba_src[off + 2U] = static_cast<uint8_t>(((x ^ y) * 5U) & 0xFFU);
+      rgba_src[off + 3U] = static_cast<uint8_t>(0x40U + (x & 0x3FU));
+    }
+  }
+  std::vector<uint8_t> expected_1;
+  ASSERT_TRUE(capture::ConvertAndResizeToBgra(
+      rgba_src.data(), kW1, kH1, kSrcStride1, capture::PixelFormat32::kRgba, kW1, kH1,
+      &expected_1));
+
+  capture::CapturedFrame f1{};
+  f1.object_id = disp_id;
+  f1.timestamp_ms = 555001;
+  f1.frame_index = 101;
+  f1.width = kW1;
+  f1.height = kH1;
+  f1.stride = kW1 * 4U;
+  f1.borrowed_src_pixels = rgba_src.data();
+  f1.borrowed_src_width = kW1;
+  f1.borrowed_src_height = kH1;
+  f1.borrowed_src_stride = kSrcStride1;
+  f1.borrowed_src_format = static_cast<uint32_t>(capture::PixelFormat32::kRgba);
+  ASSERT_TRUE(f1.bgra_pixels.empty());
+  ASSERT_TRUE(bridge.SubmitCapturedFrame(f1));
+  ASSERT_TRUE(wait_for_count(1U));
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mu);
+    EXPECT_EQ(received[0].frame_index, 101U);
+    EXPECT_EQ(received[0].width, kW1);
+    EXPECT_EQ(received[0].height, kH1);
+    EXPECT_EQ(received[0].stride, kW1 * 4U);
+    EXPECT_EQ(received[0].bytes, expected_1);
+  }
+
+  // 2) Downscaled BGRx borrowed source (96x48 -> 64x32, alpha=0xFF) direct into SHM.
+  constexpr uint32_t kSrcW2 = 96U;
+  constexpr uint32_t kSrcH2 = 48U;
+  std::vector<uint8_t> bgrx_src(static_cast<size_t>(kSrcW2) * kSrcH2 * 4U, 0U);
+  for (size_t i = 0; i < bgrx_src.size(); i += 4U) {
+    bgrx_src[i + 0U] = static_cast<uint8_t>((i * 3U) & 0xFFU);
+    bgrx_src[i + 1U] = static_cast<uint8_t>((i * 5U + 17U) & 0xFFU);
+    bgrx_src[i + 2U] = static_cast<uint8_t>((i * 7U + 31U) & 0xFFU);
+    bgrx_src[i + 3U] = 0x12U;  // Must be normalized to 0xFF.
+  }
+  std::vector<uint8_t> expected_2;
+  ASSERT_TRUE(capture::ConvertAndResizeToBgra(
+      bgrx_src.data(), kSrcW2, kSrcH2, kSrcW2 * 4U, capture::PixelFormat32::kBgrx, kW1, kH1,
+      &expected_2));
+
+  capture::CapturedFrame f2{};
+  f2.object_id = disp_id;
+  f2.timestamp_ms = 555012;
+  f2.frame_index = 102;
+  f2.width = kW1;
+  f2.height = kH1;
+  f2.stride = kW1 * 4U;
+  f2.borrowed_src_pixels = bgrx_src.data();
+  f2.borrowed_src_width = kSrcW2;
+  f2.borrowed_src_height = kSrcH2;
+  f2.borrowed_src_stride = kSrcW2 * 4U;
+  f2.borrowed_src_format = static_cast<uint32_t>(capture::PixelFormat32::kBgrx);
+  ASSERT_TRUE(f2.bgra_pixels.empty());
+  ASSERT_TRUE(bridge.SubmitCapturedFrame(f2));
+  ASSERT_TRUE(wait_for_count(2U));
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mu);
+    EXPECT_EQ(received[1].frame_index, 102U);
+    EXPECT_EQ(received[1].bytes, expected_2);
+  }
+
+  EXPECT_EQ(bridge.Disconnect(), 0);
+  server.Stop();
+  std::error_code ec;
+  std::filesystem::remove(sock_path, ec);
+}
+
 TEST(ClientSdkServiceBridgeTest, ForwardsToggleVirtualKeyboardAndUsbFaultOverRealLocalIpc) {
   static std::atomic<uint64_t> ipc_seq{0};
   const std::string pipe_path =

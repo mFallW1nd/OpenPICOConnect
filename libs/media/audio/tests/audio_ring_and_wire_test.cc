@@ -619,5 +619,64 @@ TEST(AudioRingAndWireTest, ConvertS16ToF32AndGainNanInfSafety) {
   }
 }
 
+TEST(AudioRingAndWireTest, Avx2VsScalarPcmConversionsAndGainBitExactParity) {
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float subnorm = std::numeric_limits<float>::denorm_min();
+  const std::vector<float> edge_floats = {
+      0.0F,     -0.0F,   1.0F,   -1.0F,   0.5F,    -0.5F,   0.99999F, -0.99999F,
+      1.5F,     -1.5F,   100.0F, -100.0F, qnan,    -qnan,   inf,      -inf,
+      subnorm,  -subnorm, 1e-38F, -1e-38F, 0.1234F, -0.8765F, 0.3333F, -0.6667F,
+  };
+  const std::vector<size_t> lengths = {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 960, 963};
+  const std::vector<float> f2s_gains = {0.0F, 0.5F, 0.85F, 1.0F, 1.5F, -0.75F, 1e-35F, qnan, inf};
+  const std::vector<float> gain_s16_vals = {0.0F, 1e-35F, 0.25F, 0.92F, 1.0F, 1.75F, -0.5F, qnan};
+
+  for (size_t len : lengths) {
+    std::vector<float> f_in(len);
+    std::vector<int16_t> s_in(len);
+    for (size_t i = 0; i < len; ++i) {
+      if (i < edge_floats.size()) {
+        f_in[i] = edge_floats[i];
+      } else {
+        f_in[i] = std::sin(static_cast<float>(i) * 0.13F) * 1.35F;
+      }
+      if (i == 0) {
+        s_in[i] = std::numeric_limits<int16_t>::min();
+      } else if (i == 1) {
+        s_in[i] = std::numeric_limits<int16_t>::max();
+      } else {
+        const auto v = static_cast<int32_t>(((i * 1973u) % 65535u)) - 32768;
+        s_in[i] = static_cast<int16_t>(v);
+      }
+    }
+
+    for (float g : f2s_gains) {
+      std::vector<int16_t> out_simd(len, 111);
+      std::vector<int16_t> out_ref(len, 222);
+      ConvertF32ToS16(f_in, out_simd, g);
+      detail::ConvertF32ToS16Scalar(f_in, out_ref, g);
+      ASSERT_EQ(out_simd, out_ref) << "ConvertF32ToS16 mismatch len=" << len << " gain=" << g;
+
+      std::vector<float> f_simd(len, 1.0F);
+      std::vector<float> f_ref(len, -1.0F);
+      ConvertS16ToF32(s_in, f_simd, g);
+      detail::ConvertS16ToF32Scalar(s_in, f_ref, g);
+      for (size_t i = 0; i < len; ++i) {
+        ASSERT_NEAR(f_simd[i], f_ref[i], 1e-6F)
+            << "ConvertS16ToF32 mismatch len=" << len << " gain=" << g << " i=" << i;
+      }
+    }
+
+    for (float g : gain_s16_vals) {
+      std::vector<int16_t> g_simd = s_in;
+      std::vector<int16_t> g_ref = s_in;
+      ApplyGainS16(g_simd, g);
+      detail::ApplyGainS16Scalar(g_ref, g);
+      ASSERT_EQ(g_simd, g_ref) << "ApplyGainS16 mismatch len=" << len << " gain=" << g;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

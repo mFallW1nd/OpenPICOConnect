@@ -98,6 +98,12 @@ bool LoopbackServiceBridge::SubmitVideoFrame(int64_t timestamp_ms, std::string_v
 
 bool LoopbackServiceBridge::SubmitCapturedFrame(const CapturedFrame& frame) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const size_t bgra_bytes = !frame.bgra_pixels.empty()
+                                ? frame.bgra_pixels.size()
+                                : (frame.borrowed_src_pixels != nullptr
+                                       ? static_cast<size_t>(frame.stride) *
+                                             static_cast<size_t>(frame.height)
+                                       : 0u);
   submitted_frames_.push_back(RecordedFrame{
       .timestamp_ms = frame.timestamp_ms,
       .display_id = std::to_string(frame.object_id),
@@ -106,7 +112,7 @@ bool LoopbackServiceBridge::SubmitCapturedFrame(const CapturedFrame& frame) {
       .height = frame.height,
       .stride = frame.stride,
       .frame_index = frame.frame_index,
-      .bgra_bytes = frame.bgra_pixels.size(),
+      .bgra_bytes = bgra_bytes,
   });
   return true;
 }

@@ -14,12 +14,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mFallW1nd/OpenPICOConnect/actions/workflows/ci.yml"><img src="https://github.com/mFallW1nd/OpenPICOConnect/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
   <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
-  <img src="https://img.shields.io/badge/Tests-371%20Passing-08CB6D.svg" alt="Tests: 371 Passing" />
+  <img src="https://img.shields.io/badge/Tests-390%20Passing-08CB6D.svg" alt="Tests: 390 Passing" />
 </p>
 
 ---

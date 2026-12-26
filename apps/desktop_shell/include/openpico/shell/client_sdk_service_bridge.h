@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include "openpico/capture/capture_backend.h"
 #include "openpico/capture/service_bridge.h"
 #include "openpico/client/pico_connect_external.h"
 #include "openpico/common/desktop_frame_ipc.h"
@@ -51,6 +52,8 @@ class ClientSdkServiceBridge final : public capture::ICoreServiceBridge {
   std::shared_ptr<SharedBridgeState> state_;
   std::shared_ptr<client::PICOConnectExternal> client_;
   common::DesktopFrameIpcClient frame_ipc_client_;
+  std::mutex resize_scratch_mutex_;
+  capture::BgraResizeScratch resize_scratch_;
   std::atomic<uint64_t> frames_submitted_{0};
   std::atomic<uint64_t> frames_dropped_{0};
 };

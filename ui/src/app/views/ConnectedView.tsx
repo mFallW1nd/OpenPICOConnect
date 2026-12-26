@@ -1,4 +1,4 @@
-import { useState, type ReactElement } from 'react';
+import { memo, useMemo, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   DesktopStreamingHmdEvent,
@@ -22,13 +22,10 @@ import {
   matchVideoStreamStatForDisplay,
   normalizeDeviceName,
   parseProtoInt64,
+  type BatteryState,
 } from '../../domain/settings';
 
-export interface BatteryState {
-  headset: number | null;
-  leftController: number | null;
-  rightController: number | null;
-}
+export type { BatteryState };
 
 interface ConnectedViewProps {
   platform: PlatformType;
@@ -67,7 +64,14 @@ function BatteryGauge({
   return (
     <div className="battery-item" data-testid={testId}>
       <div className="hardware-figure">{figure}</div>
-      <div className="battery-track">
+      <div
+        className="battery-track"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={known ? clamped : undefined}
+      >
         <div
           className="battery-fill"
           style={{ width: `${clamped}%`, backgroundColor: fillColor }}
@@ -86,7 +90,7 @@ function BatteryGauge({
  * - Unified frosted Performance Panel with 3-col horizontal label...value rows + 1px col hairlines
  * - Compact 54px collapsible Virtual Displays row below
  */
-export function ConnectedView(props: ConnectedViewProps): ReactElement {
+export const ConnectedView = memo(function ConnectedView(props: ConnectedViewProps): ReactElement {
   const { t } = useTranslation();
   const [displaysExpanded, setDisplaysExpanded] = useState(false);
 
@@ -94,7 +98,7 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
   const displayName = normalizeDeviceName(props.deviceName || 'PICO 4 Ultra');
   const showDesktopPerf = isDesktopStreamingContentType(props.stats?.content_type);
   const showGamePerfToggle = props.platform !== 'darwin';
-  const telemetry = extractDesktopTelemetrySummary(props.stats);
+  const telemetry = useMemo(() => extractDesktopTelemetrySummary(props.stats), [props.stats]);
 
   const processorValue =
     props.platform === 'darwin'
@@ -111,35 +115,37 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
       ? `${props.hmdEvent.usb_speed} (${props.hmdEvent.usb_type})`
       : props.hmdEvent?.usb_speed || props.hmdEvent?.usb_type || 'N/A';
 
-  const videoStreamStats = props.stats?.video_stream_stats ?? [];
-  const displaySlots = [0, 1, 2].map((slotIndex) => {
-    const hmdName = props.hmdEvent?.display_names?.[slotIndex];
-    const hmdId = props.hmdEvent?.display_id?.[slotIndex];
-    const matchedStat =
-      hmdId !== undefined
-        ? matchVideoStreamStatForDisplay(videoStreamStats, hmdId)
-        : hmdName === undefined
-          ? videoStreamStats[slotIndex]
-          : undefined;
-    const fallbackId = matchedStat ? decodeDisplayIdBase64(matchedStat.description) : '';
-    const matchedDisplayInfo = fallbackId
-      ? props.virtualDisplays.find((d) => d.displayId === fallbackId)
-      : undefined;
-    const resolvedName =
-      hmdName ?? matchedDisplayInfo?.name ?? (fallbackId || t('connected.displayNone'));
-    const widthVal = parseProtoInt64(matchedStat?.width);
-    const heightVal = parseProtoInt64(matchedStat?.height);
-    const fpsVal = parseProtoInt64(matchedStat?.frame_rate);
-    return {
-      slotIndex,
-      name: resolvedName,
-      resolution:
-        widthVal !== null && widthVal > 0 && heightVal !== null && heightVal > 0
-          ? `${widthVal} × ${heightVal}`
-          : '—',
-      fps: fpsVal !== null && fpsVal > 0 ? `${fpsVal} fps` : '—',
-    };
-  });
+  const displaySlots = useMemo(() => {
+    const videoStreamStats = props.stats?.video_stream_stats ?? [];
+    return [0, 1, 2].map((slotIndex) => {
+      const hmdName = props.hmdEvent?.display_names?.[slotIndex];
+      const hmdId = props.hmdEvent?.display_id?.[slotIndex];
+      const matchedStat =
+        hmdId !== undefined
+          ? matchVideoStreamStatForDisplay(videoStreamStats, hmdId)
+          : hmdName === undefined
+            ? videoStreamStats[slotIndex]
+            : undefined;
+      const fallbackId = matchedStat ? decodeDisplayIdBase64(matchedStat.description) : '';
+      const matchedDisplayInfo = fallbackId
+        ? props.virtualDisplays.find((d) => d.displayId === fallbackId)
+        : undefined;
+      const resolvedName =
+        hmdName ?? matchedDisplayInfo?.name ?? (fallbackId || t('connected.displayNone'));
+      const widthVal = parseProtoInt64(matchedStat?.width);
+      const heightVal = parseProtoInt64(matchedStat?.height);
+      const fpsVal = parseProtoInt64(matchedStat?.frame_rate);
+      return {
+        slotIndex,
+        name: resolvedName,
+        resolution:
+          widthVal !== null && widthVal > 0 && heightVal !== null && heightVal > 0
+            ? `${widthVal} × ${heightVal}`
+            : '—',
+        fps: fpsVal !== null && fpsVal > 0 ? `${fpsVal} fps` : '—',
+      };
+    });
+  }, [props.stats?.video_stream_stats, props.hmdEvent, props.virtualDisplays, t]);
 
   const virtualDisplayCount = props.virtualDisplays.filter((d) => d.isVirtual).length;
   const canAddVirtual = virtualDisplayCount < 3;
@@ -345,6 +351,7 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
             type="button"
             className="vdisplay-summary-btn"
             aria-expanded={showDisplayList}
+            aria-controls="vdisplay-list-panel"
             onClick={() => setDisplaysExpanded((prev) => !prev)}
           >
             <span>
@@ -375,7 +382,7 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
         </div>
 
         {showDisplayList && props.virtualDisplays.length > 0 ? (
-          <div className="vdisplay-list">
+          <div id="vdisplay-list-panel" className="vdisplay-list">
             {props.virtualDisplays.map((disp) => (
               <div key={disp.displayId} className="vdisplay-row">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -402,4 +409,4 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
       </div>
     </div>
   );
-}
+});

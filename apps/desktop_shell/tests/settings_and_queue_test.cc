@@ -13,6 +13,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "openpico/shell/asset_resolver.h"
@@ -948,6 +949,122 @@ TEST(ServiceSupervisorTest, ExportLogsArchiveEnforcesFileCountCap) {
   raw_tar.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
 #endif
   EXPECT_NE(raw_tar.find("reached maximum file count"), std::string::npos);
+}
+
+TEST(AssetResolverTest, CacheHitModificationDeletionSymlinkSwapAndBounds) {
+  ScopedTempDir tmp;
+  const auto ui_root = tmp.Path() / "dist";
+  const auto outside = tmp.Path() / "secret.txt";
+  std::filesystem::create_directories(ui_root / "assets");
+
+  const auto write_file = [](const std::filesystem::path& p, std::string_view data) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ofs.flush();
+  };
+
+  write_file(ui_root / "index.html", "v1-html");
+  write_file(ui_root / "assets" / "app.js", "console.log('v1');");
+  write_file(outside, "SECRET_OUTSIDE");
+
+  AssetResolver resolver(ui_root);
+  EXPECT_EQ(resolver.CacheEntryCount(), 0U);
+
+  // 1) Cold load populates cache; second load hits same shared_ptr instance.
+  const auto first = resolver.LoadUriShared("openpico://app/assets/app.js?v=1");
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(std::string(first->bytes.begin(), first->bytes.end()), "console.log('v1');");
+  EXPECT_EQ(resolver.CacheEntryCount(), 1U);
+  EXPECT_EQ(resolver.CacheTotalBytes(), first->bytes.size());
+
+  const auto second = resolver.LoadUriShared("openpico://app/assets/app.js#hash");
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second.get(), first.get());
+
+  // 2) On-disk modification invalidates cache immediately (both size change & atomic replace).
+  write_file(ui_root / "assets" / "app.js", "console.log('v2-updated');");
+  const auto modified = resolver.LoadUri("openpico://app/assets/app.js");
+  ASSERT_TRUE(modified.has_value());
+  EXPECT_EQ(std::string(modified->bytes.begin(), modified->bytes.end()),
+            "console.log('v2-updated');");
+
+  // Same-size atomic replace (new inode) also invalidates immediately.
+  const auto tmp_js = ui_root / "assets" / "app.js.new";
+  write_file(tmp_js, "console.log('v3-updated');");
+  std::filesystem::rename(tmp_js, ui_root / "assets" / "app.js");
+  const auto replaced = resolver.LoadUri("openpico://app/assets/app.js");
+  ASSERT_TRUE(replaced.has_value());
+  EXPECT_EQ(std::string(replaced->bytes.begin(), replaced->bytes.end()),
+            "console.log('v3-updated');");
+
+  // 3) Replacing cached regular file with an escaping symlink MUST invalidate & reject.
+  std::filesystem::remove(ui_root / "assets" / "app.js");
+  std::filesystem::create_symlink(outside, ui_root / "assets" / "app.js");
+  EXPECT_FALSE(resolver.LoadUri("openpico://app/assets/app.js").has_value());
+  EXPECT_EQ(resolver.CacheEntryCount(), 0U);
+
+  // 4) On-disk deletion invalidates cache immediately.
+  ASSERT_TRUE(resolver.LoadUri("openpico://app/index.html").has_value());
+  EXPECT_EQ(resolver.CacheEntryCount(), 1U);
+  std::filesystem::remove(ui_root / "index.html");
+  EXPECT_FALSE(resolver.LoadUri("openpico://app/index.html").has_value());
+  EXPECT_EQ(resolver.CacheEntryCount(), 0U);
+
+  // 5) Path-traversal / host-confusion rejections never touch or pollute cache.
+  EXPECT_FALSE(resolver.LoadUri("openpico://app/../secret.txt").has_value());
+  EXPECT_FALSE(resolver.LoadUri("openpico://app/%2e%2e/secret.txt").has_value());
+  EXPECT_FALSE(resolver.LoadUri("openpico://app.evil/index.html").has_value());
+  EXPECT_FALSE(resolver.LoadUri("openpico://app/assets\\app.js").has_value());
+  EXPECT_EQ(resolver.CacheEntryCount(), 0U);
+
+  // 6) Bounded LRU entry cap (kMaxCacheEntries = 128).
+  for (size_t i = 0; i < AssetResolver::kMaxCacheEntries + 20U; ++i) {
+    const std::string name = "f_" + std::to_string(i) + ".txt";
+    write_file(ui_root / "assets" / name, "payload-" + std::to_string(i));
+    const auto loaded = resolver.LoadUri("openpico://app/assets/" + name);
+    ASSERT_TRUE(loaded.has_value());
+  }
+  EXPECT_LE(resolver.CacheEntryCount(), AssetResolver::kMaxCacheEntries);
+  EXPECT_LE(resolver.CacheTotalBytes(), AssetResolver::kMaxCacheBytes);
+}
+
+TEST(AssetResolverTest, ConcurrentMultiThreadedReadsAreThreadSafe) {
+  ScopedTempDir tmp;
+  const auto ui_root = tmp.Path() / "dist";
+  std::filesystem::create_directories(ui_root / "assets");
+
+  const std::string payload(32U * 1024U, 'Z');
+  for (int i = 0; i < 8; ++i) {
+    std::ofstream ofs(ui_root / "assets" / ("chunk_" + std::to_string(i) + ".js"),
+                      std::ios::binary);
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+
+  AssetResolver resolver(ui_root);
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> threads;
+  threads.reserve(6U);
+  for (int t = 0; t < 6; ++t) {
+    threads.emplace_back([&, t]() {
+      AssetResolver local_copy = resolver;  // Shares cache safely across copies.
+      for (int iter = 0; iter < 60; ++iter) {
+        const int idx = (t + iter) % 8;
+        const auto res =
+            local_copy.LoadUri("openpico://app/assets/chunk_" + std::to_string(idx) + ".js");
+        if (!res.has_value() || res->bytes.size() != payload.size()) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        if (iter == 30 && t == 0) {
+          local_copy.ClearCache();
+        }
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_FALSE(failed.load());
 }
 
 }  // namespace

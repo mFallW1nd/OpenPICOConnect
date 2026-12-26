@@ -29,7 +29,10 @@ export async function applyAppLanguage(locale: LocaleCode): Promise<void> {
   if (typeof document !== 'undefined') {
     document.documentElement.lang = locale;
   }
-  await i18n.changeLanguage(resolveResourceLocale(locale));
+  const resolved = resolveResourceLocale(locale);
+  if (i18n.language !== resolved) {
+    await i18n.changeLanguage(resolved);
+  }
 }
 
 export default i18n;

@@ -720,5 +720,142 @@ TEST(DesktopFrameIpcTest, PeerCredUidCheckAndSafeUnlinkSocketGuard) {
   EXPECT_EQ(received.load(), 0);
 }
 
+TEST(DesktopFrameIpcTest, SubmitFrameInPlaceDirectWriteRollbackAndAntiTearing) {
+  // 1. Direct zero-copy write + writer-failure rollback on a single-slot pool.
+  {
+    const std::string sock = MakeTempFrameSocket("inplace_basic");
+    std::mutex rec_mtx;
+    std::vector<std::vector<uint8_t>> received_pixels;
+    std::vector<uint64_t> received_indices;
+
+    DesktopFrameIpcServer server(sock);
+    ASSERT_TRUE(server.Start([&](const ReceivedDesktopFrame& frame) {
+      std::lock_guard<std::mutex> lock(rec_mtx);
+      received_pixels.emplace_back(frame.bgra_view.begin(), frame.bgra_view.end());
+      received_indices.push_back(frame.frame_index);
+    }));
+
+    DesktopFrameIpcClientConfig cfg;
+    cfg.socket_path = sock;
+    cfg.slot_count = 1U;  // Proves kWriting -> kFree rollback does not leak the only slot!
+    DesktopFrameIpcClient client(cfg);
+    ASSERT_TRUE(client.Connect());
+
+    constexpr uint32_t kW = 64U;
+    constexpr uint32_t kH = 32U;
+    constexpr uint32_t kStride = kW * 4U;
+    const auto expected_1 = MakePatternBgra(kW, kH, kStride, 0x21U);
+    const auto expected_2 = MakePatternBgra(kW, kH, kStride, 0x77U);
+
+    // Null writer rejected cleanly.
+    EXPECT_FALSE(client.SubmitFrameInPlace(10ULL, 100ULL, 1ULL, kW, kH, kStride,
+                                           kFrameFourccArgb8888, {}));
+    EXPECT_EQ(client.DroppedFrames(), 1U);
+
+    // Failing writer must roll slot back to kFree, increment DroppedFrames, and NOT notify server.
+    EXPECT_FALSE(client.SubmitFrameInPlace(
+        10ULL, 110ULL, 2ULL, kW, kH, kStride, kFrameFourccArgb8888,
+        [&](std::span<uint8_t> dst) {
+          EXPECT_EQ(dst.size(), expected_1.size());
+          std::memset(dst.data(), 0xEE, dst.size());
+          return false;
+        }));
+    EXPECT_EQ(client.DroppedFrames(), 2U);
+    EXPECT_EQ(client.SentFrames(), 0U);
+
+    // Subsequent in-place write must acquire the rolled-back slot and deliver exact bytes.
+    ASSERT_TRUE(client.SubmitFrameInPlace(
+        10ULL, 120ULL, 3ULL, kW, kH, kStride, kFrameFourccArgb8888,
+        [&](std::span<uint8_t> dst) {
+          if (dst.size() != expected_1.size()) return false;
+          std::memcpy(dst.data(), expected_1.data(), expected_1.size());
+          return true;
+        }));
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(rec_mtx);
+      return received_pixels.size() == 1U;
+    }));
+
+    // Second failing write after a successful frame also rolls back cleanly.
+    EXPECT_FALSE(client.SubmitFrameInPlace(
+        10ULL, 130ULL, 4ULL, kW, kH, kStride, kFrameFourccArgb8888,
+        [](std::span<uint8_t>) { return false; }));
+    ASSERT_TRUE(client.SubmitFrameInPlace(
+        10ULL, 140ULL, 5ULL, kW, kH, kStride, kFrameFourccArgb8888,
+        [&](std::span<uint8_t> dst) {
+          std::memcpy(dst.data(), expected_2.data(), expected_2.size());
+          return true;
+        }));
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(rec_mtx);
+      return received_pixels.size() == 2U;
+    }));
+
+    EXPECT_EQ(client.SentFrames(), 2U);
+    EXPECT_EQ(client.DroppedFrames(), 3U);
+    EXPECT_EQ(server.RejectedMessages(), 0U);
+    EXPECT_EQ(server.DroppedTornFrames(), 0U);
+    {
+      std::lock_guard<std::mutex> lock(rec_mtx);
+      ASSERT_EQ(received_indices.size(), 2U);
+      EXPECT_EQ(received_indices[0], 3ULL);
+      EXPECT_EQ(received_indices[1], 5ULL);
+      EXPECT_EQ(received_pixels[0], expected_1);
+      EXPECT_EQ(received_pixels[1], expected_2);
+    }
+  }
+
+  // 2. Concurrent slow-consumer anti-tearing stress with SubmitFrameInPlace.
+  {
+    const std::string sock = MakeTempFrameSocket("inplace_tear");
+    constexpr uint32_t kW = 128U;
+    constexpr uint32_t kH = 64U;
+    constexpr uint32_t kStride = kW * 4U;
+
+    std::atomic<uint64_t> delivered{0};
+    std::atomic<uint64_t> torn_bytes_seen{0};
+
+    DesktopFrameIpcServer server(sock);
+    ASSERT_TRUE(server.Start([&](const ReceivedDesktopFrame& frame) {
+      ASSERT_FALSE(frame.bgra_view.empty());
+      const uint8_t expected = frame.bgra_view[0];
+      std::this_thread::sleep_for(4ms);
+      for (uint8_t b : frame.bgra_view) {
+        if (b != expected) {
+          torn_bytes_seen.fetch_add(1U, std::memory_order_relaxed);
+          break;
+        }
+      }
+      delivered.fetch_add(1U, std::memory_order_release);
+    }));
+
+    DesktopFrameIpcClientConfig cfg;
+    cfg.socket_path = sock;
+    cfg.slot_count = 4U;
+    DesktopFrameIpcClient client(cfg);
+    ASSERT_TRUE(client.Connect());
+
+    for (uint64_t f = 1U; f <= 60U; ++f) {
+      const uint8_t fill = static_cast<uint8_t>((f * 41U + 7U) & 0xFFU);
+      (void)client.SubmitFrameInPlace(
+          1ULL, f * 10ULL, f, kW, kH, kStride, kFrameFourccArgb8888,
+          [fill](std::span<uint8_t> dst) {
+            std::memset(dst.data(), fill, dst.size());
+            return true;
+          });
+      if (f % 6U == 0U) {
+        std::this_thread::sleep_for(1ms);
+      }
+    }
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      return delivered.load(std::memory_order_acquire) + server.DroppedTornFrames() >=
+             client.SentFrames();
+    }));
+    EXPECT_EQ(torn_bytes_seen.load(), 0U);
+    EXPECT_GE(delivered.load(), 3U);
+  }
+}
+
 }  // namespace
 }  // namespace openpico::common

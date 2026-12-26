@@ -4,7 +4,163 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 namespace openpico::media::audio {
+
+namespace {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+bool CpuHasAvx2() noexcept {
+  static const bool kHasAvx2 = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kHasAvx2;
+}
+
+__attribute__((target("avx2"))) void ConvertF32ToS16Avx2(const float* src, int16_t* dst,
+                                                         size_t count, float gain) noexcept {
+  const __m256 vneg1 = _mm256_set1_ps(-1.0F);
+  const __m256 vpos1 = _mm256_set1_ps(1.0F);
+  const __m256 vscale = _mm256_set1_ps(kFloatToS16Scale);
+  const __m256 vgain = _mm256_set1_ps(gain);
+  const bool unit_gain = (gain == 1.0F);
+
+  size_t i = 0;
+  for (; i + 16u <= count; i += 16u) {
+    __m256 v0 = _mm256_loadu_ps(src + i);
+    __m256 v1 = _mm256_loadu_ps(src + i + 8u);
+    if (!unit_gain) {
+      v0 = _mm256_mul_ps(v0, vgain);
+      v1 = _mm256_mul_ps(v1, vgain);
+    }
+    const __m256 ord0 = _mm256_cmp_ps(v0, v0, _CMP_ORD_Q);
+    const __m256 ord1 = _mm256_cmp_ps(v1, v1, _CMP_ORD_Q);
+    v0 = _mm256_min_ps(_mm256_max_ps(v0, vneg1), vpos1);
+    v1 = _mm256_min_ps(_mm256_max_ps(v1, vneg1), vpos1);
+    v0 = _mm256_and_ps(v0, ord0);
+    v1 = _mm256_and_ps(v1, ord1);
+    const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(v0, vscale));
+    const __m256i i1 = _mm256_cvttps_epi32(_mm256_mul_ps(v1, vscale));
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+  }
+  for (; i + 8u <= count; i += 8u) {
+    __m256 v0 = _mm256_loadu_ps(src + i);
+    if (!unit_gain) {
+      v0 = _mm256_mul_ps(v0, vgain);
+    }
+    const __m256 ord0 = _mm256_cmp_ps(v0, v0, _CMP_ORD_Q);
+    v0 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(v0, vneg1), vpos1), ord0);
+    const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(v0, vscale));
+    const __m128i lo = _mm256_castsi256_si128(i0);
+    const __m128i hi = _mm256_extracti128_si256(i0, 1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packs_epi32(lo, hi));
+  }
+  for (; i < count; ++i) {
+    dst[i] = FloatToS16(src[i] * gain);
+  }
+}
+
+__attribute__((target("avx2"))) void ConvertS16ToF32Avx2(const int16_t* src, float* dst,
+                                                         size_t count, float gain) noexcept {
+  const __m256 vneg1 = _mm256_set1_ps(-1.0F);
+  const __m256 vpos1 = _mm256_set1_ps(1.0F);
+  // kS16ToFloatScale = 2^-15 is an exact power of 2: folding with normal gain has 0 ULP error.
+  const bool fold_scale = (std::abs(gain) >= 1e-30F);
+  const __m256 v_s16 = _mm256_set1_ps(kS16ToFloatScale);
+  const __m256 v_gain = _mm256_set1_ps(gain);
+  const __m256 v_comb = _mm256_set1_ps(kS16ToFloatScale * gain);
+  const bool need_clamp = (std::abs(gain) > 1.0F);
+
+  size_t i = 0;
+  for (; i + 16u <= count; i += 16u) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(raw)));
+    __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(raw, 1)));
+    if (fold_scale) {
+      f0 = _mm256_mul_ps(f0, v_comb);
+      f1 = _mm256_mul_ps(f1, v_comb);
+    } else {
+      f0 = _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
+      f1 = _mm256_mul_ps(_mm256_mul_ps(f1, v_s16), v_gain);
+    }
+    if (need_clamp) {
+      f0 = _mm256_min_ps(_mm256_max_ps(f0, vneg1), vpos1);
+      f1 = _mm256_min_ps(_mm256_max_ps(f1, vneg1), vpos1);
+    }
+    _mm256_storeu_ps(dst + i, f0);
+    _mm256_storeu_ps(dst + i + 8u, f1);
+  }
+  for (; i + 8u <= count; i += 8u) {
+    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(raw8));
+    f0 = fold_scale ? _mm256_mul_ps(f0, v_comb) : _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
+    if (need_clamp) {
+      f0 = _mm256_min_ps(_mm256_max_ps(f0, vneg1), vpos1);
+    }
+    _mm256_storeu_ps(dst + i, f0);
+  }
+  for (; i < count; ++i) {
+    const float scaled = S16ToFloat(src[i]) * gain;
+    dst[i] = std::isfinite(scaled) ? std::clamp(scaled, -1.0F, 1.0F) : 0.0F;
+  }
+}
+
+__attribute__((target("avx2"))) void ApplyGainS16Avx2(int16_t* samples, size_t count,
+                                                      float gain) noexcept {
+  const __m256 vneg1 = _mm256_set1_ps(-1.0F);
+  const __m256 vpos1 = _mm256_set1_ps(1.0F);
+  const __m256 v_s16 = _mm256_set1_ps(kS16ToFloatScale);
+  const __m256 v_gain = _mm256_set1_ps(gain);
+  const __m256 v_comb = _mm256_set1_ps(kS16ToFloatScale * gain);
+  const __m256 v_to_s16 = _mm256_set1_ps(kFloatToS16Scale);
+  const bool fold_scale = (gain >= 1e-30F);
+  const bool need_clamp = (gain > 1.0F);
+
+  size_t i = 0;
+  for (; i + 16u <= count; i += 16u) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(samples + i));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(raw)));
+    __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(raw, 1)));
+    if (fold_scale) {
+      f0 = _mm256_mul_ps(f0, v_comb);
+      f1 = _mm256_mul_ps(f1, v_comb);
+    } else {
+      f0 = _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
+      f1 = _mm256_mul_ps(_mm256_mul_ps(f1, v_s16), v_gain);
+    }
+    if (need_clamp) {
+      f0 = _mm256_min_ps(_mm256_max_ps(f0, vneg1), vpos1);
+      f1 = _mm256_min_ps(_mm256_max_ps(f1, vneg1), vpos1);
+    }
+    const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(f0, v_to_s16));
+    const __m256i i1 = _mm256_cvttps_epi32(_mm256_mul_ps(f1, v_to_s16));
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(samples + i), packed);
+  }
+  for (; i + 8u <= count; i += 8u) {
+    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(samples + i));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(raw8));
+    f0 = fold_scale ? _mm256_mul_ps(f0, v_comb) : _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
+    if (need_clamp) {
+      f0 = _mm256_min_ps(_mm256_max_ps(f0, vneg1), vpos1);
+    }
+    const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(f0, v_to_s16));
+    const __m128i lo = _mm256_castsi256_si128(i0);
+    const __m128i hi = _mm256_extracti128_si256(i0, 1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(samples + i), _mm_packs_epi32(lo, hi));
+  }
+  for (; i < count; ++i) {
+    samples[i] = FloatToS16(S16ToFloat(samples[i]) * gain);
+  }
+}
+#endif
+
+}  // namespace
 
 int16_t FloatToS16(float sample) noexcept {
   if (!(sample >= -1.0F && sample <= 1.0F)) {
@@ -22,9 +178,12 @@ float S16ToFloat(int16_t sample) noexcept {
   return std::clamp(value, -1.0F, 1.0F);
 }
 
-void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float gain) noexcept {
+namespace detail {
+
+void ConvertF32ToS16Scalar(std::span<const float> src, std::span<int16_t> dst,
+                           float gain) noexcept {
   const size_t count = std::min(src.size(), dst.size());
-  if (!std::isfinite(gain)) {
+  if (!std::isfinite(gain) || gain == 0.0F) {
     if (count > 0) {
       std::memset(dst.data(), 0, count * sizeof(int16_t));
     }
@@ -35,9 +194,10 @@ void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float g
   }
 }
 
-void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst, float gain) noexcept {
+void ConvertS16ToF32Scalar(std::span<const int16_t> src, std::span<float> dst,
+                           float gain) noexcept {
   const size_t count = std::min(src.size(), dst.size());
-  if (!std::isfinite(gain)) {
+  if (!std::isfinite(gain) || gain == 0.0F) {
     if (count > 0) {
       std::memset(dst.data(), 0, count * sizeof(float));
     }
@@ -49,7 +209,7 @@ void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst, float g
   }
 }
 
-void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept {
+void ApplyGainS16Scalar(std::span<int16_t> samples, float gain) noexcept {
   if (!std::isfinite(gain) || gain <= 0.0F) {
     if (!samples.empty()) {
       std::memset(samples.data(), 0, samples.size_bytes());
@@ -63,6 +223,64 @@ void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept {
     const float scaled = S16ToFloat(s) * gain;
     s = FloatToS16(scaled);
   }
+}
+
+}  // namespace detail
+
+void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float gain) noexcept {
+  const size_t count = std::min(src.size(), dst.size());
+  if (count == 0) {
+    return;
+  }
+  if (!std::isfinite(gain) || gain == 0.0F) {
+    std::memset(dst.data(), 0, count * sizeof(int16_t));
+    return;
+  }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (count >= 8u && CpuHasAvx2()) {
+    ConvertF32ToS16Avx2(src.data(), dst.data(), count, gain);
+    return;
+  }
+#endif
+  detail::ConvertF32ToS16Scalar(src.first(count), dst.first(count), gain);
+}
+
+void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst, float gain) noexcept {
+  const size_t count = std::min(src.size(), dst.size());
+  if (count == 0) {
+    return;
+  }
+  if (!std::isfinite(gain) || gain == 0.0F) {
+    std::memset(dst.data(), 0, count * sizeof(float));
+    return;
+  }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (count >= 8u && CpuHasAvx2()) {
+    ConvertS16ToF32Avx2(src.data(), dst.data(), count, gain);
+    return;
+  }
+#endif
+  detail::ConvertS16ToF32Scalar(src.first(count), dst.first(count), gain);
+}
+
+void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept {
+  if (samples.empty()) {
+    return;
+  }
+  if (!std::isfinite(gain) || gain <= 0.0F) {
+    std::memset(samples.data(), 0, samples.size_bytes());
+    return;
+  }
+  if (gain == 1.0F) {
+    return;
+  }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (samples.size() >= 8u && CpuHasAvx2()) {
+    ApplyGainS16Avx2(samples.data(), samples.size(), gain);
+    return;
+  }
+#endif
+  detail::ApplyGainS16Scalar(samples, gain);
 }
 
 size_t LockFreeSpscRingBuffer::NextPowerOfTwo(size_t n) noexcept {

@@ -24,13 +24,23 @@ common::AudioCodecConfig DefaultPcmCodecConfig() noexcept {
 // PacketJitterEstimator (WP-6 §4.4, ps_server 0x1002de61c..0x1002defbc)
 // -----------------------------------------------------------------------------
 
+uint32_t PacketJitterEstimator::NextPowerOfTwo(uint32_t n) noexcept {
+  uint32_t p = 2u;
+  while (p < n && p < (uint32_t{1} << 30u)) {
+    p <<= 1u;
+  }
+  return p;
+}
+
 PacketJitterEstimator::PacketJitterEstimator(int32_t window_size, int32_t min_jitter_ms,
                                              int32_t expected_interval_ms, AudioClockFn clock_fn)
-    : window_size_(std::max<int32_t>(window_size, 1)),
+    : window_size_(std::clamp<int32_t>(window_size, 1, 1 << 20)),
+      window_cap_(static_cast<uint32_t>(window_size_) + 1u),
       min_jitter_ms_(std::max<int32_t>(min_jitter_ms, 0)),
       expected_interval_ms_(expected_interval_ms),
       clock_fn_(std::move(clock_fn)),
-      history_(static_cast<size_t>(window_size_) + 1u, min_jitter_ms_),
+      deque_(std::make_unique<MonotonicEntry[]>(NextPowerOfTwo(window_cap_))),
+      deque_mask_(NextPowerOfTwo(window_cap_) - 1u),
       max_jitter_ms_(min_jitter_ms_) {
   (void)expected_interval_ms_;
 }
@@ -40,76 +50,15 @@ void PacketJitterEstimator::PacketArrived() noexcept {
   PacketArrivedAt(now_ms);
 }
 
-void PacketJitterEstimator::PacketArrivedAt(int64_t now_ms) noexcept {
-  if (!has_last_arrival_) {
-    last_arrival_ms_ = now_ms;
-    has_last_arrival_ = true;
-    ++packet_count_;
-    return;
-  }
-
-  const int64_t delta64 = now_ms - last_arrival_ms_;
-  last_arrival_ms_ = now_ms;
-
-  if (delta64 < 0) {
-    return;
-  }
-
-  if (delta64 >= kStallResetThresholdMs) {
-    Reset();
-    last_arrival_ms_ = now_ms;
-    has_last_arrival_ = true;
-    ++packet_count_;
-    return;
-  }
-
-  ++packet_count_;
-
-  if (delta64 >= kWarmupSpikeThresholdMs && packet_count_ <= kWarmupMaxPacketCount) {
-    return;
-  }
-
-  const auto sample_ms =
-      std::max<int32_t>(static_cast<int32_t>(delta64), min_jitter_ms_);
-
-  const bool overwriting_max = (filled_count_ == history_.size() && write_index_ == max_index_);
-  history_[write_index_] = sample_ms;
-  if (filled_count_ < history_.size()) {
-    ++filled_count_;
-  }
-
-  if (sample_ms >= max_jitter_ms_) {
-    max_jitter_ms_ = sample_ms;
-    max_index_ = write_index_;
-  } else if (overwriting_max) {
-    RecomputeMaxJitter();
-  }
-
-  write_index_ = (write_index_ + 1u) % history_.size();
-}
-
 void PacketJitterEstimator::Reset() noexcept {
-  std::fill(history_.begin(), history_.end(), min_jitter_ms_);
-  write_index_ = 0;
-  filled_count_ = 0;
-  max_index_ = 0;
+  dq_head_ = 0;
+  dq_tail_ = 0;
+  sample_seq_ = 0;
+  front_expire_seq_ = 0;
   max_jitter_ms_ = min_jitter_ms_;
   last_arrival_ms_ = 0;
   has_last_arrival_ = false;
   packet_count_ = 0;
-}
-
-void PacketJitterEstimator::RecomputeMaxJitter() noexcept {
-  int32_t best = min_jitter_ms_;
-  size_t best_idx = 0;
-  for (size_t i = 0; i < filled_count_; ++i) {
-    if (history_[i] >= best) {
-      best = history_[i];
-      best_idx = i;
-    }
-  }
-  max_jitter_ms_ = best;
-  max_index_ = best_idx;
 }
 
 // -----------------------------------------------------------------------------

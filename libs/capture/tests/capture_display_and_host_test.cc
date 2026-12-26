@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +20,7 @@
 #include "openpico/capture/capture_backend.h"
 #include "openpico/capture/clipboard_backend.h"
 #include "openpico/capture/gpu_monitor.h"
+#include "openpico/capture/service_bridge.h"
 #include "openpico/capture/system_info.h"
 #include "openpico/capture/virtual_display_manager.h"
 #include "openpico/common/enums.h"
@@ -633,6 +635,273 @@ TEST(CapturePipelineTest, CompositeCursorBitmapExtremeCoordinatesNoOverflow) {
                                            0, 0, 0, 0, 64u, 64u, 32u, 32u, &dst));
   // Frame remains untouched when cursor was completely off-screen.
   EXPECT_EQ(dst[0], 0x10u);
+}
+
+TEST(CapturePipelineTest, Avx2VsScalarNormalizeAndResizeBitExactAndAccuracy) {
+  auto make_src = [](uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
+    std::vector<uint8_t> buf(static_cast<size_t>(stride) * h, 0xCCu);
+    for (uint32_t y = 0; y < h; ++y) {
+      uint8_t* row = buf.data() + static_cast<size_t>(y) * stride;
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint32_t v = x * 37u + y * 91u + seed * 13u;
+        row[x * 4u + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        row[x * 4u + 1u] = static_cast<uint8_t>((v * 3u + 17u) & 0xFFu);
+        row[x * 4u + 2u] = static_cast<uint8_t>(((x ^ y) * 19u + seed) & 0xFFu);
+        row[x * 4u + 3u] = static_cast<uint8_t>((x * 7u + y * 5u + 1u) & 0xFFu);
+      }
+    }
+    return buf;
+  };
+
+  constexpr PixelFormat32 kFormats[] = {
+      PixelFormat32::kBgra,
+      PixelFormat32::kBgrx,
+      PixelFormat32::kRgba,
+      PixelFormat32::kRgbx,
+  };
+
+  // 1. NormalizeRowMajorToBgraInto bit-exact parity across all 4 formats, non-multiple-of-8
+  // widths, tight & padded src/dst strides, and unaligned destination pointers.
+  struct NormCase {
+    uint32_t w;
+    uint32_t h;
+    uint32_t src_pad;
+    uint32_t dst_pad;
+    size_t dst_offset;
+  };
+  constexpr NormCase kNormCases[] = {
+      {1u, 1u, 0u, 0u, 0u},
+      {7u, 5u, 12u, 8u, 4u},
+      {17u, 13u, 0u, 0u, 12u},
+      {33u, 19u, 20u, 16u, 0u},
+      {1921u, 1081u, 4u, 8u, 4u},
+  };
+  for (uint32_t fi = 0; fi < 4u; ++fi) {
+    const PixelFormat32 fmt = kFormats[fi];
+    for (const auto& tc : kNormCases) {
+      const uint32_t src_stride = tc.w * 4u + tc.src_pad;
+      const uint32_t dst_stride = tc.w * 4u + tc.dst_pad;
+      const auto src = make_src(tc.w, tc.h, src_stride, fi + tc.w);
+      const size_t dst_bytes = static_cast<size_t>(dst_stride) * tc.h;
+      std::vector<uint8_t> got(dst_bytes + tc.dst_offset + 32u, 0x5Au);
+      std::vector<uint8_t> ref(dst_bytes + tc.dst_offset + 32u, 0x5Au);
+
+      ASSERT_TRUE(NormalizeRowMajorToBgraInto(src.data(), tc.w, tc.h, src_stride, fmt,
+                                              got.data() + tc.dst_offset,
+                                              tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_TRUE(detail::NormalizeRowMajorToBgraScalarInto(
+          src.data(), tc.w, tc.h, src_stride, fmt, ref.data() + tc.dst_offset,
+          tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_EQ(got, ref) << "fmt=" << fi << " w=" << tc.w << " h=" << tc.h;
+    }
+  }
+
+  // 2. Large contiguous >= 4M-pixel frame (exercises aligned non-temporal stream store path
+  // with an unaligned head offset) must remain 100% bit-exact with scalar.
+  {
+    constexpr uint32_t kBigW = 2048u;
+    constexpr uint32_t kBigH = 2048u;
+    constexpr size_t kBigBytes = static_cast<size_t>(kBigW) * kBigH * 4u;
+    std::vector<uint8_t> big_src(kBigBytes);
+    for (size_t i = 0; i < kBigBytes; ++i) {
+      big_src[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+    }
+    std::vector<uint8_t> big_got(kBigBytes + 16u, 0x33u);
+    std::vector<uint8_t> big_ref(kBigBytes + 16u, 0x33u);
+    for (const PixelFormat32 fmt :
+         {PixelFormat32::kBgrx, PixelFormat32::kRgba, PixelFormat32::kRgbx}) {
+      ASSERT_TRUE(NormalizeRowMajorToBgraInto(big_src.data(), kBigW, kBigH, kBigW * 4u, fmt,
+                                              big_got.data() + 4u));
+      ASSERT_TRUE(detail::NormalizeRowMajorToBgraScalarInto(
+          big_src.data(), kBigW, kBigH, kBigW * 4u, fmt, big_ref.data() + 4u));
+      ASSERT_EQ(big_got, big_ref);
+    }
+  }
+
+  // 3. Exact 2x2 box downscale (Box2x2DownscaleAvx2 + scalar tail) must be 0 LSB bit-exact.
+  struct BoxCase {
+    uint32_t sw;
+    uint32_t sh;
+    uint32_t src_pad;
+    uint32_t dst_pad;
+  };
+  constexpr BoxCase kBoxCases[] = {
+      {64u, 36u, 0u, 0u},
+      {34u, 26u, 12u, 16u},  // dst 17x13 (non-multiple-of-8 width + padded strides)
+      {2u, 2u, 0u, 0u},
+  };
+  for (uint32_t fi = 0; fi < 4u; ++fi) {
+    const PixelFormat32 fmt = kFormats[fi];
+    for (const auto& tc : kBoxCases) {
+      const uint32_t dw = tc.sw / 2u;
+      const uint32_t dh = tc.sh / 2u;
+      const uint32_t src_stride = tc.sw * 4u + tc.src_pad;
+      const uint32_t dst_stride = dw * 4u + tc.dst_pad;
+      const auto src = make_src(tc.sw, tc.sh, src_stride, 100u + fi);
+      std::vector<uint8_t> got(static_cast<size_t>(dst_stride) * dh, 0xA5u);
+      std::vector<uint8_t> ref(static_cast<size_t>(dst_stride) * dh, 0xA5u);
+      BgraResizeScratch s_simd{};
+      BgraResizeScratch s_ref{};
+      ASSERT_TRUE(ConvertAndResizeToBgraInto(src.data(), tc.sw, tc.sh, src_stride, fmt, dw, dh,
+                                             got.data(), &s_simd,
+                                             tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_TRUE(detail::ConvertAndResizeToBgraScalarInto(
+          src.data(), tc.sw, tc.sh, src_stride, fmt, dw, dh, ref.data(), &s_ref,
+          tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_EQ(got, ref) << "2x2 box fmt=" << fi << " dst=" << dw << "x" << dh;
+    }
+  }
+
+  // 3b. Exact 3:2 downscale (Box3x2DownscaleAvx2 + scalar tail) must also be 0 LSB bit-exact.
+  constexpr BoxCase kBox3x2Cases[] = {
+      {384u, 216u, 0u, 0u},    // 4K -> 1440p aspect (dst 256x144)
+      {30u, 18u, 12u, 16u},    // dst 20x12 (SIMD + tail + padded strides)
+      {6u, 6u, 0u, 0u},        // dst 4x4 (pure scalar tail)
+  };
+  for (uint32_t fi = 0; fi < 4u; ++fi) {
+    const PixelFormat32 fmt = kFormats[fi];
+    for (const auto& tc : kBox3x2Cases) {
+      const uint32_t dw = (tc.sw * 2u) / 3u;
+      const uint32_t dh = (tc.sh * 2u) / 3u;
+      const uint32_t src_stride = tc.sw * 4u + tc.src_pad;
+      const uint32_t dst_stride = dw * 4u + tc.dst_pad;
+      const auto src = make_src(tc.sw, tc.sh, src_stride, 150u + fi);
+      std::vector<uint8_t> got(static_cast<size_t>(dst_stride) * dh, 0xA5u);
+      std::vector<uint8_t> ref(static_cast<size_t>(dst_stride) * dh, 0xA5u);
+      BgraResizeScratch s_simd{};
+      BgraResizeScratch s_ref{};
+      ASSERT_TRUE(ConvertAndResizeToBgraInto(src.data(), tc.sw, tc.sh, src_stride, fmt, dw, dh,
+                                             got.data(), &s_simd,
+                                             tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_TRUE(detail::ConvertAndResizeToBgraScalarInto(
+          src.data(), tc.sw, tc.sh, src_stride, fmt, dw, dh, ref.data(), &s_ref,
+          tc.dst_pad == 0u ? 0u : dst_stride));
+      ASSERT_EQ(got, ref) << "3:2 box fmt=" << fi << " dst=" << dw << "x" << dh;
+    }
+  }
+
+  // 4. General bilinear resize (arbitrary ratios, upscale, edge 1x1) <= 1 LSB vs 32-bit exact
+  // scalar, opaque alpha on kBgrx/kRgbx, and zero LUT realloc on repeat call.
+  struct BilinearCase {
+    uint32_t sw;
+    uint32_t sh;
+    uint32_t dw;
+    uint32_t dh;
+    uint32_t src_pad;
+    uint32_t dst_pad;
+  };
+  constexpr BilinearCase kBilinearCases[] = {
+      {320u, 180u, 200u, 112u, 0u, 0u},    // General non-3:2 downscale
+      {97u, 53u, 65u, 37u, 12u, 8u},       // Odd non-multiple-of-8 + padded strides
+      {17u, 13u, 43u, 29u, 4u, 12u},       // Upscale
+      {1u, 1u, 7u, 5u, 0u, 0u},            // 1x1 -> multi
+      {7u, 5u, 1u, 1u, 0u, 0u},            // multi -> 1x1
+  };
+  for (uint32_t fi = 0; fi < 4u; ++fi) {
+    const PixelFormat32 fmt = kFormats[fi];
+    const bool force_opaque = (fmt == PixelFormat32::kBgrx || fmt == PixelFormat32::kRgbx);
+    for (const auto& tc : kBilinearCases) {
+      const uint32_t src_stride = tc.sw * 4u + tc.src_pad;
+      const uint32_t dst_stride = tc.dw * 4u + tc.dst_pad;
+      const auto src = make_src(tc.sw, tc.sh, src_stride, 200u + fi + tc.dw);
+      std::vector<uint8_t> got(static_cast<size_t>(dst_stride) * tc.dh, 0x5Au);
+      std::vector<uint8_t> ref(static_cast<size_t>(dst_stride) * tc.dh, 0x5Au);
+      BgraResizeScratch scratch{};
+      ASSERT_TRUE(ConvertAndResizeToBgraInto(src.data(), tc.sw, tc.sh, src_stride, fmt, tc.dw,
+                                             tc.dh, got.data(), &scratch,
+                                             tc.dst_pad == 0u ? 0u : dst_stride));
+      const auto* x_lut_ptr = scratch.x_lut.data();
+      const auto* y_lut_ptr = scratch.y_lut.data();
+      // Second call with identical dimensions must reuse cached x_lut and y_lut in place.
+      ASSERT_TRUE(ConvertAndResizeToBgraInto(src.data(), tc.sw, tc.sh, src_stride, fmt, tc.dw,
+                                             tc.dh, got.data(), &scratch,
+                                             tc.dst_pad == 0u ? 0u : dst_stride));
+      EXPECT_EQ(scratch.x_lut.data(), x_lut_ptr);
+      EXPECT_EQ(scratch.y_lut.data(), y_lut_ptr);
+
+      BgraResizeScratch ref_scratch{};
+      ASSERT_TRUE(detail::ConvertAndResizeToBgraScalarInto(
+          src.data(), tc.sw, tc.sh, src_stride, fmt, tc.dw, tc.dh, ref.data(), &ref_scratch,
+          tc.dst_pad == 0u ? 0u : dst_stride));
+
+      int max_diff = 0;
+      for (uint32_t y = 0; y < tc.dh; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * dst_stride;
+        for (uint32_t x = 0; x < tc.dw; ++x) {
+          const size_t px = row_off + static_cast<size_t>(x) * 4u;
+          for (size_t c = 0; c < 4u; ++c) {
+            const int diff =
+                std::abs(static_cast<int>(got[px + c]) - static_cast<int>(ref[px + c]));
+            if (diff > max_diff) max_diff = diff;
+          }
+          if (force_opaque) {
+            EXPECT_EQ(got[px + 3u], 0xFFu);
+          }
+        }
+        // Stride padding bytes must remain completely untouched.
+        for (uint32_t p = tc.dw * 4u; p < dst_stride; ++p) {
+          EXPECT_EQ(got[row_off + p], 0x5Au);
+        }
+      }
+      EXPECT_LE(max_diff, 1) << "fmt=" << fi << " " << tc.sw << "x" << tc.sh << "->" << tc.dw
+                             << "x" << tc.dh << " avx2=" << detail::HasCaptureAvx2Runtime();
+    }
+  }
+
+  // 5. CompositeCursorBitmapToBgraRaw with padded dst_stride matches tightly-packed output.
+  {
+    std::vector<uint8_t> cursor(4u * 4u * 4u, 0u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+      cursor[i * 4u + 0u] = 240u;
+      cursor[i * 4u + 1u] = 40u;
+      cursor[i * 4u + 2u] = 10u;
+      cursor[i * 4u + 3u] = 128u;
+    }
+    std::vector<uint8_t> tight(32u * 32u * 4u, 0x20u);
+    constexpr uint32_t kPaddedStride = 32u * 4u + 16u;
+    std::vector<uint8_t> padded(kPaddedStride * 32u, 0x20u);
+    ASSERT_TRUE(CompositeCursorBitmapToBgra(cursor.data(), 4u, 4u, 16u, PixelFormat32::kRgba, 12,
+                                            10, 0, 0, 32u, 32u, 32u, 32u, &tight));
+    ASSERT_TRUE(CompositeCursorBitmapToBgraRaw(cursor.data(), 4u, 4u, 16u, PixelFormat32::kRgba, 12,
+                                               10, 0, 0, 32u, 32u, 32u, 32u, padded.data(),
+                                               kPaddedStride));
+    for (uint32_t y = 0; y < 32u; ++y) {
+      EXPECT_EQ(std::memcmp(tight.data() + static_cast<size_t>(y) * 32u * 4u,
+                            padded.data() + static_cast<size_t>(y) * kPaddedStride, 32u * 4u),
+                0);
+    }
+  }
+
+  // 6. LoopbackServiceBridge accounts bgra_bytes from stride*height on zero-copy borrowed frames.
+  {
+    LoopbackServiceBridge bridge("borrowed-test");
+    std::vector<uint8_t> raw_src(16u * 8u * 4u, 0x42u);
+    CapturedFrame borrowed{};
+    borrowed.object_id = 77u;
+    borrowed.timestamp_ms = 1234;
+    borrowed.frame_index = 1u;
+    borrowed.width = 8u;
+    borrowed.height = 4u;
+    borrowed.stride = 8u * 4u;
+    borrowed.borrowed_src_pixels = raw_src.data();
+    borrowed.borrowed_src_width = 16u;
+    borrowed.borrowed_src_height = 8u;
+    borrowed.borrowed_src_stride = 16u * 4u;
+    borrowed.borrowed_src_format = static_cast<uint32_t>(PixelFormat32::kBgrx);
+    ASSERT_TRUE(bridge.SubmitCapturedFrame(borrowed));
+
+    CapturedFrame empty_frame{};
+    empty_frame.object_id = 77u;
+    empty_frame.width = 8u;
+    empty_frame.height = 4u;
+    empty_frame.stride = 8u * 4u;
+    ASSERT_TRUE(bridge.SubmitCapturedFrame(empty_frame));
+
+    const auto recorded = bridge.SubmittedFrames();
+    ASSERT_EQ(recorded.size(), 2u);
+    EXPECT_EQ(recorded[0].bgra_bytes, 8u * 4u * 4u);
+    EXPECT_EQ(recorded[1].bgra_bytes, 0u);
+  }
 }
 
 TEST(CapturePipelineTest, PortalRestoreTokensRejectSymlinkAndUsePrivate0700Fallback) {

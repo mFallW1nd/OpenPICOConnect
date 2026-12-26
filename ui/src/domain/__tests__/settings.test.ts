@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   applySettingsMutation,
+  areBatteryStatesEqual,
   areControllerPosesEqual,
+  areDesktopStreamingStatsEqual,
+  areHmdEventsEqual,
   BONE_TOGGLE_DEFS,
   buildConnectPayload,
   CONTROLLER_POSE_PRESETS,
@@ -343,5 +346,109 @@ describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
         { pitch: 13, roll: 0, x: 3.9, y: 0, yaw: 0, z: -6.8 },
       ),
     ).toBe(true);
+  });
+
+  it('preserves object identity on steady telemetry ticks via areDesktopStreamingStatsEqual, areBatteryStatesEqual, and areHmdEventsEqual', () => {
+    const baseStats = {
+      bitrate_kbps: '51200',
+      frame_rate: '90',
+      encode_time_cost: '4',
+      transport_delay: '5',
+      decode_time_cost: '6',
+      total_delay: '15',
+      content_type: 'kStreamingContentDesktop',
+      gpu_device_type: 'NVIDIA GeForce RTX 3060',
+      video_stream_stats: [
+        {
+          description: 'DP-1',
+          width: '3840',
+          height: '2160',
+          frame_rate: '90',
+          bitrate_kbps: '51200',
+        },
+      ],
+    };
+
+    // Numeric vs string proto3 int64 and enum string vs 1 compare equal
+    expect(
+      areDesktopStreamingStatsEqual(baseStats, {
+        bitrate_kbps: 51200,
+        frame_rate: 90,
+        encode_time_cost: 4,
+        transport_delay: 5,
+        decode_time_cost: 6,
+        total_delay: 15,
+        content_type: 1,
+        gpu_device_type: 'NVIDIA GeForce RTX 3060',
+        video_stream_stats: [
+          {
+            description: 'DP-1',
+            width: 3840,
+            height: 2160,
+            frame_rate: 90,
+            bitrate_kbps: 51200,
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(areDesktopStreamingStatsEqual(null, null)).toBe(true);
+    expect(areDesktopStreamingStatsEqual(baseStats, null)).toBe(false);
+    expect(areDesktopStreamingStatsEqual(baseStats, { ...baseStats, bitrate_kbps: '50000' })).toBe(
+      false,
+    );
+    expect(
+      areDesktopStreamingStatsEqual(baseStats, {
+        ...baseStats,
+        video_stream_stats: [
+          {
+            description: 'DP-1',
+            width: '2560',
+            height: '1440',
+            frame_rate: '90',
+            bitrate_kbps: '51200',
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    // mergeDesktopStreamingStats MUST return the exact prior reference when unchanged
+    const sameFull = mergeDesktopStreamingStats(baseStats, { ...baseStats });
+    expect(sameFull).toBe(baseStats);
+    const samePartial = mergeDesktopStreamingStats(baseStats, {
+      bitrate_kbps: 51200,
+      video_stream_stats: [],
+      gpu_device_type: '',
+    });
+    expect(samePartial).toBe(baseStats);
+
+    // Actual metric change produces a new merged snapshot
+    const updated = mergeDesktopStreamingStats(baseStats, { bitrate_kbps: '46080' });
+    expect(updated).not.toBe(baseStats);
+    expect(updated.bitrate_kbps).toBe('46080');
+    expect(updated.gpu_device_type).toBe('NVIDIA GeForce RTX 3060');
+
+    // Battery & HMD event structural equality
+    expect(
+      areBatteryStatesEqual(
+        { headset: 86, leftController: 74, rightController: null },
+        { headset: 86, leftController: 74, rightController: null },
+      ),
+    ).toBe(true);
+    expect(
+      areBatteryStatesEqual(
+        { headset: 86, leftController: 74, rightController: null },
+        { headset: 85, leftController: 74, rightController: null },
+      ),
+    ).toBe(false);
+
+    const baseHmd = {
+      wireless_channel: 'Ch 36',
+      wireless_frequency: '5 GHz',
+      wireless_speed: '1200 Mbps',
+      display_names: ['DP-1'],
+      display_id: ['1001'],
+    };
+    expect(areHmdEventsEqual(baseHmd, { ...baseHmd, display_id: [1001] })).toBe(true);
+    expect(areHmdEventsEqual(baseHmd, { ...baseHmd, wireless_speed: '866 Mbps' })).toBe(false);
   });
 });

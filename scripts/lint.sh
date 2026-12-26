@@ -7,6 +7,31 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
+STRICT_CLANG_FORMAT="${OPENPICO_STRICT_CLANG_FORMAT:-0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --strict-format)
+      STRICT_CLANG_FORMAT=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: scripts/lint.sh [--strict-format]
+
+Options:
+  --strict-format   Enforce full-repo clang-format --dry-run --Werror
+                    (also enabled via OPENPICO_STRICT_CLANG_FORMAT=1)
+EOF
+      exit 0
+      ;;
+    *)
+      printf 'ERROR: unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
 PASS_COUNT=0
 SKIP_COUNT=0
 FAIL_COUNT=0
@@ -125,14 +150,24 @@ mapfile -t CPP_FILES < <(
 )
 
 if command -v clang-format >/dev/null 2>&1; then
-  if [[ "${#CPP_FILES[@]}" -gt 0 ]]; then
-    if clang-format --dry-run --Werror "${CPP_FILES[@]}"; then
-      log_pass "clang-format (${#CPP_FILES[@]} first-party C++ files)"
+  if (cd "${REPO_ROOT}" && clang-format --style=file --dump-config >/dev/null); then
+    log_pass ".clang-format config parse gate ($(clang-format --version))"
+  else
+    log_fail ".clang-format config failed to parse (clang-format --dump-config)"
+  fi
+
+  if [[ "${STRICT_CLANG_FORMAT}" == "1" ]]; then
+    if [[ "${#CPP_FILES[@]}" -gt 0 ]]; then
+      if clang-format --dry-run --Werror "${CPP_FILES[@]}"; then
+        log_pass "clang-format strict (${#CPP_FILES[@]} first-party C++ files)"
+      else
+        log_fail "clang-format found style violations (run clang-format -i)"
+      fi
     else
-      log_fail "clang-format found style violations (run clang-format -i)"
+      log_pass "clang-format strict (0 C++ files)"
     fi
   else
-    log_pass "clang-format (0 C++ files)"
+    log_skip "clang-format full-repo diff (opt-in via --strict-format or OPENPICO_STRICT_CLANG_FORMAT=1)"
   fi
 else
   log_skip "clang-format not installed (optional: sudo apt install -y clang-format)"

@@ -1,4 +1,4 @@
-import { useState, type ReactElement } from 'react';
+import { memo, useMemo, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   DetectResultsPayload,
@@ -22,7 +22,9 @@ interface DiagnosticsViewProps {
  * - Clean header with circular status indicator + quiet action pills
  * - 622px borderless 2px-gap stacks with circular dots + human-readable status (NO rainbow badges!)
  */
-export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
+export const DiagnosticsView = memo(function DiagnosticsView(
+  props: DiagnosticsViewProps,
+): ReactElement {
   const { t } = useTranslation();
   const [specsModalOpen, setSpecsModalOpen] = useState(false);
 
@@ -47,15 +49,19 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
     props.linuxReport?.encoders.nvenc || props.linuxReport?.encoders.vaapi,
   );
 
-  const encoderRows = props.linuxReport
-    ? [
-        { id: 'nvenc', label: 'NVENC', ok: props.linuxReport.encoders.nvenc },
-        { id: 'vaapi', label: 'VA-API', ok: props.linuxReport.encoders.vaapi },
-        { id: 'vulkan', label: 'Vulkan Video', ok: props.linuxReport.encoders.vulkanVideo },
-        { id: 'hevc10', label: 'HEVC 10-bit', ok: props.linuxReport.encoders.hevc10 },
-        { id: 'av1', label: 'AV1', ok: props.linuxReport.encoders.av1 },
-      ]
-    : [];
+  const encoderRows = useMemo(
+    () =>
+      props.linuxReport
+        ? [
+            { id: 'nvenc', label: 'NVENC', ok: props.linuxReport.encoders.nvenc },
+            { id: 'vaapi', label: 'VA-API', ok: props.linuxReport.encoders.vaapi },
+            { id: 'vulkan', label: 'Vulkan Video', ok: props.linuxReport.encoders.vulkanVideo },
+            { id: 'hevc10', label: 'HEVC 10-bit', ok: props.linuxReport.encoders.hevc10 },
+            { id: 'av1', label: 'AV1', ok: props.linuxReport.encoders.av1 },
+          ]
+        : [],
+    [props.linuxReport],
+  );
 
   return (
     <div className="diag-shell">
@@ -241,4 +247,4 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
       </PicoModal>
     </div>
   );
-}
+});

@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish or update (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish Linux Release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -z "${tag}" || "${tag}" != v* || "${tag}" =~ [[:space:]] ]]; then
+            echo "ERROR: release tag must start with 'v' with no whitespace (got '${tag}')" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "Publishing release for tag: ${tag}"
+      - name: Install build, lint & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-14 \
+            gcc-14 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            ccache \
+            dpkg-dev \
+            file \
+            xvfb \
+            xauth \
+            desktop-file-utils \
+            udev \
+            shellcheck \
+            clang-format \
+            zlib1g-dev \
+            libboost-dev \
+            libprotobuf-dev \
+            protobuf-compiler \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libva-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libwayland-dev \
+            libei-dev \
+            libevdev-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxdamage-dev \
+            libglib2.0-dev \
+            libdbus-1-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            ffmpeg
+      - name: Run repository lint gate
+        run: ./scripts/lint.sh
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Verify & build frontend UI (CSS <= 35 KiB)
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          pnpm format:check
+          pnpm test -- --run
+          pnpm build
+          total_css_bytes=$(
+            find dist/assets -name '*.css' -type f -exec stat -c '%s' {} + \
+              | awk '{sum += $1} END {print sum + 0}'
+          )
+          echo "Built UI CSS total: ${total_css_bytes} bytes (budget: <= 35840 bytes)"
+          if [[ "${total_css_bytes}" -le 0 || "${total_css_bytes}" -gt 35840 ]]; then
+            echo "ERROR: Built CSS size ${total_css_bytes} bytes violates <= 35840 byte budget" >&2
+            exit 1
+          fi
+      - name: Restore Release ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-release-
+      - name: Configure, Build & Test Release (/usr prefix)
+        run: |
+          ccache --zero-stats --max-size=1G
+          cmake --preset release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ccache --show-stats
+          xvfb-run -a ctest --preset release --output-on-failure
+      - name: Run headless desktop smoke test
+        run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
+      - name: Package DEB/TGZ, verify payload & generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-assets
+          (
+            cd build/release
+            cpack -G "DEB;TGZ"
+          )
+
+          deb_file=$(find build/release -maxdepth 1 -name 'openpicoconnect_*.deb' -type f | head -n 1)
+          tgz_file=$(find build/release -maxdepth 1 -name 'openpicoconnect-*.tar.gz' -type f | head -n 1)
+          if [[ -z "${deb_file}" || -z "${tgz_file}" ]]; then
+            echo "ERROR: CPack failed to generate .deb and .tar.gz" >&2
+            exit 1
+          fi
+
+          required_entries=(
+            "bin/openpico-server"
+            "bin/openpico-cli"
+            "bin/openpico-connect"
+            "lib/systemd/user/openpico-server.service"
+            "lib/udev/rules.d/99-pico-vr.rules"
+            "share/applications/openpico-connect.desktop"
+            "share/icons/hicolor/scalable/apps/openpico-connect.svg"
+            "share/openpicoconnect/ui/index.html"
+            "share/doc/openpicoconnect/LICENSE"
+          )
+          deb_listing="$(dpkg-deb -c "${deb_file}")"
+          tgz_listing="$(tar -tzf "${tgz_file}")"
+          for entry in "${required_entries[@]}"; do
+            grep -Fq "${entry}" <<<"${deb_listing}" || { echo "Missing ${entry} in DEB" >&2; exit 1; }
+            grep -Fq "${entry}" <<<"${tgz_listing}" || { echo "Missing ${entry} in TGZ" >&2; exit 1; }
+          done
+
+          deb_info="$(LC_ALL=C dpkg-deb -I "${deb_file}")"
+          deb_ctrl="$(dpkg-deb --ctrl-tarfile "${deb_file}" | tar -t)"
+          for field in "Package: openpicoconnect" "Version:" "Architecture:" "Depends:" "Recommends:"; do
+            grep -Fq "${field}" <<<"${deb_info}" || { echo "Missing metadata ${field}" >&2; exit 1; }
+          done
+          for ctrl_file in "control" "postinst" "postrm"; do
+            grep -Eq "(^|/)${ctrl_file}$" <<<"${deb_ctrl}" || { echo "Missing control/${ctrl_file}" >&2; exit 1; }
+          done
+
+          cp "${deb_file}" "${tgz_file}" release-assets/
+          (
+            cd release-assets
+            sha256sum openpicoconnect_*.deb openpicoconnect-*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpicoconnect-release-${{ steps.meta.outputs.tag }}
+          path: |
+            release-assets/openpicoconnect_*.deb
+            release-assets/openpicoconnect-*.tar.gz
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              release-assets/openpicoconnect_*.deb \
+              release-assets/openpicoconnect-*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              release-assets/openpicoconnect_*.deb \
+              release-assets/openpicoconnect-*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              --target "${GITHUB_SHA}" \
+              --title "OpenPICOConnect ${RELEASE_TAG}" \
+              --generate-notes
+          fi

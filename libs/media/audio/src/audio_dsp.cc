@@ -6,18 +6,240 @@
 #include <numbers>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 #include "openpico/media/audio/audio_ring_buffer.h"
 
 namespace openpico::media::audio {
 
 namespace {
 
+constexpr double kPiD = std::numbers::pi_v<double>;
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
-constexpr float kPiF = std::numbers::pi_v<float>;
+constexpr float kS16RoundTripScale = kS16ToFloatScale * kFloatToS16Scale;  // 32767 / 32768
 
 inline float SanitizeUnitFloat(float sample) noexcept {
   return std::isfinite(sample) ? std::clamp(sample, -1.0F, 1.0F) : 0.0F;
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+bool CpuHasAvx2() noexcept {
+  static const bool kHasAvx2 = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kHasAvx2;
+}
+
+__attribute__((target("avx2"))) bool AllSamplesUnitFiniteAvx2(const float* in,
+                                                              size_t count) noexcept {
+  const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256 v_one = _mm256_set1_ps(1.0F);
+  size_t i = 0;
+  for (; i + 8u <= count; i += 8u) {
+    const __m256 x = _mm256_loadu_ps(in + i);
+    const __m256 abs_x = _mm256_and_ps(x, v_abs_mask);
+    // Ordered <= 1.0F fails for NaN, +/-Inf, and |x| > 1.0F in a single instruction.
+    const __m256 ok = _mm256_cmp_ps(abs_x, v_one, _CMP_LE_OQ);
+    if (_mm256_movemask_ps(ok) != 0xFF) {
+      return false;
+    }
+  }
+  for (; i < count; ++i) {
+    if (!(in[i] >= -1.0F && in[i] <= 1.0F)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 4-frame (8-sample) AVX2 Chebyshev stereo Hann crossfade: zero std::cos inside loop.
+__attribute__((target("avx2"))) void CrossfadeStereoTrigAvx2(const int16_t* prev,
+                                                             const int16_t* curr,
+                                                             size_t frames_u,
+                                                             int16_t* out) noexcept {
+  const double step = kPiD / static_cast<double>(frames_u - 1u);
+  const double cos1 = std::cos(step);
+  const double cos2 = std::cos(2.0 * step);
+  const double cos3 = std::cos(3.0 * step);
+  const double cos4 = std::cos(4.0 * step);
+  const __m256d v_two_cos4 = _mm256_set1_pd(2.0 * cos4);
+  const __m256d v_half_d = _mm256_set1_pd(0.5);
+  const __m256 v_one = _mm256_set1_ps(1.0F);
+  const __m256 v_zero = _mm256_setzero_ps();
+  const __m256 v_scale = _mm256_set1_ps(kS16RoundTripScale);
+
+  // c_prev = [cos(-4s), cos(-3s), cos(-2s), cos(-s)] = [cos(4s), cos(3s), cos(2s), cos(s)]
+  __m256d c_prev = _mm256_setr_pd(cos4, cos3, cos2, cos1);
+  // c_cur  = [cos(0), cos(s), cos(2s), cos(3s)]
+  __m256d c_cur = _mm256_setr_pd(1.0, cos1, cos2, cos3);
+
+  size_t f = 0;
+  for (; f + 4u <= frames_u; f += 4u) {
+    const __m128 w4 = _mm256_cvtpd_ps(_mm256_sub_pd(v_half_d, _mm256_mul_pd(v_half_d, c_cur)));
+    const __m128 w_lo = _mm_unpacklo_ps(w4, w4);
+    const __m128 w_hi = _mm_unpackhi_ps(w4, w4);
+    __m256 w8 = _mm256_insertf128_ps(_mm256_castps128_ps256(w_lo), w_hi, 1);
+    w8 = _mm256_min_ps(_mm256_max_ps(w8, v_zero), v_one);
+
+    const __m256 w_curr = _mm256_mul_ps(w8, v_scale);
+    const __m256 w_prev = _mm256_mul_ps(_mm256_sub_ps(v_one, w8), v_scale);
+
+    const __m128i p8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + f * 2u));
+    const __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(curr + f * 2u));
+    const __m256 fp = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(p8));
+    const __m256 fq = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(q8));
+
+    const __m256 mixed = _mm256_add_ps(_mm256_mul_ps(fp, w_prev), _mm256_mul_ps(fq, w_curr));
+    const __m256i i32 = _mm256_cvttps_epi32(mixed);
+    const __m128i out8 =
+        _mm_packs_epi32(_mm256_castsi256_si128(i32), _mm256_extracti128_si256(i32, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + f * 2u), out8);
+
+    const __m256d c_next = _mm256_sub_pd(_mm256_mul_pd(v_two_cos4, c_cur), c_prev);
+    c_prev = c_cur;
+    c_cur = c_next;
+  }
+
+  // Exact scalar Chebyshev tail (< 4 frames).
+  alignas(32) double tail_c[4];
+  _mm256_store_pd(tail_c, c_cur);
+  for (size_t k = 0; f + k < frames_u; ++k) {
+    const float w = std::clamp(static_cast<float>(0.5 - 0.5 * tail_c[k]), 0.0F, 1.0F);
+    const float w_curr = w * kS16RoundTripScale;
+    const float w_prev = (1.0F - w) * kS16RoundTripScale;
+    const size_t base = (f + k) * 2u;
+    out[base] = static_cast<int16_t>(static_cast<float>(prev[base]) * w_prev +
+                                     static_cast<float>(curr[base]) * w_curr);
+    out[base + 1u] = static_cast<int16_t>(static_cast<float>(prev[base + 1u]) * w_prev +
+                                          static_cast<float>(curr[base + 1u]) * w_curr);
+  }
+}
+
+// 8-wide AVX2 Kogge-Stone prefix scan for 1-pole LPF: y[i] = b * y[i-1] + a * x[i].
+// Safe for both out-of-place and in-place (in == out) on unit-finite inputs.
+__attribute__((target("avx2"))) void ApplyOnePoleLowpassAvx2(const float* in, size_t n,
+                                                             double alpha_d,
+                                                             float* out) noexcept {
+  const double b_d = 1.0 - alpha_d;
+  double bp[9];
+  bp[0] = 1.0;
+  for (int k = 1; k <= 8; ++k) {
+    bp[k] = bp[k - 1] * b_d;
+  }
+
+  const float a_f = static_cast<float>(alpha_d);
+  const float b_f = static_cast<float>(b_d);
+  const float b8_f = static_cast<float>(bp[8]);
+
+  const __m256 v_a = _mm256_set1_ps(a_f);
+  const __m256 v_b1 = _mm256_set1_ps(b_f);
+  const __m256 v_b2 = _mm256_set1_ps(static_cast<float>(bp[2]));
+  const __m256 v_bmid =
+      _mm256_setr_ps(0.0F, 0.0F, 0.0F, 0.0F, static_cast<float>(bp[1]), static_cast<float>(bp[2]),
+                     static_cast<float>(bp[3]), static_cast<float>(bp[4]));
+  const __m256 v_bpow = _mm256_setr_ps(
+      static_cast<float>(bp[1]), static_cast<float>(bp[2]), static_cast<float>(bp[3]),
+      static_cast<float>(bp[4]), static_cast<float>(bp[5]), static_cast<float>(bp[6]),
+      static_cast<float>(bp[7]), static_cast<float>(bp[8]));
+  const __m256 v_neg1 = _mm256_set1_ps(-1.0F);
+  const __m256 v_pos1 = _mm256_set1_ps(1.0F);
+
+  float y_carry = in[0];
+  out[0] = y_carry;
+
+  size_t i = 1;
+  for (; i + 8u <= n; i += 8u) {
+    const __m256 u = _mm256_mul_ps(v_a, _mm256_loadu_ps(in + i));
+    const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(u), 4));
+    __m256 v = _mm256_add_ps(u, _mm256_mul_ps(v_b1, s1));
+    const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(v), 8));
+    v = _mm256_add_ps(v, _mm256_mul_ps(v_b2, s2));
+
+    const __m128 v3_bcast = _mm_permute_ps(_mm256_castps256_ps128(v), 0xFF);
+    const __m256 carry_mid = _mm256_insertf128_ps(_mm256_setzero_ps(), v3_bcast, 1);
+    v = _mm256_add_ps(v, _mm256_mul_ps(v_bmid, carry_mid));
+
+    const __m256 y_vec = _mm256_add_ps(v, _mm256_mul_ps(v_bpow, _mm256_set1_ps(y_carry)));
+    const float v7 = _mm_cvtss_f32(_mm_permute_ps(_mm256_extractf128_ps(v, 1), 0xFF));
+    y_carry = std::clamp(b8_f * y_carry + v7, -1.0F, 1.0F);
+    _mm256_storeu_ps(out + i, _mm256_min_ps(_mm256_max_ps(y_vec, v_neg1), v_pos1));
+  }
+  for (; i < n; ++i) {
+    y_carry = std::clamp(b_f * y_carry + a_f * in[i], -1.0F, 1.0F);
+    out[i] = y_carry;
+  }
+}
+
+// 8-wide AVX2 Kogge-Stone prefix scan for 1-pole HPF: y[i] = alpha * y[i-1] + alpha*(x[i]-x[i-1]).
+// Safe for both out-of-place and in-place (in == out) on unit-finite inputs.
+__attribute__((target("avx2"))) void ApplyOnePoleHighpassAvx2(const float* in, size_t n,
+                                                              double alpha_d,
+                                                              float* out) noexcept {
+  double bp[9];
+  bp[0] = 1.0;
+  for (int k = 1; k <= 8; ++k) {
+    bp[k] = bp[k - 1] * alpha_d;
+  }
+
+  const float a_f = static_cast<float>(alpha_d);
+  const float b8_f = static_cast<float>(bp[8]);
+
+  const __m256 v_a = _mm256_set1_ps(a_f);
+  const __m256 v_b2 = _mm256_set1_ps(static_cast<float>(bp[2]));
+  const __m256 v_bmid =
+      _mm256_setr_ps(0.0F, 0.0F, 0.0F, 0.0F, static_cast<float>(bp[1]), static_cast<float>(bp[2]),
+                     static_cast<float>(bp[3]), static_cast<float>(bp[4]));
+  const __m256 v_bpow = _mm256_setr_ps(
+      static_cast<float>(bp[1]), static_cast<float>(bp[2]), static_cast<float>(bp[3]),
+      static_cast<float>(bp[4]), static_cast<float>(bp[5]), static_cast<float>(bp[6]),
+      static_cast<float>(bp[7]), static_cast<float>(bp[8]));
+  const __m256 v_neg1 = _mm256_set1_ps(-1.0F);
+  const __m256 v_pos1 = _mm256_set1_ps(1.0F);
+
+  float prev_x = in[0];
+  float y_carry = prev_x;
+  out[0] = prev_x;
+
+  size_t i = 1;
+  for (; i + 8u <= n; i += 8u) {
+    const __m256 x_cur = _mm256_loadu_ps(in + i);
+    const float next_prev_x = in[i + 7u];
+
+    const __m128 x_lo = _mm256_castps256_ps128(x_cur);
+    const __m128 x_hi = _mm256_extractf128_ps(x_cur, 1);
+    const __m128 prev_lo = _mm_move_ss(
+        _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(x_lo), 4)), _mm_set_ss(prev_x));
+    const __m128 prev_hi = _mm_move_ss(
+        _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(x_hi), 4)), _mm_permute_ps(x_lo, 0xFF));
+    const __m256 x_prev = _mm256_insertf128_ps(_mm256_castps128_ps256(prev_lo), prev_hi, 1);
+    prev_x = next_prev_x;
+
+    const __m256 u = _mm256_mul_ps(v_a, _mm256_sub_ps(x_cur, x_prev));
+    const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(u), 4));
+    __m256 v = _mm256_add_ps(u, _mm256_mul_ps(v_a, s1));
+    const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(v), 8));
+    v = _mm256_add_ps(v, _mm256_mul_ps(v_b2, s2));
+
+    const __m128 v3_bcast = _mm_permute_ps(_mm256_castps256_ps128(v), 0xFF);
+    const __m256 carry_mid = _mm256_insertf128_ps(_mm256_setzero_ps(), v3_bcast, 1);
+    v = _mm256_add_ps(v, _mm256_mul_ps(v_bmid, carry_mid));
+
+    const __m256 y_vec = _mm256_add_ps(v, _mm256_mul_ps(v_bpow, _mm256_set1_ps(y_carry)));
+    const float v7 = _mm_cvtss_f32(_mm_permute_ps(_mm256_extractf128_ps(v, 1), 0xFF));
+    y_carry = b8_f * y_carry + v7;
+    _mm256_storeu_ps(out + i, _mm256_min_ps(_mm256_max_ps(y_vec, v_neg1), v_pos1));
+  }
+  for (; i < n; ++i) {
+    const float x = in[i];
+    y_carry = a_f * (y_carry + x - prev_x);
+    prev_x = x;
+    out[i] = std::clamp(y_carry, -1.0F, 1.0F);
+  }
+}
+#endif
 
 }  // namespace
 
@@ -36,11 +258,14 @@ bool AudioDsp::ApplyLinearFadeIn(std::span<const int16_t> in, int32_t fade_sampl
     return true;
   }
   const size_t fade_len = std::min<size_t>(static_cast<size_t>(fade_samples), in.size());
+  if (fade_len == 1u) {
+    out[0] = static_cast<int16_t>(static_cast<float>(out[0]) * kS16RoundTripScale);
+    return true;
+  }
+  const float inv_denom = kS16RoundTripScale / static_cast<float>(fade_len - 1u);
   for (size_t i = 0; i < fade_len; ++i) {
-    const float w =
-        (fade_len == 1u) ? 1.0F : static_cast<float>(i) / static_cast<float>(fade_len - 1u);
-    const float s = S16ToFloat(out[i]) * w;
-    out[i] = FloatToS16(s);
+    const float scale = static_cast<float>(i) * inv_denom;
+    out[i] = static_cast<int16_t>(static_cast<float>(out[i]) * scale);
   }
   return true;
 }
@@ -60,14 +285,25 @@ bool AudioDsp::ApplyTrigWindowFadeIn(std::span<const int16_t> in, int32_t fade_s
     return true;
   }
   const size_t fade_len = std::min<size_t>(static_cast<size_t>(fade_samples), in.size());
-  for (size_t i = 0; i < fade_len; ++i) {
-    float w = 1.0F;
-    if (fade_len > 1u) {
-      const float phase = kPiF * static_cast<float>(i) / static_cast<float>(fade_len - 1u);
-      w = 0.5F - 0.5F * std::cos(phase);
-    }
-    const float s = S16ToFloat(out[i]) * w;
-    out[i] = FloatToS16(s);
+  if (fade_len == 1u) {
+    out[0] = static_cast<int16_t>(static_cast<float>(out[0]) * kS16RoundTripScale);
+    return true;
+  }
+
+  // 2nd-order Chebyshev cosine recurrence in double precision (zero std::cos inside loop).
+  const double step = kPiD / static_cast<double>(fade_len - 1u);
+  const double cos_step = std::cos(step);
+  const double two_cos_step = 2.0 * cos_step;
+
+  out[0] = 0;  // cos(0) = 1 -> w = 0.0
+  double c_prev = 1.0;
+  double c_cur = cos_step;
+  for (size_t i = 1; i < fade_len; ++i) {
+    const float w = std::clamp(static_cast<float>(0.5 - 0.5 * c_cur), 0.0F, 1.0F);
+    out[i] = static_cast<int16_t>(static_cast<float>(out[i]) * (w * kS16RoundTripScale));
+    const double c_next = two_cos_step * c_cur - c_prev;
+    c_prev = c_cur;
+    c_cur = c_next;
   }
   return true;
 }
@@ -86,13 +322,24 @@ bool AudioDsp::CrossfadePrefixLinearForLossPacket(std::span<const int16_t> prev,
     return false;
   }
 
-  for (size_t ch = 0; ch < ch_u; ++ch) {
-    for (size_t f = 0; f < frames_u; ++f) {
-      const float w =
-          (frames_u == 1u) ? 1.0F : static_cast<float>(f) / static_cast<float>(frames_u - 1u);
-      const size_t idx = f * ch_u + ch;
-      const float mixed = S16ToFloat(prev[idx]) * (1.0F - w) + S16ToFloat(curr[idx]) * w;
-      out[idx] = FloatToS16(mixed);
+  if (frames_u == 1u) {
+    for (size_t ch = 0; ch < ch_u; ++ch) {
+      out[ch] = static_cast<int16_t>(static_cast<float>(curr[ch]) * kS16RoundTripScale);
+    }
+    return true;
+  }
+
+  const float inv_denom = 1.0F / static_cast<float>(frames_u - 1u);
+  // Frame-outer, channel-inner loop for contiguous sequential cache access.
+  for (size_t f = 0; f < frames_u; ++f) {
+    const float w = static_cast<float>(f) * inv_denom;
+    const float w_curr = w * kS16RoundTripScale;
+    const float w_prev = (1.0F - w) * kS16RoundTripScale;
+    const size_t base = f * ch_u;
+    for (size_t ch = 0; ch < ch_u; ++ch) {
+      const size_t idx = base + ch;
+      out[idx] = static_cast<int16_t>(static_cast<float>(prev[idx]) * w_prev +
+                                      static_cast<float>(curr[idx]) * w_curr);
     }
   }
   return true;
@@ -112,17 +359,45 @@ bool AudioDsp::CrossfadePrefixTrigWindowForLossPacket(std::span<const int16_t> p
     return false;
   }
 
-  for (size_t ch = 0; ch < ch_u; ++ch) {
-    for (size_t f = 0; f < frames_u; ++f) {
-      float w = 1.0F;
-      if (frames_u > 1u) {
-        const float phase = kPiF * static_cast<float>(f) / static_cast<float>(frames_u - 1u);
-        w = 0.5F - 0.5F * std::cos(phase);
-      }
-      const size_t idx = f * ch_u + ch;
-      const float mixed = S16ToFloat(prev[idx]) * (1.0F - w) + S16ToFloat(curr[idx]) * w;
-      out[idx] = FloatToS16(mixed);
+  if (frames_u == 1u) {
+    for (size_t ch = 0; ch < ch_u; ++ch) {
+      out[ch] = static_cast<int16_t>(static_cast<float>(curr[ch]) * kS16RoundTripScale);
     }
+    return true;
+  }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (ch_u == 2u && frames_u >= 4u && CpuHasAvx2()) {
+    CrossfadeStereoTrigAvx2(prev.data(), curr.data(), frames_u, out.data());
+    return true;
+  }
+#endif
+
+  // Frame-outer, channel-inner Chebyshev cosine recurrence (zero std::cos inside loop).
+  const double step = kPiD / static_cast<double>(frames_u - 1u);
+  const double cos_step = std::cos(step);
+  const double two_cos_step = 2.0 * cos_step;
+
+  // f = 0 -> cos(0) = 1.0 -> w = 0.0 -> 100% prev
+  for (size_t ch = 0; ch < ch_u; ++ch) {
+    out[ch] = static_cast<int16_t>(static_cast<float>(prev[ch]) * kS16RoundTripScale);
+  }
+
+  double c_prev = 1.0;
+  double c_cur = cos_step;
+  for (size_t f = 1; f < frames_u; ++f) {
+    const float w = std::clamp(static_cast<float>(0.5 - 0.5 * c_cur), 0.0F, 1.0F);
+    const float w_curr = w * kS16RoundTripScale;
+    const float w_prev = (1.0F - w) * kS16RoundTripScale;
+    const size_t base = f * ch_u;
+    for (size_t ch = 0; ch < ch_u; ++ch) {
+      const size_t idx = base + ch;
+      out[idx] = static_cast<int16_t>(static_cast<float>(prev[idx]) * w_prev +
+                                      static_cast<float>(curr[idx]) * w_curr);
+    }
+    const double c_next = two_cos_step * c_cur - c_prev;
+    c_prev = c_cur;
+    c_cur = c_next;
   }
   return true;
 }
@@ -221,12 +496,20 @@ bool AudioDsp::ApplyOnePoleLowpass(std::span<const float> in, int32_t sample_rat
   const double rc = 1.0 / (kTwoPi * cutoff_hz);
   const double alpha = dt / (dt + rc);
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (in.size() >= 16u && CpuHasAvx2() && AllSamplesUnitFiniteAvx2(in.data(), in.size())) {
+    ApplyOnePoleLowpassAvx2(in.data(), in.size(), alpha, out.data());
+    return true;
+  }
+#endif
+
+  const float a_f = static_cast<float>(alpha);
+  const float b_f = static_cast<float>(1.0 - alpha);
   float prev_y = SanitizeUnitFloat(in[0]);
   out[0] = prev_y;
   for (size_t i = 1; i < in.size(); ++i) {
-    const double y_d = static_cast<double>(prev_y);
-    const double x_d = static_cast<double>(SanitizeUnitFloat(in[i]));
-    prev_y = std::clamp(static_cast<float>(y_d + alpha * (x_d - y_d)), -1.0F, 1.0F);
+    const float x = SanitizeUnitFloat(in[i]);
+    prev_y = std::clamp(b_f * prev_y + a_f * x, -1.0F, 1.0F);
     out[i] = prev_y;
   }
   return true;
@@ -251,16 +534,24 @@ bool AudioDsp::ApplyOnePoleHighpass(std::span<const float> in, int32_t sample_ra
   const double rc = 1.0 / (kTwoPi * cutoff_hz);
   const double alpha = rc / (dt + rc);
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (in.size() >= 16u && CpuHasAvx2() && AllSamplesUnitFiniteAvx2(in.data(), in.size())) {
+    ApplyOnePoleHighpassAvx2(in.data(), in.size(), alpha, out.data());
+    return true;
+  }
+#endif
+
+  const float a_f = static_cast<float>(alpha);
   const float x0 = SanitizeUnitFloat(in[0]);
   out[0] = x0;
-  double prev_y = static_cast<double>(x0);
-  double prev_x = static_cast<double>(x0);
+  float prev_y = x0;
+  float prev_x = x0;
 
   for (size_t i = 1; i < in.size(); ++i) {
-    const double x_d = static_cast<double>(SanitizeUnitFloat(in[i]));
-    prev_y = alpha * (prev_y + x_d - prev_x);
-    prev_x = x_d;
-    out[i] = std::clamp(static_cast<float>(prev_y), -1.0F, 1.0F);
+    const float x = SanitizeUnitFloat(in[i]);
+    prev_y = a_f * (prev_y + x - prev_x);
+    prev_x = x;
+    out[i] = std::clamp(prev_y, -1.0F, 1.0F);
   }
   return true;
 }

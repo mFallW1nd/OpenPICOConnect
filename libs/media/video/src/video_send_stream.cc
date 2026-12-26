@@ -198,8 +198,13 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
   }
 
   const auto codec = config_.encoder_params.codec;
-  const bool is_closed_rap = IsClosedRandomAccessPoint(codec, encoded->bitstream);
-  const bool is_keyframe = is_closed_rap || IsKeyFrame(codec, encoded->bitstream);
+  const bool is_closed_rap = encoded->nal_flags_verified
+                                 ? encoded->is_closed_rap
+                                 : IsClosedRandomAccessPoint(codec, encoded->bitstream);
+  const bool is_keyframe =
+      encoded->nal_flags_verified
+          ? (is_closed_rap || encoded->is_keyframe)
+          : (is_closed_rap || IsKeyFrame(codec, encoded->bitstream));
 
   // Release 3-state ABR IDR gate ONLY after a true closed RAP is confirmed AND sent (WP-5 §4.3).
   bool release_gate_on_send_ok = false;

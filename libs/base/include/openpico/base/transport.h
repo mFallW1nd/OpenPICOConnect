@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -51,11 +52,28 @@ struct TcpInfoSnapshot {
 static_assert(sizeof(TcpInfoSnapshot) == 40U);
 
 struct TcpPendingSend {
-  std::shared_ptr<std::vector<std::byte>> wire_bytes;
+  // Legacy combined wire buffer kept for backward-compatible callers/tests (e.g. DropQueuedMedia).
+  // Fast zero-copy TCP3 sends leave wire_bytes null and populate header_bytes + payload_bytes.
+  std::shared_ptr<std::vector<std::byte>> wire_bytes{};
+  std::array<std::byte, 5> header_bytes{};
+  uint8_t header_len = 0;
+  std::vector<std::byte> payload_bytes{};
   size_t sent_offset = 0;
   int64_t enqueue_ts_ms = 0;
   uint8_t channel = kChannelInvalid;
   TransportMediaMetadata media_metadata{};
+
+  [[nodiscard]] size_t TotalWireBytes() const noexcept {
+    if (wire_bytes != nullptr) {
+      return wire_bytes->size();
+    }
+    return static_cast<size_t>(header_len) + payload_bytes.size();
+  }
+
+  [[nodiscard]] size_t RemainingWireBytes() const noexcept {
+    const size_t total = TotalWireBytes();
+    return (total > sent_offset) ? (total - sent_offset) : 0U;
+  }
 };
 
 struct QueuedMediaDropResult {

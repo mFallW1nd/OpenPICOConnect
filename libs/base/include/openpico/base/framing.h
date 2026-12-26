@@ -36,6 +36,12 @@ struct FramingMode {
   bool operator==(const FramingMode&) const = default;
 };
 
+// Encodes only the 0/1/4/5-byte wire header into a stack array (zero heap allocation).
+// Fails if enable_packet && (payload_size == 0 || payload_size > kMaxPacketPayloadBytes).
+[[nodiscard]] bool EncodeFrameHeader(FramingMode mode, uint8_t channel_id, size_t payload_size,
+                                     std::array<std::byte, 5>& out_header,
+                                     uint8_t* out_header_len) noexcept;
+
 // Encodes 0/1/4/5-byte wire header + payload into out buffer (clears and populates out).
 // Fails if enable_packet && (payload.empty() || payload.size() > kMaxPacketPayloadBytes).
 [[nodiscard]] bool EncodeFrame(FramingMode mode, uint8_t channel_id,

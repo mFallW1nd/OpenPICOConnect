@@ -108,7 +108,15 @@ struct CapturedFrame {
   uint32_t drm_fourcc = 0;    // e.g., DRM_FORMAT_ARGB8888 (0x34325241) for BGRA8888
   uint64_t drm_modifier = 0;  // 0 = DRM_FORMAT_MOD_LINEAR
   common::GraphicsImage image{};
-  std::vector<uint8_t> bgra_pixels;  // Populated for CPU/SHM/synthetic frames
+  std::vector<uint8_t> bgra_pixels;  // Populated when borrowed_src_pixels is null (e.g. cursor/X11)
+  // Optional non-owning direct pixel source descriptor (valid strictly during FrameCallback).
+  // When set (e.g. active Wayland PipeWire frames without OS cursor compositing), bgra_pixels is
+  // left empty so bridges convert/resize straight into DesktopFrameIpc SHM in a single pass.
+  const uint8_t* borrowed_src_pixels = nullptr;
+  uint32_t borrowed_src_width = 0;
+  uint32_t borrowed_src_height = 0;
+  uint32_t borrowed_src_stride = 0;
+  uint32_t borrowed_src_format = 0;  // Castable to PixelFormat32
   std::optional<MouseCursorStyle> cursor_style;
 };
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   AudioOutputMode,
@@ -92,7 +92,7 @@ export interface SettingsViewProps {
  * - 622px grouped 2px-gap frosted stacks + aggregated parent/sub-row cards (1px inset divider)
  * - ZERO raw <select> or <input type="range"> anywhere in DOM!
  */
-export function SettingsView(props: SettingsViewProps): ReactElement {
+export const SettingsView = memo(function SettingsView(props: SettingsViewProps): ReactElement {
   const { t } = useTranslation();
   const { settings } = props;
 
@@ -160,117 +160,157 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
       ? 3
       : settings.lab.faceTrackingMode;
 
-  const resolutionOptions: readonly PicoDropdownOption<ResolutionPresetId>[] =
-    RESOLUTION_PRESETS.map((preset) => ({
-      value: preset.id,
-      label: t(`settings.presets.${preset.id}`),
-      subtitle: `${preset.recommendedGpu} · ${preset.perEyeWidth}px`,
-    }));
-
-  const codecOptions: readonly PicoDropdownOption<CodecDropdownId>[] = [
-    {
-      value: 'avc',
-      label: t('settings.codecOptions.avc'),
-      subtitle: t('settings.codecSubtitles.avc'),
-    },
-    {
-      value: 'hevc',
-      label: t('settings.codecOptions.hevc'),
-      subtitle: t('settings.codecSubtitles.hevc'),
-    },
-    {
-      value: 'hevc10',
-      label: t('settings.codecOptions.hevc10'),
-      subtitle: props.hevc10Supported
-        ? t('settings.codecSubtitles.hevc10')
-        : t('settings.codecUnsupported'),
-      disabled: !props.hevc10Supported,
-    },
-    {
-      value: 'av1',
-      label: t('settings.codecOptions.av1'),
-      subtitle: props.av1Supported
-        ? t('settings.codecSubtitles.av1')
-        : t('settings.codecUnsupported'),
-      disabled: !props.av1Supported,
-    },
-  ];
-
-  const refreshRateOptions: readonly PicoDropdownOption<RefreshRateHz>[] = REFRESH_RATE_OPTIONS.map(
-    (hz) => ({
-      value: hz,
-      label: `${hz} Hz`,
-    }),
+  const resolutionOptions = useMemo<readonly PicoDropdownOption<ResolutionPresetId>[]>(
+    () =>
+      RESOLUTION_PRESETS.map((preset) => ({
+        value: preset.id,
+        label: t(`settings.presets.${preset.id}`),
+        subtitle: `${preset.recommendedGpu} · ${preset.perEyeWidth}px`,
+      })),
+    [t],
   );
 
-  const colorModeOptions: readonly PicoDropdownOption<ColorMode>[] = [
-    { value: 'none', label: t('settings.colorModes.none') },
-    { value: 'default', label: t('settings.colorModes.default') },
-    { value: 'rec2020', label: t('settings.colorModes.rec2020') },
-    { value: 'hsv1_4', label: t('settings.colorModes.hsv1_4') },
-  ];
+  const codecOptions = useMemo<readonly PicoDropdownOption<CodecDropdownId>[]>(
+    () => [
+      {
+        value: 'avc',
+        label: t('settings.codecOptions.avc'),
+        subtitle: t('settings.codecSubtitles.avc'),
+      },
+      {
+        value: 'hevc',
+        label: t('settings.codecOptions.hevc'),
+        subtitle: t('settings.codecSubtitles.hevc'),
+      },
+      {
+        value: 'hevc10',
+        label: t('settings.codecOptions.hevc10'),
+        subtitle: props.hevc10Supported
+          ? t('settings.codecSubtitles.hevc10')
+          : t('settings.codecUnsupported'),
+        disabled: !props.hevc10Supported,
+      },
+      {
+        value: 'av1',
+        label: t('settings.codecOptions.av1'),
+        subtitle: props.av1Supported
+          ? t('settings.codecSubtitles.av1')
+          : t('settings.codecUnsupported'),
+        disabled: !props.av1Supported,
+      },
+    ],
+    [props.av1Supported, props.hevc10Supported, t],
+  );
 
-  const faceTrackingOptions: readonly PicoDropdownOption<FaceTrackingDropdownId>[] = [
-    { value: 0, label: t('settings.faceTrackingModes.0') },
-    { value: 1, label: t('settings.faceTrackingModes.1') },
-    { value: 4, label: t('settings.faceTrackingModes.4') },
-    { value: 3, label: t('settings.faceTrackingModes.3') },
-  ];
+  const refreshRateOptions = useMemo<readonly PicoDropdownOption<RefreshRateHz>[]>(
+    () =>
+      REFRESH_RATE_OPTIONS.map((hz) => ({
+        value: hz,
+        label: `${hz} Hz`,
+      })),
+    [],
+  );
 
-  const audioOutputOptions: readonly PicoDropdownOption<AudioOutputMode>[] = getAudioOutputOptions(
-    props.platform,
-  ).map((mode) => ({
-    value: mode,
-    label: t(`settings.audioOutputs.${mode}`),
-  }));
+  const colorModeOptions = useMemo<readonly PicoDropdownOption<ColorMode>[]>(
+    () => [
+      { value: 'none', label: t('settings.colorModes.none') },
+      { value: 'default', label: t('settings.colorModes.default') },
+      { value: 'rec2020', label: t('settings.colorModes.rec2020') },
+      { value: 'hsv1_4', label: t('settings.colorModes.hsv1_4') },
+    ],
+    [t],
+  );
 
-  const discoveryModeOptions: readonly PicoDropdownOption<DiscoveryMode>[] = [
-    { value: 'public', label: t('settings.discoveryPublic') },
-    { value: 'private', label: t('settings.discoveryPrivate') },
-  ];
+  const faceTrackingOptions = useMemo<readonly PicoDropdownOption<FaceTrackingDropdownId>[]>(
+    () => [
+      { value: 0, label: t('settings.faceTrackingModes.0') },
+      { value: 1, label: t('settings.faceTrackingModes.1') },
+      { value: 4, label: t('settings.faceTrackingModes.4') },
+      { value: 3, label: t('settings.faceTrackingModes.3') },
+    ],
+    [t],
+  );
 
-  const localeOptions: readonly PicoDropdownOption<LocaleCode>[] = SUPPORTED_LOCALES.map((loc) => ({
-    value: loc.code,
-    label: loc.label,
-  }));
+  const audioOutputOptions = useMemo<readonly PicoDropdownOption<AudioOutputMode>[]>(
+    () =>
+      getAudioOutputOptions(props.platform).map((mode) => ({
+        value: mode,
+        label: t(`settings.audioOutputs.${mode}`),
+      })),
+    [props.platform, t],
+  );
 
-  const themeOptions: readonly PicoDropdownOption<'light' | 'dark'>[] = [
-    { value: 'light', label: t('settings.themeLight') },
-    { value: 'dark', label: t('settings.themeDark') },
-  ];
+  const discoveryModeOptions = useMemo<readonly PicoDropdownOption<DiscoveryMode>[]>(
+    () => [
+      { value: 'public', label: t('settings.discoveryPublic') },
+      { value: 'private', label: t('settings.discoveryPrivate') },
+    ],
+    [t],
+  );
 
-  const xrRuntimeOptions: readonly PicoDropdownOption<XrRuntimeType>[] = [
-    { value: 'steamxr', label: t('settings.xrSteam') },
-    { value: 'openxr', label: t('settings.xrPico') },
-  ];
+  const localeOptions = useMemo<readonly PicoDropdownOption<LocaleCode>[]>(
+    () =>
+      SUPPORTED_LOCALES.map((loc) => ({
+        value: loc.code,
+        label: loc.label,
+      })),
+    [],
+  );
 
-  const dpvrClarityOptions: readonly PicoDropdownOption<DpvrClarityMode>[] = [
-    { value: 1, label: t('settings.dpvrClarity1'), subtitle: '2800 × 2588' },
-    { value: 2, label: t('settings.dpvrClarity2'), subtitle: '4200 × 3882' },
-    { value: 3, label: t('settings.dpvrClarity3'), subtitle: '5600 × 5176' },
-  ];
+  const themeOptions = useMemo<readonly PicoDropdownOption<'light' | 'dark'>[]>(
+    () => [
+      { value: 'light', label: t('settings.themeLight') },
+      { value: 'dark', label: t('settings.themeDark') },
+    ],
+    [t],
+  );
 
-  const bitrateMarks = extendedAvc
-    ? [
-        { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
-        {
-          value: currentPreset.recommendedBitrateMbps,
-          label: t('settings.recommendedMark', { val: `${currentPreset.recommendedBitrateMbps}` }),
-        },
-        {
-          value: HIGH_BITRATE_WARNING_THRESHOLD_MBPS,
-          label: `${HIGH_BITRATE_WARNING_THRESHOLD_MBPS}`,
-        },
-        { value: maxBitrate, label: `${maxBitrate}` },
-      ]
-    : [
-        { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
-        {
-          value: currentPreset.recommendedBitrateMbps,
-          label: t('settings.recommendedMark', { val: `${currentPreset.recommendedBitrateMbps}` }),
-        },
-        { value: maxBitrate, label: `${maxBitrate}` },
-      ];
+  const xrRuntimeOptions = useMemo<readonly PicoDropdownOption<XrRuntimeType>[]>(
+    () => [
+      { value: 'steamxr', label: t('settings.xrSteam') },
+      { value: 'openxr', label: t('settings.xrPico') },
+    ],
+    [t],
+  );
+
+  const dpvrClarityOptions = useMemo<readonly PicoDropdownOption<DpvrClarityMode>[]>(
+    () => [
+      { value: 1, label: t('settings.dpvrClarity1'), subtitle: '2800 × 2588' },
+      { value: 2, label: t('settings.dpvrClarity2'), subtitle: '4200 × 3882' },
+      { value: 3, label: t('settings.dpvrClarity3'), subtitle: '5600 × 5176' },
+    ],
+    [t],
+  );
+
+  const bitrateMarks = useMemo(
+    () =>
+      extendedAvc
+        ? [
+            { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
+            {
+              value: currentPreset.recommendedBitrateMbps,
+              label: t('settings.recommendedMark', {
+                val: `${currentPreset.recommendedBitrateMbps}`,
+              }),
+            },
+            {
+              value: HIGH_BITRATE_WARNING_THRESHOLD_MBPS,
+              label: `${HIGH_BITRATE_WARNING_THRESHOLD_MBPS}`,
+            },
+            { value: maxBitrate, label: `${maxBitrate}` },
+          ]
+        : [
+            { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
+            {
+              value: currentPreset.recommendedBitrateMbps,
+              label: t('settings.recommendedMark', {
+                val: `${currentPreset.recommendedBitrateMbps}`,
+              }),
+            },
+            { value: maxBitrate, label: `${maxBitrate}` },
+          ],
+    [extendedAvc, currentPreset.recommendedBitrateMbps, maxBitrate, t],
+  );
 
   const handleResolutionSelect = (nextId: ResolutionPresetId): void => {
     const preset = getResolutionPreset(nextId);
@@ -355,7 +395,7 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
     <div className="settings-shell">
       {/* Top Borderless Segmented Pill Track */}
       <div className="settings-tabs-header">
-        <div className="settings-pill-track" role="tablist">
+        <div className="settings-pill-track" role="tablist" aria-label={t('nav.settings')}>
           {visibleTabs.map((tab) => (
             <button
               key={tab}
@@ -1452,4 +1492,4 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
       />
     </div>
   );
-}
+});

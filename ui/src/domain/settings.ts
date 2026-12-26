@@ -8,6 +8,7 @@ import type {
   CodecType,
   ColorMode,
   ControllerPose,
+  DesktopStreamingHmdEvent,
   DesktopStreamingStats,
   GameSettings,
   LocaleCode,
@@ -1280,10 +1281,146 @@ export function extractDesktopTelemetrySummary(
   };
 }
 
+export interface BatteryState {
+  readonly headset: number | null;
+  readonly leftController: number | null;
+  readonly rightController: number | null;
+}
+
+export function areBatteryStatesEqual(prev: BatteryState, next: BatteryState): boolean {
+  return (
+    prev.headset === next.headset &&
+    prev.leftController === next.leftController &&
+    prev.rightController === next.rightController
+  );
+}
+
+function sameOptionalProtoInt64(a: ProtoInt64 | undefined, b: ProtoInt64 | undefined): boolean {
+  if (a === b) {
+    return true;
+  }
+  const numA = parseProtoInt64(a);
+  const numB = parseProtoInt64(b);
+  if (numA !== null || numB !== null) {
+    return numA === numB;
+  }
+  return (a ?? '') === (b ?? '');
+}
+
+function areVideoStreamStatsEqual(
+  a: readonly VideoStreamStat[] | undefined,
+  b: readonly VideoStreamStat[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) {
+    return false;
+  }
+  for (let i = 0; i < listA.length; i += 1) {
+    const itemA = listA[i];
+    const itemB = listB[i];
+    if (!itemA || !itemB) {
+      return false;
+    }
+    if (
+      (itemA.description ?? '') !== (itemB.description ?? '') ||
+      !sameOptionalProtoInt64(itemA.bitrate_kbps, itemB.bitrate_kbps) ||
+      !sameOptionalProtoInt64(itemA.frame_rate, itemB.frame_rate) ||
+      !sameOptionalProtoInt64(itemA.width, itemB.width) ||
+      !sameOptionalProtoInt64(itemA.height, itemB.height) ||
+      !sameOptionalProtoInt64(itemA.total_delay, itemB.total_delay) ||
+      !sameOptionalProtoInt64(itemA.game_render_time_cost, itemB.game_render_time_cost) ||
+      !sameOptionalProtoInt64(itemA.encode_time_cost, itemB.encode_time_cost) ||
+      !sameOptionalProtoInt64(itemA.decode_time_cost, itemB.decode_time_cost) ||
+      !sameOptionalProtoInt64(itemA.transport_delay, itemB.transport_delay)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Structural equality for `DesktopStreamingStats` snapshots (normalizing int64-as-string vs
+ * numeric wire encodings) so identical 1 Hz telemetry ticks preserve the prior object reference.
+ */
+export function areDesktopStreamingStatsEqual(
+  prev: DesktopStreamingStats | null,
+  next: DesktopStreamingStats | null,
+): boolean {
+  if (prev === next) {
+    return true;
+  }
+  if (!prev || !next) {
+    return false;
+  }
+  const sameContent =
+    prev.content_type === next.content_type ||
+    (isDesktopStreamingContentType(prev.content_type) &&
+      isDesktopStreamingContentType(next.content_type));
+  return (
+    sameContent &&
+    (prev.gpu_device_type ?? '') === (next.gpu_device_type ?? '') &&
+    sameOptionalProtoInt64(prev.bitrate_kbps, next.bitrate_kbps) &&
+    sameOptionalProtoInt64(prev.frame_rate, next.frame_rate) &&
+    sameOptionalProtoInt64(prev.total_delay, next.total_delay) &&
+    sameOptionalProtoInt64(prev.game_render_time_cost, next.game_render_time_cost) &&
+    sameOptionalProtoInt64(prev.encode_time_cost, next.encode_time_cost) &&
+    sameOptionalProtoInt64(prev.decode_time_cost, next.decode_time_cost) &&
+    sameOptionalProtoInt64(prev.transport_delay, next.transport_delay) &&
+    areVideoStreamStatsEqual(prev.video_stream_stats, next.video_stream_stats)
+  );
+}
+
+function sameOptionalArray(
+  a: readonly (string | number)[] | undefined,
+  b: readonly (string | number)[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) {
+    return false;
+  }
+  for (let i = 0; i < listA.length; i += 1) {
+    if (String(listA[i]) !== String(listB[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areHmdEventsEqual(
+  prev: DesktopStreamingHmdEvent | null,
+  next: DesktopStreamingHmdEvent | null,
+): boolean {
+  if (prev === next) {
+    return true;
+  }
+  if (!prev || !next) {
+    return false;
+  }
+  return (
+    (prev.wireless_channel ?? '') === (next.wireless_channel ?? '') &&
+    (prev.wireless_frequency ?? '') === (next.wireless_frequency ?? '') &&
+    (prev.wireless_speed ?? '') === (next.wireless_speed ?? '') &&
+    (prev.wireless_rssi ?? '') === (next.wireless_rssi ?? '') &&
+    (prev.usb_speed ?? '') === (next.usb_speed ?? '') &&
+    (prev.usb_type ?? '') === (next.usb_type ?? '') &&
+    sameOptionalArray(prev.display_names, next.display_names) &&
+    sameOptionalArray(prev.display_id, next.display_id)
+  );
+}
+
 /**
  * Anti-flicker merge for incoming `UpdateDesktopStreamingStatisticsEvent` snapshots:
  * carries forward last valid GPU, desktop content_type, stream list, and numeric metrics
- * when partial updates omit fields so the Performance Panel never flashes `—` or disappears.
+ * when partial updates omit fields, and returns `prev` unchanged when nothing differs.
  */
 export function mergeDesktopStreamingStats(
   prev: DesktopStreamingStats | null,
@@ -1339,7 +1476,7 @@ export function mergeDesktopStreamingStats(
   if (nextGpu !== undefined) {
     merged.gpu_device_type = nextGpu;
   }
-  return merged;
+  return areDesktopStreamingStatsEqual(prev, merged) ? prev : merged;
 }
 
 export function isUltraSilhouetteDevice(deviceName: string): boolean {

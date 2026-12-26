@@ -34,6 +34,15 @@ void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst,
                      float gain = 1.0F) noexcept;
 void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept;
 
+namespace detail {
+// Exact scalar reference implementations exposed for AVX2 bit-exact parity unit tests.
+void ConvertF32ToS16Scalar(std::span<const float> src, std::span<int16_t> dst,
+                           float gain = 1.0F) noexcept;
+void ConvertS16ToF32Scalar(std::span<const int16_t> src, std::span<float> dst,
+                           float gain = 1.0F) noexcept;
+void ApplyGainS16Scalar(std::span<int16_t> samples, float gain) noexcept;
+}  // namespace detail
+
 // Strictly lock-free, wait-free Single-Producer Single-Consumer (SPSC) byte ring buffer.
 // Zero mutexes and zero heap allocations on Read/Write paths (safe for RT PipeWire threads).
 class LockFreeSpscRingBuffer {

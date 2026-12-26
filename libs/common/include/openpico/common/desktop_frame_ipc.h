@@ -300,10 +300,17 @@ class DesktopFrameIpcClient {
   bool Connect();
   void Disconnect();
 
-  // Zero-copy CPU-BGRA handoff via per-display sealed memfd pool.
-  // Reallocates and re-registers automatically on resolution/stride change or reconnect.
-  // Never overwrites a slot actively being read by the server; drops cleanly on EAGAIN or
-  // full reader contention and returns false.
+  // Zero-copy in-place producer handoff into a lock-free sealed memfd slot.
+  // Acquires a kFree (or oldest unread kReady) slot via kWriting CAS, invokes `writer(slot_span)`
+  // to populate pixels directly inside shared memory, publishes kReady on success, and rolls back
+  // cleanly to kFree if `writer` returns false or sendmsg fails.
+  bool SubmitFrameInPlace(uint64_t display_id, uint64_t timestamp_ms, uint64_t frame_index,
+                          uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc,
+                          const std::function<bool(std::span<uint8_t>)>& writer);
+
+  // Zero-copy CPU-BGRA handoff via per-display sealed memfd pool (implemented via
+  // SubmitFrameInPlace). Reallocates and re-registers automatically on resolution/stride change
+  // or reconnect; never overwrites a slot actively being read by the server.
   bool SubmitBgraFrame(uint64_t display_id, uint64_t timestamp_ms, uint64_t frame_index,
                        uint32_t width, uint32_t height, uint32_t stride,
                        std::span<const uint8_t> bgra, uint32_t fourcc = kFrameFourccArgb8888);

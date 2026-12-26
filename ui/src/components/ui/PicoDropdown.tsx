@@ -175,6 +175,9 @@ export function PicoDropdown<T extends string | number = string>({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-activedescendant={
+          open && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined
+        }
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         disabled={disabled}
@@ -206,6 +209,7 @@ export function PicoDropdown<T extends string | number = string>({
             return (
               <button
                 key={String(opt.value)}
+                id={`${listboxId}-opt-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={isSelected}

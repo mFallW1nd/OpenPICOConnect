@@ -229,7 +229,30 @@ bool ClientSdkServiceBridge::SubmitCapturedFrame(const capture::CapturedFrame& f
 
   bool ok = false;
   const char* kind = "fallback";
-  if (!frame.bgra_pixels.empty() && frame.width > 0U && frame.height > 0U) {
+  if (frame.borrowed_src_pixels != nullptr && frame.width > 0U && frame.height > 0U &&
+      frame.borrowed_src_width > 0U && frame.borrowed_src_height > 0U &&
+      frame.borrowed_src_format <= static_cast<uint32_t>(capture::PixelFormat32::kRgbx)) {
+    kind = "BGRA_INPLACE";
+    const uint32_t stride = frame.stride > 0U ? frame.stride : (frame.width * 4U);
+    const uint32_t src_stride = frame.borrowed_src_stride > 0U
+                                    ? frame.borrowed_src_stride
+                                    : (frame.borrowed_src_width * 4U);
+    const auto src_fmt = static_cast<capture::PixelFormat32>(frame.borrowed_src_format);
+    ok = frame_ipc_client_.SubmitFrameInPlace(
+        frame.object_id, ts_ms, frame.frame_index, frame.width, frame.height, stride, fourcc,
+        [&](std::span<uint8_t> dst) -> bool {
+          const size_t needed =
+              static_cast<size_t>(stride) * static_cast<size_t>(frame.height);
+          if (dst.size() < needed) {
+            return false;
+          }
+          std::lock_guard<std::mutex> lock(resize_scratch_mutex_);
+          return capture::ConvertAndResizeToBgraInto(
+              frame.borrowed_src_pixels, frame.borrowed_src_width, frame.borrowed_src_height,
+              src_stride, src_fmt, frame.width, frame.height, dst.data(), &resize_scratch_,
+              stride);
+        });
+  } else if (!frame.bgra_pixels.empty() && frame.width > 0U && frame.height > 0U) {
     kind = "BGRA";
     const uint32_t stride = frame.stride > 0U ? frame.stride : (frame.width * 4U);
     ok = frame_ipc_client_.SubmitBgraFrame(frame.object_id, ts_ms, frame.frame_index, frame.width,

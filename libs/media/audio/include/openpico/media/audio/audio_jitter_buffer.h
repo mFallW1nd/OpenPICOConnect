@@ -53,7 +53,93 @@ class PacketJitterEstimator {
                         AudioClockFn clock_fn = {});
 
   void PacketArrived() noexcept;
-  void PacketArrivedAt(int64_t now_ms) noexcept;
+  inline void PacketArrivedAt(int64_t now_ms) noexcept {
+    if (!has_last_arrival_) [[unlikely]] {
+      last_arrival_ms_ = now_ms;
+      has_last_arrival_ = true;
+      ++packet_count_;
+      return;
+    }
+
+    const int64_t delta64 = now_ms - last_arrival_ms_;
+    last_arrival_ms_ = now_ms;
+
+    // Single unsigned comparison catches both negative backward jumps and >= 301 ms stalls.
+    if (static_cast<uint64_t>(delta64) >= static_cast<uint64_t>(kStallResetThresholdMs))
+        [[unlikely]] {
+      if (delta64 >= kStallResetThresholdMs) {
+        Reset();
+        last_arrival_ms_ = now_ms;
+        has_last_arrival_ = true;
+        ++packet_count_;
+      }
+      return;
+    }
+
+    ++packet_count_;
+
+    if (packet_count_ <= kWarmupMaxPacketCount) [[unlikely]] {
+      if (delta64 >= kWarmupSpikeThresholdMs) {
+        return;
+      }
+    }
+
+    const int32_t d32 = static_cast<int32_t>(delta64);
+
+    // O(1) amortized sliding-window maximum via fixed-capacity circular monotonic deque.
+    // Samples <= min_jitter_ms_ can never exceed the floor, so only > min_jitter_ms_ are stored.
+    const uint32_t seq = sample_seq_++;
+    if (d32 <= min_jitter_ms_) {
+      if (dq_head_ != dq_tail_ && seq == front_expire_seq_) [[unlikely]] {
+        const uint32_t next_head = dq_head_ + 1u;
+        dq_head_ = next_head;
+        if (next_head != dq_tail_) {
+          const MonotonicEntry& front = deque_[next_head & deque_mask_];
+          front_expire_seq_ = front.seq + window_cap_;
+          max_jitter_ms_ = front.value;
+        } else {
+          max_jitter_ms_ = min_jitter_ms_;
+        }
+      }
+      return;
+    }
+
+    MonotonicEntry* const dq = deque_.get();
+    const uint32_t mask = deque_mask_;
+    if (d32 >= max_jitter_ms_) {
+      dq[0] = MonotonicEntry{seq, d32};
+      dq_head_ = 0;
+      dq_tail_ = 1;
+      front_expire_seq_ = seq + window_cap_;
+      max_jitter_ms_ = d32;
+      return;
+    }
+
+    uint32_t head = dq_head_;
+    uint32_t tail = dq_tail_;
+    if (head != tail && seq == front_expire_seq_) [[unlikely]] {
+      ++head;
+      dq_head_ = head;
+      if (head == tail || d32 >= dq[head & mask].value) {
+        dq[0] = MonotonicEntry{seq, d32};
+        dq_head_ = 0;
+        dq_tail_ = 1;
+        front_expire_seq_ = seq + window_cap_;
+        max_jitter_ms_ = d32;
+        return;
+      }
+      const MonotonicEntry& front = dq[head & mask];
+      front_expire_seq_ = front.seq + window_cap_;
+      max_jitter_ms_ = front.value;
+    }
+
+    // Sentinel guarantee: dq[head & mask].value > d32, so the back-pop loop stops before head.
+    while (dq[(tail - 1u) & mask].value <= d32) {
+      --tail;
+    }
+    dq[tail & mask] = MonotonicEntry{seq, d32};
+    dq_tail_ = tail + 1u;
+  }
   void Reset() noexcept;
 
   [[nodiscard]] int32_t GetJitterMs() const noexcept { return max_jitter_ms_; }
@@ -61,17 +147,26 @@ class PacketJitterEstimator {
   [[nodiscard]] uint64_t PacketCount() const noexcept { return packet_count_; }
 
  private:
-  void RecomputeMaxJitter() noexcept;
+  struct MonotonicEntry {
+    uint32_t seq = 0;
+    int32_t value = 0;
+  };
+
+  static uint32_t NextPowerOfTwo(uint32_t n) noexcept;
 
   int32_t window_size_ = 100;
+  uint32_t window_cap_ = 101;
   int32_t min_jitter_ms_ = 10;
   int32_t expected_interval_ms_ = 10;
   AudioClockFn clock_fn_;
 
-  std::vector<int32_t> history_;
-  size_t write_index_ = 0;
-  size_t filled_count_ = 0;
-  size_t max_index_ = 0;
+  // Pre-allocated power-of-two circular monotonic deque for O(1) amortized sliding-window max.
+  std::unique_ptr<MonotonicEntry[]> deque_;
+  uint32_t deque_mask_ = 0;
+  uint32_t dq_head_ = 0;
+  uint32_t dq_tail_ = 0;
+  uint32_t sample_seq_ = 0;
+  uint32_t front_expire_seq_ = 0;
   int32_t max_jitter_ms_ = 10;
   int64_t last_arrival_ms_ = 0;
   bool has_last_arrival_ = false;

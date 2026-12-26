@@ -278,6 +278,122 @@ TEST(FramingGoldenTest, Prc1Hello17ByteAnd16ByteGoldenVectors) {
   EXPECT_EQ(ClassifyHelloPrefix(legacy, &out_token, &out_len), HelloClassification::kNotHello);
 }
 
+TEST(FramingGoldenTest, EncodeFrameHeaderAndZeroCopyParserEdgeCases) {
+  // 1. Direct EncodeFrameHeader parity across all 4 framing modes + error rejections.
+  {
+    std::array<std::byte, 5> hdr{};
+    uint8_t hdr_len = 0U;
+    ASSERT_TRUE(EncodeFrameHeader({.enable_packet = true, .enable_channel = true}, 0x09U, 0x1234U,
+                                  hdr, &hdr_len));
+    EXPECT_EQ(hdr_len, 5U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[0]), 0x09U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[1]), 0x00U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[2]), 0x00U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[3]), 0x12U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[4]), 0x34U);
+
+    ASSERT_TRUE(EncodeFrameHeader({.enable_packet = true, .enable_channel = false}, 0x09U, 0x0102U,
+                                  hdr, &hdr_len));
+    EXPECT_EQ(hdr_len, 4U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[2]), 0x01U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[3]), 0x02U);
+
+    ASSERT_TRUE(EncodeFrameHeader({.enable_packet = false, .enable_channel = true}, 0x7EU, 12U, hdr,
+                                  &hdr_len));
+    EXPECT_EQ(hdr_len, 1U);
+    EXPECT_EQ(static_cast<uint8_t>(hdr[0]), 0x7EU);
+
+    ASSERT_TRUE(EncodeFrameHeader({.enable_packet = false, .enable_channel = false}, 0x7EU, 12U,
+                                  hdr, &hdr_len));
+    EXPECT_EQ(hdr_len, 0U);
+
+    EXPECT_FALSE(
+        EncodeFrameHeader({.enable_packet = true, .enable_channel = true}, 1U, 0U, hdr, &hdr_len));
+    EXPECT_FALSE(EncodeFrameHeader({.enable_packet = true, .enable_channel = true}, 1U,
+                                   kMaxPacketPayloadBytes + 1U, hdr, &hdr_len));
+    EXPECT_TRUE(
+        EncodeFrameHeader({.enable_packet = true, .enable_channel = true}, 1U, 4U, hdr, nullptr));
+  }
+
+  // 2. Build a 48-frame mixed-size stream and feed through zero-copy fast path + prime chunking.
+  const FramingMode mode{.enable_packet = true, .enable_channel = true};
+  std::vector<std::pair<uint8_t, std::vector<std::byte>>> expected_frames;
+  std::vector<std::byte> wire_stream;
+  for (size_t i = 0U; i < 48U; ++i) {
+    const uint8_t ch = static_cast<uint8_t>(i % 7U);
+    const size_t len = (i % 5U == 0U) ? 1U : ((i * 37U) % 257U + 3U);
+    std::vector<std::byte> body(len);
+    for (size_t j = 0U; j < len; ++j) {
+      body[j] = static_cast<std::byte>((i * 13U + j * 7U) & 0xFFU);
+    }
+    std::vector<std::byte> framed;
+    ASSERT_TRUE(EncodeFrame(mode, ch, body, framed));
+    wire_stream.insert(wire_stream.end(), framed.begin(), framed.end());
+    expected_frames.emplace_back(ch, std::move(body));
+  }
+
+  // Single contiguous chunk (pure zero-copy fast path) + odd/prime splits exercising slow->fast.
+  for (size_t chunk_sz : {wire_stream.size(), size_t{1U}, size_t{2U}, size_t{3U}, size_t{7U},
+                          size_t{19U}, size_t{61U}, size_t{251U}}) {
+    PacketParser parser(mode, 64U);
+    std::vector<std::pair<uint8_t, std::vector<std::byte>>> got;
+    for (size_t pos = 0U; pos < wire_stream.size(); pos += chunk_sz) {
+      const size_t n = std::min(chunk_sz, wire_stream.size() - pos);
+      ASSERT_TRUE(parser.Feed(std::span<const std::byte>(wire_stream.data() + pos, n),
+                              [&](uint8_t ch, std::span<const std::byte> payload) {
+                                got.emplace_back(ch, std::vector<std::byte>(payload.begin(),
+                                                                            payload.end()));
+                              }))
+          << "chunk_sz=" << chunk_sz << " pos=" << pos;
+    }
+    EXPECT_EQ(parser.BufferedBytes(), 0U) << "chunk_sz=" << chunk_sz;
+    ASSERT_EQ(got.size(), expected_frames.size()) << "chunk_sz=" << chunk_sz;
+    for (size_t i = 0U; i < expected_frames.size(); ++i) {
+      EXPECT_EQ(got[i].first, expected_frames[i].first) << "chunk_sz=" << chunk_sz << " i=" << i;
+      EXPECT_EQ(got[i].second, expected_frames[i].second) << "chunk_sz=" << chunk_sz << " i=" << i;
+    }
+  }
+
+  // 3. Re-entrant Reset() inside callback mid-batch cleanly aborts remaining batch & recovers.
+  {
+    PacketParser parser(mode, 64U);
+    size_t count = 0U;
+    ASSERT_TRUE(parser.Feed(wire_stream, [&](uint8_t, std::span<const std::byte>) {
+      count += 1U;
+      if (count == 2U) {
+        parser.Reset();
+      }
+    }));
+    EXPECT_EQ(count, 2U);
+    EXPECT_EQ(parser.BufferedBytes(), 0U);
+    EXPECT_FALSE(parser.HasError());
+
+    // Parser must accept fresh frames immediately after re-entrant Reset().
+    std::vector<std::byte> fresh_wire;
+    const auto fresh_payload = BytesFromString("post_reset_ok");
+    ASSERT_TRUE(EncodeFrame(mode, 3U, fresh_payload, fresh_wire));
+    std::vector<std::byte> got_fresh;
+    uint8_t got_ch = 0U;
+    ASSERT_TRUE(parser.Feed(fresh_wire, [&](uint8_t ch, std::span<const std::byte> body) {
+      got_ch = ch;
+      got_fresh.assign(body.begin(), body.end());
+    }));
+    EXPECT_EQ(got_ch, 3U);
+    EXPECT_EQ(got_fresh, fresh_payload);
+  }
+
+  // 4. Split invalid header across slow->fast boundary still sets error cleanly.
+  {
+    PacketParser parser(mode, 64U);
+    const std::array<std::byte, 2> bad_part1 = {std::byte{0x02}, std::byte{0x02}};
+    const std::array<std::byte, 3> bad_part2 = {std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+    ASSERT_TRUE(parser.Feed(bad_part1, [](uint8_t, std::span<const std::byte>) {}));
+    EXPECT_EQ(parser.BufferedBytes(), 2U);
+    EXPECT_FALSE(parser.Feed(bad_part2, [](uint8_t, std::span<const std::byte>) {}));
+    EXPECT_TRUE(parser.HasError());
+  }
+}
+
 TEST(TransportLogicTest, DropQueuedMediaPurgesOnlyDroppableNonRapVideo) {
   std::deque<TcpPendingSend> queue;
   // Index 0: in-flight droppable non-RAP video -> MUST be preserved when skip_front == true

@@ -200,6 +200,28 @@ void ForEachAnnexBNal(std::span<const std::byte> data, Fn&& fn) noexcept {
   }
 }
 
+// Fast Annex-B NAL header scanner: invokes fn(nal_start) BEFORE scanning past the slice payload,
+// avoiding scanning 100 KB+ VCL slice bodies when early-exiting on IDR/P-slice headers.
+template <typename Fn>
+void ForEachAnnexBNalHeader(std::span<const std::byte> data, Fn&& fn) noexcept {
+  const size_t n = data.size();
+  if (n < 4U) return;
+  const auto* raw = reinterpret_cast<const uint8_t*>(data.data());
+
+  size_t sc_len = 0U;
+  size_t i = FindNextAnnexBStartCode(raw, n, 0U, &sc_len);
+  while (i < n) {
+    const size_t nal_start = i + sc_len;
+    if (nal_start >= n) break;
+    if (!fn(nal_start)) {
+      return;
+    }
+    size_t next_sc_len = 0U;
+    i = FindNextAnnexBStartCode(raw, n, nal_start, &next_sc_len);
+    sc_len = next_sc_len;
+  }
+}
+
 bool IsH264HighProfile(uint32_t profile_idc) noexcept {
   switch (profile_idc) {
     case 100U:
@@ -675,8 +697,8 @@ bool IsClosedRandomAccessPoint(common::VideoCodecType codec,
     bool has_sps = false;
     bool has_pps = false;
     bool has_idr = false;
-    ForEachAnnexBNal(bitstream, [&](const NalSpan& nal) noexcept -> bool {
-      const uint8_t nal_type = static_cast<uint8_t>(bitstream[nal.offset]) & 0x1FU;
+    ForEachAnnexBNalHeader(bitstream, [&](size_t nal_start) noexcept -> bool {
+      const uint8_t nal_type = static_cast<uint8_t>(bitstream[nal_start]) & 0x1FU;
       if (nal_type == 7U) has_sps = true;
       else if (nal_type == 8U) has_pps = true;
       else if (nal_type == 5U) has_idr = true;
@@ -687,13 +709,22 @@ bool IsClosedRandomAccessPoint(common::VideoCodecType codec,
   }
 
   if (codec == common::VideoCodecType::kH265) {
+    const size_t n = bitstream.size();
     bool has_vps = false;
     bool has_sps = false;
     bool has_pps = false;
     bool has_idr = false;
-    ForEachAnnexBNal(bitstream, [&](const NalSpan& nal) noexcept -> bool {
-      if (nal.size < 2U) return true;
-      const uint8_t nal_type = (static_cast<uint8_t>(bitstream[nal.offset]) >> 1U) & 0x3FU;
+    ForEachAnnexBNalHeader(bitstream, [&](size_t nal_start) noexcept -> bool {
+      if (nal_start + 1U >= n) return false;
+      // Reject 1-byte truncated NAL immediately followed by another Annex-B start code.
+      if (nal_start + 3U < n && static_cast<uint8_t>(bitstream[nal_start + 1U]) == 0x00U &&
+          static_cast<uint8_t>(bitstream[nal_start + 2U]) == 0x00U &&
+          (static_cast<uint8_t>(bitstream[nal_start + 3U]) == 0x01U ||
+           (nal_start + 4U < n && static_cast<uint8_t>(bitstream[nal_start + 3U]) == 0x00U &&
+            static_cast<uint8_t>(bitstream[nal_start + 4U]) == 0x01U))) {
+        return true;
+      }
+      const uint8_t nal_type = (static_cast<uint8_t>(bitstream[nal_start]) >> 1U) & 0x3FU;
       if (nal_type == 32U) has_vps = true;
       else if (nal_type == 33U) has_sps = true;
       else if (nal_type == 34U) has_pps = true;
@@ -713,14 +744,23 @@ bool ParseH265SpsInfo(std::span<const std::byte> bitstream, H265SpsInfo* out_inf
   *out_info = H265SpsInfo{};
 
   bool parsed = false;
-  ForEachAnnexBNal(bitstream, [&](const NalSpan& nal) noexcept -> bool {
-    if (nal.size < 4U) return true;
-    const uint8_t nal_type = (static_cast<uint8_t>(bitstream[nal.offset]) >> 1U) & 0x3FU;
-    if (nal_type <= 21U) return false;  // VCL slice reached without SPS.
+  const size_t n = bitstream.size();
+  const auto* raw = reinterpret_cast<const uint8_t*>(bitstream.data());
+  ForEachAnnexBNalHeader(bitstream, [&](size_t nal_start) noexcept -> bool {
+    if (nal_start + 4U > n) return false;
+    const uint8_t nal_type = (raw[nal_start] >> 1U) & 0x3FU;
+    if (nal_type <= 21U) return false;  // VCL slice reached without SPS (early exit!).
     if (nal_type != 33U) return true;
 
+    size_t next_sc_len = 0U;
+    size_t nal_end = FindNextAnnexBStartCode(raw, n, nal_start, &next_sc_len);
+    while (nal_end > nal_start && raw[nal_end - 1U] == 0x00U && next_sc_len == 3U && nal_end < n) {
+      --nal_end;
+    }
+    if (nal_end <= nal_start + 3U) return true;
+
     const std::vector<uint8_t> rbsp =
-        UnescapeRbsp(bitstream.subspan(nal.offset + 2U, nal.size - 2U));
+        UnescapeRbsp(bitstream.subspan(nal_start + 2U, nal_end - nal_start - 2U));
     BitReader br(rbsp);
 
     br.SkipBits(4U);  // sps_video_parameter_set_id
@@ -830,11 +870,19 @@ int32_t ParseVideoFullRange(common::VideoCodecType codec,
   switch (codec) {
     case common::VideoCodecType::kH264: {
       int32_t result = -1;
-      ForEachAnnexBNal(bitstream, [&](const NalSpan& nal) noexcept -> bool {
-        const uint8_t nal_type = static_cast<uint8_t>(bitstream[nal.offset]) & 0x1FU;
+      const size_t n = bitstream.size();
+      const auto* raw = reinterpret_cast<const uint8_t*>(bitstream.data());
+      ForEachAnnexBNalHeader(bitstream, [&](size_t nal_start) noexcept -> bool {
+        const uint8_t nal_type = raw[nal_start] & 0x1FU;
         if (nal_type >= 1U && nal_type <= 5U) return false;  // VCL slice reached without SPS.
         if (nal_type == 7U) {
-          result = ParseH264SpsFullRange(bitstream.subspan(nal.offset, nal.size));
+          size_t next_sc_len = 0U;
+          size_t nal_end = FindNextAnnexBStartCode(raw, n, nal_start, &next_sc_len);
+          while (nal_end > nal_start && raw[nal_end - 1U] == 0x00U && next_sc_len == 3U &&
+                 nal_end < n) {
+            --nal_end;
+          }
+          result = ParseH264SpsFullRange(bitstream.subspan(nal_start, nal_end - nal_start));
           return false;
         }
         return true;

@@ -1390,7 +1390,7 @@ TEST(Tcp3LoopbackTest, ReconnectRetryStripsDuplicatePrc1HelloAndServerClosesTrun
     ASSERT_TRUE(cli_obs->WaitForRecovering(1, std::chrono::milliseconds(1000)));
 
     // Accept reconnect attempt #1 (peer2), hold silently without replying so
-    // reconnect_confirm_timer_ fires and triggers a second AttemptReconnect + EnqueueReconnectHello.
+    // reconnect_confirm_timer_ fires and triggers a second reconnect + PRC1 hello enqueue.
     boost::asio::ip::tcp::socket peer2(raw_ioc);
     acc.accept(peer2);
 
@@ -1604,6 +1604,266 @@ TEST(DomainLoopbackTest, RefusesNonSocketSetsMode0600AndShmUses0600) {
   EXPECT_EQ(shm_st.st_mode & 0777U, 0600U);
   shm.Close();
   SharedSingleBuffer::Unlink(shm_name);
+}
+
+TEST(Tcp3LoopbackTest, BatchedWritevPartialWritesMixedSizesAndTcpInfoFields) {
+  TcpInfoSnapshot invalid_snap{};
+  EXPECT_FALSE(PollLinuxTcpInfo(-1, &invalid_snap));
+  EXPECT_FALSE(PollLinuxTcpInfo(0, nullptr));
+
+  auto tq = std::make_shared<TaskQueue>("tcp3-batch-mix", 2U);
+  tq->Start();
+
+  Tcp3TimingConfig timing{};
+  timing.first_byte_watchdog_ms = 5000U;
+  timing.hello_peek_timeout_ms = 2000U;
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+  srv_cfg.session_send_buffer_bytes = kTcp3MinSendBufferBytes;
+  srv_cfg.session_recv_buffer_bytes = kTcp3MinSendBufferBytes;
+
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kTcp;
+  cli_cfg.remote_addr = {.host = "127.0.0.1", .port = server->BoundEndpoint().port};
+  cli_cfg.framing = {.enable_packet = true, .enable_channel = true};
+  cli_cfg.send_buffer_bytes = kTcp3MinSendBufferBytes;
+  cli_cfg.recv_buffer_bytes = kTcp3MinSendBufferBytes;
+
+  auto client = std::make_shared<TransportClientTcp3>(cli_cfg, tq, timing);
+  auto cli_obs = std::make_shared<RecordingSessionObserver>();
+  client->SetObserver(cli_obs);
+  ASSERT_TRUE(client->Start());
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(2000)));
+  auto sess = srv_obs->Sessions()[0];
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  sess->SetObserver(sess_obs);
+  ASSERT_TRUE(sess->Start());
+
+  // Mixed sizes from 1 B to 192 KiB force both 16-frame writev batches AND partial writev splits.
+  const std::array<size_t, 8> sizes = {
+      1U, 5U, 17U, 1400U, 16384U, 32773U, 65537U, 196608U,
+  };
+  constexpr size_t kFrameCount = 80U;
+  std::vector<std::pair<uint8_t, std::string>> expected_c2s;
+  std::vector<std::pair<uint8_t, std::string>> expected_s2c;
+  expected_c2s.reserve(kFrameCount);
+  expected_s2c.reserve(kFrameCount);
+
+  for (size_t i = 0U; i < kFrameCount; ++i) {
+    const size_t sz = sizes[i % sizes.size()];
+    const uint8_t ch = static_cast<uint8_t>((i % 4U) + 1U);
+    const char fill = static_cast<char>('A' + (i % 26U));
+    std::string body(sz, fill);
+    if (sz >= 6U) {
+      const std::string hdr = std::to_string(i);
+      std::memcpy(body.data(), hdr.data(), std::min(hdr.size(), sz));
+    }
+    TransportMediaMetadata meta{};
+    meta.media_type = (ch == 3U) ? 2U : 0U;
+    expected_c2s.emplace_back(ch, body);
+    ASSERT_TRUE(client->SendData(ch, BytesFromString(body), meta));
+
+    std::string reply(sz, static_cast<char>('a' + (i % 26U)));
+    expected_s2c.emplace_back(ch, reply);
+    ASSERT_TRUE(sess->SendData(ch, BytesFromString(reply), meta));
+  }
+
+  ASSERT_TRUE(sess_obs->WaitForMessages(kFrameCount, std::chrono::milliseconds(5000)));
+  ASSERT_TRUE(cli_obs->WaitForMessages(kFrameCount, std::chrono::milliseconds(5000)));
+  EXPECT_TRUE(WaitForQueueDrained(*client, std::chrono::milliseconds(2000)));
+  EXPECT_TRUE(WaitForQueueDrained(*sess, std::chrono::milliseconds(2000)));
+
+  // Verify per-lane FIFO ordering and 100% byte-exact integrity in both directions.
+  auto verify_lanes = [](const std::vector<RecordingSessionObserver::Message>& got,
+                         const std::vector<std::pair<uint8_t, std::string>>& exp) {
+    ASSERT_EQ(got.size(), exp.size());
+    std::vector<std::pair<uint8_t, std::string>> exp_ctrl;
+    std::vector<std::pair<uint8_t, std::string>> exp_vid;
+    for (const auto& item : exp) {
+      if (item.first == 3U) {
+        exp_vid.push_back(item);
+      } else {
+        exp_ctrl.push_back(item);
+      }
+    }
+    std::vector<std::pair<uint8_t, std::string>> got_ctrl;
+    std::vector<std::pair<uint8_t, std::string>> got_vid;
+    for (const auto& msg : got) {
+      if (msg.channel == 3U) {
+        got_vid.emplace_back(msg.channel, msg.body);
+      } else {
+        got_ctrl.emplace_back(msg.channel, msg.body);
+      }
+    }
+    EXPECT_EQ(got_ctrl, exp_ctrl);
+    EXPECT_EQ(got_vid, exp_vid);
+  };
+  verify_lanes(sess_obs->Messages(), expected_c2s);
+  verify_lanes(cli_obs->Messages(), expected_s2c);
+
+  // Verify Linux UAPI TCP_INFO fields (including glibc-2.39-safe bytes_sent & snd_wnd_bytes).
+  TcpInfoSnapshot cli_snap{};
+  ASSERT_TRUE(client->PollTcpInfo(&cli_snap));
+  EXPECT_EQ(cli_snap.valid, 1U);
+  EXPECT_GT(cli_snap.bytes_sent, 100000U);
+  EXPECT_GT(cli_snap.cwnd_bytes, 0U);
+  EXPECT_GT(cli_snap.snd_wnd_bytes, 0U);
+
+  TcpInfoSnapshot srv_snap{};
+  ASSERT_TRUE(sess->PollTcpInfo(&srv_snap));
+  EXPECT_EQ(srv_snap.valid, 1U);
+  EXPECT_GT(srv_snap.bytes_sent, 100000U);
+  EXPECT_GT(srv_snap.cwnd_bytes, 0U);
+  EXPECT_GT(srv_snap.snd_wnd_bytes, 0U);
+
+  client->Close();
+  sess->Close();
+  server->Stop();
+  tq->Stop();
+}
+
+TEST(Tcp3LoopbackTest, BatchedWritevDropDuringActiveFlightPreservesAtomicityAndControlPreemption) {
+  auto tq = std::make_shared<TaskQueue>("tcp3-batch-drop", 2U);
+  tq->Start();
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+  srv_cfg.session_send_buffer_bytes = kTcp3MinSendBufferBytes;
+
+  Tcp3TimingConfig timing{};
+  timing.first_byte_watchdog_ms = 0U;
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+
+  boost::asio::io_context raw_ioc;
+  boost::asio::ip::tcp::socket raw_cli(raw_ioc);
+  raw_cli.open(boost::asio::ip::tcp::v4());
+  const int small_rcv = 65536;
+  ASSERT_EQ(
+      ::setsockopt(raw_cli.native_handle(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv)),
+      0);
+  raw_cli.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
+                                                 server->BoundEndpoint().port));
+  const auto hello = BuildPrc1Hello(/*enable_channel=*/true, 0xCAFEBABE12345678ULL);
+  boost::asio::write(raw_cli, boost::asio::buffer(hello));
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  ASSERT_TRUE(sess->Start());
+
+  // Prime so socket options are applied before pausing reads.
+  ASSERT_TRUE(sess->SendData(0U, BytesFromString("GO")));
+  PacketParser parser(FramingMode{.enable_packet = true, .enable_channel = true});
+  std::array<std::byte, 32768> rx_buf{};
+  bool primed = false;
+  while (!primed) {
+    const size_t n = raw_cli.read_some(boost::asio::buffer(rx_buf));
+    ASSERT_GT(n, 0U);
+    ASSERT_TRUE(parser.Feed(std::span<const std::byte>(rx_buf.data(), n),
+                            [&primed](uint8_t ch, std::span<const std::byte> body) {
+                              if (ch == 0U && StringFromBytes(body) == "GO") {
+                                primed = true;
+                              }
+                            }));
+  }
+
+  // Enqueue 96 x 16 KB droppable video frames (guaranteed multi-frame writev batches + backlog).
+  constexpr int kVideoCount = 96;
+  constexpr size_t kFrameSz = 16U * 1024U;
+  for (int i = 0; i < kVideoCount; ++i) {
+    std::vector<std::byte> payload(kFrameSz, std::byte{0x5A});
+    const std::string tag = "B_" + std::to_string(i);
+    std::memcpy(payload.data(), tag.data(), tag.size());
+    TransportMediaMetadata meta{.media_type = 2U,
+                                .frame_index = static_cast<uint32_t>(i),
+                                .droppable = true,
+                                .is_closed_rap = false};
+    ASSERT_TRUE(sess->SendData(3U, std::move(payload), meta));
+  }
+
+  // Add an IDR and 4 control packets while video batches are backlogged / in flight.
+  std::vector<std::byte> idr(8192U, std::byte{0x4B});
+  std::memcpy(idr.data(), "IDR_END", 7U);
+  ASSERT_TRUE(sess->SendData(3U, std::move(idr),
+                             {.media_type = 2U,
+                              .frame_index = 1000U,
+                              .droppable = false,
+                              .is_closed_rap = true}));
+  for (int c = 0; c < 4; ++c) {
+    ASSERT_TRUE(
+        sess->SendData(0U, BytesFromString("CTRL_" + std::to_string(c)), {.media_type = 0U}));
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (sess->QueuedBytes() < 512U * 1024U && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_GE(sess->QueuedBytes(), 512U * 1024U);
+
+  // DropQueuedMedia while a multi-frame video batch is active MUST preserve wire framing integrity.
+  const size_t dropped = sess->DropQueuedMedia(/*skip_front=*/true);
+  EXPECT_GT(dropped, 0U);
+  EXPECT_LE(dropped, static_cast<size_t>(kVideoCount));
+
+  const size_t expected_total = static_cast<size_t>(kVideoCount) - dropped + 5U;
+  size_t total_rx = 0U;
+  int last_ctrl_idx = -1;
+  int idr_idx = -1;
+  std::vector<std::string> ctrl_tags;
+  std::vector<int> vid_ids;
+
+  while (total_rx < expected_total) {
+    const size_t n = raw_cli.read_some(boost::asio::buffer(rx_buf));
+    ASSERT_GT(n, 0U);
+    ASSERT_TRUE(parser.Feed(
+        std::span<const std::byte>(rx_buf.data(), n),
+        [&](uint8_t ch, std::span<const std::byte> body) {
+          const int cur = static_cast<int>(total_rx);
+          total_rx += 1U;
+          if (ch == 0U) {
+            ctrl_tags.push_back(StringFromBytes(body));
+            last_ctrl_idx = cur;
+          } else if (ch == 3U && body.size() == 8192U &&
+                     std::memcmp(body.data(), "IDR_END", 7U) == 0) {
+            idr_idx = cur;
+          } else if (ch == 3U && body.size() == kFrameSz &&
+                     std::memcmp(body.data(), "B_", 2U) == 0) {
+            std::string raw(reinterpret_cast<const char*>(body.data()), 8U);
+            const size_t pad = raw.find('Z', 2U);
+            if (pad != std::string::npos) {
+              raw.resize(pad);
+            }
+            vid_ids.push_back(std::stoi(raw.substr(2U)));
+          }
+        }));
+  }
+
+  ASSERT_EQ(ctrl_tags.size(), 4U);
+  EXPECT_EQ(ctrl_tags[0], "CTRL_0");
+  EXPECT_EQ(ctrl_tags[3], "CTRL_3");
+  ASSERT_GE(idr_idx, 0);
+  EXPECT_LT(last_ctrl_idx, idr_idx);
+  EXPECT_EQ(vid_ids.size(), static_cast<size_t>(kVideoCount) - dropped);
+  for (size_t i = 1U; i < vid_ids.size(); ++i) {
+    EXPECT_LT(vid_ids[i - 1U], vid_ids[i]);
+  }
+  EXPECT_TRUE(WaitForQueueDrained(*sess, std::chrono::milliseconds(2000)));
+
+  sess->Close();
+  raw_cli.close();
+  server->Stop();
+  tq->Stop();
 }
 
 }  // namespace

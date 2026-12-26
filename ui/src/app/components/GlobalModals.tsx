@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { memo, useEffect, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { PlatformType, UpgradeInfoPayload } from '../../bridge/contract';
 import { PicoModal } from '../../components/ui';
@@ -31,7 +31,7 @@ export interface GlobalModalsProps {
   onRedownloadUpdate: () => void;
 }
 
-export function GlobalModals(props: GlobalModalsProps): ReactElement {
+export const GlobalModals = memo(function GlobalModals(props: GlobalModalsProps): ReactElement {
   const { t } = useTranslation();
   const [wirelessSecondsLeft, setWirelessSecondsLeft] = useState(WIRELESS_CONFIRM_TIMEOUT_SECONDS);
   const { wirelessConfirm, onWirelessConfirmResult } = props;
@@ -222,7 +222,17 @@ export function GlobalModals(props: GlobalModalsProps): ReactElement {
                 pct: Math.round(props.upgradeProgress.percentage),
               })}
             </p>
-            <div className="progress-track">
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label={t('modals.upgradeTitle')}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.min(
+                100,
+                Math.max(0, Math.round(props.upgradeProgress.percentage)),
+              )}
+            >
               <div
                 className="progress-fill"
                 style={{
@@ -241,4 +251,4 @@ export function GlobalModals(props: GlobalModalsProps): ReactElement {
       </PicoModal>
     </>
   );
-}
+});

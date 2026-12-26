@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <future>
 #include <limits>
@@ -27,10 +28,214 @@
 namespace openpico::base {
 namespace {
 
-constexpr size_t kTcpRecvChunkBytes = 64U * 1024U;
+constexpr size_t kTcpRecvChunkBytes = 256U * 1024U;
+constexpr size_t kTcpMaxSyncSendBatches = 8U;
+constexpr size_t kTcpMaxSyncRecvReads = 8U;
 constexpr size_t kReconnectNoChannelMaxPayloadBytes = 256U;
 constexpr int kTcpListenBacklog = 128;
 constexpr int kTcpAcceptBackoffMs = 50;
+
+// ABI-exact prefix of Linux UAPI `struct tcp_info` (<linux/tcp.h>) up to `tcpi_snd_wnd`.
+// Boost.Asio transitively includes <netinet/tcp.h>, which conflicts with <linux/tcp.h> and on
+// glibc <= 2.39 (Ubuntu 24.04) omits tcpi_bytes_sent / tcpi_bytes_retrans / tcpi_snd_wnd.
+struct LinuxTcpInfoUapi {
+  uint8_t tcpi_state = 0;
+  uint8_t tcpi_ca_state = 0;
+  uint8_t tcpi_retransmits = 0;
+  uint8_t tcpi_probes = 0;
+  uint8_t tcpi_backoff = 0;
+  uint8_t tcpi_options = 0;
+  uint8_t tcpi_wscale = 0;
+  uint8_t tcpi_flags = 0;
+
+  uint32_t tcpi_rto = 0;
+  uint32_t tcpi_ato = 0;
+  uint32_t tcpi_snd_mss = 0;
+  uint32_t tcpi_rcv_mss = 0;
+
+  uint32_t tcpi_unacked = 0;
+  uint32_t tcpi_sacked = 0;
+  uint32_t tcpi_lost = 0;
+  uint32_t tcpi_retrans = 0;
+  uint32_t tcpi_fackets = 0;
+
+  uint32_t tcpi_last_data_sent = 0;
+  uint32_t tcpi_last_ack_sent = 0;
+  uint32_t tcpi_last_data_recv = 0;
+  uint32_t tcpi_last_ack_recv = 0;
+
+  uint32_t tcpi_pmtu = 0;
+  uint32_t tcpi_rcv_ssthresh = 0;
+  uint32_t tcpi_rtt = 0;
+  uint32_t tcpi_rttvar = 0;
+  uint32_t tcpi_snd_ssthresh = 0;
+  uint32_t tcpi_snd_cwnd = 0;
+  uint32_t tcpi_advmss = 0;
+  uint32_t tcpi_reordering = 0;
+
+  uint32_t tcpi_rcv_rtt = 0;
+  uint32_t tcpi_rcv_space = 0;
+
+  uint32_t tcpi_total_retrans = 0;
+
+  uint64_t tcpi_pacing_rate = 0;
+  uint64_t tcpi_max_pacing_rate = 0;
+  uint64_t tcpi_bytes_acked = 0;
+  uint64_t tcpi_bytes_received = 0;
+  uint32_t tcpi_segs_out = 0;
+  uint32_t tcpi_segs_in = 0;
+
+  uint32_t tcpi_notsent_bytes = 0;
+  uint32_t tcpi_min_rtt = 0;
+  uint32_t tcpi_data_segs_in = 0;
+  uint32_t tcpi_data_segs_out = 0;
+
+  uint64_t tcpi_delivery_rate = 0;
+
+  uint64_t tcpi_busy_time = 0;
+  uint64_t tcpi_rwnd_limited = 0;
+  uint64_t tcpi_sndbuf_limited = 0;
+
+  uint32_t tcpi_delivered = 0;
+  uint32_t tcpi_delivered_ce = 0;
+
+  uint64_t tcpi_bytes_sent = 0;
+  uint64_t tcpi_bytes_retrans = 0;
+  uint32_t tcpi_dsack_dups = 0;
+  uint32_t tcpi_reord_seen = 0;
+
+  uint32_t tcpi_rcv_ooopack = 0;
+  uint32_t tcpi_snd_wnd = 0;
+};
+
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_retransmits) == 2U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_retransmits) ==
+              offsetof(struct tcp_info, tcpi_retransmits));
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_snd_mss) == 16U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_snd_mss) ==
+              offsetof(struct tcp_info, tcpi_snd_mss));
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_unacked) == 24U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_unacked) ==
+              offsetof(struct tcp_info, tcpi_unacked));
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_rtt) == 68U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_rtt) == offsetof(struct tcp_info, tcpi_rtt));
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_snd_cwnd) == 80U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_snd_cwnd) ==
+              offsetof(struct tcp_info, tcpi_snd_cwnd));
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_bytes_sent) == 200U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_bytes_retrans) == 208U);
+static_assert(offsetof(LinuxTcpInfoUapi, tcpi_snd_wnd) == 228U);
+static_assert(sizeof(LinuxTcpInfoUapi) == 232U);
+
+// Value-type ConstBufferSequence passed into socket_.async_write_some() for single-syscall writev.
+struct ConstBufferBatch {
+  std::array<boost::asio::const_buffer, kTcp3MaxBatchBuffers> buffers{};
+  size_t count = 0U;
+
+  [[nodiscard]] const boost::asio::const_buffer* begin() const noexcept {
+    return buffers.data();
+  }
+  [[nodiscard]] const boost::asio::const_buffer* end() const noexcept {
+    return buffers.data() + count;
+  }
+};
+
+void AppendPendingBuffers(const TcpPendingSend& entry, ConstBufferBatch* out) noexcept {
+  if (entry.wire_bytes != nullptr) {
+    const size_t total = entry.wire_bytes->size();
+    if (entry.sent_offset < total && out->count < kTcp3MaxBatchBuffers) {
+      out->buffers[out->count++] =
+          boost::asio::buffer(entry.wire_bytes->data() + entry.sent_offset,
+                              total - entry.sent_offset);
+    }
+    return;
+  }
+
+  const size_t hdr_len = static_cast<size_t>(entry.header_len);
+  const size_t pay_len = entry.payload_bytes.size();
+  if (entry.sent_offset < hdr_len) {
+    if (out->count < kTcp3MaxBatchBuffers) {
+      out->buffers[out->count++] =
+          boost::asio::buffer(entry.header_bytes.data() + entry.sent_offset,
+                              hdr_len - entry.sent_offset);
+    }
+    if (pay_len > 0U && out->count < kTcp3MaxBatchBuffers) {
+      out->buffers[out->count++] = boost::asio::buffer(entry.payload_bytes.data(), pay_len);
+    }
+    return;
+  }
+
+  const size_t pay_off = entry.sent_offset - hdr_len;
+  if (pay_off < pay_len && out->count < kTcp3MaxBatchBuffers) {
+    out->buffers[out->count++] =
+        boost::asio::buffer(entry.payload_bytes.data() + pay_off, pay_len - pay_off);
+  }
+}
+
+template <typename BatchType>
+[[nodiscard]] ConstBufferBatch BuildConstBufferBatch(const BatchType& batch) noexcept {
+  ConstBufferBatch out{};
+  for (size_t i = 0U; i < batch.count; ++i) {
+    AppendPendingBuffers(batch.entries[i], &out);
+  }
+  return out;
+}
+
+template <typename BatchType>
+[[nodiscard]] size_t AdvanceInflightBatch(BatchType& batch, size_t bytes_sent) noexcept {
+  size_t left = bytes_sent;
+  for (size_t i = 0U; i < batch.count; ++i) {
+    const size_t rem = batch.entries[i].RemainingWireBytes();
+    if (left >= rem) {
+      left -= rem;
+      batch.entries[i].sent_offset = batch.entries[i].TotalWireBytes();
+    } else {
+      batch.entries[i].sent_offset += left;
+      return i;
+    }
+  }
+  return batch.count;
+}
+
+[[nodiscard]] size_t DropQueuedVideoEntriesLocked(std::deque<TcpPendingSend>& queue,
+                                                  bool skip_front) {
+  if (queue.empty()) {
+    return 0U;
+  }
+  size_t dropped = 0U;
+  auto it = queue.begin();
+  if (skip_front) {
+    ++it;
+  }
+  while (it != queue.end()) {
+    const auto& meta = it->media_metadata;
+    if (meta.media_type == 2U && meta.droppable && !meta.is_closed_rap) {
+      it = queue.erase(it);
+      dropped += 1U;
+    } else {
+      ++it;
+    }
+  }
+  return dropped;
+}
+
+template <typename BatchType>
+void RestoreUntornInflightLocked(const std::shared_ptr<BatchType>& active_batch,
+                                 std::deque<TcpPendingSend>& control_queue,
+                                 std::deque<TcpPendingSend>& video_queue) {
+  if (active_batch == nullptr || active_batch->count == 0U) {
+    return;
+  }
+  auto& target = (static_cast<uint8_t>(active_batch->lane) == 1U) ? control_queue : video_queue;
+  // Read-only copy from immutable in-flight batch so cancelled async ops never race.
+  for (size_t idx = active_batch->count; idx > 0U; --idx) {
+    const auto& entry = active_batch->entries[idx - 1U];
+    if (entry.sent_offset == 0U && entry.channel != kChannelPrc1Hello &&
+        entry.RemainingWireBytes() > 0U) {
+      target.push_front(entry);
+    }
+  }
+}
 
 bool ShouldLogRateLimited(uint64_t count) noexcept {
   return count <= 5U || (count % 64U) == 0U;
@@ -58,8 +263,7 @@ size_t QueryLinuxTcpOutQueueBytes(int fd) noexcept {
 
 void PruneCompletedFrontLocked(std::deque<TcpPendingSend>& queue) {
   while (!queue.empty()) {
-    const auto& front = queue.front();
-    if (front.wire_bytes == nullptr || front.sent_offset >= front.wire_bytes->size()) {
+    if (queue.front().RemainingWireBytes() == 0U) {
       queue.pop_front();
       continue;
     }
@@ -124,25 +328,39 @@ bool PollLinuxTcpInfo(int fd, TcpInfoSnapshot* out_snapshot) noexcept {
   if (fd < 0) {
     return false;
   }
-  struct tcp_info info{};
-  socklen_t len = sizeof(info);
+  LinuxTcpInfoUapi info{};
+  socklen_t len = static_cast<socklen_t>(sizeof(info));
   if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
     return false;
   }
+  const size_t returned = static_cast<size_t>(len);
+  const auto has_field = [returned](size_t off, size_t sz) noexcept {
+    return returned >= off + sz;
+  };
+  if (!has_field(offsetof(LinuxTcpInfoUapi, tcpi_snd_cwnd), sizeof(info.tcpi_snd_cwnd))) {
+    return false;
+  }
+
   out_snapshot->valid = 1U;
   out_snapshot->rtt_us = info.tcpi_rtt;
   const uint64_t mss = info.tcpi_snd_mss > 0 ? static_cast<uint64_t>(info.tcpi_snd_mss) : 1460ULL;
   const uint64_t inflight = static_cast<uint64_t>(info.tcpi_unacked) * mss;
   out_snapshot->bytes_in_flight = static_cast<uint32_t>(
       std::min<uint64_t>(inflight, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
-  out_snapshot->bytes_sent = info.tcpi_bytes_sent;
+  if (has_field(offsetof(LinuxTcpInfoUapi, tcpi_bytes_sent), sizeof(info.tcpi_bytes_sent))) {
+    out_snapshot->bytes_sent = info.tcpi_bytes_sent;
+  }
   const uint64_t cwnd = static_cast<uint64_t>(info.tcpi_snd_cwnd) * mss;
   out_snapshot->cwnd_bytes = static_cast<uint32_t>(
       std::min<uint64_t>(cwnd, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
-  out_snapshot->snd_wnd_bytes = info.tcpi_snd_wnd;
-  out_snapshot->bytes_retrans = static_cast<uint32_t>(
-      std::min<uint64_t>(info.tcpi_bytes_retrans,
-                         static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+  if (has_field(offsetof(LinuxTcpInfoUapi, tcpi_snd_wnd), sizeof(info.tcpi_snd_wnd))) {
+    out_snapshot->snd_wnd_bytes = info.tcpi_snd_wnd;
+  }
+  if (has_field(offsetof(LinuxTcpInfoUapi, tcpi_bytes_retrans), sizeof(info.tcpi_bytes_retrans))) {
+    out_snapshot->bytes_retrans = static_cast<uint32_t>(
+        std::min<uint64_t>(info.tcpi_bytes_retrans,
+                           static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+  }
   out_snapshot->retrans_timeouts = static_cast<uint32_t>(info.tcpi_retransmits);
   return true;
 }
@@ -235,12 +453,28 @@ bool TransportSessionTcp3::Start() {
 void TransportSessionTcp3::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
+  auto clear_queues = [](TransportSessionTcp3& target) {
+    std::lock_guard<std::mutex> lock(target.queue_mutex_);
+    target.control_send_queue_.clear();
+    target.video_send_queue_.clear();
+    target.control_queued_bytes_ = 0U;
+    target.video_queued_bytes_ = 0U;
+    target.inflight_queued_bytes_ = 0U;
+    target.inflight_oldest_video_ts_ms_ = 0;
+    target.active_inflight_batch_.reset();
+    target.inflight_batch_pool_.reset();
+    target.sending_ = false;
+    target.send_kick_pending_ = false;
+    target.active_send_lane_ = ActiveSendLane::kNone;
+    target.PublishQueuedAtomicsLocked();
+  };
   if (!task_queue_->IsRunning()) {
     (void)task_queue_->WaitUntilStopped();
     first_byte_timer_.cancel();
     recovery_deadline_timer_.cancel();
     rebind_confirm_timer_.cancel();
     CloseSocketQuietly();
+    clear_queues(*this);
     return;
   }
   if (!task_queue_->IsCurrentThread()) {
@@ -250,18 +484,13 @@ void TransportSessionTcp3::Close() {
       auto weak_self = weak_from_this();
       auto done = std::make_shared<std::promise<void>>();
       auto fut = done->get_future();
-      boost::asio::post(strand_, [weak_self, done]() {
+      boost::asio::post(strand_, [weak_self, done, clear_queues]() {
         if (auto locked = weak_self.lock()) {
           locked->first_byte_timer_.cancel();
           locked->recovery_deadline_timer_.cancel();
           locked->rebind_confirm_timer_.cancel();
           locked->CloseSocketQuietly();
-          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
-          locked->control_send_queue_.clear();
-          locked->video_send_queue_.clear();
-          locked->sending_ = false;
-          locked->active_send_lane_ = ActiveSendLane::kNone;
-          locked->UpdateQueuedStatsLocked();
+          clear_queues(*locked);
         }
         done->set_value();
       });
@@ -272,17 +501,12 @@ void TransportSessionTcp3::Close() {
       recovery_deadline_timer_.cancel();
       rebind_confirm_timer_.cancel();
       CloseSocketQuietly();
-      std::lock_guard<std::mutex> lock(queue_mutex_);
-      control_send_queue_.clear();
-      video_send_queue_.clear();
-      sending_ = false;
-      active_send_lane_ = ActiveSendLane::kNone;
-      UpdateQueuedStatsLocked();
+      clear_queues(*this);
     }
     return;
   }
   auto weak_self = weak_from_this();
-  boost::asio::post(strand_, [weak_self]() {
+  boost::asio::post(strand_, [weak_self, clear_queues]() {
     auto self = weak_self.lock();
     if (!self) {
       return;
@@ -291,12 +515,7 @@ void TransportSessionTcp3::Close() {
     self->recovery_deadline_timer_.cancel();
     self->rebind_confirm_timer_.cancel();
     self->CloseSocketQuietly();
-    std::lock_guard<std::mutex> lock(self->queue_mutex_);
-    self->control_send_queue_.clear();
-    self->video_send_queue_.clear();
-    self->sending_ = false;
-    self->active_send_lane_ = ActiveSendLane::kNone;
-    self->UpdateQueuedStatsLocked();
+    clear_queues(*self);
   });
 }
 
@@ -312,59 +531,82 @@ bool TransportSessionTcp3::SendData(uint8_t channel_id, std::vector<std::byte> p
     return false;
   }
 
-  std::vector<std::byte> framed;
-  if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
+  std::array<std::byte, 5> header_bytes{};
+  uint8_t header_len = 0U;
+  if (!EncodeFrameHeader(config_.framing, channel_id, payload.size(), header_bytes, &header_len)) {
     return false;
   }
-  const size_t framed_len = framed.size();
+  const size_t framed_len = static_cast<size_t>(header_len) + payload.size();
 
-  TcpPendingSend pending{
-      .wire_bytes = std::make_shared<std::vector<std::byte>>(std::move(framed)),
-      .sent_offset = 0,
-      .enqueue_ts_ms = TimestampMs(),
-      .channel = channel_id,
-      .media_metadata = meta,
-  };
+  TcpPendingSend pending{};
+  pending.header_bytes = header_bytes;
+  pending.header_len = header_len;
+  pending.payload_bytes = std::move(payload);
+  pending.sent_offset = 0U;
+  pending.enqueue_ts_ms = TimestampMs();
+  pending.channel = channel_id;
+  pending.media_metadata = meta;
 
+  bool need_kick = false;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (meta.media_type == 2U) {
+      const size_t total_video_bytes =
+          video_queued_bytes_ +
+          ((active_send_lane_ == ActiveSendLane::kVideo) ? inflight_queued_bytes_ : 0U);
       if (framed_len > kTcp3MaxVideoQueueBytes ||
-          video_queued_bytes_ > kTcp3MaxVideoQueueBytes - framed_len) {
+          total_video_bytes > kTcp3MaxVideoQueueBytes - framed_len) {
         const uint64_t drop_n = ++send_drop_count_;
         if (ShouldLogRateLimited(drop_n)) {
           OPENPICO_LOG_WARN(
               "TCP3 session video queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
-              video_queued_bytes_, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
+              total_video_bytes, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
         }
         return false;
       }
       video_send_queue_.push_back(std::move(pending));
+      video_queued_bytes_ += framed_len;
     } else {
+      const size_t total_ctrl_bytes =
+          control_queued_bytes_ +
+          ((active_send_lane_ == ActiveSendLane::kControl) ? inflight_queued_bytes_ : 0U);
       if (framed_len > kTcp3MaxControlQueueBytes ||
-          control_queued_bytes_ > kTcp3MaxControlQueueBytes - framed_len) {
+          total_ctrl_bytes > kTcp3MaxControlQueueBytes - framed_len) {
         const uint64_t drop_n = ++send_drop_count_;
         if (ShouldLogRateLimited(drop_n)) {
           OPENPICO_LOG_WARN(
               "TCP3 session control queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
-              control_queued_bytes_, framed_len, kTcp3MaxControlQueueBytes, drop_n);
+              total_ctrl_bytes, framed_len, kTcp3MaxControlQueueBytes, drop_n);
         }
         return false;
       }
       control_send_queue_.push_back(std::move(pending));
+      control_queued_bytes_ += framed_len;
     }
-    UpdateQueuedStatsLocked();
+    PublishQueuedAtomicsLocked();
+    if (!sending_ && !send_kick_pending_) {
+      send_kick_pending_ = true;
+      need_kick = true;
+    }
   }
 
-  auto weak_self = weak_from_this();
-  boost::asio::post(strand_, [weak_self]() {
-    auto self = weak_self.lock();
-    if (!self || !self->running_.load(std::memory_order_acquire) ||
-        self->recovering_.load(std::memory_order_acquire)) {
-      return;
-    }
-    self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
-  });
+  if (need_kick) {
+    auto weak_self = weak_from_this();
+    boost::asio::post(strand_, [weak_self]() {
+      auto self = weak_self.lock();
+      if (!self) {
+        return;
+      }
+      if (!self->running_.load(std::memory_order_acquire) ||
+          self->closed_.load(std::memory_order_acquire) ||
+          self->recovering_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(self->queue_mutex_);
+        self->send_kick_pending_ = false;
+        return;
+      }
+      self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
+    });
+  }
   return true;
 }
 
@@ -389,14 +631,13 @@ uint64_t TransportSessionTcp3::OldestQueuedAgeMs() const {
 
 size_t TransportSessionTcp3::DropQueuedMedia(bool skip_front) {
   std::lock_guard<std::mutex> lock(queue_mutex_);
-  const bool video_front_active =
-      (sending_ && active_send_lane_ == ActiveSendLane::kVideo) ||
-      (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0);
-  const bool effective_skip = skip_front || video_front_active;
-  const auto res =
-      ::openpico::base::DropQueuedMedia(video_send_queue_, effective_skip, TimestampMs());
-  UpdateQueuedStatsLocked();
-  return static_cast<size_t>(res.dropped_packets);
+  const bool video_in_flight = sending_ && active_send_lane_ == ActiveSendLane::kVideo;
+  const bool video_front_partial =
+      !video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0U;
+  const bool effective_skip = video_front_partial || (skip_front && !video_in_flight);
+  const size_t dropped = DropQueuedVideoEntriesLocked(video_send_queue_, effective_skip);
+  RecalculateQueuedStatsLocked();
+  return dropped;
 }
 
 bool TransportSessionTcp3::PollTcpInfo(TcpInfoSnapshot* out_snapshot) const {
@@ -470,15 +711,21 @@ void TransportSessionTcp3::RebindSocket(boost::asio::ip::tcp::socket new_socket)
       std::lock_guard<std::mutex> lock(self->queue_mutex_);
       // Drop any torn front frame so wire boundaries remain clean after rebind.
       if (!self->control_send_queue_.empty() &&
-          self->control_send_queue_.front().sent_offset > 0) {
+          self->control_send_queue_.front().sent_offset > 0U) {
         self->control_send_queue_.pop_front();
       }
-      if (!self->video_send_queue_.empty() && self->video_send_queue_.front().sent_offset > 0) {
+      if (!self->video_send_queue_.empty() && self->video_send_queue_.front().sent_offset > 0U) {
         self->video_send_queue_.pop_front();
       }
+      RestoreUntornInflightLocked(self->active_inflight_batch_, self->control_send_queue_,
+                                  self->video_send_queue_);
+      self->active_inflight_batch_.reset();
+      self->inflight_queued_bytes_ = 0U;
+      self->inflight_oldest_video_ts_ms_ = 0;
       self->sending_ = false;
+      self->send_kick_pending_ = false;
       self->active_send_lane_ = ActiveSendLane::kNone;
-      self->UpdateQueuedStatsLocked();
+      self->RecalculateQueuedStatsLocked();
     }
 
     const bool was_recovering = self->recovering_.exchange(false, std::memory_order_acq_rel);
@@ -514,6 +761,8 @@ void TransportSessionTcp3::ApplySocketOptionsLocked() {
   if (!socket_.is_open()) {
     return;
   }
+  boost::system::error_code nb_ec;
+  socket_.non_blocking(true, nb_ec);
   boost::system::error_code ec;
   const auto ep = socket_.local_endpoint(ec);
   const bool is_ipv6 = !ec && ep.address().is_v6();
@@ -577,17 +826,46 @@ void TransportSessionTcp3::StartAsyncRecv(uint64_t gen) {
                 obs = self->observer_.lock();
               }
               const NetworkEndpoint peer = self->RemoteEndpoint();
+              auto deliver_frame = [&obs, &peer](uint8_t ch, std::span<const std::byte> payload) {
+                if (obs != nullptr) {
+                  std::vector<std::byte> copy(payload.begin(), payload.end());
+                  obs->OnReceiveData(ch, std::move(copy), peer);
+                }
+              };
               const bool ok = self->parser_.Feed(
-                  std::span<const std::byte>(self->recv_chunk_.data(), bytes_recvd),
-                  [&obs, &peer](uint8_t ch, std::span<const std::byte> payload) {
-                    if (obs != nullptr) {
-                      std::vector<std::byte> copy(payload.begin(), payload.end());
-                      obs->OnReceiveData(ch, std::move(copy), peer);
-                    }
-                  });
+                  std::span<const std::byte>(self->recv_chunk_.data(), bytes_recvd), deliver_frame);
               if (!ok) {
                 self->FailAndClose(EINVAL, "TCP3 framing parse error");
                 return;
+              }
+              // Drain additional immediately-available chunks synchronously without epoll churn.
+              for (size_t drain = 0U; drain < kTcpMaxSyncRecvReads; ++drain) {
+                if (!self->running_.load(std::memory_order_acquire) ||
+                    self->closed_.load(std::memory_order_acquire) ||
+                    gen != self->socket_generation_.load(std::memory_order_acquire) ||
+                    !self->socket_.is_open()) {
+                  return;
+                }
+                boost::system::error_code read_ec;
+                const size_t extra =
+                    self->socket_.read_some(boost::asio::buffer(self->recv_chunk_), read_ec);
+                if (read_ec) {
+                  if (read_ec == boost::asio::error::would_block ||
+                      read_ec == boost::asio::error::try_again) {
+                    break;
+                  }
+                  self->TryRecoverFromNetworkError(read_ec, gen);
+                  return;
+                }
+                if (extra == 0U) {
+                  break;
+                }
+                self->total_recv_bytes_ += extra;
+                if (!self->parser_.Feed(std::span<const std::byte>(self->recv_chunk_.data(), extra),
+                                        deliver_frame)) {
+                  self->FailAndClose(EINVAL, "TCP3 framing parse error");
+                  return;
+                }
               }
             }
             self->StartAsyncRecv(gen);
@@ -598,85 +876,284 @@ void TransportSessionTcp3::StartAsyncSend(uint64_t gen) {
   if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
       recovering_.load(std::memory_order_acquire) || !socket_.is_open() ||
       gen != socket_generation_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    send_kick_pending_ = false;
     return;
   }
 
-  std::shared_ptr<std::vector<std::byte>> buf;
-  size_t offset = 0;
-  size_t remaining = 0;
-  {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    if (sending_) {
+  std::shared_ptr<InflightSendBatch> batch;
+  for (size_t sync_iter = 0U; sync_iter < kTcpMaxSyncSendBatches; ++sync_iter) {
+    if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
+        recovering_.load(std::memory_order_acquire) || !socket_.is_open() ||
+        gen != socket_generation_.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      send_kick_pending_ = false;
+      if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+        inflight_batch_pool_ = std::move(batch);
+      }
       return;
     }
-    PruneCompletedFrontLocked(control_send_queue_);
-    PruneCompletedFrontLocked(video_send_queue_);
 
-    ActiveSendLane chosen_lane = ActiveSendLane::kNone;
-    if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0) {
-      chosen_lane = ActiveSendLane::kControl;
-    } else if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0) {
-      chosen_lane = ActiveSendLane::kVideo;
-    } else if (!control_send_queue_.empty()) {
-      chosen_lane = ActiveSendLane::kControl;
-    } else if (!video_send_queue_.empty()) {
-      chosen_lane = ActiveSendLane::kVideo;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      send_kick_pending_ = false;
+      if (sending_) {
+        if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        return;
+      }
+      PruneCompletedFrontLocked(control_send_queue_);
+      PruneCompletedFrontLocked(video_send_queue_);
+
+      ActiveSendLane chosen_lane = ActiveSendLane::kNone;
+      if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0U) {
+        chosen_lane = ActiveSendLane::kControl;
+      } else if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0U) {
+        chosen_lane = ActiveSendLane::kVideo;
+      } else if (!control_send_queue_.empty()) {
+        chosen_lane = ActiveSendLane::kControl;
+      } else if (!video_send_queue_.empty()) {
+        chosen_lane = ActiveSendLane::kVideo;
+      }
+
+      if (chosen_lane == ActiveSendLane::kNone) {
+        if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        PublishQueuedAtomicsLocked();
+        return;
+      }
+
+      if (batch == nullptr) {
+        if (inflight_batch_pool_ != nullptr) {
+          batch = std::move(inflight_batch_pool_);
+        } else {
+          batch = std::make_shared<InflightSendBatch>();
+        }
+      }
+      batch->lane = chosen_lane;
+
+      auto& lane_queue =
+          (chosen_lane == ActiveSendLane::kControl) ? control_send_queue_ : video_send_queue_;
+      size_t& lane_bytes =
+          (chosen_lane == ActiveSendLane::kControl) ? control_queued_bytes_ : video_queued_bytes_;
+      const size_t max_batch_bytes =
+          (chosen_lane == ActiveSendLane::kControl) ? kTcp3MaxControlBatchBytes
+                                                    : kTcp3MaxVideoBatchBytes;
+      // Finish a single torn video frame before yielding immediately to waiting control traffic.
+      const size_t max_frames =
+          (chosen_lane == ActiveSendLane::kVideo && !control_send_queue_.empty())
+              ? 1U
+              : kTcp3MaxBatchFrames;
+
+      while (!lane_queue.empty() && batch->count < max_frames) {
+        const size_t rem = lane_queue.front().RemainingWireBytes();
+        if (rem == 0U) {
+          lane_queue.pop_front();
+          continue;
+        }
+        if (batch->count > 0U && batch->total_bytes + rem > max_batch_bytes) {
+          break;
+        }
+        const uint8_t ch = lane_queue.front().channel;
+        if (batch->count > 0U && ch == kChannelPrc1Hello) {
+          break;
+        }
+        batch->entries[batch->count] = std::move(lane_queue.front());
+        lane_queue.pop_front();
+        batch->count += 1U;
+        batch->total_bytes += rem;
+        lane_bytes = (lane_bytes >= rem) ? (lane_bytes - rem) : 0U;
+        if (ch == kChannelPrc1Hello) {
+          break;
+        }
+      }
+
+      if (batch->count == 0U) {
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        PublishQueuedAtomicsLocked();
+        return;
+      }
+
+      sending_ = true;
+      active_send_lane_ = chosen_lane;
+      active_inflight_batch_ = batch;
+      inflight_queued_bytes_ = batch->total_bytes;
+      inflight_oldest_video_ts_ms_ =
+          (chosen_lane == ActiveSendLane::kVideo) ? batch->entries[0].enqueue_ts_ms : 0;
+      PublishQueuedAtomicsLocked();
     }
 
-    UpdateQueuedStatsLocked();
-    if (chosen_lane == ActiveSendLane::kNone) {
+    const ConstBufferBatch buf_batch = BuildConstBufferBatch(*batch);
+
+    // Non-blocking synchronous writev fast path: drains ready batches without epoll round-trips.
+    boost::system::error_code sync_ec;
+    const size_t sync_sent = socket_.write_some(buf_batch, sync_ec);
+    if (!sync_ec) {
+      bool more_work = false;
+      bool schedule_continuation = false;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (active_inflight_batch_ != batch) {
+          return;
+        }
+        const size_t first_unsent = AdvanceInflightBatch(*batch, sync_sent);
+        if (first_unsent < batch->count) {
+          auto& lane_queue = (batch->lane == ActiveSendLane::kControl) ? control_send_queue_
+                                                                       : video_send_queue_;
+          size_t& lane_bytes = (batch->lane == ActiveSendLane::kControl) ? control_queued_bytes_
+                                                                         : video_queued_bytes_;
+          for (size_t idx = batch->count; idx > first_unsent; --idx) {
+            auto& entry = batch->entries[idx - 1U];
+            const size_t rem = entry.RemainingWireBytes();
+            if (rem > 0U) {
+              lane_queue.push_front(std::move(entry));
+              lane_bytes += rem;
+            }
+          }
+        }
+        active_inflight_batch_.reset();
+        inflight_queued_bytes_ = 0U;
+        inflight_oldest_video_ts_ms_ = 0;
+        sending_ = false;
+        active_send_lane_ = ActiveSendLane::kNone;
+        PublishQueuedAtomicsLocked();
+        more_work = !control_send_queue_.empty() || !video_send_queue_.empty();
+        if (more_work && (sync_iter + 1U) >= kTcpMaxSyncSendBatches && !send_kick_pending_) {
+          send_kick_pending_ = true;
+          schedule_continuation = true;
+        }
+      }
+      // Destroy completed payload vectors OUTSIDE queue_mutex_ to avoid malloc/mutex contention.
+      batch->Clear();
+      if (!more_work) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        return;
+      }
+      if (schedule_continuation) {
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex_);
+          if (inflight_batch_pool_ == nullptr) {
+            inflight_batch_pool_ = std::move(batch);
+          }
+        }
+        auto weak_self = weak_from_this();
+        boost::asio::post(strand_, [weak_self, gen]() {
+          if (auto self = weak_self.lock()) {
+            self->StartAsyncSend(gen);
+          }
+        });
+        return;
+      }
+      continue;
+    }
+
+    if (sync_ec != boost::asio::error::would_block && sync_ec != boost::asio::error::try_again) {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (active_inflight_batch_ == batch) {
+          const size_t first_unsent = AdvanceInflightBatch(*batch, sync_sent);
+          if (first_unsent < batch->count) {
+            auto& lane_queue = (batch->lane == ActiveSendLane::kControl) ? control_send_queue_
+                                                                         : video_send_queue_;
+            for (size_t idx = batch->count; idx > first_unsent; --idx) {
+              auto& entry = batch->entries[idx - 1U];
+              if (entry.RemainingWireBytes() > 0U) {
+                lane_queue.push_front(std::move(entry));
+              }
+            }
+          }
+          active_inflight_batch_.reset();
+          inflight_queued_bytes_ = 0U;
+          inflight_oldest_video_ts_ms_ = 0;
+          sending_ = false;
+          active_send_lane_ = ActiveSendLane::kNone;
+          RecalculateQueuedStatsLocked();
+        }
+      }
+      batch->Clear();
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+      }
+      TryRecoverFromNetworkError(sync_ec, gen);
       return;
     }
-    const auto& front = (chosen_lane == ActiveSendLane::kControl) ? control_send_queue_.front()
-                                                                  : video_send_queue_.front();
-    sending_ = true;
-    active_send_lane_ = chosen_lane;
-    buf = front.wire_bytes;
-    offset = front.sent_offset;
-    remaining = buf->size() - offset;
-  }
 
-  auto weak_self = weak_from_this();
-  socket_.async_write_some(
-      boost::asio::buffer(buf->data() + offset, remaining),
-      boost::asio::bind_executor(
-          strand_, [weak_self, buf, gen](const boost::system::error_code& ec, size_t bytes_sent) {
-            auto self = weak_self.lock();
-            if (!self || gen != self->socket_generation_.load(std::memory_order_acquire)) {
-              return;
-            }
-            if (!self->running_.load(std::memory_order_acquire) ||
-                self->closed_.load(std::memory_order_acquire)) {
-              return;
-            }
-            if (ec) {
+    // Kernel send buffer full (EAGAIN/EWOULDBLOCK): arm epoll-driven async writev.
+    auto weak_self = weak_from_this();
+    socket_.async_write_some(
+        buf_batch,
+        boost::asio::bind_executor(
+            strand_,
+            [weak_self, batch, gen](const boost::system::error_code& ec,
+                                    size_t bytes_sent) mutable {
+              auto self = weak_self.lock();
+              if (!self || gen != self->socket_generation_.load(std::memory_order_acquire)) {
+                return;
+              }
+              if (!self->running_.load(std::memory_order_acquire) ||
+                  self->closed_.load(std::memory_order_acquire)) {
+                return;
+              }
+
               {
                 std::lock_guard<std::mutex> lock(self->queue_mutex_);
+                if (self->active_inflight_batch_ != batch) {
+                  return;
+                }
+                const size_t first_unsent = AdvanceInflightBatch(*batch, bytes_sent);
+                if (first_unsent < batch->count) {
+                  auto& lane_queue = (batch->lane == ActiveSendLane::kControl)
+                                         ? self->control_send_queue_
+                                         : self->video_send_queue_;
+                  size_t& lane_bytes = (batch->lane == ActiveSendLane::kControl)
+                                           ? self->control_queued_bytes_
+                                           : self->video_queued_bytes_;
+                  for (size_t idx = batch->count; idx > first_unsent; --idx) {
+                    auto& entry = batch->entries[idx - 1U];
+                    const size_t rem = entry.RemainingWireBytes();
+                    if (rem > 0U) {
+                      lane_queue.push_front(std::move(entry));
+                      lane_bytes += rem;
+                    }
+                  }
+                }
+                self->active_inflight_batch_.reset();
+                self->inflight_queued_bytes_ = 0U;
+                self->inflight_oldest_video_ts_ms_ = 0;
                 self->sending_ = false;
                 self->active_send_lane_ = ActiveSendLane::kNone;
-              }
-              self->TryRecoverFromNetworkError(ec, gen);
-              return;
-            }
-
-            {
-              std::lock_guard<std::mutex> lock(self->queue_mutex_);
-              auto& lane = (self->active_send_lane_ == ActiveSendLane::kControl)
-                               ? self->control_send_queue_
-                               : self->video_send_queue_;
-              self->sending_ = false;
-              self->active_send_lane_ = ActiveSendLane::kNone;
-              if (!lane.empty() && lane.front().wire_bytes == buf) {
-                auto& front = lane.front();
-                front.sent_offset += bytes_sent;
-                if (front.sent_offset >= front.wire_bytes->size()) {
-                  lane.pop_front();
+                if (ec) {
+                  self->RecalculateQueuedStatsLocked();
+                } else {
+                  self->PublishQueuedAtomicsLocked();
                 }
               }
-              self->UpdateQueuedStatsLocked();
-            }
-            self->StartAsyncSend(gen);
-          }));
+              batch->Clear();
+              {
+                std::lock_guard<std::mutex> lock(self->queue_mutex_);
+                if (self->inflight_batch_pool_ == nullptr) {
+                  self->inflight_batch_pool_ = std::move(batch);
+                }
+              }
+
+              if (ec) {
+                self->TryRecoverFromNetworkError(ec, gen);
+                return;
+              }
+              self->StartAsyncSend(gen);
+            }));
+    return;
+  }
 }
 
 void TransportSessionTcp3::TryRecoverFromNetworkError(const boost::system::error_code& ec,
@@ -736,6 +1213,21 @@ void TransportSessionTcp3::FailAndClose(int32_t error_code, std::string_view rea
   recovery_deadline_timer_.cancel();
   rebind_confirm_timer_.cancel();
   CloseSocketQuietly();
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    control_send_queue_.clear();
+    video_send_queue_.clear();
+    control_queued_bytes_ = 0U;
+    video_queued_bytes_ = 0U;
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
+    active_inflight_batch_.reset();
+    inflight_batch_pool_.reset();
+    sending_ = false;
+    send_kick_pending_ = false;
+    active_send_lane_ = ActiveSendLane::kNone;
+    PublishQueuedAtomicsLocked();
+  }
 
   std::shared_ptr<ITransportSessionObserver> obs;
   {
@@ -747,25 +1239,32 @@ void TransportSessionTcp3::FailAndClose(int32_t error_code, std::string_view rea
   }
 }
 
-void TransportSessionTcp3::UpdateQueuedStatsLocked() {
-  size_t control_total = 0;
-  for (const auto& entry : control_send_queue_) {
-    if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      control_total += (entry.wire_bytes->size() - entry.sent_offset);
-    }
+void TransportSessionTcp3::PublishQueuedAtomicsLocked() noexcept {
+  queued_bytes_.store(control_queued_bytes_ + video_queued_bytes_ + inflight_queued_bytes_,
+                      std::memory_order_release);
+  int64_t oldest_video_ts = inflight_oldest_video_ts_ms_;
+  if (oldest_video_ts <= 0 && !video_send_queue_.empty()) {
+    oldest_video_ts = video_send_queue_.front().enqueue_ts_ms;
   }
-  size_t video_total = 0;
+  oldest_queued_ts_ms_.store(oldest_video_ts, std::memory_order_release);
+}
+
+void TransportSessionTcp3::RecalculateQueuedStatsLocked() {
+  size_t control_total = 0U;
+  for (const auto& entry : control_send_queue_) {
+    control_total += entry.RemainingWireBytes();
+  }
+  size_t video_total = 0U;
   for (const auto& entry : video_send_queue_) {
-    if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      video_total += (entry.wire_bytes->size() - entry.sent_offset);
-    }
+    video_total += entry.RemainingWireBytes();
   }
   control_queued_bytes_ = control_total;
   video_queued_bytes_ = video_total;
-  queued_bytes_.store(control_total + video_total, std::memory_order_release);
-  const int64_t oldest_video_ts =
-      video_send_queue_.empty() ? 0 : video_send_queue_.front().enqueue_ts_ms;
-  oldest_queued_ts_ms_.store(oldest_video_ts, std::memory_order_release);
+  if (active_inflight_batch_ == nullptr) {
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
+  }
+  PublishQueuedAtomicsLocked();
 }
 
 void TransportSessionTcp3::CloseSocketQuietlyLocked() {
@@ -1336,6 +1835,21 @@ bool TransportClientTcp3::Start() {
 void TransportClientTcp3::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
+  auto clear_queues = [](TransportClientTcp3& target) {
+    std::lock_guard<std::mutex> lock(target.queue_mutex_);
+    target.control_send_queue_.clear();
+    target.video_send_queue_.clear();
+    target.control_queued_bytes_ = 0U;
+    target.video_queued_bytes_ = 0U;
+    target.inflight_queued_bytes_ = 0U;
+    target.inflight_oldest_video_ts_ms_ = 0;
+    target.active_inflight_batch_.reset();
+    target.inflight_batch_pool_.reset();
+    target.sending_ = false;
+    target.send_kick_pending_ = false;
+    target.active_send_lane_ = ActiveSendLane::kNone;
+    target.PublishQueuedAtomicsLocked();
+  };
   if (!task_queue_->IsRunning()) {
     (void)task_queue_->WaitUntilStopped();
     connect_timer_.cancel();
@@ -1343,6 +1857,7 @@ void TransportClientTcp3::Close() {
     reconnect_attempt_timer_.cancel();
     reconnect_confirm_timer_.cancel();
     CloseSocketQuietly();
+    clear_queues(*this);
     if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
       task_queue_->Stop();
     }
@@ -1355,19 +1870,14 @@ void TransportClientTcp3::Close() {
       auto weak_self = weak_from_this();
       auto done = std::make_shared<std::promise<void>>();
       auto fut = done->get_future();
-      boost::asio::post(strand_, [weak_self, done]() {
+      boost::asio::post(strand_, [weak_self, done, clear_queues]() {
         if (auto locked = weak_self.lock()) {
           locked->connect_timer_.cancel();
           locked->recovery_deadline_timer_.cancel();
           locked->reconnect_attempt_timer_.cancel();
           locked->reconnect_confirm_timer_.cancel();
           locked->CloseSocketQuietly();
-          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
-          locked->control_send_queue_.clear();
-          locked->video_send_queue_.clear();
-          locked->sending_ = false;
-          locked->active_send_lane_ = ActiveSendLane::kNone;
-          locked->UpdateQueuedStatsLocked();
+          clear_queues(*locked);
         }
         done->set_value();
       });
@@ -1379,12 +1889,7 @@ void TransportClientTcp3::Close() {
       reconnect_attempt_timer_.cancel();
       reconnect_confirm_timer_.cancel();
       CloseSocketQuietly();
-      std::lock_guard<std::mutex> lock(queue_mutex_);
-      control_send_queue_.clear();
-      video_send_queue_.clear();
-      sending_ = false;
-      active_send_lane_ = ActiveSendLane::kNone;
-      UpdateQueuedStatsLocked();
+      clear_queues(*this);
     }
     if (owns_task_queue_ && task_queue_ != nullptr) {
       task_queue_->Stop();
@@ -1392,7 +1897,7 @@ void TransportClientTcp3::Close() {
     return;
   }
   auto weak_self = weak_from_this();
-  boost::asio::post(strand_, [weak_self]() {
+  boost::asio::post(strand_, [weak_self, clear_queues]() {
     auto self = weak_self.lock();
     if (!self) {
       return;
@@ -1402,12 +1907,7 @@ void TransportClientTcp3::Close() {
     self->reconnect_attempt_timer_.cancel();
     self->reconnect_confirm_timer_.cancel();
     self->CloseSocketQuietly();
-    std::lock_guard<std::mutex> lock(self->queue_mutex_);
-    self->control_send_queue_.clear();
-    self->video_send_queue_.clear();
-    self->sending_ = false;
-    self->active_send_lane_ = ActiveSendLane::kNone;
-    self->UpdateQueuedStatsLocked();
+    clear_queues(*self);
   });
 }
 
@@ -1428,59 +1928,82 @@ bool TransportClientTcp3::SendData(uint8_t channel_id, std::vector<std::byte> pa
     }
   }
 
-  std::vector<std::byte> framed;
-  if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
+  std::array<std::byte, 5> header_bytes{};
+  uint8_t header_len = 0U;
+  if (!EncodeFrameHeader(config_.framing, channel_id, payload.size(), header_bytes, &header_len)) {
     return false;
   }
-  const size_t framed_len = framed.size();
+  const size_t framed_len = static_cast<size_t>(header_len) + payload.size();
 
-  TcpPendingSend pending{
-      .wire_bytes = std::make_shared<std::vector<std::byte>>(std::move(framed)),
-      .sent_offset = 0,
-      .enqueue_ts_ms = TimestampMs(),
-      .channel = channel_id,
-      .media_metadata = meta,
-  };
+  TcpPendingSend pending{};
+  pending.header_bytes = header_bytes;
+  pending.header_len = header_len;
+  pending.payload_bytes = std::move(payload);
+  pending.sent_offset = 0U;
+  pending.enqueue_ts_ms = TimestampMs();
+  pending.channel = channel_id;
+  pending.media_metadata = meta;
 
+  bool need_kick = false;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (meta.media_type == 2U) {
+      const size_t total_video_bytes =
+          video_queued_bytes_ +
+          ((active_send_lane_ == ActiveSendLane::kVideo) ? inflight_queued_bytes_ : 0U);
       if (framed_len > kTcp3MaxVideoQueueBytes ||
-          video_queued_bytes_ > kTcp3MaxVideoQueueBytes - framed_len) {
+          total_video_bytes > kTcp3MaxVideoQueueBytes - framed_len) {
         const uint64_t drop_n = ++send_drop_count_;
         if (ShouldLogRateLimited(drop_n)) {
           OPENPICO_LOG_WARN(
               "TCP3 client video queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
-              video_queued_bytes_, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
+              total_video_bytes, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
         }
         return false;
       }
       video_send_queue_.push_back(std::move(pending));
+      video_queued_bytes_ += framed_len;
     } else {
+      const size_t total_ctrl_bytes =
+          control_queued_bytes_ +
+          ((active_send_lane_ == ActiveSendLane::kControl) ? inflight_queued_bytes_ : 0U);
       if (framed_len > kTcp3MaxControlQueueBytes ||
-          control_queued_bytes_ > kTcp3MaxControlQueueBytes - framed_len) {
+          total_ctrl_bytes > kTcp3MaxControlQueueBytes - framed_len) {
         const uint64_t drop_n = ++send_drop_count_;
         if (ShouldLogRateLimited(drop_n)) {
           OPENPICO_LOG_WARN(
               "TCP3 client control queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
-              control_queued_bytes_, framed_len, kTcp3MaxControlQueueBytes, drop_n);
+              total_ctrl_bytes, framed_len, kTcp3MaxControlQueueBytes, drop_n);
         }
         return false;
       }
       control_send_queue_.push_back(std::move(pending));
+      control_queued_bytes_ += framed_len;
     }
-    UpdateQueuedStatsLocked();
+    PublishQueuedAtomicsLocked();
+    if (!sending_ && !send_kick_pending_) {
+      send_kick_pending_ = true;
+      need_kick = true;
+    }
   }
 
-  auto weak_self = weak_from_this();
-  boost::asio::post(strand_, [weak_self]() {
-    auto self = weak_self.lock();
-    if (!self || !self->running_.load(std::memory_order_acquire) ||
-        !self->socket_connected_.load(std::memory_order_acquire)) {
-      return;
-    }
-    self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
-  });
+  if (need_kick) {
+    auto weak_self = weak_from_this();
+    boost::asio::post(strand_, [weak_self]() {
+      auto self = weak_self.lock();
+      if (!self) {
+        return;
+      }
+      if (!self->running_.load(std::memory_order_acquire) ||
+          self->closed_.load(std::memory_order_acquire) ||
+          !self->socket_connected_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(self->queue_mutex_);
+        self->send_kick_pending_ = false;
+        return;
+      }
+      self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
+    });
+  }
   return true;
 }
 
@@ -1505,14 +2028,13 @@ uint64_t TransportClientTcp3::OldestQueuedAgeMs() const {
 
 size_t TransportClientTcp3::DropQueuedMedia(bool skip_front) {
   std::lock_guard<std::mutex> lock(queue_mutex_);
-  const bool video_front_active =
-      (sending_ && active_send_lane_ == ActiveSendLane::kVideo) ||
-      (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0);
-  const bool effective_skip = skip_front || video_front_active;
-  const auto res =
-      ::openpico::base::DropQueuedMedia(video_send_queue_, effective_skip, TimestampMs());
-  UpdateQueuedStatsLocked();
-  return static_cast<size_t>(res.dropped_packets);
+  const bool video_in_flight = sending_ && active_send_lane_ == ActiveSendLane::kVideo;
+  const bool video_front_partial =
+      !video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0U;
+  const bool effective_skip = video_front_partial || (skip_front && !video_in_flight);
+  const size_t dropped = DropQueuedVideoEntriesLocked(video_send_queue_, effective_skip);
+  RecalculateQueuedStatsLocked();
+  return dropped;
 }
 
 bool TransportClientTcp3::PollTcpInfo(TcpInfoSnapshot* out_snapshot) const {
@@ -1566,16 +2088,15 @@ void TransportClientTcp3::EnqueueReconnectHelloLocked() {
          control_send_queue_.front().channel == kChannelPrc1Hello) {
     control_send_queue_.pop_front();
   }
-  TcpPendingSend hello{
-      .wire_bytes = std::make_shared<std::vector<std::byte>>(
-          BuildPrc1Hello(config_.framing.enable_channel, reconnect_token_)),
-      .sent_offset = 0,
-      .enqueue_ts_ms = TimestampMs(),
-      .channel = kChannelPrc1Hello,
-      .media_metadata = {},
-  };
+  TcpPendingSend hello{};
+  hello.header_len = 0U;
+  hello.payload_bytes = BuildPrc1Hello(config_.framing.enable_channel, reconnect_token_);
+  hello.sent_offset = 0U;
+  hello.enqueue_ts_ms = TimestampMs();
+  hello.channel = kChannelPrc1Hello;
+  hello.media_metadata = {};
   control_send_queue_.push_front(std::move(hello));
-  UpdateQueuedStatsLocked();
+  RecalculateQueuedStatsLocked();
 }
 
 void TransportClientTcp3::ApplySocketOptionsLocked() {
@@ -1585,6 +2106,8 @@ void TransportClientTcp3::ApplySocketOptionsLocked() {
     if (!socket_.is_open()) {
       return;
     }
+    boost::system::error_code nb_ec;
+    socket_.non_blocking(true, nb_ec);
     fd = socket_.native_handle();
     native_fd_.store(fd, std::memory_order_release);
     const bool is_ipv6 = remote_asio_endpoint_.address().is_v6();
@@ -1671,17 +2194,44 @@ void TransportClientTcp3::StartAsyncRecv(uint64_t gen) {
             obs = self->observer_.lock();
           }
           const NetworkEndpoint peer = self->RemoteEndpoint();
+          auto deliver_frame = [&obs, &peer](uint8_t ch, std::span<const std::byte> payload) {
+            if (obs != nullptr) {
+              std::vector<std::byte> copy(payload.begin(), payload.end());
+              obs->OnReceiveData(ch, std::move(copy), peer);
+            }
+          };
           const bool ok = self->parser_.Feed(
-              std::span<const std::byte>(self->recv_chunk_.data(), bytes_recvd),
-              [&obs, &peer](uint8_t ch, std::span<const std::byte> payload) {
-                if (obs != nullptr) {
-                  std::vector<std::byte> copy(payload.begin(), payload.end());
-                  obs->OnReceiveData(ch, std::move(copy), peer);
-                }
-              });
+              std::span<const std::byte>(self->recv_chunk_.data(), bytes_recvd), deliver_frame);
           if (!ok) {
             self->FailAndClose(EINVAL, "TCP3 client framing parse error");
             return;
+          }
+          for (size_t drain = 0U; drain < kTcpMaxSyncRecvReads; ++drain) {
+            if (!self->running_.load(std::memory_order_acquire) ||
+                self->closed_.load(std::memory_order_acquire) ||
+                gen != self->socket_generation_.load(std::memory_order_acquire) ||
+                !self->socket_.is_open()) {
+              return;
+            }
+            boost::system::error_code read_ec;
+            const size_t extra =
+                self->socket_.read_some(boost::asio::buffer(self->recv_chunk_), read_ec);
+            if (read_ec) {
+              if (read_ec == boost::asio::error::would_block ||
+                  read_ec == boost::asio::error::try_again) {
+                break;
+              }
+              self->TryRecoverFromNetworkError(read_ec, gen);
+              return;
+            }
+            if (extra == 0U) {
+              break;
+            }
+            if (!self->parser_.Feed(std::span<const std::byte>(self->recv_chunk_.data(), extra),
+                                    deliver_frame)) {
+              self->FailAndClose(EINVAL, "TCP3 client framing parse error");
+              return;
+            }
           }
         }
         self->StartAsyncRecv(gen);
@@ -1692,84 +2242,278 @@ void TransportClientTcp3::StartAsyncSend(uint64_t gen) {
   if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
       !socket_connected_.load(std::memory_order_acquire) || !socket_.is_open() ||
       gen != socket_generation_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    send_kick_pending_ = false;
     return;
   }
 
-  std::shared_ptr<std::vector<std::byte>> buf;
-  size_t offset = 0;
-  size_t remaining = 0;
-  {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    if (sending_) {
+  std::shared_ptr<InflightSendBatch> batch;
+  for (size_t sync_iter = 0U; sync_iter < kTcpMaxSyncSendBatches; ++sync_iter) {
+    if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
+        !socket_connected_.load(std::memory_order_acquire) || !socket_.is_open() ||
+        gen != socket_generation_.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      send_kick_pending_ = false;
+      if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+        inflight_batch_pool_ = std::move(batch);
+      }
       return;
     }
-    PruneCompletedFrontLocked(control_send_queue_);
-    PruneCompletedFrontLocked(video_send_queue_);
 
-    ActiveSendLane chosen_lane = ActiveSendLane::kNone;
-    if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0) {
-      chosen_lane = ActiveSendLane::kControl;
-    } else if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0) {
-      chosen_lane = ActiveSendLane::kVideo;
-    } else if (!control_send_queue_.empty()) {
-      chosen_lane = ActiveSendLane::kControl;
-    } else if (!video_send_queue_.empty()) {
-      chosen_lane = ActiveSendLane::kVideo;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      send_kick_pending_ = false;
+      if (sending_) {
+        if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        return;
+      }
+      PruneCompletedFrontLocked(control_send_queue_);
+      PruneCompletedFrontLocked(video_send_queue_);
+
+      ActiveSendLane chosen_lane = ActiveSendLane::kNone;
+      if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0U) {
+        chosen_lane = ActiveSendLane::kControl;
+      } else if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0U) {
+        chosen_lane = ActiveSendLane::kVideo;
+      } else if (!control_send_queue_.empty()) {
+        chosen_lane = ActiveSendLane::kControl;
+      } else if (!video_send_queue_.empty()) {
+        chosen_lane = ActiveSendLane::kVideo;
+      }
+
+      if (chosen_lane == ActiveSendLane::kNone) {
+        if (batch != nullptr && inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        PublishQueuedAtomicsLocked();
+        return;
+      }
+
+      if (batch == nullptr) {
+        if (inflight_batch_pool_ != nullptr) {
+          batch = std::move(inflight_batch_pool_);
+        } else {
+          batch = std::make_shared<InflightSendBatch>();
+        }
+      }
+      batch->lane = chosen_lane;
+
+      auto& lane_queue =
+          (chosen_lane == ActiveSendLane::kControl) ? control_send_queue_ : video_send_queue_;
+      size_t& lane_bytes =
+          (chosen_lane == ActiveSendLane::kControl) ? control_queued_bytes_ : video_queued_bytes_;
+      const size_t max_batch_bytes =
+          (chosen_lane == ActiveSendLane::kControl) ? kTcp3MaxControlBatchBytes
+                                                    : kTcp3MaxVideoBatchBytes;
+      const size_t max_frames =
+          (chosen_lane == ActiveSendLane::kVideo && !control_send_queue_.empty())
+              ? 1U
+              : kTcp3MaxBatchFrames;
+
+      while (!lane_queue.empty() && batch->count < max_frames) {
+        const size_t rem = lane_queue.front().RemainingWireBytes();
+        if (rem == 0U) {
+          lane_queue.pop_front();
+          continue;
+        }
+        if (batch->count > 0U && batch->total_bytes + rem > max_batch_bytes) {
+          break;
+        }
+        const uint8_t ch = lane_queue.front().channel;
+        if (batch->count > 0U && ch == kChannelPrc1Hello) {
+          break;
+        }
+        batch->entries[batch->count] = std::move(lane_queue.front());
+        lane_queue.pop_front();
+        batch->count += 1U;
+        batch->total_bytes += rem;
+        lane_bytes = (lane_bytes >= rem) ? (lane_bytes - rem) : 0U;
+        if (ch == kChannelPrc1Hello) {
+          break;
+        }
+      }
+
+      if (batch->count == 0U) {
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        PublishQueuedAtomicsLocked();
+        return;
+      }
+
+      sending_ = true;
+      active_send_lane_ = chosen_lane;
+      active_inflight_batch_ = batch;
+      inflight_queued_bytes_ = batch->total_bytes;
+      inflight_oldest_video_ts_ms_ =
+          (chosen_lane == ActiveSendLane::kVideo) ? batch->entries[0].enqueue_ts_ms : 0;
+      PublishQueuedAtomicsLocked();
     }
 
-    UpdateQueuedStatsLocked();
-    if (chosen_lane == ActiveSendLane::kNone) {
-      return;
-    }
-    const auto& front = (chosen_lane == ActiveSendLane::kControl) ? control_send_queue_.front()
-                                                                  : video_send_queue_.front();
-    sending_ = true;
-    active_send_lane_ = chosen_lane;
-    buf = front.wire_bytes;
-    offset = front.sent_offset;
-    remaining = buf->size() - offset;
-  }
+    const ConstBufferBatch buf_batch = BuildConstBufferBatch(*batch);
 
-  auto weak_self = weak_from_this();
-  socket_.async_write_some(
-      boost::asio::buffer(buf->data() + offset, remaining),
-      [weak_self, buf, gen](const boost::system::error_code& ec, size_t bytes_sent) {
-        auto self = weak_self.lock();
-        if (!self || gen != self->socket_generation_.load(std::memory_order_acquire)) {
+    // Non-blocking synchronous writev fast path: drains ready batches without epoll round-trips.
+    boost::system::error_code sync_ec;
+    const size_t sync_sent = socket_.write_some(buf_batch, sync_ec);
+    if (!sync_ec) {
+      bool more_work = false;
+      bool schedule_continuation = false;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (active_inflight_batch_ != batch) {
           return;
         }
-        if (!self->running_.load(std::memory_order_acquire) ||
-            self->closed_.load(std::memory_order_acquire)) {
-          return;
-        }
-        if (ec) {
-          {
-            std::lock_guard<std::mutex> lock(self->queue_mutex_);
-            self->sending_ = false;
-            self->active_send_lane_ = ActiveSendLane::kNone;
-          }
-          self->TryRecoverFromNetworkError(ec, gen);
-          return;
-        }
-
-        {
-          std::lock_guard<std::mutex> lock(self->queue_mutex_);
-          auto& lane = (self->active_send_lane_ == ActiveSendLane::kControl)
-                           ? self->control_send_queue_
-                           : self->video_send_queue_;
-          self->sending_ = false;
-          self->active_send_lane_ = ActiveSendLane::kNone;
-          if (!lane.empty() && lane.front().wire_bytes == buf) {
-            auto& front = lane.front();
-            front.sent_offset += bytes_sent;
-            if (front.sent_offset >= front.wire_bytes->size()) {
-              lane.pop_front();
+        const size_t first_unsent = AdvanceInflightBatch(*batch, sync_sent);
+        if (first_unsent < batch->count) {
+          auto& lane_queue = (batch->lane == ActiveSendLane::kControl) ? control_send_queue_
+                                                                       : video_send_queue_;
+          size_t& lane_bytes = (batch->lane == ActiveSendLane::kControl) ? control_queued_bytes_
+                                                                         : video_queued_bytes_;
+          for (size_t idx = batch->count; idx > first_unsent; --idx) {
+            auto& entry = batch->entries[idx - 1U];
+            const size_t rem = entry.RemainingWireBytes();
+            if (rem > 0U) {
+              lane_queue.push_front(std::move(entry));
+              lane_bytes += rem;
             }
           }
-          self->UpdateQueuedStatsLocked();
         }
-        self->StartAsyncSend(gen);
-      });
+        active_inflight_batch_.reset();
+        inflight_queued_bytes_ = 0U;
+        inflight_oldest_video_ts_ms_ = 0;
+        sending_ = false;
+        active_send_lane_ = ActiveSendLane::kNone;
+        PublishQueuedAtomicsLocked();
+        more_work = !control_send_queue_.empty() || !video_send_queue_.empty();
+        if (more_work && (sync_iter + 1U) >= kTcpMaxSyncSendBatches && !send_kick_pending_) {
+          send_kick_pending_ = true;
+          schedule_continuation = true;
+        }
+      }
+      batch->Clear();
+      if (!more_work) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+        return;
+      }
+      if (schedule_continuation) {
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex_);
+          if (inflight_batch_pool_ == nullptr) {
+            inflight_batch_pool_ = std::move(batch);
+          }
+        }
+        auto weak_self = weak_from_this();
+        boost::asio::post(strand_, [weak_self, gen]() {
+          if (auto self = weak_self.lock()) {
+            self->StartAsyncSend(gen);
+          }
+        });
+        return;
+      }
+      continue;
+    }
+
+    if (sync_ec != boost::asio::error::would_block && sync_ec != boost::asio::error::try_again) {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (active_inflight_batch_ == batch) {
+          const size_t first_unsent = AdvanceInflightBatch(*batch, sync_sent);
+          if (first_unsent < batch->count) {
+            auto& lane_queue = (batch->lane == ActiveSendLane::kControl) ? control_send_queue_
+                                                                         : video_send_queue_;
+            for (size_t idx = batch->count; idx > first_unsent; --idx) {
+              auto& entry = batch->entries[idx - 1U];
+              if (entry.RemainingWireBytes() > 0U) {
+                lane_queue.push_front(std::move(entry));
+              }
+            }
+          }
+          active_inflight_batch_.reset();
+          inflight_queued_bytes_ = 0U;
+          inflight_oldest_video_ts_ms_ = 0;
+          sending_ = false;
+          active_send_lane_ = ActiveSendLane::kNone;
+          RecalculateQueuedStatsLocked();
+        }
+      }
+      batch->Clear();
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (inflight_batch_pool_ == nullptr) {
+          inflight_batch_pool_ = std::move(batch);
+        }
+      }
+      TryRecoverFromNetworkError(sync_ec, gen);
+      return;
+    }
+
+    auto weak_self = weak_from_this();
+    socket_.async_write_some(
+        buf_batch,
+        [weak_self, batch, gen](const boost::system::error_code& ec, size_t bytes_sent) mutable {
+          auto self = weak_self.lock();
+          if (!self || gen != self->socket_generation_.load(std::memory_order_acquire)) {
+            return;
+          }
+          if (!self->running_.load(std::memory_order_acquire) ||
+              self->closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+
+          {
+            std::lock_guard<std::mutex> lock(self->queue_mutex_);
+            if (self->active_inflight_batch_ != batch) {
+              return;
+            }
+            const size_t first_unsent = AdvanceInflightBatch(*batch, bytes_sent);
+            if (first_unsent < batch->count) {
+              auto& lane_queue = (batch->lane == ActiveSendLane::kControl)
+                                     ? self->control_send_queue_
+                                     : self->video_send_queue_;
+              size_t& lane_bytes = (batch->lane == ActiveSendLane::kControl)
+                                       ? self->control_queued_bytes_
+                                       : self->video_queued_bytes_;
+              for (size_t idx = batch->count; idx > first_unsent; --idx) {
+                auto& entry = batch->entries[idx - 1U];
+                const size_t rem = entry.RemainingWireBytes();
+                if (rem > 0U) {
+                  lane_queue.push_front(std::move(entry));
+                  lane_bytes += rem;
+                }
+              }
+            }
+            self->active_inflight_batch_.reset();
+            self->inflight_queued_bytes_ = 0U;
+            self->inflight_oldest_video_ts_ms_ = 0;
+            self->sending_ = false;
+            self->active_send_lane_ = ActiveSendLane::kNone;
+            if (ec) {
+              self->RecalculateQueuedStatsLocked();
+            } else {
+              self->PublishQueuedAtomicsLocked();
+            }
+          }
+          batch->Clear();
+          {
+            std::lock_guard<std::mutex> lock(self->queue_mutex_);
+            if (self->inflight_batch_pool_ == nullptr) {
+              self->inflight_batch_pool_ = std::move(batch);
+            }
+          }
+
+          if (ec) {
+            self->TryRecoverFromNetworkError(ec, gen);
+            return;
+          }
+          self->StartAsyncSend(gen);
+        });
+    return;
+  }
 }
 
 void TransportClientTcp3::TryRecoverFromNetworkError(const boost::system::error_code& ec,
@@ -1833,8 +2577,14 @@ void TransportClientTcp3::AttemptReconnect() {
 
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    RestoreUntornInflightLocked(active_inflight_batch_, control_send_queue_, video_send_queue_);
+    active_inflight_batch_.reset();
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
     sending_ = false;
+    send_kick_pending_ = false;
     active_send_lane_ = ActiveSendLane::kNone;
+    RecalculateQueuedStatsLocked();
   }
 
   auto weak_self = weak_from_this();
@@ -1896,13 +2646,18 @@ void TransportClientTcp3::HandleReconnectConnect(const boost::system::error_code
 
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0) {
+    if (!control_send_queue_.empty() && control_send_queue_.front().sent_offset > 0U) {
       control_send_queue_.pop_front();
     }
-    if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0) {
+    if (!video_send_queue_.empty() && video_send_queue_.front().sent_offset > 0U) {
       video_send_queue_.pop_front();
     }
+    RestoreUntornInflightLocked(active_inflight_batch_, control_send_queue_, video_send_queue_);
+    active_inflight_batch_.reset();
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
     sending_ = false;
+    send_kick_pending_ = false;
     active_send_lane_ = ActiveSendLane::kNone;
     EnqueueReconnectHelloLocked();
   }
@@ -1937,6 +2692,21 @@ void TransportClientTcp3::FailAndClose(int32_t error_code, std::string_view reas
   reconnect_attempt_timer_.cancel();
   reconnect_confirm_timer_.cancel();
   CloseSocketQuietly();
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    control_send_queue_.clear();
+    video_send_queue_.clear();
+    control_queued_bytes_ = 0U;
+    video_queued_bytes_ = 0U;
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
+    active_inflight_batch_.reset();
+    inflight_batch_pool_.reset();
+    sending_ = false;
+    send_kick_pending_ = false;
+    active_send_lane_ = ActiveSendLane::kNone;
+    PublishQueuedAtomicsLocked();
+  }
 
   std::shared_ptr<ITransportSessionObserver> obs;
   {
@@ -1948,36 +2718,47 @@ void TransportClientTcp3::FailAndClose(int32_t error_code, std::string_view reas
   }
 }
 
-void TransportClientTcp3::UpdateQueuedStatsLocked() {
-  size_t control_total = 0;
-  for (const auto& entry : control_send_queue_) {
-    if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      control_total += (entry.wire_bytes->size() - entry.sent_offset);
-    }
+void TransportClientTcp3::PublishQueuedAtomicsLocked() noexcept {
+  queued_bytes_.store(control_queued_bytes_ + video_queued_bytes_ + inflight_queued_bytes_,
+                      std::memory_order_release);
+  int64_t oldest_video_ts = inflight_oldest_video_ts_ms_;
+  if (oldest_video_ts <= 0 && !video_send_queue_.empty()) {
+    oldest_video_ts = video_send_queue_.front().enqueue_ts_ms;
   }
-  size_t video_total = 0;
-  for (const auto& entry : video_send_queue_) {
-    if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      video_total += (entry.wire_bytes->size() - entry.sent_offset);
-    }
-  }
-  control_queued_bytes_ = control_total;
-  video_queued_bytes_ = video_total;
-  queued_bytes_.store(control_total + video_total, std::memory_order_release);
-  const int64_t oldest_video_ts =
-      video_send_queue_.empty() ? 0 : video_send_queue_.front().enqueue_ts_ms;
   oldest_queued_ts_ms_.store(oldest_video_ts, std::memory_order_release);
 }
 
-void TransportClientTcp3::CloseSocketQuietly() {
+void TransportClientTcp3::RecalculateQueuedStatsLocked() {
+  size_t control_total = 0U;
+  for (const auto& entry : control_send_queue_) {
+    control_total += entry.RemainingWireBytes();
+  }
+  size_t video_total = 0U;
+  for (const auto& entry : video_send_queue_) {
+    video_total += entry.RemainingWireBytes();
+  }
+  control_queued_bytes_ = control_total;
+  video_queued_bytes_ = video_total;
+  if (active_inflight_batch_ == nullptr) {
+    inflight_queued_bytes_ = 0U;
+    inflight_oldest_video_ts_ms_ = 0;
+  }
+  PublishQueuedAtomicsLocked();
+}
+
+void TransportClientTcp3::CloseSocketQuietlyLocked() {
   socket_connected_.store(false, std::memory_order_release);
-  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   native_fd_.store(-1, std::memory_order_release);
   if (socket_.is_open()) {
     boost::system::error_code ec;
     socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
     socket_.close(ec);
   }
+}
+
+void TransportClientTcp3::CloseSocketQuietly() {
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
+  CloseSocketQuietlyLocked();
 }
 
 }  // namespace openpico::base

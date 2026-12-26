@@ -1,6 +1,7 @@
 #include "openpico/media/video/video_encoder.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,24 @@ constexpr uint32_t kRcAqStrengthDefault = 8U;        // Balanced desktop text sh
 constexpr uint32_t kMinVbvBits = 2000000U;           // >= 250 KB VBV floor for crisp 4K IDRs
 
 constexpr uint32_t kMaxEncodeDim = 16384U;
+constexpr size_t kPinnedHostCacheCapacity = 8U;
+constexpr unsigned kCuStreamNonBlocking = 1U;
+constexpr unsigned kCuMemHostRegisterReadOnly = 0x08U;
+constexpr int kCuErrHostMemoryAlreadyRegistered = 712;
+
+size_t QueryOsPageSize() noexcept {
+  const long sz = sysconf(_SC_PAGESIZE);
+  return (sz > 0) ? static_cast<size_t>(sz) : 4096U;
+}
+
+template <typename FnPtr>
+FnPtr ResolveCudaSym(void* lib, const char* primary, const char* fallback = nullptr) noexcept {
+  void* sym = dlsym(lib, primary);
+  if (sym == nullptr && fallback != nullptr) {
+    sym = dlsym(lib, fallback);
+  }
+  return reinterpret_cast<FnPtr>(sym);
+}
 
 std::string ResolvePciBusIdFromRenderNode(const std::string& render_node) {
   if (render_node.empty()) return {};
@@ -358,8 +377,23 @@ class NvencEncoder final : public IVideoEncoder {
     cu_mem_free_ = reinterpret_cast<int (*)(uint64_t)>(dlsym(cu_lib_, "cuMemFree_v2"));
     cu_memcpy_2d_ =
         reinterpret_cast<int (*)(const CudaMemcpy2D*)>(dlsym(cu_lib_, "cuMemcpy2D_v2"));
+    cu_memcpy_2d_async_ = ResolveCudaSym<int (*)(const CudaMemcpy2D*, void*)>(
+        cu_lib_, "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync");
     cu_memset_d2d8_ = reinterpret_cast<int (*)(uint64_t, size_t, uint8_t, size_t, size_t)>(
         dlsym(cu_lib_, "cuMemsetD2D8_v2"));
+    cu_memset_d2d8_async_ = ResolveCudaSym<int (*)(uint64_t, size_t, uint8_t, size_t, size_t,
+                                                   void*)>(cu_lib_, "cuMemsetD2D8Async");
+    cu_mem_host_register_ = ResolveCudaSym<int (*)(void*, size_t, unsigned)>(
+        cu_lib_, "cuMemHostRegister_v2", "cuMemHostRegister");
+    cu_mem_host_unregister_ =
+        ResolveCudaSym<int (*)(void*)>(cu_lib_, "cuMemHostUnregister");
+    cu_stream_create_ =
+        ResolveCudaSym<int (*)(void**, unsigned)>(cu_lib_, "cuStreamCreate");
+    cu_stream_destroy_ = ResolveCudaSym<int (*)(void*)>(
+        cu_lib_, "cuStreamDestroy_v2", "cuStreamDestroy");
+    cu_stream_sync_ =
+        ResolveCudaSym<int (*)(void*)>(cu_lib_, "cuStreamSynchronize");
+    page_size_ = QueryOsPageSize();
     auto create_inst =
         reinterpret_cast<int (*)(void*)>(dlsym(nv_lib_, "NvEncodeAPICreateInstance"));
     if (cu_init == nullptr || cu_dev_get == nullptr || cu_ctx_create == nullptr ||
@@ -740,6 +774,7 @@ class NvencEncoder final : public IVideoEncoder {
     out.encode_duration_us = std::max<int64_t>(0, finish_us - start_us);
     out.is_closed_rap = IsClosedRandomAccessPoint(params_.codec, bitstream);
     out.is_keyframe = out.is_closed_rap || IsKeyFrame(params_.codec, bitstream);
+    out.nal_flags_verified = true;
     out.full_range_flag = out.is_keyframe ? ParseVideoFullRange(params_.codec, bitstream) : -1;
     out.bitstream = std::move(bitstream);
     return out;
@@ -870,39 +905,145 @@ class NvencEncoder final : public IVideoEncoder {
     argb_dev_ptr_ = dev_ptr;
     argb_dev_pitch_ = dev_pitch;
     argb_reg_handle_ = rr.registered_resource;
+
+    // Create a dedicated non-blocking CUDA stream and bind it to NVENC I/O when supported so
+    // pinned host->device DMA runs directly into hardware CSC/encode with zero host sync stall.
+    if (cu_stream_create_ != nullptr && cu_stream_destroy_ != nullptr) {
+      CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
+      if (ctx_guard.pushed &&
+          cu_stream_create_(&cu_stream_, kCuStreamNonBlocking) == 0 && cu_stream_ != nullptr) {
+        auto set_io_streams = reinterpret_cast<int (*)(void*, void*, void*)>(fns_[39]);
+        if (set_io_streams != nullptr &&
+            set_io_streams(encoder_, &cu_stream_, &cu_stream_) == 0) {
+          io_cuda_stream_bound_ = true;
+        }
+      }
+    }
     return true;
+  }
+
+  void EnsureHostRangePinnedLocked(const void* ptr, size_t byte_len) noexcept {
+    if (cu_mem_host_register_ == nullptr || cu_mem_host_unregister_ == nullptr ||
+        ptr == nullptr || byte_len == 0U || page_size_ == 0U) {
+      return;
+    }
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(ptr);
+    if (raw_addr > (UINTPTR_MAX - byte_len)) return;
+    const uintptr_t raw_end = raw_addr + byte_len;
+    const uintptr_t mask = page_size_ - 1U;
+    if (raw_end > (UINTPTR_MAX - mask)) return;
+    const uintptr_t aligned_base = raw_addr & ~mask;
+    const uintptr_t aligned_end = (raw_end + mask) & ~mask;
+    if (aligned_end <= aligned_base) return;
+    const size_t aligned_size = static_cast<size_t>(aligned_end - aligned_base);
+
+    for (auto& entry : pinned_ranges_) {
+      if (entry.aligned_base <= aligned_base &&
+          (entry.aligned_base + entry.aligned_size) >= aligned_end) {
+        entry.last_use = ++pin_lru_clock_;
+        return;
+      }
+    }
+
+    // Evict any partially overlapping cached range before registering the new extent.
+    for (auto it = pinned_ranges_.begin(); it != pinned_ranges_.end();) {
+      const uintptr_t entry_end = it->aligned_base + it->aligned_size;
+      const bool overlaps = (aligned_base < entry_end) && (it->aligned_base < aligned_end);
+      if (overlaps) {
+        if (it->we_registered) {
+          (void)cu_mem_host_unregister_(reinterpret_cast<void*>(it->aligned_base));
+        }
+        it = pinned_ranges_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    if (pinned_ranges_.size() >= kPinnedHostCacheCapacity) {
+      auto lru = std::min_element(
+          pinned_ranges_.begin(), pinned_ranges_.end(),
+          [](const PinnedHostRange& a, const PinnedHostRange& b) noexcept {
+            return a.last_use < b.last_use;
+          });
+      if (lru != pinned_ranges_.end()) {
+        if (lru->we_registered) {
+          (void)cu_mem_host_unregister_(reinterpret_cast<void*>(lru->aligned_base));
+        }
+        pinned_ranges_.erase(lru);
+      }
+    }
+
+    void* const reg_ptr = reinterpret_cast<void*>(aligned_base);
+    int rc = cu_mem_host_register_(reg_ptr, aligned_size, kCuMemHostRegisterReadOnly);
+    if (rc != 0 && rc != kCuErrHostMemoryAlreadyRegistered) {
+      rc = cu_mem_host_register_(reg_ptr, aligned_size, 0U);
+    }
+
+    PinnedHostRange entry{};
+    entry.aligned_base = aligned_base;
+    entry.aligned_size = aligned_size;
+    entry.last_use = ++pin_lru_clock_;
+    entry.we_registered = (rc == 0);
+    entry.supported = (rc == 0 || rc == kCuErrHostMemoryAlreadyRegistered);
+    pinned_ranges_.push_back(entry);
   }
 
   bool UploadCudaArgbLocked(const RawVideoSurface& input, uint32_t src_w, uint32_t src_h) noexcept {
     CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
     if (!ctx_guard.pushed) return false;
 
+    const bool use_async = (cu_stream_ != nullptr && cu_memcpy_2d_async_ != nullptr &&
+                            (io_cuda_stream_bound_ || cu_stream_sync_ != nullptr));
     const uint32_t w = params_.width;
     const uint32_t h = params_.height;
     // Only re-zero right/bottom alignment margins if active capture dimensions shrank.
     if (src_w < last_argb_src_w_ && src_w < w) {
       const uint64_t right_ptr = argb_dev_ptr_ + static_cast<uint64_t>(src_w) * 4U;
-      (void)cu_memset_d2d8_(right_ptr, argb_dev_pitch_, 0U, static_cast<size_t>(w - src_w) * 4U,
-                            src_h);
+      const size_t pad_w = static_cast<size_t>(w - src_w) * 4U;
+      if (use_async && cu_memset_d2d8_async_ != nullptr) {
+        (void)cu_memset_d2d8_async_(right_ptr, argb_dev_pitch_, 0U, pad_w, src_h, cu_stream_);
+      } else {
+        (void)cu_memset_d2d8_(right_ptr, argb_dev_pitch_, 0U, pad_w, src_h);
+      }
     }
     if (src_h < last_argb_src_h_ && src_h < h) {
       const uint64_t bot_ptr =
           argb_dev_ptr_ + static_cast<uint64_t>(src_h) * static_cast<uint64_t>(argb_dev_pitch_);
-      (void)cu_memset_d2d8_(bot_ptr, argb_dev_pitch_, 0U, static_cast<size_t>(w) * 4U, h - src_h);
+      const size_t row_w = static_cast<size_t>(w) * 4U;
+      if (use_async && cu_memset_d2d8_async_ != nullptr) {
+        (void)cu_memset_d2d8_async_(bot_ptr, argb_dev_pitch_, 0U, row_w, h - src_h, cu_stream_);
+      } else {
+        (void)cu_memset_d2d8_(bot_ptr, argb_dev_pitch_, 0U, row_w, h - src_h);
+      }
     }
     last_argb_src_w_ = src_w;
     last_argb_src_h_ = src_h;
 
     const size_t copy_w = static_cast<size_t>(src_w) * 4U;
+    const size_t src_pitch = (input.stride[0] >= copy_w) ? input.stride[0] : copy_w;
+    const size_t host_span =
+        (src_h > 1U) ? (static_cast<size_t>(src_h - 1U) * src_pitch + copy_w) : copy_w;
+    EnsureHostRangePinnedLocked(input.plane_data[0], host_span);
+
     CudaMemcpy2D cp{};
     cp.src_memory_type = 1;  // CU_MEMORYTYPE_HOST
     cp.src_host = input.plane_data[0];
-    cp.src_pitch = (input.stride[0] >= copy_w) ? input.stride[0] : copy_w;
+    cp.src_pitch = src_pitch;
     cp.dst_memory_type = 2;  // CU_MEMORYTYPE_DEVICE
     cp.dst_device = argb_dev_ptr_;
     cp.dst_pitch = argb_dev_pitch_;
     cp.width_in_bytes = copy_w;
     cp.height = src_h;
+
+    if (use_async) {
+      if (cu_memcpy_2d_async_(&cp, cu_stream_) != 0) {
+        return cu_memcpy_2d_(&cp) == 0;
+      }
+      if (!io_cuda_stream_bound_) {
+        return cu_stream_sync_(cu_stream_) == 0;
+      }
+      return true;
+    }
     return cu_memcpy_2d_(&cp) == 0;
   }
 
@@ -1038,12 +1179,31 @@ class NvencEncoder final : public IVideoEncoder {
     input_buf_ = nullptr;
     encoder_ = nullptr;
 
-    if (argb_dev_ptr_ != 0U && cu_mem_free_ != nullptr && cu_ctx_ != nullptr) {
+    if (cu_ctx_ != nullptr) {
       CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
       if (ctx_guard.pushed) {
-        (void)cu_mem_free_(argb_dev_ptr_);
+        if (cu_stream_ != nullptr && cu_stream_sync_ != nullptr) {
+          (void)cu_stream_sync_(cu_stream_);
+        }
+        if (cu_mem_host_unregister_ != nullptr) {
+          for (const auto& entry : pinned_ranges_) {
+            if (entry.we_registered) {
+              (void)cu_mem_host_unregister_(reinterpret_cast<void*>(entry.aligned_base));
+            }
+          }
+        }
+        if (cu_stream_ != nullptr && cu_stream_destroy_ != nullptr) {
+          (void)cu_stream_destroy_(cu_stream_);
+        }
+        if (argb_dev_ptr_ != 0U && cu_mem_free_ != nullptr) {
+          (void)cu_mem_free_(argb_dev_ptr_);
+        }
       }
     }
+    pinned_ranges_.clear();
+    pin_lru_clock_ = 0U;
+    cu_stream_ = nullptr;
+    io_cuda_stream_bound_ = false;
     argb_dev_ptr_ = 0U;
     argb_dev_pitch_ = 0U;
     last_argb_src_w_ = 0U;
@@ -1059,7 +1219,14 @@ class NvencEncoder final : public IVideoEncoder {
     cu_mem_alloc_pitch_ = nullptr;
     cu_mem_free_ = nullptr;
     cu_memcpy_2d_ = nullptr;
+    cu_memcpy_2d_async_ = nullptr;
     cu_memset_d2d8_ = nullptr;
+    cu_memset_d2d8_async_ = nullptr;
+    cu_mem_host_register_ = nullptr;
+    cu_mem_host_unregister_ = nullptr;
+    cu_stream_create_ = nullptr;
+    cu_stream_destroy_ = nullptr;
+    cu_stream_sync_ = nullptr;
     if (nv_lib_ != nullptr) {
       dlclose(nv_lib_);
       nv_lib_ = nullptr;
@@ -1070,6 +1237,14 @@ class NvencEncoder final : public IVideoEncoder {
     }
     initialized_ = false;
   }
+
+  struct PinnedHostRange {
+    uintptr_t aligned_base = 0U;
+    size_t aligned_size = 0U;
+    uint64_t last_use = 0U;
+    bool we_registered = false;
+    bool supported = false;
+  };
 
   mutable std::mutex mutex_;
   VideoEncoderParams params_{};
@@ -1082,8 +1257,20 @@ class NvencEncoder final : public IVideoEncoder {
   int (*cu_mem_alloc_pitch_)(uint64_t*, size_t*, size_t, size_t, unsigned) = nullptr;
   int (*cu_mem_free_)(uint64_t) = nullptr;
   int (*cu_memcpy_2d_)(const CudaMemcpy2D*) = nullptr;
+  int (*cu_memcpy_2d_async_)(const CudaMemcpy2D*, void*) = nullptr;
   int (*cu_memset_d2d8_)(uint64_t, size_t, uint8_t, size_t, size_t) = nullptr;
+  int (*cu_memset_d2d8_async_)(uint64_t, size_t, uint8_t, size_t, size_t, void*) = nullptr;
+  int (*cu_mem_host_register_)(void*, size_t, unsigned) = nullptr;
+  int (*cu_mem_host_unregister_)(void*) = nullptr;
+  int (*cu_stream_create_)(void**, unsigned) = nullptr;
+  int (*cu_stream_destroy_)(void*) = nullptr;
+  int (*cu_stream_sync_)(void*) = nullptr;
   void* cu_ctx_ = nullptr;
+  void* cu_stream_ = nullptr;
+  bool io_cuda_stream_bound_ = false;
+  size_t page_size_ = 4096U;
+  uint64_t pin_lru_clock_ = 0U;
+  std::vector<PinnedHostRange> pinned_ranges_;
   void* encoder_ = nullptr;
   void* input_buf_ = nullptr;
   void* bitstream_buf_ = nullptr;

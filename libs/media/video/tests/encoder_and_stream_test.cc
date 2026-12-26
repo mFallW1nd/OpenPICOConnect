@@ -1293,5 +1293,187 @@ TEST(VideoSendStreamTest, EncodeFailureRestoresIdrGateAndKeyframeRequest) {
   EXPECT_TRUE(sent_rap[1]);
 }
 
+TEST(VideoCscTest, FusedAvx2MatchesScalarBitExactForNv12AndP010) {
+  struct DimCase {
+    uint32_t w;
+    uint32_t h;
+    uint32_t extra_src_stride;
+    uint32_t extra_dst_stride;
+  };
+  const DimCase cases[] = {
+      {17U, 13U, 0U, 0U},
+      {32U, 16U, 12U, 8U},
+      {64U, 33U, 16U, 16U},
+      {191U, 107U, 20U, 12U},
+      {1024U, 512U, 0U, 0U},  // Exercises aligned non-temporal streaming-store AVX2 path.
+  };
+  constexpr uint8_t kCorners[8][3] = {
+      {0U, 0U, 0U},       {255U, 255U, 255U}, {255U, 0U, 0U},   {0U, 255U, 0U},
+      {0U, 0U, 255U},     {255U, 255U, 0U},   {0U, 255U, 255U}, {255U, 0U, 255U},
+  };
+
+  for (const DimCase& tc : cases) {
+    const uint32_t src_stride = tc.w * 4U + tc.extra_src_stride;
+    std::vector<uint8_t> bgra(static_cast<size_t>(src_stride) * tc.h, 0U);
+    uint32_t seed = 0x12345678U ^ (tc.w * 131U) ^ (tc.h * 977U);
+    for (uint32_t y = 0U; y < tc.h; ++y) {
+      uint8_t* row = bgra.data() + static_cast<size_t>(y) * src_stride;
+      for (uint32_t x = 0U; x < tc.w; ++x) {
+        if (y == 0U && x < 8U) {
+          row[x * 4U + 0U] = kCorners[x][0];
+          row[x * 4U + 1U] = kCorners[x][1];
+          row[x * 4U + 2U] = kCorners[x][2];
+          row[x * 4U + 3U] = 255U;
+        } else {
+          seed = seed * 1664525U + 1013904223U;
+          row[x * 4U + 0U] = static_cast<uint8_t>((seed >> 24U) & 0xFFU);
+          row[x * 4U + 1U] = static_cast<uint8_t>((seed >> 16U) & 0xFFU);
+          row[x * 4U + 2U] = static_cast<uint8_t>((seed >> 8U) & 0xFFU);
+          row[x * 4U + 3U] = static_cast<uint8_t>(seed & 0xFFU);
+        }
+      }
+    }
+
+    for (const bool full_range : {true, false}) {
+      // 1. NV12 bit-exact parity.
+      const uint32_t nv_y_stride = tc.w + tc.extra_dst_stride;
+      const uint32_t nv_uv_stride = (tc.w & ~1U) + tc.extra_dst_stride + 2U;
+      const size_t uv_rows = tc.h / 2U;
+      std::vector<uint8_t> y_fast(static_cast<size_t>(nv_y_stride) * tc.h, 0xA5U);
+      const size_t nv_uv_bytes = static_cast<size_t>(nv_uv_stride) * std::max<size_t>(1U, uv_rows);
+      std::vector<uint8_t> uv_fast(nv_uv_bytes, 0x5AU);
+      std::vector<uint8_t> y_ref = y_fast;
+      std::vector<uint8_t> uv_ref = uv_fast;
+
+      detail::ConvertBgraToNv12(bgra.data(), src_stride, tc.w, tc.h, y_fast.data(), nv_y_stride,
+                                uv_fast.data(), nv_uv_stride, full_range);
+      detail::ConvertBgraToNv12Scalar(bgra.data(), src_stride, tc.w, tc.h, y_ref.data(),
+                                      nv_y_stride, uv_ref.data(), nv_uv_stride, full_range);
+      EXPECT_EQ(y_fast, y_ref) << "NV12 Y mismatch " << tc.w << "x" << tc.h
+                               << " full=" << full_range;
+      EXPECT_EQ(uv_fast, uv_ref) << "NV12 UV mismatch " << tc.w << "x" << tc.h
+                                 << " full=" << full_range;
+
+      // 2. P010LE bit-exact parity.
+      const uint32_t p10_y_stride = tc.w * 2U + tc.extra_dst_stride * 2U;
+      const uint32_t p10_uv_stride = (tc.w & ~1U) * 2U + tc.extra_dst_stride * 2U + 4U;
+      std::vector<uint8_t> p10_y_fast(static_cast<size_t>(p10_y_stride) * tc.h, 0xA5U);
+      std::vector<uint8_t> p10_uv_fast(
+          static_cast<size_t>(p10_uv_stride) * std::max<size_t>(1U, uv_rows), 0x5AU);
+      std::vector<uint8_t> p10_y_ref = p10_y_fast;
+      std::vector<uint8_t> p10_uv_ref = p10_uv_fast;
+
+      detail::ConvertBgraToP010(bgra.data(), src_stride, tc.w, tc.h, p10_y_fast.data(),
+                                p10_y_stride, p10_uv_fast.data(), p10_uv_stride, full_range);
+      detail::ConvertBgraToP010Scalar(bgra.data(), src_stride, tc.w, tc.h, p10_y_ref.data(),
+                                      p10_y_stride, p10_uv_ref.data(), p10_uv_stride, full_range);
+      EXPECT_EQ(p10_y_fast, p10_y_ref)
+          << "P010 Y mismatch " << tc.w << "x" << tc.h << " full=" << full_range;
+      EXPECT_EQ(p10_uv_fast, p10_uv_ref)
+          << "P010 UV mismatch " << tc.w << "x" << tc.h << " full=" << full_range;
+    }
+  }
+}
+
+TEST(VideoSendStreamTest, VerifiedNalFlagsTrustEncoderWithoutRedundantAnnexBScan) {
+  class FlagEncoder final : public IVideoEncoder {
+   public:
+    bool verified = true;
+    bool report_rap = true;
+
+    EncoderBackendType BackendType() const noexcept override { return EncoderBackendType::kMock; }
+    std::string DeviceName() const override { return "FlagMock"; }
+    common::Result Initialize(const VideoEncoderParams&) override { return common::Result::Ok(); }
+    std::expected<EncodedVideoFrame, common::Result> Encode(const RawVideoSurface& input,
+                                                            bool /*force_idr*/) override {
+      EncodedVideoFrame out{};
+      out.frame_index = input.frame_index;
+      // Deliberately emit a non-RAP P-slice payload; verified==true trusts encoder flags directly,
+      // while verified==false falls back to full Annex-B bitstream parsing.
+      out.bitstream = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                       std::byte{0x41}, std::byte{0x9A}};
+      out.is_closed_rap = report_rap;
+      out.is_keyframe = report_rap;
+      out.nal_flags_verified = verified;
+      return out;
+    }
+    void RequestKeyframe() override {}
+    common::Result UpdateBitrate(uint32_t, uint32_t) override { return common::Result::Ok(); }
+    void Shutdown() override {}
+  };
+
+  auto mock = std::make_unique<FlagEncoder>();
+  FlagEncoder* mock_ptr = mock.get();
+
+  std::vector<base::TransportMediaMetadata> metas;
+  VideoSendStream send;
+  VideoSendStreamConfig cfg{};
+  cfg.stream_id = "verified_flags";
+  cfg.package_type = common::PackageType::kRaw;
+  cfg.encoder_params.codec = common::VideoCodecType::kH264;
+  ASSERT_TRUE(send.Initialize(
+                      cfg,
+                      [&](std::vector<std::byte>, const base::TransportMediaMetadata& meta) {
+                        metas.push_back(meta);
+                        return true;
+                      },
+                      std::move(mock))
+                  .ok());
+
+  std::vector<uint8_t> bgra;
+  // 1. verified=true, report_rap=true -> trusts encoder flag (closed RAP, non-droppable).
+  ASSERT_TRUE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 0U), {}, 1000).ok());
+  ASSERT_EQ(metas.size(), 1U);
+  EXPECT_TRUE(metas[0].is_closed_rap);
+  EXPECT_FALSE(metas[0].droppable);
+
+  // 2. verified=false, report_rap=true -> falls back to Annex-B parser (sees P-slice 0x41 -> false).
+  mock_ptr->verified = false;
+  ASSERT_TRUE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 1U), {}, 1016).ok());
+  ASSERT_EQ(metas.size(), 2U);
+  EXPECT_FALSE(metas[1].is_closed_rap);
+  EXPECT_TRUE(metas[1].droppable);
+}
+
+TEST(NvencEncoderLiveTest, PinnedHostCacheEvictsLruSafelyAcrossDistinctBuffers) {
+  if (kSanitizerBuild) {
+    GTEST_SKIP() << "NVENC driver skipped under sanitizers";
+  }
+  auto enc = CreateNvencEncoder();
+  VideoEncoderParams p{};
+  p.codec = common::VideoCodecType::kH265;
+  p.width = 256U;
+  p.height = 128U;
+  p.fps = 60U;
+  p.target_kbps = 8000U;
+  p.full_range = true;
+  if (!enc->Initialize(p).ok()) {
+    GTEST_SKIP() << "No live NVENC GPU available";
+  }
+
+  // Submit 12 distinct host buffers (> 8-slot LRU cache) to verify pinning, eviction, and cleanup.
+  std::vector<std::vector<uint8_t>> buffers(12U);
+  for (size_t i = 0U; i < buffers.size(); ++i) {
+    buffers[i].assign(static_cast<size_t>(p.width) * p.height * 4U,
+                      static_cast<uint8_t>(20U + i * 15U));
+    RawVideoSurface surf{};
+    surf.storage = RawVideoSurface::Storage::kCpuBgra;
+    surf.plane_data[0] = buffers[i].data();
+    surf.stride[0] = p.width * 4U;
+    surf.width = p.width;
+    surf.height = p.height;
+    surf.frame_index = static_cast<uint32_t>(i);
+    auto encoded = enc->Encode(surf, i == 0U);
+    ASSERT_TRUE(encoded.has_value());
+    EXPECT_TRUE(encoded->nal_flags_verified);
+    EXPECT_FALSE(encoded->bitstream.empty());
+    if (i == 0U) {
+      EXPECT_TRUE(encoded->is_closed_rap);
+      EXPECT_EQ(encoded->full_range_flag, 1);
+    }
+  }
+  enc->Shutdown();
+}
+
 }  // namespace
 }  // namespace openpico::media::video

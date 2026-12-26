@@ -46,27 +46,42 @@ uint64_t ReadBe64(const std::byte* src) noexcept {
 
 }  // namespace
 
-bool EncodeFrame(FramingMode mode, uint8_t channel_id, std::span<const std::byte> payload,
-                 std::vector<std::byte>& out) {
+bool EncodeFrameHeader(FramingMode mode, uint8_t channel_id, size_t payload_size,
+                       std::array<std::byte, 5>& out_header, uint8_t* out_header_len) noexcept {
   if (mode.enable_packet) {
-    if (payload.size() < kMinPacketPayloadBytes || payload.size() > kMaxPacketPayloadBytes) {
+    if (payload_size < kMinPacketPayloadBytes || payload_size > kMaxPacketPayloadBytes) {
       return false;
     }
   }
 
-  const size_t header_len = mode.HeaderBytes();
-  out.resize(header_len + payload.size());
-
-  size_t pos = 0;
+  size_t pos = 0U;
   if (mode.enable_channel) {
-    out[pos++] = static_cast<std::byte>(channel_id);
+    out_header[pos++] = static_cast<std::byte>(channel_id);
   }
   if (mode.enable_packet) {
-    WriteBe32(out.data() + pos, static_cast<uint32_t>(payload.size()));
+    WriteBe32(out_header.data() + pos, static_cast<uint32_t>(payload_size));
     pos += 4U;
   }
+  if (out_header_len != nullptr) {
+    *out_header_len = static_cast<uint8_t>(pos);
+  }
+  return true;
+}
+
+bool EncodeFrame(FramingMode mode, uint8_t channel_id, std::span<const std::byte> payload,
+                 std::vector<std::byte>& out) {
+  std::array<std::byte, 5> header{};
+  uint8_t header_len = 0U;
+  if (!EncodeFrameHeader(mode, channel_id, payload.size(), header, &header_len)) {
+    return false;
+  }
+
+  out.resize(static_cast<size_t>(header_len) + payload.size());
+  if (header_len > 0U) {
+    std::memcpy(out.data(), header.data(), static_cast<size_t>(header_len));
+  }
   if (!payload.empty()) {
-    std::memcpy(out.data() + pos, payload.data(), payload.size());
+    std::memcpy(out.data() + static_cast<size_t>(header_len), payload.data(), payload.size());
   }
   return true;
 }
@@ -107,17 +122,26 @@ bool PacketParser::Feed(std::span<const std::byte> chunk, const FrameCallback& o
     return true;
   }
 
-  buffer_.Append(chunk);
   const size_t header_len = mode_.HeaderBytes();
+  const size_t len_offset = mode_.enable_channel ? 1U : 0U;
   const uint64_t start_gen = reset_generation_;
 
-  while (buffer_.Size() >= header_len) {
+  // If a partial frame is already buffered from an earlier Feed(), pull only the minimum bytes
+  // needed to finish that single frame so the remainder of chunk runs on the zero-copy fast path.
+  if (!buffer_.Empty()) {
+    if (buffer_.Size() < header_len) {
+      const size_t take = std::min(chunk.size(), header_len - buffer_.Size());
+      buffer_.Append(chunk.subspan(0U, take));
+      chunk = chunk.subspan(take);
+      if (buffer_.Size() < header_len) {
+        return true;
+      }
+    }
+
     const std::byte* head = buffer_.Data();
     const uint8_t channel_id =
         mode_.enable_channel ? static_cast<uint8_t>(head[0]) : kChannelInvalid;
-    const size_t len_offset = mode_.enable_channel ? 1U : 0U;
     const uint32_t payload_len = ReadBe32(head + len_offset);
-
     if (payload_len < kMinPacketPayloadBytes || payload_len > kMaxPacketPayloadBytes) {
       error_ = true;
       return false;
@@ -125,13 +149,76 @@ bool PacketParser::Feed(std::span<const std::byte> chunk, const FrameCallback& o
 
     const size_t frame_total = header_len + static_cast<size_t>(payload_len);
     if (buffer_.Size() < frame_total) {
-      break;
+      const size_t need = frame_total - buffer_.Size();
+      if (chunk.size() < need) {
+        buffer_.Append(chunk);
+        return true;
+      }
+      buffer_.Append(chunk.subspan(0U, need));
+      chunk = chunk.subspan(need);
     }
 
     if (on_frame) {
       on_frame(channel_id, buffer_.Span().subspan(header_len, payload_len));
       if (reset_generation_ != start_gen) {
-        // Callback invoked Reset() on this parser.
+        return !error_;
+      }
+    }
+    buffer_.AdvanceOffset(frame_total);
+  }
+
+  // Zero-copy fast path: parse complete frames directly from chunk without touching buffer_.
+  if (buffer_.Empty()) {
+    size_t pos = 0U;
+    const size_t total = chunk.size();
+    const std::byte* data = chunk.data();
+    while (total - pos >= header_len) {
+      const std::byte* head = data + pos;
+      const uint8_t channel_id =
+          mode_.enable_channel ? static_cast<uint8_t>(head[0]) : kChannelInvalid;
+      const uint32_t payload_len = ReadBe32(head + len_offset);
+      if (payload_len < kMinPacketPayloadBytes || payload_len > kMaxPacketPayloadBytes) {
+        error_ = true;
+        return false;
+      }
+      const size_t frame_total = header_len + static_cast<size_t>(payload_len);
+      if (total - pos < frame_total) {
+        break;
+      }
+      if (on_frame) {
+        on_frame(channel_id, std::span<const std::byte>(head + header_len, payload_len));
+        if (reset_generation_ != start_gen) {
+          return !error_;
+        }
+      }
+      pos += frame_total;
+    }
+    if (pos < total) {
+      buffer_.Append(chunk.subspan(pos));
+    }
+    return true;
+  }
+
+  // Defensive fallback if buffer_ somehow still held additional bytes.
+  if (!chunk.empty()) {
+    buffer_.Append(chunk);
+  }
+  while (buffer_.Size() >= header_len) {
+    const std::byte* head = buffer_.Data();
+    const uint8_t channel_id =
+        mode_.enable_channel ? static_cast<uint8_t>(head[0]) : kChannelInvalid;
+    const uint32_t payload_len = ReadBe32(head + len_offset);
+    if (payload_len < kMinPacketPayloadBytes || payload_len > kMaxPacketPayloadBytes) {
+      error_ = true;
+      return false;
+    }
+    const size_t frame_total = header_len + static_cast<size_t>(payload_len);
+    if (buffer_.Size() < frame_total) {
+      break;
+    }
+    if (on_frame) {
+      on_frame(channel_id, buffer_.Span().subspan(header_len, payload_len));
+      if (reset_generation_ != start_gen) {
         return !error_;
       }
     }

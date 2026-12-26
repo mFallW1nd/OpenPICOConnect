@@ -649,5 +649,184 @@ TEST(AudioJitterDspStatsTest, AudioDspNanInfSanitization) {
   }
 }
 
+TEST(AudioJitterDspStatsTest, AudioDspTrigRecurrenceAndOnePoleAvx2PrecisionVsReference) {
+  // 1. Verify Chebyshev trig fade-in & crossfade match exact std::cos reference within <= 1 LSB.
+  const std::vector<int32_t> frame_counts = {1, 2, 3, 4, 5, 17, 480, 960, 2048};
+  for (int32_t frames : frame_counts) {
+    for (int32_t ch : {1, 2, 4}) {
+      const size_t total = static_cast<size_t>(frames) * static_cast<size_t>(ch);
+      std::vector<int16_t> prev(total);
+      std::vector<int16_t> curr(total);
+      for (size_t i = 0; i < total; ++i) {
+        prev[i] = static_cast<int16_t>(26000.0 * std::sin(static_cast<double>(i) * 0.09));
+        curr[i] = static_cast<int16_t>(24000.0 * std::cos(static_cast<double>(i) * 0.07));
+      }
+
+      std::vector<int16_t> fade_out(total);
+      ASSERT_TRUE(AudioDsp::ApplyTrigWindowFadeIn(curr, static_cast<int32_t>(total), fade_out));
+      for (size_t i = 0; i < total; ++i) {
+        const double w =
+            (total == 1u)
+                ? 1.0
+                : 0.5 - 0.5 * std::cos(std::numbers::pi * static_cast<double>(i) /
+                                       static_cast<double>(total - 1u));
+        const int16_t ref = FloatToS16(S16ToFloat(curr[i]) * static_cast<float>(w));
+        ASSERT_NEAR(fade_out[i], ref, 1) << "fade-in frames=" << frames << " ch=" << ch;
+      }
+
+      std::vector<int16_t> xf_out(total);
+      ASSERT_TRUE(
+          AudioDsp::CrossfadePrefixTrigWindowForLossPacket(prev, curr, frames, ch, xf_out));
+      for (int32_t f = 0; f < frames; ++f) {
+        const double w =
+            (frames == 1)
+                ? 1.0
+                : 0.5 - 0.5 * std::cos(std::numbers::pi * static_cast<double>(f) /
+                                       static_cast<double>(frames - 1));
+        for (int32_t c = 0; c < ch; ++c) {
+          const size_t idx = static_cast<size_t>(f) * static_cast<size_t>(ch) +
+                             static_cast<size_t>(c);
+          const float mixed = S16ToFloat(prev[idx]) * static_cast<float>(1.0 - w) +
+                              S16ToFloat(curr[idx]) * static_cast<float>(w);
+          const int16_t ref = FloatToS16(mixed);
+          ASSERT_NEAR(xf_out[idx], ref, 1) << "crossfade frames=" << frames << " ch=" << ch;
+        }
+      }
+    }
+  }
+
+  // 2. Verify AVX2 1-pole LPF/HPF (both out-of-place and in-place) match double scalar <= 1e-5.
+  for (size_t n : {size_t{2}, size_t{15}, size_t{16}, size_t{17}, size_t{960}, size_t{2400}}) {
+    std::vector<float> sig(n);
+    for (size_t i = 0; i < n; ++i) {
+      sig[i] = 0.65F * std::sin(static_cast<float>(i) * 0.11F) +
+               0.25F * std::cos(static_cast<float>(i) * 0.43F);
+    }
+
+    for (double fc : {50.0, 120.0, 8000.0}) {
+      const double dt = 1.0 / 48000.0;
+      const double rc = 1.0 / (2.0 * std::numbers::pi * fc);
+      const double lp_a = dt / (dt + rc);
+      const double hp_a = rc / (dt + rc);
+
+      std::vector<float> lp_ref(n);
+      std::vector<float> hp_ref(n);
+      double lp_y = static_cast<double>(sig[0]);
+      lp_ref[0] = sig[0];
+      double hp_y = static_cast<double>(sig[0]);
+      double hp_x = static_cast<double>(sig[0]);
+      hp_ref[0] = sig[0];
+      for (size_t i = 1; i < n; ++i) {
+        const double x = static_cast<double>(sig[i]);
+        lp_y = lp_y + lp_a * (x - lp_y);
+        lp_ref[i] = std::clamp(static_cast<float>(lp_y), -1.0F, 1.0F);
+        hp_y = hp_a * (hp_y + x - hp_x);
+        hp_x = x;
+        hp_ref[i] = std::clamp(static_cast<float>(hp_y), -1.0F, 1.0F);
+      }
+
+      std::vector<float> lp_out(n);
+      std::vector<float> lp_inplace = sig;
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleLowpass(sig, 48000, fc, lp_out));
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleLowpass(lp_inplace, 48000, fc, lp_inplace));
+
+      std::vector<float> hp_out(n);
+      std::vector<float> hp_inplace = sig;
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleHighpass(sig, 48000, fc, hp_out));
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleHighpass(hp_inplace, 48000, fc, hp_inplace));
+
+      for (size_t i = 0; i < n; ++i) {
+        ASSERT_NEAR(lp_out[i], lp_ref[i], 1e-5F) << "LPF oop n=" << n << " fc=" << fc;
+        ASSERT_NEAR(lp_inplace[i], lp_ref[i], 1e-5F) << "LPF ip n=" << n << " fc=" << fc;
+        ASSERT_NEAR(hp_out[i], hp_ref[i], 1e-5F) << "HPF oop n=" << n << " fc=" << fc;
+        ASSERT_NEAR(hp_inplace[i], hp_ref[i], 1e-5F) << "HPF ip n=" << n << " fc=" << fc;
+      }
+    }
+  }
+}
+
+TEST(AudioJitterDspStatsTest, PacketJitterEstimatorMonotonicDequeMatchesBruteForce10kRandom) {
+  for (int32_t win : {1, 2, 15, 100, 128}) {
+    constexpr int32_t kMinJitter = 20;
+    PacketJitterEstimator est(win, kMinJitter, 10);
+
+    // Independent brute-force reference oracle implementing exact sliding-window max.
+    const size_t cap = static_cast<size_t>(win) + 1u;
+    std::vector<int32_t> oracle_ring(cap, kMinJitter);
+    size_t oracle_idx = 0;
+    size_t oracle_filled = 0;
+    int64_t oracle_last_ms = 0;
+    bool oracle_has_last = false;
+    uint64_t oracle_pkts = 0;
+    int32_t oracle_max = kMinJitter;
+
+    uint64_t rng = uint64_t{0x9E3779B97F4A7C15} ^ static_cast<uint64_t>(win);
+    auto next_u32 = [&]() -> uint32_t {
+      rng ^= rng >> 12u;
+      rng ^= rng << 25u;
+      rng ^= rng >> 27u;
+      return static_cast<uint32_t>((rng * uint64_t{0x2545F4914F6CDD1D}) >> 32u);
+    };
+
+    int64_t ts = 10000;
+    for (int step = 0; step < 10000; ++step) {
+      int64_t delta = 0;
+      const uint32_t r = next_u32() % 1000u;
+      if (r < 5u) {
+        delta = 301 + static_cast<int64_t>(next_u32() % 200u);  // Stall reset.
+      } else if (r < 15u) {
+        delta = -static_cast<int64_t>(1u + (next_u32() % 10u));  // Backward clock jump.
+      } else if (step >= 2000 && step < 2500) {
+        delta = 280 - ((step - 2000) % 250);  // Worst-case strictly descending run.
+      } else {
+        delta = static_cast<int64_t>(next_u32() % 180u);
+      }
+      ts += delta;
+
+      est.PacketArrivedAt(ts);
+
+      // Advance brute-force oracle identically.
+      if (!oracle_has_last) {
+        oracle_last_ms = ts;
+        oracle_has_last = true;
+        ++oracle_pkts;
+      } else {
+        const int64_t d = ts - oracle_last_ms;
+        oracle_last_ms = ts;
+        if (d >= 0) {
+          if (d >= PacketJitterEstimator::kStallResetThresholdMs) {
+            std::fill(oracle_ring.begin(), oracle_ring.end(), kMinJitter);
+            oracle_idx = 0;
+            oracle_filled = 0;
+            oracle_max = kMinJitter;
+            oracle_last_ms = ts;
+            oracle_has_last = true;
+            oracle_pkts = 1;
+          } else {
+            ++oracle_pkts;
+            if (!(d >= PacketJitterEstimator::kWarmupSpikeThresholdMs &&
+                  oracle_pkts <= PacketJitterEstimator::kWarmupMaxPacketCount)) {
+              const int32_t sample = std::max<int32_t>(static_cast<int32_t>(d), kMinJitter);
+              oracle_ring[oracle_idx] = sample;
+              oracle_idx = (oracle_idx + 1u) % cap;
+              if (oracle_filled < cap) {
+                ++oracle_filled;
+              }
+              int32_t best = kMinJitter;
+              for (size_t i = 0; i < oracle_filled; ++i) {
+                best = std::max(best, oracle_ring[i]);
+              }
+              oracle_max = best;
+            }
+          }
+        }
+      }
+
+      ASSERT_EQ(est.GetJitterMs(), oracle_max) << "win=" << win << " step=" << step;
+      ASSERT_EQ(est.PacketCount(), oracle_pkts) << "win=" << win << " step=" << step;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

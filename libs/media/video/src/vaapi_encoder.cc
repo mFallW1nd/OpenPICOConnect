@@ -63,17 +63,22 @@ std::vector<std::byte> StripParameterSetNals(common::VideoCodecType codec,
   out.reserve(n);
 
   auto find_sc = [&](size_t pos, size_t* sc_len) -> size_t {
-    for (size_t i = pos; i + 2U < n; ++i) {
-      if (raw[i] == 0x00U && raw[i + 1U] == 0x00U) {
-        if (raw[i + 2U] == 0x01U) {
+    size_t p = pos;
+    while (p + 2U < n) {
+      const void* found = std::memchr(raw + p, 0x00, n - p - 2U);
+      if (found == nullptr) return n;
+      p = static_cast<size_t>(static_cast<const uint8_t*>(found) - raw);
+      if (raw[p + 1U] == 0x00U) {
+        if (raw[p + 2U] == 0x01U) {
           *sc_len = 3U;
-          return i;
+          return p;
         }
-        if (i + 3U < n && raw[i + 2U] == 0x00U && raw[i + 3U] == 0x01U) {
+        if (p + 3U < n && raw[p + 2U] == 0x00U && raw[p + 3U] == 0x01U) {
           *sc_len = 4U;
-          return i;
+          return p;
         }
       }
+      ++p;
     }
     return n;
   };
@@ -404,6 +409,7 @@ class VaapiEncoder final : public IVideoEncoder {
     out.encode_duration_us = std::max<int64_t>(0, finish_us - start_us);
     out.is_closed_rap = IsClosedRandomAccessPoint(params_.codec, bitstream);
     out.is_keyframe = out.is_closed_rap || IsKeyFrame(params_.codec, bitstream);
+    out.nal_flags_verified = true;
     out.full_range_flag = out.is_keyframe ? ParseVideoFullRange(params_.codec, bitstream) : -1;
     out.bitstream = std::move(bitstream);
     return out;

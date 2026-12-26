@@ -7,6 +7,117 @@ body {
   overflow: hidden;
 }
 
+/* Shared layout, shape, and transition primitives (exact cascade order preserved) */
+.app-sidebar,
+.sidebar-brand-copy,
+.sidebar-nav,
+.app-main,
+.pico-dropdown-menu,
+.pico-dropdown-item-copy,
+.connect-canvas,
+.connect-hero,
+.connect-devices-strip,
+.guide-card,
+.guide-card-top,
+.ip-list-stack,
+.connected-canvas,
+.connected-title-block,
+.battery-item,
+.perf-table-col,
+.vdisplay-list,
+.settings-shell,
+.diag-shell,
+.settings-scroll-body,
+.settings-group,
+.setting-info,
+.vst-rgba-cell,
+.support-canvas,
+.diag-scroll-body,
+.diag-encoder-cell {
+  display: flex;
+  flex-direction: column;
+}
+
+.pico-dropdown-item,
+.connect-alert-strip,
+.connect-device-row,
+.perf-panel-toggle-row,
+.perf-kv-row,
+.vdisplay-header,
+.vdisplay-row,
+.settings-notice-row,
+.setting-row,
+.setting-aggregate-row,
+.auto-opt-hw-strip,
+.auto-opt-row,
+.support-row,
+.diag-header,
+.diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.window-ctrl-btn,
+.sidebar-nav-icon,
+.sidebar-account-avatar,
+.btn-primary,
+.btn-secondary,
+.btn-ghost-danger,
+.connect-device-icon,
+.settings-tab-btn,
+.btn-reset-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-update-dot,
+.sidebar-account-avatar,
+.pico-switch-thumb,
+.pico-slider-thumb,
+.connect-dot,
+.connect-device-icon,
+.vst-swatch-btn,
+.vst-sv-cursor,
+.vst-strip-thumb,
+.status-dot {
+  border-radius: 50%;
+}
+
+.nav-update-dot,
+.sidebar-account-avatar,
+.pico-switch,
+.pico-dropdown,
+.pico-dropdown-check,
+.pico-slider-readout,
+.connect-device-icon,
+.connect-guides-section,
+.connected-header,
+.battery-showcase,
+.perf-panel-card,
+.vdisplay-card,
+.perf-kv-label,
+.settings-tabs-header,
+.auto-opt-hw-net,
+.support-action-btn,
+.diag-header,
+.diag-header-actions,
+.diag-status-cell,
+.status-dot {
+  flex-shrink: 0;
+}
+
+.pico-dropdown-trigger,
+.pico-slider-input,
+.btn-ghost-danger,
+.connect-device-row,
+.pico-input,
+.setting-row.clickable,
+.support-row {
+  transition: background 0.14s ease;
+}
+
 .app-viewport {
   width: 100%;
   height: 100%;
@@ -69,14 +180,9 @@ body {
 .window-ctrl-btn {
   width: 32px;
   height: 24px;
-  border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--ink-body);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   transition:
     background 0.14s ease,
     color 0.14s ease;
@@ -104,8 +210,6 @@ body {
   flex: 0 0 272px;
   height: 100%;
   background: var(--sidebar-bg);
-  display: flex;
-  flex-direction: column;
   padding: 28px 24px 28px;
   position: relative;
   z-index: 10;
@@ -119,8 +223,6 @@ body {
 }
 
 .sidebar-brand-copy {
-  display: flex;
-  flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
@@ -129,7 +231,6 @@ body {
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.3px;
-  color: var(--ink-primary);
   line-height: 20px;
 }
 
@@ -142,8 +243,6 @@ body {
 }
 
 .sidebar-nav {
-  display: flex;
-  flex-direction: column;
   gap: 4px;
   margin-top: 24px;
 }
@@ -151,10 +250,8 @@ body {
 .sidebar-nav-item {
   width: 224px;
   height: 48px;
-  border: none;
   border-radius: var(--radius-nav);
   background: transparent;
-  color: var(--ink-primary);
   font-size: 16px;
   font-weight: 500;
   letter-spacing: 0.2px;
@@ -162,7 +259,6 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  cursor: pointer;
   text-align: left;
   transition:
     background 0.14s ease,
@@ -179,9 +275,6 @@ body {
 }
 
 .sidebar-nav-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   opacity: 0.78;
 }
 
@@ -192,10 +285,8 @@ body {
 .nav-update-dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
   background: var(--status-danger);
   margin-left: auto;
-  flex-shrink: 0;
 }
 
 .sidebar-account-row {
@@ -210,13 +301,8 @@ body {
 .sidebar-account-avatar {
   width: 24px;
   height: 24px;
-  border-radius: 50%;
   background: var(--surface-track-hover);
   color: var(--ink-body);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 .sidebar-account-label,
@@ -230,7 +316,6 @@ body {
 .sidebar-account-label {
   font-size: 15px;
   font-weight: 500;
-  color: var(--ink-primary);
 }
 
 /* ============================================================================
@@ -240,8 +325,6 @@ body {
   flex: 1;
   width: 718px;
   height: 100%;
-  display: flex;
-  flex-direction: column;
   overflow: hidden;
   position: relative;
   background: var(--main-bg);
@@ -277,11 +360,8 @@ body {
   width: 44px;
   height: 24px;
   padding: 0;
-  border: none;
   border-radius: 999px;
   background: var(--switch-off-bg);
-  cursor: pointer;
-  flex-shrink: 0;
   transition: background 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -308,7 +388,6 @@ body {
   left: 3px;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
   transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
@@ -336,25 +415,20 @@ body {
 .pico-dropdown {
   position: relative;
   display: inline-flex;
-  flex-shrink: 0;
 }
 
 .pico-dropdown-trigger {
   height: 32px;
   padding: 0 12px 0 14px;
-  border: none;
   border-radius: 34px;
   background: var(--surface-track);
-  color: var(--ink-primary);
   font-size: 14px;
   line-height: 20px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  cursor: pointer;
   white-space: nowrap;
-  transition: background 0.14s ease;
 }
 
 .pico-dropdown-trigger:hover:not(:disabled) {
@@ -390,8 +464,6 @@ body {
     var(--shadow-popover),
     inset 0 0 0 1px var(--window-edge);
   z-index: 160;
-  display: flex;
-  flex-direction: column;
   gap: 2px;
 }
 
@@ -404,15 +476,9 @@ body {
   width: 100%;
   min-height: 42px;
   padding: 8px 12px;
-  border: none;
   border-radius: 10px;
   background: transparent;
-  color: var(--ink-primary);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
-  cursor: pointer;
   text-align: left;
   transition: background 0.12s ease;
 }
@@ -433,8 +499,6 @@ body {
 }
 
 .pico-dropdown-item-copy {
-  display: flex;
-  flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
@@ -443,7 +507,6 @@ body {
   font-size: 14.5px;
   line-height: 20px;
   font-weight: 500;
-  color: var(--ink-primary);
 }
 
 .pico-dropdown-item-sub {
@@ -454,7 +517,6 @@ body {
 
 .pico-dropdown-check {
   color: var(--accent-check);
-  flex-shrink: 0;
 }
 
 /* PicoSlider (8px pill rail, #529DFF fill, borderless inline tabular-nums readout) */
@@ -519,7 +581,6 @@ body {
   top: 50%;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
   background: #ffffff;
   border: 1px solid rgba(0, 0, 0, 0.08);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
@@ -577,7 +638,6 @@ body {
   align-items: center;
   gap: 4px;
   height: 28px;
-  flex-shrink: 0;
 }
 
 .pico-slider-input {
@@ -592,7 +652,6 @@ body {
   font-weight: 600;
   text-align: right;
   outline: none;
-  transition: background 0.14s ease;
 }
 
 .pico-slider-input:hover:not(:disabled) {
@@ -684,13 +743,8 @@ body {
   height: 48px;
   min-width: 104px;
   padding: 0 24px;
-  border: none;
   border-radius: var(--radius-pill);
   font-size: 15px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   gap: 6px;
   transition:
     background 0.14s ease,
@@ -737,17 +791,11 @@ body {
   height: 40px;
   min-width: 84px;
   padding: 0 20px;
-  border: none;
   border-radius: var(--radius-pill);
   background: var(--surface-ghost-danger);
   color: var(--status-danger);
   font-size: 14.5px;
   font-weight: 600;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.14s ease;
 }
 
 .btn-ghost-danger:hover {
@@ -755,13 +803,11 @@ body {
 }
 
 .btn-text-link {
-  border: none;
   background: transparent;
   padding: 0;
   color: var(--accent-link);
   font-size: 12px;
   font-weight: 500;
-  cursor: pointer;
 }
 
 .btn-text-link:hover {
@@ -775,16 +821,11 @@ body {
   width: 100%;
   height: 100%;
   padding: 40px 48px 32px;
-  display: flex;
-  flex-direction: column;
   justify-content: space-between;
   overflow: hidden;
 }
 
 .connect-alert-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 10px 16px;
   border-radius: var(--radius-card);
@@ -803,8 +844,6 @@ body {
 
 .connect-hero {
   flex: 1;
-  display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
@@ -817,7 +856,6 @@ body {
   align-items: center;
   justify-content: center;
   gap: 20px;
-  color: var(--ink-primary);
   margin-bottom: 18px;
 }
 
@@ -836,7 +874,6 @@ body {
 .connect-dot {
   width: 4px;
   height: 4px;
-  border-radius: 50%;
   background: var(--ink-primary);
   opacity: 0.16;
   transition: opacity 0.28s ease;
@@ -867,8 +904,6 @@ body {
 .connect-devices-strip {
   width: 100%;
   max-width: 622px;
-  display: flex;
-  flex-direction: column;
   gap: 6px;
   margin-top: 20px;
   max-height: 132px;
@@ -881,11 +916,7 @@ body {
   padding: 10px 16px;
   border-radius: var(--radius-card);
   background: var(--surface-row);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  transition: background 0.14s ease;
 }
 
 .connect-device-row:hover,
@@ -905,19 +936,13 @@ button.support-row:hover {
 .connect-device-icon {
   width: 32px;
   height: 32px;
-  border-radius: 50%;
   background: var(--surface-track);
   color: var(--ink-body);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 .connect-device-name {
   font-size: 14.5px;
   font-weight: 600;
-  color: var(--ink-primary);
   line-height: 20px;
 }
 
@@ -930,7 +955,6 @@ button.support-row:hover {
 /* Bottom 3 Guide Cards (Exact 200 × 150 px borderless frosted cards) */
 .connect-guides-section {
   margin: 0 auto;
-  flex-shrink: 0;
 }
 
 .connect-guides-label {
@@ -954,14 +978,10 @@ button.support-row:hover {
   padding: 15px 14px;
   border-radius: var(--radius-card);
   background: var(--surface-row);
-  display: flex;
-  flex-direction: column;
   justify-content: space-between;
 }
 
 .guide-card-top {
-  display: flex;
-  flex-direction: column;
   gap: 8px;
 }
 
@@ -973,7 +993,6 @@ button.support-row:hover {
   line-height: 20px;
   font-weight: 700;
   letter-spacing: -0.15px;
-  color: var(--ink-primary);
   white-space: nowrap;
 }
 
@@ -1007,7 +1026,6 @@ button.support-row:hover {
   color: var(--ink-primary);
   font-size: 14px;
   outline: none;
-  transition: background 0.14s ease;
 }
 
 .pico-input:focus {
@@ -1016,8 +1034,6 @@ button.support-row:hover {
 }
 
 .ip-list-stack {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
   margin-bottom: 16px;
 }
@@ -1046,8 +1062,6 @@ button.support-row:hover {
   margin-top: 36px;
   height: calc(100% - 36px);
   padding: 4px 32px 16px;
-  display: flex;
-  flex-direction: column;
   gap: 8px;
 }
 
@@ -1056,13 +1070,10 @@ button.support-row:hover {
   grid-template-columns: 120px 1fr 120px;
   align-items: center;
   min-height: 48px;
-  flex-shrink: 0;
 }
 
 .connected-title-block {
   text-align: center;
-  display: flex;
-  flex-direction: column;
   align-items: center;
   gap: 3px;
 }
@@ -1073,7 +1084,6 @@ button.support-row:hover {
   line-height: 28px;
   font-weight: 700;
   letter-spacing: -0.2px;
-  color: var(--ink-primary);
 }
 
 .connected-transport-inline {
@@ -1092,12 +1102,9 @@ button.support-row:hover {
   justify-content: center;
   gap: 48px;
   padding: 2px 0 4px;
-  flex-shrink: 0;
 }
 
 .battery-item {
-  display: flex;
-  flex-direction: column;
   align-items: center;
   gap: 4px;
 }
@@ -1145,7 +1152,6 @@ button.support-row:hover {
   width: 100%;
   border-radius: var(--radius-card);
   overflow: hidden;
-  flex-shrink: 0;
 }
 
 .perf-panel-card {
@@ -1155,9 +1161,6 @@ button.support-row:hover {
 .perf-panel-toggle-row {
   height: 44px;
   padding: 0 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 14px;
 }
 
@@ -1184,8 +1187,6 @@ button.support-row:hover {
 }
 
 .perf-table-col {
-  display: flex;
-  flex-direction: column;
   padding: 0 12px;
   border-right: 1px solid var(--divider-table);
 }
@@ -1203,9 +1204,6 @@ button.support-row:hover {
 
 .perf-kv-row {
   height: 25px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
@@ -1213,13 +1211,11 @@ button.support-row:hover {
   font-size: 12.5px;
   color: var(--ink-secondary);
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .perf-kv-value {
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--ink-primary);
   text-align: right;
   min-width: 0;
 }
@@ -1243,14 +1239,10 @@ button.support-row:hover {
 .vdisplay-header {
   min-height: 48px;
   padding: 0 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 12px;
 }
 
 .vdisplay-summary-btn {
-  border: none;
   background: transparent;
   padding: 0;
   display: inline-flex;
@@ -1258,8 +1250,6 @@ button.support-row:hover {
   gap: 8px;
   font-size: 15px;
   font-weight: 500;
-  color: var(--ink-primary);
-  cursor: pointer;
 }
 
 .vdisplay-actions {
@@ -1270,8 +1260,6 @@ button.support-row:hover {
 
 .vdisplay-list {
   padding: 4px 18px 12px;
-  display: flex;
-  flex-direction: column;
   gap: 6px;
 }
 
@@ -1280,9 +1268,6 @@ button.support-row:hover {
   padding: 0 12px;
   border-radius: 8px;
   background: var(--surface-track);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
   font-size: 13px;
 }
@@ -1292,8 +1277,6 @@ button.support-row:hover {
  * ============================================================================ */
 .settings-shell,
 .diag-shell {
-  display: flex;
-  flex-direction: column;
   height: 100%;
   overflow: hidden;
 }
@@ -1304,7 +1287,6 @@ button.support-row:hover {
   display: flex;
   justify-content: center;
   align-items: center;
-  flex-shrink: 0;
 }
 
 .settings-pill-track {
@@ -1322,7 +1304,6 @@ button.support-row:hover {
   min-width: 112px;
   height: 40px;
   padding: 0 16px;
-  border: none;
   border-radius: 104px;
   background: transparent;
   color: var(--ink-muted);
@@ -1330,10 +1311,6 @@ button.support-row:hover {
   line-height: 16px;
   font-weight: 700;
   letter-spacing: 0.24px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   gap: 6px;
   transition:
     background 0.14s ease,
@@ -1353,8 +1330,6 @@ button.support-row:hover {
 .settings-scroll-body {
   flex: 1;
   padding: 6px 48px 36px;
-  display: flex;
-  flex-direction: column;
   gap: 24px;
 }
 
@@ -1374,17 +1349,12 @@ button.support-row:hover {
   padding: 12px 16px;
   border-radius: var(--radius-card);
   background: var(--surface-panel);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 14px;
   font-size: 13.5px;
   color: var(--ink-heading);
 }
 
 .settings-group {
-  display: flex;
-  flex-direction: column;
   gap: 2px;
 }
 
@@ -1392,9 +1362,6 @@ button.support-row:hover {
 .setting-aggregate-row {
   min-height: 60px;
   padding: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 16px;
 }
 
@@ -1420,9 +1387,7 @@ button.support-row:hover {
 
 .setting-row.clickable {
   cursor: pointer;
-  border: none;
   text-align: left;
-  transition: background 0.14s ease;
 }
 
 .setting-row-column,
@@ -1445,8 +1410,6 @@ button.support-row:hover {
 }
 
 .setting-info {
-  display: flex;
-  flex-direction: column;
   gap: 4px;
   max-width: 460px;
   min-width: 0;
@@ -1456,7 +1419,6 @@ button.support-row:hover {
   font-size: 16px;
   line-height: 20px;
   font-weight: 500;
-  color: var(--ink-primary);
 }
 
 .setting-desc {
@@ -1480,9 +1442,6 @@ button.support-row:hover {
   padding: 10px 14px;
   border-radius: 10px;
   background: var(--surface-track);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
   margin-bottom: 12px;
 }
@@ -1497,7 +1456,6 @@ button.support-row:hover {
   font-size: 12px;
   color: var(--ink-muted);
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .auto-opt-diff-list {
@@ -1508,9 +1466,6 @@ button.support-row:hover {
 .auto-opt-row {
   min-height: 38px;
   padding: 7px 2px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 12px;
   border-bottom: 1px solid var(--divider-inset);
 }
@@ -1541,7 +1496,6 @@ button.support-row:hover {
 
 .auto-opt-new {
   font-weight: 600;
-  color: var(--ink-primary);
 }
 
 .auto-opt-empty {
@@ -1563,17 +1517,11 @@ button.support-row:hover {
 .btn-reset-pill {
   width: 100%;
   height: 52px;
-  border: none;
   border-radius: var(--radius-pill);
   background: var(--surface-track);
-  color: var(--ink-primary);
   font-size: 15px;
   font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   gap: 8px;
-  cursor: pointer;
   transition:
     background 0.14s ease,
     opacity 0.14s ease;
@@ -1594,10 +1542,7 @@ button.support-row:hover {
 .vst-swatch-btn {
   width: 24px;
   height: 24px;
-  border-radius: 50%;
-  border: none;
   padding: 0;
-  cursor: pointer;
   transition:
     transform 0.12s ease,
     box-shadow 0.12s ease;
@@ -1648,7 +1593,6 @@ button.support-row:hover {
   z-index: 2;
   width: 16px;
   height: 16px;
-  border-radius: 50%;
   border: 2.5px solid #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   transform: translate(-50%, -50%);
@@ -1706,7 +1650,6 @@ button.support-row:hover {
   top: 50%;
   width: 16px;
   height: 16px;
-  border-radius: 50%;
   background: #ffffff;
   border: 1px solid rgba(0, 0, 0, 0.14);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
@@ -1722,8 +1665,6 @@ button.support-row:hover {
 }
 
 .vst-rgba-cell {
-  display: flex;
-  flex-direction: column;
   gap: 4px;
   font-size: 11px;
   font-weight: 600;
@@ -1751,8 +1692,6 @@ button.support-row:hover {
   width: 100%;
   height: 100%;
   padding: 52px 48px 36px;
-  display: flex;
-  flex-direction: column;
   gap: 8px;
   overflow: hidden;
 }
@@ -1760,16 +1699,10 @@ button.support-row:hover {
 .support-row {
   min-height: 72px;
   padding: 0 20px;
-  border: none;
   border-radius: var(--radius-card);
   background: var(--surface-row);
-  color: var(--ink-primary);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 16px;
   text-align: left;
-  transition: background 0.14s ease;
 }
 
 .support-row.tall {
@@ -1777,15 +1710,10 @@ button.support-row:hover {
   padding: 18px 20px;
 }
 
-button.support-row {
-  cursor: pointer;
-}
-
 .support-row-title {
   font-size: 16px;
   line-height: 22px;
   font-weight: 500;
-  color: var(--ink-primary);
 }
 
 .support-row-desc {
@@ -1799,14 +1727,10 @@ button.support-row {
   min-width: 88px;
   height: 44px;
   padding: 0 20px;
-  border: none;
   border-radius: var(--radius-pill);
   background: var(--surface-track);
-  color: var(--ink-primary);
   font-size: 15px;
   font-weight: 500;
-  cursor: pointer;
-  flex-shrink: 0;
   transition:
     background 0.14s ease,
     opacity 0.14s ease;
@@ -1826,11 +1750,7 @@ button.support-row {
  * ============================================================================ */
 .diag-header {
   padding: 46px 48px 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 16px;
-  flex-shrink: 0;
 }
 
 .diag-title {
@@ -1838,7 +1758,6 @@ button.support-row {
   font-size: 20px;
   line-height: 26px;
   font-weight: 700;
-  color: var(--ink-primary);
 }
 
 .diag-status-line {
@@ -1854,14 +1773,11 @@ button.support-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .diag-scroll-body {
   flex: 1;
   padding: 4px 48px 32px;
-  display: flex;
-  flex-direction: column;
   gap: 20px;
 }
 
@@ -1883,8 +1799,6 @@ button.support-row {
   min-height: 52px;
   padding: 10px 8px;
   background: var(--surface-row);
-  display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 5px;
@@ -1903,16 +1817,12 @@ button.support-row {
 .diag-encoder-name {
   font-size: 13px;
   font-weight: 600;
-  color: var(--ink-primary);
   white-space: nowrap;
 }
 
 .diag-row {
   min-height: 54px;
   padding: 12px 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 14px;
 }
 
@@ -1923,14 +1833,11 @@ button.support-row {
   font-size: 13px;
   font-weight: 500;
   color: var(--ink-body);
-  flex-shrink: 0;
 }
 
 .status-dot {
   width: 8px;
   height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
 }
 
 .status-dot.ok {

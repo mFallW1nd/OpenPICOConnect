@@ -129,6 +129,17 @@ export function VstColorPickerModal({
     updateAlpha(e.clientX);
   };
 
+  const handlePointerRelease = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    setDragTarget(null);
+    const el = e.currentTarget;
+    if (
+      typeof el.releasePointerCapture === 'function' &&
+      (typeof el.hasPointerCapture !== 'function' || el.hasPointerCapture(e.pointerId))
+    ) {
+      el.releasePointerCapture(e.pointerId);
+    }
+  };
+
   const handleByteInput = (channel: 0 | 1 | 2, raw: string): void => {
     const parsed = Number.parseInt(raw, 10);
     const clamped = Number.isNaN(parsed) ? 0 : Math.min(255, Math.max(0, parsed));
@@ -176,8 +187,8 @@ export function VstColorPickerModal({
             updateSv(e.clientX, e.clientY);
           }
         }}
-        onPointerUp={() => setDragTarget(null)}
-        onPointerCancel={() => setDragTarget(null)}
+        onPointerUp={handlePointerRelease}
+        onPointerCancel={handlePointerRelease}
       >
         <div className="vst-sv-clip" style={{ backgroundColor: pureHueHex }}>
           <div className="vst-sv-white" />
@@ -209,7 +220,8 @@ export function VstColorPickerModal({
             updateHue(e.clientX);
           }
         }}
-        onPointerUp={() => setDragTarget(null)}
+        onPointerUp={handlePointerRelease}
+        onPointerCancel={handlePointerRelease}
         onKeyDown={(e) => {
           if (e.key === 'ArrowRight') {
             setCurrentRgb(hsvToRgbNormalized((hsv.h + 5) % 360, hsv.s, hsv.v));
@@ -242,7 +254,8 @@ export function VstColorPickerModal({
             updateAlpha(e.clientX);
           }
         }}
-        onPointerUp={() => setDragTarget(null)}
+        onPointerUp={handlePointerRelease}
+        onPointerCancel={handlePointerRelease}
         onKeyDown={(e) => {
           if (e.key === 'ArrowRight') {
             setTransparencyPct((p) => Math.min(100, p + 5));
