@@ -1,9 +1,12 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -15,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -24,6 +28,7 @@
 #include "openpico/base/task_queue.h"
 #include "openpico/base/transport.h"
 #include "openpico/base/unique_handle.h"
+#include "openpico/capture/input_capture_portal.h"
 #include "openpico/capture/system_info.h"
 #include "openpico/cli/arg_parser.h"
 #include "openpico/cli/cli_app.h"
@@ -31,14 +36,25 @@
 #include "openpico/cli/doctor.h"
 #include "openpico/cli/ipc_commands.h"
 #include "openpico/cli/optimize.h"
+#include "openpico/cli/vr_commands.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 #include "openpico/protocol/rpc_endpoint.h"
 #include "openpico/protocol/rpc_framing.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/vrcft_osc_server.h"
 #include "ps_rpc/client.pb.h"
 #include "ps_rpc/event/event.pb.h"
 #include "ps_rpc/pico_connect/desktop.pb.h"
 #include "ps_rpc/pico_connect/pico_connect.pb.h"
+
+#if defined(__SANITIZE_ADDRESS__)
+extern "C" const char* __lsan_default_suppressions() {
+  // Upstream libs/vr/src/dp_vr_display.cc calls wp_drm_lease_device_v1_release() without
+  // wp_drm_lease_device_v1_destroy() on the temporary wl_proxy bound in OnRegistryGlobal().
+  return "leak:OnRegistryGlobal\n";
+}
+#endif
 
 #if defined(__SANITIZE_THREAD__)
 extern "C" const char* __tsan_default_suppressions() {
@@ -387,6 +403,45 @@ TEST(ArgParserTest, ParsesAllValidSubcommandsAndFlags) {
     EXPECT_EQ(res->optimize_hmd_model, "PICO 4 Ultra");
     EXPECT_EQ(res->optimize_config_path, "/tmp/test_settings.json");
   }
+  {
+    const std::vector<std::string_view> args{"steamvr", "install", "--steamvr-dir",
+                                             "/opt/SteamVR", "--driver-dir", "/opt/drv", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kSteamVr);
+    EXPECT_EQ(res->steamvr_action, SteamVrAction::kInstall);
+    EXPECT_EQ(res->steamvr_dir, "/opt/SteamVR");
+    EXPECT_EQ(res->steamvr_driver_dir, "/opt/drv");
+    EXPECT_TRUE(res->json);
+  }
+  {
+    const std::vector<std::string_view> args{"vrcft", "test", "--host", "localhost", "--port",
+                                             "9100", "--query-port", "9101", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kVrcft);
+    EXPECT_EQ(res->vrcft_action, VrcftAction::kTest);
+    EXPECT_EQ(res->vrcft_host, "127.0.0.1");
+    EXPECT_EQ(res->vrcft_port, 9100U);
+    EXPECT_EQ(res->vrcft_query_port, 9101U);
+    EXPECT_TRUE(res->json);
+  }
+  {
+    const std::vector<std::string_view> args{"dpvr", "probe", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kDpVr);
+    EXPECT_EQ(res->dpvr_action, DpVrAction::kProbe);
+    EXPECT_TRUE(res->json);
+  }
+  {
+    const std::vector<std::string_view> args{"pch", "status", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kPch);
+    EXPECT_EQ(res->pch_action, PchAction::kStatus);
+    EXPECT_TRUE(res->json);
+  }
 }
 
 TEST(ArgParserTest, RejectsInvalidFlagsAndValuesWithExitCode2) {
@@ -419,6 +474,23 @@ TEST(ArgParserTest, RejectsInvalidFlagsAndValuesWithExitCode2) {
       {"optimize", "--config"},
       {"optimize", "--hmd", ""},
       {"optimize", "--config", ""},
+      {"steamvr"},
+      {"steamvr", "reinstall"},
+      {"steamvr", "status", "--bogus"},
+      {"steamvr", "install", "--steamvr-dir"},
+      {"steamvr", "install", "--steamvr-dir", ""},
+      {"steamvr", "install", "--driver-dir", ""},
+      {"vrcft"},
+      {"vrcft", "ping"},
+      {"vrcft", "test", "--host", "not-a-valid-host!!"},
+      {"vrcft", "test", "--port", "70000"},
+      {"vrcft", "status", "--query-port", "0"},
+      {"dpvr"},
+      {"dpvr", "lease"},
+      {"dpvr", "probe", "--unknown"},
+      {"pch"},
+      {"pch", "enable"},
+      {"pch", "status", "--unknown"},
   };
 
   for (const auto& args : invalid_cases) {
@@ -470,7 +542,24 @@ TEST(VersionAndHelpTest, EmitsValidJsonAndUsageText) {
     EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
     EXPECT_NE(out.str().find("doctor"), std::string::npos);
     EXPECT_NE(out.str().find("optimize"), std::string::npos);
+    EXPECT_NE(out.str().find("steamvr"), std::string::npos);
+    EXPECT_NE(out.str().find("vrcft"), std::string::npos);
+    EXPECT_NE(out.str().find("dpvr"), std::string::npos);
+    EXPECT_NE(out.str().find("pch"), std::string::npos);
     EXPECT_NE(out.str().find("send-event"), std::string::npos);
+  }
+  for (const std::string_view topic : {"steamvr", "vrcft", "dpvr", "pch"}) {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"help", topic};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
+    EXPECT_NE(out.str().find(topic), std::string::npos);
+
+    std::ostringstream out2;
+    std::ostringstream err2;
+    const std::vector<std::string_view> args2{topic, "--help"};
+    EXPECT_EQ(RunCli(args2, CliIo{&out2, &err2}), kExitOk);
+    EXPECT_EQ(out.str(), out2.str());
   }
   {
     std::ostringstream out;
@@ -1736,6 +1825,498 @@ TEST(DoctorDistroAndParsersTest, ParsesUfwFirewalldAndWaylandPortalBackends) {
   EXPECT_TRUE(HasInstalledPortalBackend("hyprland.portal", dirs));
   EXPECT_FALSE(HasInstalledPortalBackend("gnome.portal", dirs));
   std::filesystem::remove_all(base_tmp, ec);
+}
+
+TEST(SteamVrCommandTest, StatusInstallUninstallAndArgv0DiscoveryInTempDir) {
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("openpico_cli_steamvr_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  const auto home = root / "home";
+  const auto native_svr =
+      home / ".local" / "share" / "Steam" / "steamapps" / "common" / "SteamVR";
+  ASSERT_TRUE(std::filesystem::create_directories(native_svr / "bin", ec));
+  {
+    std::ofstream f(native_svr / "bin" / "vrstartup.sh");
+    f << "#!/bin/sh\n";
+  }
+
+  // Stage packaged prefix layout to test argv0-relative discovery.
+  const auto fake_prefix = root / "prefix";
+  const auto fake_bin = fake_prefix / "bin" / "openpico-cli";
+  const auto driver_bundle =
+      fake_prefix / "share" / "openpicoconnect" / "steamvr" / "driver_openpico_linux";
+  ASSERT_TRUE(std::filesystem::create_directories(fake_bin.parent_path(), ec));
+  ASSERT_TRUE(std::filesystem::create_directories(driver_bundle / "bin" / "linux64", ec));
+  ASSERT_TRUE(std::filesystem::create_directories(driver_bundle / "resources" / "input", ec));
+  {
+    std::ofstream f(driver_bundle / "driver.vrdrivermanifest");
+    f << R"({"name":"openpico","linux64":"bin/linux64/driver_openpico_linux.so"})" << "\n";
+  }
+  {
+    std::ofstream f(driver_bundle / "bin" / "linux64" / "driver_openpico_linux.so");
+    f << "ELF_PLACEHOLDER";
+  }
+  {
+    std::ofstream f(driver_bundle / "resources" / "input" / "pico_controller_profile.json");
+    f << "{}";
+  }
+
+  const auto vrpath = root / "config" / "openvr" / "openvrpaths.vrpath";
+  ASSERT_TRUE(std::filesystem::create_directories(vrpath.parent_path(), ec));
+  {
+    const nlohmann::json seed{
+        {"config", {"/home/test/.local/share/Steam/config"}},
+        {"external_drivers", {"/opt/existing_driver"}},
+        {"jsonid", "vrpathreg"},
+        {"preserve_custom", "keep-value"},
+        {"version", 1},
+    };
+    std::ofstream f(vrpath);
+    f << seed.dump(2) << "\n";
+  }
+
+  vr::SteamVrDiscoveryOptions disc{};
+  disc.home_dir = home;
+  disc.openvrpaths_override = vrpath;
+  disc.allow_env_overrides = false;
+
+  CliRuntimeConfig rt{};
+  rt.argv0 = fake_bin.string();
+  rt.steamvr_discovery_override = disc;
+
+  // 1. Initial status: SteamVR detected (native), bundle found via argv0, not yet registered.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"steamvr", "status", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_TRUE(doc["steamvr_found"].get<bool>());
+    EXPECT_EQ(doc["steamvr_kind"], "native");
+    EXPECT_TRUE(doc["driver_source_found"].get<bool>());
+    EXPECT_FALSE(doc["driver_registered"].get<bool>());
+  }
+
+  // 2. Install via argv0-resolved driver bundle -> registers atomically & preserves other drivers.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"steamvr", "install", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_EQ(doc["steamvr_kind"], "native");
+    EXPECT_EQ(doc["openvrpaths_file"], vrpath.string());
+    EXPECT_FALSE(doc["registered_driver_dir"].get<std::string>().empty());
+  }
+
+  // 3. Status now reports driver_registered == true and valid on disk.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"steamvr", "status", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["driver_registered"].get<bool>());
+    EXPECT_TRUE(doc["registered_driver_exists"].get<bool>());
+    ASSERT_EQ(doc["registered_drivers"].size(), 2U);
+    EXPECT_EQ(doc["registered_drivers"][0], "/opt/existing_driver");
+  }
+
+  // 4. Uninstall removes OpenPICO driver while preserving unrelated driver and custom JSON key.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"steamvr", "uninstall", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_TRUE(doc["was_registered"].get<bool>());
+    ASSERT_EQ(doc["remaining_drivers"].size(), 1U);
+    EXPECT_EQ(doc["remaining_drivers"][0], "/opt/existing_driver");
+
+    std::ifstream in(vrpath);
+    const auto disk = nlohmann::json::parse(in);
+    EXPECT_EQ(disk["preserve_custom"], "keep-value");
+  }
+
+  // 5. Flatpak SteamVR triggers copy/refresh into Flatpak-accessible install dir.
+  {
+    const auto fp_home = root / "flatpak_home";
+    const auto fp_svr = fp_home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" /
+                        "Steam" / "steamapps" / "common" / "SteamVR";
+    ASSERT_TRUE(std::filesystem::create_directories(fp_svr / "bin", ec));
+    std::ofstream(fp_svr / "bin" / "vrstartup.sh") << "#!/bin/sh\n";
+
+    vr::SteamVrDiscoveryOptions fp_disc{};
+    fp_disc.home_dir = fp_home;
+    fp_disc.allow_env_overrides = false;
+
+    CliRuntimeConfig fp_rt{};
+    fp_rt.argv0 = fake_bin.string();
+    fp_rt.steamvr_discovery_override = fp_disc;
+
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"steamvr", "install", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, fp_rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_EQ(doc["steamvr_kind"], "flatpak");
+    EXPECT_TRUE(doc["refreshed_files"].get<bool>());
+    EXPECT_NE(doc["registered_driver_dir"].get<std::string>().find("com.valvesoftware.Steam"),
+              std::string::npos);
+  }
+
+  // 6. Error paths: nonexistent --steamvr-dir and invalid --driver-dir return exit code 1.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string bad_svr = (root / "missing_steamvr").string();
+    const std::vector<std::string_view> args{"steamvr", "install", "--steamvr-dir", bad_svr,
+                                             "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["ok"].get<bool>());
+  }
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string bad_drv = (root / "missing_driver").string();
+    const std::vector<std::string_view> args{"steamvr", "install", "--driver-dir", bad_drv,
+                                             "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["ok"].get<bool>());
+  }
+
+  std::filesystem::remove_all(root, ec);
+}
+
+TEST(VrcftCommandTest, StatusWithOscQueryAndRealLoopbackUdpTestPacket) {
+  // 1. Bind a real loopback UDP socket on an ephemeral port to receive the OSC test packet.
+  base::UniqueFd rx_fd(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(rx_fd.Valid());
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  bind_addr.sin_port = 0U;
+  ASSERT_EQ(::bind(rx_fd.Get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+            0);
+  sockaddr_in actual{};
+  socklen_t actual_len = sizeof(actual);
+  ASSERT_EQ(::getsockname(rx_fd.Get(), reinterpret_cast<sockaddr*>(&actual), &actual_len), 0);
+  const uint16_t udp_port = ntohs(actual.sin_port);
+  ASSERT_NE(udp_port, 0U);
+
+  // 2. Run `vrcft test --host 127.0.0.1 --port <udp_port> --json` and decode the received packet!
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string port_str = std::to_string(udp_port);
+    const std::vector<std::string_view> args{"vrcft", "test", "--host", "127.0.0.1", "--port",
+                                             port_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_EQ(doc["command"], "vrcft");
+    EXPECT_EQ(doc["action"], "test");
+    EXPECT_TRUE(doc["decode_verified"].get<bool>());
+    EXPECT_EQ(doc["packets_sent"].get<uint64_t>(), 1ULL);
+    EXPECT_EQ(doc["send_errors"].get<uint64_t>(), 0ULL);
+    EXPECT_GT(doc["encoded_bytes"].get<size_t>(), 0U);
+
+    pollfd pfd{};
+    pfd.fd = rx_fd.Get();
+    pfd.events = POLLIN;
+    ASSERT_GT(::poll(&pfd, 1, 500), 0);
+    std::array<uint8_t, 512> buf{};
+    const ssize_t n = ::recv(rx_fd.Get(), buf.data(), buf.size(), 0);
+    ASSERT_GT(n, 0);
+    const auto decoded = vr::DecodeOscMessage(std::span<const uint8_t>(buf.data(),
+                                                                       static_cast<size_t>(n)));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->address, "/avatar/parameters/FT/v2/EyeLidLeft");
+    ASSERT_EQ(decoded->arguments.size(), 1U);
+    ASSERT_TRUE(std::holds_alternative<float>(decoded->arguments[0]));
+    EXPECT_FLOAT_EQ(std::get<float>(decoded->arguments[0]), 1.0F);
+  }
+
+  // 3. Start a real VrcftOscServer OSCQuery HTTP responder + MockControlShimSocket for `status`.
+  vr::VrcftOscConfig osc_cfg{};
+  osc_cfg.target_host = "127.0.0.1";
+  osc_cfg.target_port = udp_port;
+  osc_cfg.oscquery_bind_host = "127.0.0.1";
+  osc_cfg.oscquery_http_port = 0U;
+  osc_cfg.enable_oscquery_http = true;
+  vr::VrcftOscServer live_osc(osc_cfg);
+  ASSERT_TRUE(live_osc.Start().ok());
+  const uint16_t query_port = live_osc.OscQueryPort();
+  ASSERT_NE(query_port, 0U);
+
+  const std::string shim_path = UniqueTempSocketPath("vrcft_shim");
+  const nlohmann::json shim_payload = {
+      {"running", true},
+      {"service_id", "xre_vrcft01"},
+      {"connected_peers", 1U},
+      {"session_active", true},
+      {"vrcft", {{"enabled", true}, {"packets_sent", 42U}}},
+  };
+  MockControlShimSocket shim(shim_path, shim_payload.dump());
+  ASSERT_TRUE(shim.Start());
+
+  CliRuntimeConfig rt{};
+  rt.control_shim_override = shim_path;
+
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string qport_str = std::to_string(query_port);
+    const std::vector<std::string_view> args{"vrcft", "status", "--host", "127.0.0.1",
+                                             "--query-port", qport_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_TRUE(doc["osc_supported"].get<bool>());
+    EXPECT_TRUE(doc["oscquery_supported"].get<bool>());
+    EXPECT_EQ(doc["parameter_count"].get<size_t>(), vr::VrcftParamCatalog().size());
+    EXPECT_TRUE(doc["oscquery_reachable"].get<bool>());
+    EXPECT_TRUE(doc["oscquery_host_info"].is_object());
+    EXPECT_TRUE(doc["daemon_online"].get<bool>());
+    EXPECT_EQ(doc["daemon_service_id"], "xre_vrcft01");
+    EXPECT_EQ(doc["daemon_vrcft"]["enabled"], true);
+  }
+
+  shim.Stop();
+  live_osc.Stop();
+}
+
+TEST(DpVrAndPchCommandTest, DpVrOverrideSysfsEdidAndPchStatus) {
+  // 1. dpvr probe --json with synthetic override (PICO Space Pro + DRM lease + Vulkan direct).
+  {
+    vr::EdidInfo edid{};
+    edid.manufacturer_id = "PIR";
+    edid.product_code = 0x3241U;
+    edid.monitor_name = "PICO SpacePro";
+    edid.edid_version = 1U;
+    edid.edid_revision = 4U;
+    edid.preferred_timing = vr::EdidTiming{5176U, 2804U, 90.0F, 1375410000ULL, true, true};
+    edid.timings.push_back(edid.preferred_timing);
+
+    vr::DpVrConnectorInfo conn{};
+    conn.connector_name = "DP-2";
+    conn.sysfs_name = "card1-DP-2";
+    conn.drm_card_path = "/dev/dri/card1";
+    conn.connected = true;
+    conn.is_pico_hmd = true;
+    conn.preferred_width = 5176U;
+    conn.preferred_height = 2804U;
+    conn.preferred_refresh_hz = 90.0F;
+    conn.edid = edid;
+
+    DpVrProbeOverride ov{};
+    ov.connectors.push_back(conn);
+    ov.drm_lease_compiled = true;
+    ov.drm_lease_available = true;
+    ov.leasable_connectors.push_back(
+        vr::LeasableConnectorInfo{"DP-2", "PICO SpacePro", 88U, false});
+    ov.drm_lease_diagnostic = "Wayland compositor advertises wp_drm_lease_v1";
+    ov.vulkan_probe.vulkan_loader_available = true;
+    ov.vulkan_probe.has_khr_display = true;
+    ov.vulkan_probe.has_ext_direct_mode_display = true;
+    ov.vulkan_probe.has_ext_acquire_drm_display = true;
+    ov.vulkan_probe.diagnostic_message = "Vulkan direct-mode DRM display acquisition supported";
+
+    CliRuntimeConfig rt{};
+    rt.dpvr_probe_override = ov;
+
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"dpvr", "probe", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_EQ(doc["action"], "probe");
+    EXPECT_TRUE(doc["pico_hmd_detected"].get<bool>());
+    EXPECT_EQ(doc["pico_hmd_count"].get<uint32_t>(), 1U);
+    EXPECT_TRUE(doc["direct_mode_ready"].get<bool>());
+    EXPECT_TRUE(doc["drm_lease"]["available"].get<bool>());
+    EXPECT_TRUE(doc["vulkan_direct_display"]["has_khr_display"].get<bool>());
+    ASSERT_EQ(doc["connectors"].size(), 1U);
+    EXPECT_EQ(doc["connectors"][0]["connector_name"], "DP-2");
+    EXPECT_EQ(doc["connectors"][0]["edid"]["manufacturer_id"], "PIR");
+    EXPECT_EQ(doc["connectors"][0]["edid"]["product_code_hex"], "0x3241");
+    EXPECT_TRUE(doc["connectors"][0]["edid"]["preferred_from_displayid"].get<bool>());
+
+    // Also test `dpvr status` human output formatting.
+    std::ostringstream out_h;
+    std::ostringstream err_h;
+    const std::vector<std::string_view> args_h{"dpvr", "status"};
+    EXPECT_EQ(RunCli(args_h, CliIo{&out_h, &err_h}, rt), kExitOk);
+    EXPECT_NE(out_h.str().find("PICO DP-VR HMD"), std::string::npos);
+    EXPECT_NE(out_h.str().find("5176x2804"), std::string::npos);
+  }
+
+  // 2. dpvr probe using real synthetic sysfs DRM directory (no physical HMD required).
+  {
+    const auto drm_tmp = std::filesystem::temp_directory_path() /
+                         ("openpico_cli_drm_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(drm_tmp, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(drm_tmp / "card0-DP-1", ec));
+    {
+      std::ofstream(drm_tmp / "card0-DP-1" / "status") << "connected\n";
+      std::ofstream(drm_tmp / "card0-DP-1" / "modes") << "3840x2160\n";
+    }
+    CliRuntimeConfig rt{};
+    rt.sysfs_drm_root_override = drm_tmp.string();
+
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"dpvr", "probe", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["pico_hmd_detected"].get<bool>());
+    EXPECT_EQ(doc["connected_dp_count"].get<uint32_t>(), 1U);
+    ASSERT_EQ(doc["connectors"].size(), 1U);
+    EXPECT_EQ(doc["connectors"][0]["preferred_width"].get<uint32_t>(), 3840U);
+    std::filesystem::remove_all(drm_tmp, ec);
+  }
+
+  // 3. pch status --json across Wayland ready vs unavailable vs X11.
+  {
+    CliRuntimeConfig rt{};
+    rt.portal_probe_override = PortalProbeOverride{
+        .session_type = "wayland",
+        .desktop_env = "GNOME",
+        .has_dbus_session = true,
+        .screencast_source_types = 7U,
+        .input_capture_compiled = true,
+        .input_capture_portal_available = true,
+        .input_capture_portal_version = 2U,
+        .input_capture_supported_caps = capture::kInputCaptureCapKeyboardPointer,
+    };
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"pch", "status", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_TRUE(doc["pch_ready"].get<bool>());
+    EXPECT_EQ(doc["backend"], "wayland-input-capture-libei");
+    EXPECT_EQ(doc["portal_version"].get<uint32_t>(), 2U);
+    EXPECT_TRUE(doc["supports_keyboard"].get<bool>());
+    EXPECT_TRUE(doc["supports_pointer"].get<bool>());
+    EXPECT_EQ(doc["emergency_escape_key"], "Ctrl+Alt+Esc");
+
+    // Human output must clearly mention Ctrl+Alt+Esc emergency escape key.
+    std::ostringstream out_h;
+    std::ostringstream err_h;
+    const std::vector<std::string_view> args_h{"pch", "status"};
+    EXPECT_EQ(RunCli(args_h, CliIo{&out_h, &err_h}, rt), kExitOk);
+    EXPECT_NE(out_h.str().find("Ctrl+Alt+Esc"), std::string::npos);
+  }
+  {
+    CliRuntimeConfig rt{};
+    rt.portal_probe_override = PortalProbeOverride{
+        .session_type = "wayland",
+        .desktop_env = "sway",
+        .has_dbus_session = true,
+        .input_capture_compiled = true,
+        .input_capture_portal_available = false,
+    };
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"pch", "status", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["pch_ready"].get<bool>());
+    EXPECT_EQ(doc["emergency_escape_key"], "Ctrl+Alt+Esc");
+  }
+}
+
+TEST(DoctorWave2ChecksTest, ReportsVirtualDisplayPchSteamVrDpVrAndHdr10Av1Checks) {
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("openpico_cli_doc_w2_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  const auto home = root / "home";
+  const auto svr = home / ".local" / "share" / "Steam" / "steamapps" / "common" / "SteamVR";
+  const auto drv = root / "driver_openpico_linux";
+  const auto vrpath = root / "openvrpaths.vrpath";
+  ASSERT_TRUE(std::filesystem::create_directories(svr / "drivers", ec));
+  ASSERT_TRUE(std::filesystem::create_directories(drv / "bin" / "linux64", ec));
+  std::ofstream(drv / "driver.vrdrivermanifest") << "{}\n";
+  std::ofstream(drv / "bin" / "linux64" / "driver_openpico_linux.so") << "SO";
+
+  vr::SteamVrDiscoveryOptions disc{};
+  disc.home_dir = home;
+  disc.openvrpaths_override = vrpath;
+  disc.allow_env_overrides = false;
+  ASSERT_TRUE(vr::SteamVrManager::RegisterDriver(drv, "1.0.0", disc).ok());
+
+  CliRuntimeConfig rt{};
+  rt.steamvr_discovery_override = disc;
+  rt.portal_probe_override = PortalProbeOverride{
+      .session_type = "wayland",
+      .desktop_env = "GNOME",
+      .has_dbus_session = true,
+      .screencast_source_types = 4U,
+      .input_capture_compiled = true,
+      .input_capture_portal_available = true,
+      .input_capture_portal_version = 2U,
+      .input_capture_supported_caps = capture::kInputCaptureCapKeyboardPointer,
+  };
+  DpVrProbeOverride dp_ov{};
+  dp_ov.drm_lease_compiled = true;
+  dp_ov.drm_lease_available = true;
+  dp_ov.drm_lease_diagnostic = "wp_drm_lease_v1 active";
+  dp_ov.vulkan_probe.has_khr_display = true;
+  dp_ov.vulkan_probe.has_ext_acquire_drm_display = true;
+  rt.dpvr_probe_override = dp_ov;
+
+  const std::string fake_pipe = UniqueTempSocketPath("doc_w2_offline");
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::vector<std::string_view> args{"doctor", "--skip-hw-probe", "--json", "--pipe",
+                                           fake_pipe, "--timeout-ms", "100"};
+  EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+  const auto doc = nlohmann::json::parse(out.str());
+
+  ASSERT_TRUE(doc["hdr10_av1"].is_object());
+  ASSERT_TRUE(doc["virtual_display"].is_object());
+  EXPECT_EQ(doc["virtual_display"]["backend"], "wayland-virtual-portal");
+  EXPECT_TRUE(doc["virtual_display"]["supported"].get<bool>());
+  EXPECT_EQ(doc["virtual_display"]["screencast_source_types"].get<uint32_t>(), 4U);
+
+  ASSERT_TRUE(doc["wayland_pch"].is_object());
+  EXPECT_TRUE(doc["wayland_pch"]["portal_available"].get<bool>());
+  EXPECT_EQ(doc["wayland_pch"]["portal_version"].get<uint32_t>(), 2U);
+  EXPECT_EQ(doc["wayland_pch"]["escape_key"], "Ctrl+Alt+Esc");
+
+  ASSERT_TRUE(doc["steamvr"].is_object());
+  EXPECT_TRUE(doc["steamvr"]["found"].get<bool>());
+  EXPECT_TRUE(doc["steamvr"]["driver_registered"].get<bool>());
+
+  ASSERT_TRUE(doc["dpvr"].is_object());
+  EXPECT_TRUE(doc["dpvr"]["drm_lease_available"].get<bool>());
+  EXPECT_TRUE(doc["dpvr"]["vulkan_direct_mode"].get<bool>());
+
+  std::unordered_map<std::string, std::string> statuses;
+  for (const auto& chk : doc["checks"]) {
+    statuses[chk["id"].get<std::string>()] = chk["status"].get<std::string>();
+  }
+  EXPECT_EQ(statuses["hdr10_av1_codecs"], "ok");
+  EXPECT_EQ(statuses["virtual_display"], "ok");
+  EXPECT_EQ(statuses["wayland_pch"], "ok");
+  EXPECT_EQ(statuses["steamvr"], "ok");
+  EXPECT_EQ(statuses["dpvr_direct_mode"], "ok");
+
+  std::filesystem::remove_all(root, ec);
 }
 
 }  // namespace

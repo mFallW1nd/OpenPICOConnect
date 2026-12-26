@@ -26,5 +26,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  return openpico::cli::RunCli(args, openpico::cli::CliIo{&std::cout, &std::cerr});
+  openpico::cli::CliRuntimeConfig runtime{};
+  if (argc > 0 && argv[0] != nullptr) {
+    runtime.argv0 = argv[0];
+  }
+  return openpico::cli::RunCli(args, openpico::cli::CliIo{&std::cout, &std::cerr}, runtime);
 }

@@ -8,6 +8,7 @@ add_library(openpico_cli_lib STATIC
   src/ipc_commands.cc
   src/logs_export.cc
   src/optimize.cc
+  src/vr_commands.cc
 )
 add_library(openpico::cli_lib ALIAS openpico_cli_lib)
 
@@ -25,6 +26,7 @@ target_link_libraries(openpico_cli_lib
     openpico::capture_core
     openpico::media_video
     openpico::media_audio
+    openpico::vr
     openpico::proto
     nlohmann_json::nlohmann_json
 )
@@ -50,6 +52,7 @@ if(OPENPICO_HAS_WAYLAND)
   target_compile_definitions(openpico_cli_lib PRIVATE OPENPICO_CLI_HAS_WAYLAND=1)
 endif()
 if(OPENPICO_HAS_GIO)
+  target_link_libraries(openpico_cli_lib PRIVATE PkgConfig::GIO)
   target_compile_definitions(openpico_cli_lib PRIVATE OPENPICO_CLI_HAS_GIO=1)
 endif()
 if(OPENPICO_HAS_LIBEI)

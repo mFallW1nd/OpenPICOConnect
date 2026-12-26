@@ -53,6 +53,7 @@ makedepends=(
   'pnpm'
   'vulkan-headers'
   'vulkan-icd-loader'
+  'wayland-protocols'
 )
 optdepends=(
   'wireplumber: PipeWire session manager for automatic virtual speaker/mic routing'

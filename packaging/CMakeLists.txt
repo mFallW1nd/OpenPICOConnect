@@ -98,6 +98,25 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/LICENSE")
   )
 endif()
 
+# Install native Linux SteamVR Direct-Mode driver bundle (`driver_openpico_linux`)
+if(TARGET driver_openpico_linux)
+  install(TARGETS driver_openpico_linux
+    LIBRARY DESTINATION "${CMAKE_INSTALL_DATADIR}/openpicoconnect/steamvr/driver_openpico_linux/bin/linux64"
+  )
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/steamvr_driver/resources/driver.vrdrivermanifest")
+  install(FILES "${PROJECT_SOURCE_DIR}/steamvr_driver/resources/driver.vrdrivermanifest"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/openpicoconnect/steamvr/driver_openpico_linux"
+  )
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/steamvr_driver/resources/input/pico_controller_profile.json")
+  install(FILES "${PROJECT_SOURCE_DIR}/steamvr_driver/resources/input/pico_controller_profile.json"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/openpicoconnect/steamvr/driver_openpico_linux/resources/input"
+  )
+endif()
+
 # Install built static frontend UI assets when ui/dist is present
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/ui/dist/"
   DESTINATION "${CMAKE_INSTALL_DATADIR}/openpicoconnect/ui"
@@ -121,9 +140,12 @@ set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
 string(CONCAT CPACK_PACKAGE_DESCRIPTION
   "OpenPICOConnect is an open-source (Apache-2.0), wire-compatible Linux host\n"
   "for PICO Space Pro (and PICO 4 Ultra / PICO 4 / PICO Neo3, PICO Connect\n"
-  "v20.6.7) supporting Wayland/PipeWire/X11 desktop streaming, hardware video\n"
-  "encoding (NVENC, VA-API), virtual PipeWire audio, uinput Smart Type input,\n"
-  "and Wi-Fi/USB headsets."
+  "v20.6.7) featuring Wayland/PipeWire/X11 desktop streaming, Wayland virtual\n"
+  "displays & PCH (InputCapture + libei), HDR10 HEVC Main10 and AV1 hardware\n"
+  "encoding (NVENC, VA-API), native SteamVR Linux direct-mode driver, VRCFT\n"
+  "OSC/OSCQuery face & eye tracking, DP-VR direct mode (wp_drm_lease_v1 /\n"
+  "VK_KHR_display), virtual PipeWire audio, uinput Smart Type input, and\n"
+  "Wi-Fi/USB headsets."
 )
 if(EXISTS "${PROJECT_SOURCE_DIR}/LICENSE")
   set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")

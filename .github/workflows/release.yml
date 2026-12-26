@@ -127,6 +127,7 @@ jobs:
             libdrm-dev \
             libgbm-dev \
             libwayland-dev \
+            wayland-protocols \
             libei-dev \
             libevdev-dev \
             libx11-dev \
@@ -190,6 +191,9 @@ jobs:
             "share/applications/openpico-connect.desktop"
             "share/icons/hicolor/scalable/apps/openpico-connect.svg"
             "share/openpicoconnect/ui/index.html"
+            "share/openpicoconnect/steamvr/driver_openpico_linux/bin/linux64/driver_openpico_linux.so"
+            "share/openpicoconnect/steamvr/driver_openpico_linux/driver.vrdrivermanifest"
+            "share/openpicoconnect/steamvr/driver_openpico_linux/resources/input/pico_controller_profile.json"
             "share/doc/openpicoconnect/LICENSE"
           )
           deb_listing="$(dpkg-deb -c "${deb_file}")"
@@ -259,6 +263,7 @@ jobs:
             libdrm-devel \
             mesa-libgbm-devel \
             wayland-devel \
+            wayland-protocols-devel \
             libei-devel \
             libevdev-devel \
             libX11-devel \
@@ -321,6 +326,9 @@ jobs:
             "/usr/share/applications/openpico-connect.desktop"
             "/usr/share/icons/hicolor/scalable/apps/openpico-connect.svg"
             "/usr/share/openpicoconnect/ui/index.html"
+            "/usr/share/openpicoconnect/steamvr/driver_openpico_linux/bin/linux64/driver_openpico_linux.so"
+            "/usr/share/openpicoconnect/steamvr/driver_openpico_linux/driver.vrdrivermanifest"
+            "/usr/share/openpicoconnect/steamvr/driver_openpico_linux/resources/input/pico_controller_profile.json"
             "/usr/share/doc/openpicoconnect/LICENSE"
           )
           rpm_listing="$(rpm -qlp "${rpm_file}")"
@@ -485,6 +493,9 @@ jobs:
             "usr/share/applications/openpico-connect.desktop"
             "usr/share/icons/hicolor/scalable/apps/openpico-connect.svg"
             "usr/share/openpicoconnect/ui/index.html"
+            "usr/share/openpicoconnect/steamvr/driver_openpico_linux/bin/linux64/driver_openpico_linux.so"
+            "usr/share/openpicoconnect/steamvr/driver_openpico_linux/driver.vrdrivermanifest"
+            "usr/share/openpicoconnect/steamvr/driver_openpico_linux/resources/input/pico_controller_profile.json"
             "usr/share/doc/openpicoconnect/LICENSE"
             "usr/share/licenses/openpicoconnect/LICENSE"
           )

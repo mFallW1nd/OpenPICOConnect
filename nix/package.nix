@@ -37,6 +37,7 @@
   vulkan-loader,
   wayland,
   wayland-protocols,
+  wayland-scanner,
   webkitgtk_4_1,
   wl-clipboard,
   xclip,
@@ -112,6 +113,7 @@ gcc14Stdenv.mkDerivation {
     ninja
     pkg-config
     protobuf
+    wayland-scanner
     makeWrapper
     wrapGAppsHook3
   ];

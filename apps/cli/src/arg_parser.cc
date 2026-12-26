@@ -62,6 +62,28 @@ bool IsValidIpv4(std::string_view ip) noexcept {
   return ::inet_pton(AF_INET, tmp.c_str(), &addr) == 1;
 }
 
+bool ParseVrcftHost(std::string_view raw, std::string* out_host) {
+  if (raw.empty() || raw.size() > 64U || out_host == nullptr) {
+    return false;
+  }
+  if (raw == "localhost") {
+    *out_host = "127.0.0.1";
+    return true;
+  }
+  std::string tmp(raw);
+  in_addr addr4{};
+  if (::inet_pton(AF_INET, tmp.c_str(), &addr4) == 1) {
+    *out_host = std::move(tmp);
+    return true;
+  }
+  in6_addr addr6{};
+  if (::inet_pton(AF_INET6, tmp.c_str(), &addr6) == 1) {
+    *out_host = std::move(tmp);
+    return true;
+  }
+  return false;
+}
+
 bool ParseTcpEndpoint(std::string_view endpoint, std::string* out_host,
                       uint16_t* out_port) {
   if (endpoint.empty() || out_host == nullptr || out_port == nullptr) {
@@ -167,9 +189,10 @@ std::string FormatUsage(std::string_view topic) {
   if (topic == "doctor") {
     oss << "Usage: openpico-cli doctor [--json] [--deep] [--pipe <path>] [--tcp <host:port>]\n"
         << "                           [--timeout-ms <ms>] [--skip-hw-probe]\n\n"
-        << "Run live Linux environment diagnostics (OS/Wayland, GPUs, NVENC/VA-API encoders,\n"
-        << "PipeWire, /dev/uinput & /dev/dri ACLs, libusb + udev, LAN/VPN routing, frames.sock,\n"
-        << "daemon). Pass --deep for a live hardware encode + ffmpeg pixel-decode self-test.\n";
+        << "Run live Linux environment diagnostics (OS/Wayland, GPUs, NVENC/VA-API HDR10/AV1\n"
+        << "encoders, PipeWire, /dev/uinput & /dev/dri ACLs, libusb + udev, LAN/VPN routing,\n"
+        << "Wayland Virtual Displays & PCH InputCapture, SteamVR driver, DP-VR Direct Mode,\n"
+        << "frames.sock, daemon). Pass --deep for a live hardware encode + ffmpeg decode test.\n";
     return oss.str();
   }
   if (topic == "status") {
@@ -224,6 +247,32 @@ std::string FormatUsage(std::string_view topic) {
         << "Pass --dry-run to preview recommendations without writing settings.json.\n";
     return oss.str();
   }
+  if (topic == "steamvr") {
+    oss << "Usage: openpico-cli steamvr install|uninstall|status [--steamvr-dir <path>]\n"
+        << "                            [--driver-dir <path>] [--json]\n\n"
+        << "Detect Linux SteamVR (native + Flatpak), locate the driver_openpico_linux bundle,\n"
+        << "and atomically register/unregister it in openvrpaths.vrpath.\n";
+    return oss.str();
+  }
+  if (topic == "vrcft") {
+    oss << "Usage: openpico-cli vrcft status|test [--host <ip>] [--port <1..65535>]\n"
+        << "                          [--query-port <1..65535>] [--timeout-ms <ms>] [--json]\n\n"
+        << "Inspect built-in VRCFaceTracking OSC/OSCQuery status (defaults: 127.0.0.1:9000,\n"
+        << "query port 9001) or transmit a validated OSC 1.0 test packet.\n";
+    return oss.str();
+  }
+  if (topic == "dpvr") {
+    oss << "Usage: openpico-cli dpvr probe|status [--timeout-ms <ms>] [--json]\n\n"
+        << "Probe PICO Space Pro / VR DisplayPort connectors, EDID/DisplayID timings,\n"
+        << "Wayland wp_drm_lease_v1 direct-mode leases, and Vulkan VK_KHR_display support.\n";
+    return oss.str();
+  }
+  if (topic == "pch") {
+    oss << "Usage: openpico-cli pch status [--json]\n\n"
+        << "Report Wayland PCH (org.freedesktop.portal.InputCapture v1/v2 + libei-1.0)\n"
+        << "availability, session type, and Ctrl+Alt+Esc emergency escape key guidance.\n";
+    return oss.str();
+  }
 
   oss << "OpenPICOConnect CLI — Linux host control & diagnostics\n"
       << "Protocol target: " << kProtocolTarget << "\n\n"
@@ -238,6 +287,10 @@ std::string FormatUsage(std::string_view topic) {
       << "  pair           Confirm or reject a wireless pairing request\n"
       << "  stream         Start or stop desktop streaming with codec/bitrate params\n"
       << "  audio          Update audio output route (hmd/pc/both) and microphone config\n"
+      << "  steamvr        Install, uninstall, or check Linux SteamVR direct-mode driver\n"
+      << "  vrcft          Check VRCFaceTracking OSC/OSCQuery status or send a test packet\n"
+      << "  dpvr           Probe or check DP-VR direct-mode displays and DRM leases\n"
+      << "  pch            Check Wayland PCH (InputCapture + libei) input capture status\n"
       << "  send-event     Send a raw JSON event through PICOConnectExternal::SendJsonEvent\n"
       << "  logs export    Collect redacted local logs and config into a directory or .tar.gz\n"
       << "  help [cmd]     Show help text for a command\n\n"
@@ -774,6 +827,170 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
             "Unknown option '" + std::string(arg) + "' for 'optimize'",
             "Run 'openpico-cli help optimize' for usage."});
       }
+    }
+    return opts;
+  }
+
+  if (cmd == "steamvr") {
+    opts.command = CommandKind::kSteamVr;
+    if (i >= args.size()) {
+      return std::unexpected(ParseError{
+          "Missing action for 'steamvr' (expected 'install', 'uninstall', or 'status')",
+          "Run 'openpico-cli help steamvr' for usage."});
+    }
+    const std::string_view action = args[i++];
+    if (action == "install") {
+      opts.steamvr_action = SteamVrAction::kInstall;
+    } else if (action == "uninstall") {
+      opts.steamvr_action = SteamVrAction::kUninstall;
+    } else if (action == "status") {
+      opts.steamvr_action = SteamVrAction::kStatus;
+    } else {
+      return std::unexpected(ParseError{
+          "Invalid 'steamvr' action '" + std::string(action) + "'",
+          "Expected 'install', 'uninstall', or 'status'."});
+    }
+    for (; i < args.size(); ++i) {
+      ParseError err{};
+      const int common_rc = TryConsumeCommonFlag(args, &i, &opts, &err);
+      if (common_rc < 0) return std::unexpected(std::move(err));
+      if (common_rc > 0) continue;
+
+      const std::string_view arg = args[i];
+      if (arg == "--steamvr-dir") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty()) {
+          return std::unexpected(ParseError{
+              "--steamvr-dir path must not be empty",
+              "Run 'openpico-cli help steamvr' for usage."});
+        }
+        opts.steamvr_dir = std::string(*val);
+      } else if (arg == "--driver-dir") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty()) {
+          return std::unexpected(ParseError{
+              "--driver-dir path must not be empty",
+              "Run 'openpico-cli help steamvr' for usage."});
+        }
+        opts.steamvr_driver_dir = std::string(*val);
+      } else {
+        return std::unexpected(ParseError{
+            "Unknown option '" + std::string(arg) + "' for 'steamvr'",
+            "Run 'openpico-cli help steamvr' for usage."});
+      }
+    }
+    return opts;
+  }
+
+  if (cmd == "vrcft") {
+    opts.command = CommandKind::kVrcft;
+    if (i >= args.size()) {
+      return std::unexpected(ParseError{
+          "Missing action for 'vrcft' (expected 'status' or 'test')",
+          "Run 'openpico-cli help vrcft' for usage."});
+    }
+    const std::string_view action = args[i++];
+    if (action == "status") {
+      opts.vrcft_action = VrcftAction::kStatus;
+    } else if (action == "test") {
+      opts.vrcft_action = VrcftAction::kTest;
+    } else {
+      return std::unexpected(ParseError{
+          "Invalid 'vrcft' action '" + std::string(action) + "'",
+          "Expected 'status' or 'test'."});
+    }
+    for (; i < args.size(); ++i) {
+      ParseError err{};
+      const int common_rc = TryConsumeCommonFlag(args, &i, &opts, &err);
+      if (common_rc < 0) return std::unexpected(std::move(err));
+      if (common_rc > 0) continue;
+
+      const std::string_view arg = args[i];
+      if (arg == "--host") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (!ParseVrcftHost(*val, &opts.vrcft_host)) {
+          return std::unexpected(ParseError{
+              "Invalid --host '" + std::string(*val) + "'",
+              "Provide a valid IPv4/IPv6 address or 'localhost'."});
+        }
+      } else if (arg == "--port") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (!ParseUint16(*val, &opts.vrcft_port)) {
+          return std::unexpected(ParseError{
+              "Invalid --port '" + std::string(*val) + "'", "Expected 1..65535."});
+        }
+      } else if (arg == "--query-port") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (!ParseUint16(*val, &opts.vrcft_query_port)) {
+          return std::unexpected(ParseError{
+              "Invalid --query-port '" + std::string(*val) + "'", "Expected 1..65535."});
+        }
+      } else {
+        return std::unexpected(ParseError{
+            "Unknown option '" + std::string(arg) + "' for 'vrcft'",
+            "Run 'openpico-cli help vrcft' for usage."});
+      }
+    }
+    return opts;
+  }
+
+  if (cmd == "dpvr") {
+    opts.command = CommandKind::kDpVr;
+    if (i >= args.size()) {
+      return std::unexpected(ParseError{
+          "Missing action for 'dpvr' (expected 'probe' or 'status')",
+          "Run 'openpico-cli help dpvr' for usage."});
+    }
+    const std::string_view action = args[i++];
+    if (action == "probe") {
+      opts.dpvr_action = DpVrAction::kProbe;
+    } else if (action == "status") {
+      opts.dpvr_action = DpVrAction::kStatus;
+    } else {
+      return std::unexpected(ParseError{
+          "Invalid 'dpvr' action '" + std::string(action) + "'",
+          "Expected 'probe' or 'status'."});
+    }
+    for (; i < args.size(); ++i) {
+      ParseError err{};
+      const int common_rc = TryConsumeCommonFlag(args, &i, &opts, &err);
+      if (common_rc < 0) return std::unexpected(std::move(err));
+      if (common_rc > 0) continue;
+      return std::unexpected(ParseError{
+          "Unknown option '" + std::string(args[i]) + "' for 'dpvr'",
+          "Run 'openpico-cli help dpvr' for usage."});
+    }
+    return opts;
+  }
+
+  if (cmd == "pch") {
+    opts.command = CommandKind::kPch;
+    if (i >= args.size()) {
+      return std::unexpected(ParseError{
+          "Missing action for 'pch' (expected 'status')",
+          "Run 'openpico-cli help pch' for usage."});
+    }
+    const std::string_view action = args[i++];
+    if (action == "status") {
+      opts.pch_action = PchAction::kStatus;
+    } else {
+      return std::unexpected(ParseError{
+          "Invalid 'pch' action '" + std::string(action) + "'",
+          "Expected 'status'."});
+    }
+    for (; i < args.size(); ++i) {
+      ParseError err{};
+      const int common_rc = TryConsumeCommonFlag(args, &i, &opts, &err);
+      if (common_rc < 0) return std::unexpected(std::move(err));
+      if (common_rc > 0) continue;
+      return std::unexpected(ParseError{
+          "Unknown option '" + std::string(args[i]) + "' for 'pch'",
+          "Run 'openpico-cli help pch' for usage."});
     }
     return opts;
   }

@@ -151,6 +151,7 @@ case "${DISTRO}" in
         libdrm-dev
         libgbm-dev
         libwayland-dev
+        wayland-protocols
         libei-dev
         libevdev-dev
         libx11-dev
@@ -228,6 +229,7 @@ case "${DISTRO}" in
         libdrm-devel
         mesa-libgbm-devel
         wayland-devel
+        wayland-protocols-devel
         libei-devel
         libevdev-devel
         libX11-devel
@@ -300,6 +302,7 @@ case "${DISTRO}" in
         libdrm
         mesa
         wayland
+        wayland-protocols
         libei
         libevdev
         libx11
@@ -371,6 +374,7 @@ case "${DISTRO}" in
         libdrm-devel
         Mesa-libGBM-devel
         wayland-devel
+        wayland-protocols-devel
         libei-devel
         libevdev-devel
         libX11-devel

@@ -35,8 +35,10 @@
 #include "openpico/base/unique_handle.h"
 #include "openpico/base/usb2_transport.h"
 #include "openpico/capture/gpu_monitor.h"
+#include "openpico/capture/input_capture_portal.h"
 #include "openpico/capture/system_info.h"
 #include "openpico/cli/control_shim_client.h"
+#include "openpico/cli/vr_commands.h"
 #include "openpico/client/pico_connect_external.h"
 #include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/common/error_codes.h"
@@ -1395,6 +1397,12 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
         any_hw_hevc = any_hw_hevc || entry.hevc_8bit;
         any_hw_hevc10 = any_hw_hevc10 || entry.hevc_10bit;
         any_hw_av1 = any_hw_av1 || entry.av1;
+        if (entry.hevc_10bit) {
+          report.hdr10_hevc10_backends.push_back(entry.backend + " (" + entry.gpu_name + ")");
+        }
+        if (entry.av1) {
+          report.av1_backends.push_back(entry.backend + " (" + entry.gpu_name + ")");
+        }
       } else if (cap.backend == media::video::EncoderBackendType::kVulkanVideo) {
         entry.implemented = false;
         entry.status = "scaffold (not enabled)";
@@ -1423,6 +1431,42 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                                ? ""
                                : ("Install NVIDIA NVENC driver or Mesa VA-API (" +
                                   FormatPackageInstallHint(report.distro.family, "libva") + ")."),
+        });
+  }
+
+  report.hw_hdr10_hevc10_available = any_hw_hevc10;
+  report.hw_av1_available = any_hw_av1;
+  {
+    std::ostringstream detail;
+    if (!report.hdr10_hevc10_backends.empty()) {
+      detail << "HEVC-10: " << JoinStrings(report.hdr10_hevc10_backends, ", ");
+    }
+    if (!report.av1_backends.empty()) {
+      if (!detail.str().empty()) {
+        detail << "; ";
+      }
+      detail << "AV1: " << JoinStrings(report.av1_backends, ", ");
+    }
+    if (detail.str().empty()) {
+      detail << (opts.skip_hw_probe ? "Skipped via --skip-hw-probe"
+                                    : "8-bit H.264/HEVC SDR remains available");
+    }
+    RecordCheck(
+        &report,
+        DoctorCheck{
+            .id = "hdr10_av1_codecs",
+            .category = "video",
+            .status = (any_hw_hevc10 || any_hw_av1 || opts.skip_hw_probe) ? "ok" : "warn",
+            .summary = opts.skip_hw_probe
+                           ? "HDR10 HEVC Main10 & AV1 hardware probe skipped"
+                           : (std::string("HDR10 HEVC Main10=") + (any_hw_hevc10 ? "yes" : "no") +
+                              ", AV1=" + (any_hw_av1 ? "yes" : "no")),
+            .detail = detail.str(),
+            .remediation =
+                (any_hw_hevc10 || any_hw_av1 || opts.skip_hw_probe)
+                    ? ""
+                    : "HDR10 (HEVC Main10) requires Pascal+/Mesa VA-API 10-bit; AV1 requires "
+                      "RTX 40+/RDNA3+/Arc GPU drivers.",
         });
   }
 
@@ -1924,6 +1968,202 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
     }
   }
 
+  // 8c. Wayland Virtual Display & PCH (InputCapture + libei-1.0) Capabilities
+  {
+    const PortalCapabilitiesSnapshot portal_caps =
+        ProbePortalCapabilities(opts.skip_hw_probe, runtime);
+    report.virtual_display_backend = portal_caps.virtual_display_backend;
+    report.virtual_display_supported = portal_caps.virtual_display_supported;
+    report.screencast_source_types = portal_caps.screencast_source_types;
+    report.pch_compiled = portal_caps.input_capture_compiled;
+    report.pch_portal_available = portal_caps.input_capture_portal_available;
+    report.pch_portal_version = portal_caps.input_capture_portal_version;
+    report.pch_supported_caps = portal_caps.input_capture_supported_caps;
+
+    const bool vd_skipped = opts.skip_hw_probe && !runtime.portal_probe_override.has_value();
+    std::string vd_summary;
+    std::string vd_detail;
+    std::string vd_fix;
+    if (vd_skipped) {
+      vd_summary = "Virtual display probe skipped (backend=" + report.virtual_display_backend + ")";
+      vd_detail = "Pass doctor without --skip-hw-probe to query ScreenCast SourceType=4";
+    } else if (report.virtual_display_supported) {
+      if (report.virtual_display_backend == "wayland-virtual-portal") {
+        vd_summary = "Wayland ScreenCast Virtual SourceType=4 ready";
+      } else if (report.virtual_display_backend == "hyprland-headless") {
+        vd_summary = "Hyprland headless virtual display ready (hyprctl)";
+      } else if (report.virtual_display_backend == "sway-headless") {
+        vd_summary = "Sway headless virtual display ready (swaymsg)";
+      } else {
+        vd_summary = "Virtual display backend ready (" + report.virtual_display_backend + ")";
+      }
+      vd_detail = "backend=" + report.virtual_display_backend +
+                  ", screencast_source_types=" + std::to_string(report.screencast_source_types);
+    } else {
+      vd_summary = "No compositor virtual display backend active (headless fallback)";
+      vd_detail = "session=" + portal_caps.session_type +
+                  ", screencast_source_types=" + std::to_string(report.screencast_source_types);
+      vd_fix = "Use GNOME/KDE xdg-desktop-portal with ScreenCast Virtual (SourceType=4), "
+               "Hyprland (hyprctl), Sway (swaymsg), or X11 RandR.";
+    }
+    RecordCheck(&report, DoctorCheck{
+                             .id = "virtual_display",
+                             .category = "capture",
+                             .status = (vd_skipped || report.virtual_display_supported) ? "ok"
+                                                                                        : "warn",
+                             .summary = std::move(vd_summary),
+                             .detail = std::move(vd_detail),
+                             .remediation = std::move(vd_fix),
+                         });
+
+    const bool has_kb_ptr =
+        (report.pch_supported_caps & capture::kInputCaptureCapKeyboardPointer) != 0U;
+    std::string pch_status = "warn";
+    std::string pch_summary;
+    std::string pch_detail = "Emergency escape key: Ctrl+Alt+Esc (toggle: Ctrl+Super+K)";
+    std::string pch_fix;
+    if (vd_skipped) {
+      pch_status = "ok";
+      pch_summary = std::string("Wayland PCH probe skipped (GIO+libei=") +
+                    (report.pch_compiled ? "yes" : "no") + ")";
+    } else if (portal_caps.has_wayland) {
+      if (report.pch_compiled && report.pch_portal_available && has_kb_ptr) {
+        pch_status = "ok";
+        pch_summary = "Wayland PCH ready (InputCapture v" +
+                      std::to_string(report.pch_portal_version) + " + libei-1.0)";
+        pch_detail = "caps=" + std::to_string(report.pch_supported_caps) +
+                     "; emergency escape: Ctrl+Alt+Esc";
+      } else if (!report.pch_compiled) {
+        pch_summary = "Wayland PCH unavailable (built without GIO or libei-1.0)";
+        pch_fix = "Rebuild with gio-2.0 and libei-1.0 development packages.";
+      } else if (!portal_caps.has_dbus_session) {
+        pch_summary = "Wayland PCH unavailable (DBUS_SESSION_BUS_ADDRESS unset)";
+        pch_fix = "Run inside a graphical Wayland user session with xdg-desktop-portal.";
+      } else {
+        pch_summary = "Wayland InputCapture portal not advertised by compositor";
+        pch_fix = "Requires GNOME 45+/KDE Plasma 6.1+/wlroots portal supporting "
+                  "org.freedesktop.portal.InputCapture and libei-1.0.";
+      }
+    } else if (portal_caps.has_x11) {
+      pch_status = "ok";
+      pch_summary = "X11 session (Wayland InputCapture portal not required)";
+    } else {
+      pch_summary = "Headless session; Wayland PCH InputCapture portal inactive";
+      pch_fix = "Run inside a Wayland desktop session with InputCapture portal + libei-1.0.";
+    }
+    RecordCheck(&report, DoctorCheck{
+                             .id = "wayland_pch",
+                             .category = "input",
+                             .status = std::move(pch_status),
+                             .summary = std::move(pch_summary),
+                             .detail = std::move(pch_detail),
+                             .remediation = std::move(pch_fix),
+                         });
+  }
+
+  // 8d. SteamVR Installation & driver_openpico_linux Registration Status
+  {
+    std::string svr_err;
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus({}, {}, runtime, &svr_err);
+    report.steamvr_found = svr.installation.found;
+    report.steamvr_kind = std::string(SteamVrInstallKindToString(svr.installation.kind));
+    report.steamvr_root = svr.installation.steamvr_root.string();
+    report.steamvr_openvrpaths_file = svr.installation.openvrpaths_file.string();
+    report.steamvr_driver_registered = svr.driver_registered;
+    report.steamvr_registered_driver_dir = svr.registered_driver_dir;
+    report.steamvr_driver_bundle_found = svr.driver_source_found;
+    report.steamvr_driver_bundle_dir = svr.driver_source_dir.string();
+
+    std::string status = "warn";
+    std::string summary;
+    std::string detail;
+    std::string fix;
+    if (!svr_err.empty()) {
+      summary = "SteamVR openvrpaths.vrpath unreadable or malformed";
+      detail = report.steamvr_openvrpaths_file + " (" + svr_err + ")";
+      fix = "Inspect or repair openvrpaths.vrpath and re-run 'openpico-cli steamvr install'.";
+    } else if (report.steamvr_found && report.steamvr_driver_registered) {
+      status = svr.registered_driver_exists ? "ok" : "warn";
+      summary = "SteamVR (" + report.steamvr_kind + ") detected; driver_openpico_linux registered";
+      detail = "root=" + report.steamvr_root + ", driver=" + report.steamvr_registered_driver_dir;
+      if (!svr.registered_driver_exists) {
+        fix = "Registered driver files missing on disk; run 'openpico-cli steamvr install'.";
+      }
+    } else if (report.steamvr_found) {
+      summary =
+          "SteamVR (" + report.steamvr_kind + ") detected; driver_openpico_linux not registered";
+      detail = "root=" + report.steamvr_root +
+               (report.steamvr_driver_bundle_found
+                    ? (", bundle=" + report.steamvr_driver_bundle_dir)
+                    : ", bundle=not found");
+      fix = "Run 'openpico-cli steamvr install' to register driver_openpico_linux.";
+    } else {
+      summary = "SteamVR not detected (optional for desktop streaming)";
+      detail = "vrpaths=" + report.steamvr_openvrpaths_file +
+               (report.steamvr_driver_registered ? " (driver pre-registered)" : "");
+      fix = "Install SteamVR via Steam (native or Flatpak), then run 'openpico-cli steamvr "
+            "install'.";
+    }
+    RecordCheck(&report, DoctorCheck{
+                             .id = "steamvr",
+                             .category = "vr",
+                             .status = std::move(status),
+                             .summary = std::move(summary),
+                             .detail = std::move(detail),
+                             .remediation = std::move(fix),
+                         });
+  }
+
+  // 8e. DP-VR Direct Mode (wp_drm_lease_v1 / VK_KHR_display / DRM connectors)
+  {
+    const DpVrProbeSnapshot dpvr = ProbeDpVrState(opts.skip_hw_probe, runtime);
+    report.dpvr_drm_lease_compiled = dpvr.drm_lease_compiled;
+    report.dpvr_drm_lease_available = dpvr.drm_lease_available;
+    report.dpvr_vulkan_direct_mode = dpvr.vulkan_probe.has_ext_acquire_drm_display;
+    report.dpvr_connector_count = static_cast<uint32_t>(dpvr.connectors.size());
+    report.dpvr_connected_count = dpvr.connected_dp_count;
+    report.dpvr_pico_hmd_count = dpvr.pico_hmd_count;
+    report.dpvr_leasable_count = static_cast<uint32_t>(dpvr.leasable_connectors.size());
+
+    const bool dpvr_skipped = opts.skip_hw_probe && !runtime.dpvr_probe_override.has_value() &&
+                              runtime.sysfs_drm_root_override.empty();
+    const bool direct_ready = report.dpvr_drm_lease_available || report.dpvr_vulkan_direct_mode;
+    std::string status = (dpvr_skipped || direct_ready) ? "ok" : "warn";
+    std::string summary;
+    std::string detail;
+    std::string fix;
+    if (dpvr_skipped) {
+      summary = std::string("DP-VR Direct Mode probe skipped (wp_drm_lease_v1 compiled=") +
+                (report.dpvr_drm_lease_compiled ? "yes" : "no") + ")";
+      detail = "Run 'openpico-cli dpvr probe' for live DisplayPort/EDID & lease diagnostics";
+    } else if (report.dpvr_pico_hmd_count > 0U && direct_ready) {
+      summary = "PICO DP-VR HMD detected with Direct Mode ready";
+      detail = "hmds=" + std::to_string(report.dpvr_pico_hmd_count) +
+               ", wp_drm_lease_v1=" + (report.dpvr_drm_lease_available ? "yes" : "no") +
+               ", VK_EXT_acquire_drm_display=" + (report.dpvr_vulkan_direct_mode ? "yes" : "no");
+    } else if (direct_ready) {
+      summary = "DP-VR Direct Mode ready (no PICO DP-VR HMD attached)";
+      detail = "dp_connectors=" + std::to_string(report.dpvr_connected_count) + "/" +
+               std::to_string(report.dpvr_connector_count) +
+               ", wp_drm_lease_v1=" + (report.dpvr_drm_lease_available ? "yes" : "no") +
+               ", VK_KHR_display=" + (dpvr.vulkan_probe.has_khr_display ? "yes" : "no");
+    } else {
+      summary = "DP-VR Direct Mode inactive (wp_drm_lease_v1 & VK_EXT_acquire_drm_display off)";
+      detail = "dp_connectors=" + std::to_string(report.dpvr_connected_count) + "/" +
+               std::to_string(report.dpvr_connector_count) + "; " + dpvr.drm_lease_diagnostic;
+      fix = "Use a compositor with wp_drm_lease_v1 (KDE Plasma/Sway/Hyprland/GNOME 46+) or "
+            "Vulkan ICD with VK_EXT_acquire_drm_display.";
+    }
+    RecordCheck(&report, DoctorCheck{
+                             .id = "dpvr_direct_mode",
+                             .category = "vr",
+                             .status = std::move(status),
+                             .summary = std::move(summary),
+                             .detail = std::move(detail),
+                             .remediation = std::move(fix),
+                         });
+  }
+
   // 9. Daemon Reachability (prefer read-only ControlShimServer so live GUI stays undisturbed)
   report.daemon_endpoint = ResolveEndpointDisplay(opts);
   std::string shim_frame_sock;
@@ -2106,6 +2346,13 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
            {"percent_memory", report.gpu_percent_memory},
        }},
       {"encoders", encoders},
+      {"hdr10_av1",
+       {
+           {"hevc_10bit_available", report.hw_hdr10_hevc10_available},
+           {"av1_available", report.hw_av1_available},
+           {"hevc_10bit_backends", report.hdr10_hevc10_backends},
+           {"av1_backends", report.av1_backends},
+       }},
       {"deep_encode",
        {
            {"ran", report.deep_encode_ran},
@@ -2161,6 +2408,41 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
        {
            {"expected_backend", report.expected_portal_backend},
            {"installed", report.portal_backend_installed},
+       }},
+      {"virtual_display",
+       {
+           {"backend", report.virtual_display_backend},
+           {"supported", report.virtual_display_supported},
+           {"screencast_source_types", report.screencast_source_types},
+       }},
+      {"wayland_pch",
+       {
+           {"compiled", report.pch_compiled},
+           {"portal_available", report.pch_portal_available},
+           {"portal_version", report.pch_portal_version},
+           {"supported_capabilities", report.pch_supported_caps},
+           {"escape_key", "Ctrl+Alt+Esc"},
+       }},
+      {"steamvr",
+       {
+           {"found", report.steamvr_found},
+           {"kind", report.steamvr_kind},
+           {"root", report.steamvr_root},
+           {"openvrpaths_file", report.steamvr_openvrpaths_file},
+           {"driver_registered", report.steamvr_driver_registered},
+           {"registered_driver_dir", report.steamvr_registered_driver_dir},
+           {"driver_bundle_found", report.steamvr_driver_bundle_found},
+           {"driver_bundle_dir", report.steamvr_driver_bundle_dir},
+       }},
+      {"dpvr",
+       {
+           {"drm_lease_compiled", report.dpvr_drm_lease_compiled},
+           {"drm_lease_available", report.dpvr_drm_lease_available},
+           {"vulkan_direct_mode", report.dpvr_vulkan_direct_mode},
+           {"connector_count", report.dpvr_connector_count},
+           {"connected_count", report.dpvr_connected_count},
+           {"pico_hmd_count", report.dpvr_pico_hmd_count},
+           {"leasable_count", report.dpvr_leasable_count},
        }},
       {"clipboard",
        {

@@ -98,6 +98,10 @@ struct DoctorReport {
   double gpu_percent_memory = 0.0;
 
   std::vector<DoctorEncoderEntry> encoders;
+  bool hw_hdr10_hevc10_available = false;
+  bool hw_av1_available = false;
+  std::vector<std::string> hdr10_hevc10_backends;
+  std::vector<std::string> av1_backends;
 
   bool pipewire_compiled = false;
   bool pipewire_available = false;
@@ -131,6 +135,32 @@ struct DoctorReport {
 
   std::string expected_portal_backend;
   bool portal_backend_installed = false;
+
+  std::string virtual_display_backend = "headless";
+  bool virtual_display_supported = false;
+  uint32_t screencast_source_types = 0U;
+
+  bool pch_compiled = false;
+  bool pch_portal_available = false;
+  uint32_t pch_portal_version = 0U;
+  uint32_t pch_supported_caps = 0U;
+
+  bool steamvr_found = false;
+  std::string steamvr_kind = "none";
+  std::string steamvr_root;
+  std::string steamvr_openvrpaths_file;
+  bool steamvr_driver_registered = false;
+  std::string steamvr_registered_driver_dir;
+  bool steamvr_driver_bundle_found = false;
+  std::string steamvr_driver_bundle_dir;
+
+  bool dpvr_drm_lease_compiled = false;
+  bool dpvr_drm_lease_available = false;
+  bool dpvr_vulkan_direct_mode = false;
+  uint32_t dpvr_connector_count = 0U;
+  uint32_t dpvr_connected_count = 0U;
+  uint32_t dpvr_pico_hmd_count = 0U;
+  uint32_t dpvr_leasable_count = 0U;
 
   bool clipboard_ready = false;
   std::string clipboard_backend;  // "wl-clipboard" | "xclip" | "none"

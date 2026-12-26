@@ -11,6 +11,8 @@
 #include "openpico/cli/ipc_commands.h"
 #include "openpico/cli/logs_export.h"
 #include "openpico/cli/optimize.h"
+#include "openpico/cli/vr_commands.h"
+#include "openpico/vr/dp_vr_display.h"
 
 namespace openpico::cli {
 
@@ -34,6 +36,7 @@ CommandResult RunVersionCommand() {
            {"drm", f.has_drm},
            {"pipewire", f.has_pipewire},
            {"wayland", f.has_wayland},
+           {"wayland_drm_lease", f.has_wayland_drm_lease},
            {"portal_gio", f.has_portal_gio},
            {"libei", f.has_libei},
            {"uinput", f.has_uinput},
@@ -96,6 +99,7 @@ BuildFeatures GetCompiledBuildFeatures() {
 #if defined(OPENPICO_CLI_HAS_WAYLAND)
   f.has_wayland = true;
 #endif
+  f.has_wayland_drm_lease = vr::WaylandDrmLeaseManager::IsCompiledWithWaylandDrmLease();
 #if defined(OPENPICO_CLI_HAS_GIO)
   f.has_portal_gio = true;
 #endif
@@ -199,6 +203,30 @@ int RunCli(std::span<const std::string_view> args, CliIo io, const CliRuntimeCon
 
     case CommandKind::kOptimize: {
       const CommandResult res = RunOptimizeCommand(opts, runtime);
+      EmitResult(res, opts.json, io);
+      return res.exit_code;
+    }
+
+    case CommandKind::kSteamVr: {
+      const CommandResult res = RunSteamVrCommand(opts, runtime);
+      EmitResult(res, opts.json, io);
+      return res.exit_code;
+    }
+
+    case CommandKind::kVrcft: {
+      const CommandResult res = RunVrcftCommand(opts, runtime);
+      EmitResult(res, opts.json, io);
+      return res.exit_code;
+    }
+
+    case CommandKind::kDpVr: {
+      const CommandResult res = RunDpVrCommand(opts, runtime);
+      EmitResult(res, opts.json, io);
+      return res.exit_code;
+    }
+
+    case CommandKind::kPch: {
+      const CommandResult res = RunPchCommand(opts, runtime);
       EmitResult(res, opts.json, io);
       return res.exit_code;
     }
