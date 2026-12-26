@@ -1,6 +1,9 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -100,6 +103,9 @@ struct BgraResizeScratch {
 
 // XDG ScreenCast portal restore token persistence helpers (atomic JSON write with fsync,
 // keyed by per-display "<kind>_<object_id>" with fallback to "<kind>" / legacy key).
+[[nodiscard]] std::filesystem::path ResolvePortalTokenFilePath(
+    std::string_view xdg_state_home, std::string_view home, uid_t effective_uid,
+    const std::filesystem::path& tmp_root = "/tmp");
 [[nodiscard]] std::filesystem::path DefaultPortalTokenFilePath();
 [[nodiscard]] std::string MakePortalTokenKey(bool is_virtual, uint64_t object_id);
 [[nodiscard]] std::string LoadPortalRestoreToken(const std::filesystem::path& path,
@@ -196,6 +202,8 @@ class CaptureSessionController {
   bool Start(uint64_t object_id, double width, double height, int32_t fps, int64_t now_ms);
   void Stop(uint64_t object_id, int64_t now_ms);
   void StopAll();
+  // Permanently shuts down the controller, cancels in-flight starts, and waits for them to unwind.
+  void Shutdown();
 
   void FlushPendingRestarts(int64_t now_ms);
   void OnSystemWake(int64_t now_ms);
@@ -221,17 +229,19 @@ class CaptureSessionController {
     uint64_t generation = 0;
   };
 
-  // Must be called with backend_op_mutex_ held and mutex_ NOT held.
-  bool StartImmediateUnderBackendOpLock(uint64_t object_id, double width, double height,
-                                        int32_t fps);
+  // Invokes backend_->StartCapture without holding any controller lock across blocking waits.
+  bool StartImmediate(uint64_t object_id, double width, double height, int32_t fps);
 
-  // Serializes blocking backend Start/Stop/StopAll calls; never acquired by backend callbacks.
-  std::mutex backend_op_mutex_;
   // Leaf lock protecting controller state and callbacks; never held across backend calls.
   mutable std::mutex mutex_;
+  std::condition_variable in_flight_cv_;
   std::shared_ptr<ICaptureBackend> owned_backend_;
   ICaptureBackend* backend_ = nullptr;
   uint64_t next_stream_generation_ = 0;
+  uint64_t stop_all_epoch_ = 0;
+  std::unordered_map<uint64_t, uint64_t> per_id_stop_epoch_;
+  bool destroying_ = false;
+  uint32_t in_flight_starts_ = 0;
   ICaptureBackend::FrameCallback on_frame_;
   ICaptureBackend::ErrorStoppedCallback on_error_stopped_;
   ICaptureBackend::SizeChangeCallback on_size_change_;

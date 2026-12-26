@@ -65,6 +65,8 @@ class TransportSessionLocalStream
 
   std::mutex queue_mutex_;
   std::deque<std::vector<std::byte>> send_queue_;
+  size_t queued_send_bytes_ = 0U;
+  uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
 
   boost::asio::steady_timer watchdog_timer_;
@@ -94,6 +96,8 @@ class TransportServerLocalStream
   std::shared_ptr<TaskQueue> task_queue_;
   boost::asio::strand<boost::asio::any_io_executor> strand_;
   boost::asio::local::stream_protocol::acceptor acceptor_;
+  boost::asio::steady_timer accept_backoff_timer_;
+  uint64_t accept_error_count_ = 0U;
 
   mutable std::mutex observer_mutex_;
   std::weak_ptr<ITransportServerObserver> observer_;
@@ -138,6 +142,8 @@ class TransportClientLocalStream
 
   std::mutex queue_mutex_;
   std::deque<std::vector<std::byte>> send_queue_;
+  size_t queued_send_bytes_ = 0U;
+  uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
   bool connected_ = false;
   std::atomic<bool> running_{false};

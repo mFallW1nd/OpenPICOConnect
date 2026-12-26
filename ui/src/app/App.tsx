@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -52,6 +53,8 @@ import {
   createAudioResetSettings,
   createDefaultSettings,
   createGameResetSettings,
+  mergeDesktopStreamingStats,
+  sanitizeIncomingSettings,
 } from '../domain/settings';
 import { applyAppLanguage } from '../i18n';
 import { AutoOptimizeModal } from './components/AutoOptimizeModal';
@@ -113,6 +116,7 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<'light' | 'dark'>(previewParams.theme ?? 'light');
   const [navTab, setNavTab] = useState<SidebarNavId>(() => {
     if (
+      previewParams.preview === 'settings-desktop' ||
       previewParams.preview === 'settings-game' ||
       previewParams.preview === 'settings-dropdown' ||
       previewParams.preview === 'settings-audio' ||
@@ -134,6 +138,9 @@ export function App(): ReactElement {
   });
   const [deviceFrame, setDeviceFrame] = useState<DeviceFrameState>('connecting');
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>(() => {
+    if (previewParams.preview === 'settings-desktop') {
+      return 'desktop';
+    }
     if (previewParams.preview === 'settings-audio') {
       return 'audio';
     }
@@ -186,7 +193,6 @@ export function App(): ReactElement {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   // Global modal states
-  const [showCloseToTrayEligible, setShowCloseToTrayEligible] = useState(false);
   const [closeToTrayVisible, setCloseToTrayVisible] = useState(false);
   const [quitConfirmVisible, setQuitConfirmVisible] = useState(false);
   const [versionMismatchVisible, setVersionMismatchVisible] = useState(false);
@@ -212,13 +218,12 @@ export function App(): ReactElement {
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
   const lastThrottleMapRef = useRef<Map<string, number>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
-  const closeToTrayEligibleRef = useRef(false);
+  const autoOptimizeReqIdRef = useRef(0);
   const quitConfirmVisibleRef = useRef(false);
   const upgradeAvailableRef = useRef(false);
   const settingsRef = useRef(settings);
   const tRef = useRef(t);
 
-  closeToTrayEligibleRef.current = showCloseToTrayEligible;
   quitConfirmVisibleRef.current = quitConfirmVisible;
   upgradeAvailableRef.current = Boolean(upgradeInfo?.needUpdate || grayUpgradeInfo?.needUpdate);
   settingsRef.current = settings;
@@ -234,7 +239,8 @@ export function App(): ReactElement {
     }, durationMs);
   }, []);
 
-  useEffect(() => {
+  // Synchronous layout effect prevents 140ms light->dark flash on dark launch
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     setNativeThemeBackground(theme);
   }, [theme]);
@@ -247,15 +253,11 @@ export function App(): ReactElement {
     const timers = debounceTimersRef.current;
     const preview = readMockPreviewParams(isMockBridge());
 
-    bridge.ipcRendererOn('set-close-type-modal-state', (eligible) => {
-      setShowCloseToTrayEligible(eligible);
+    bridge.ipcRendererOn('set-close-type-modal-state', () => {
+      // Retained for 40-channel parity; host `close-with-fiflag` is authoritative.
     });
     bridge.ipcRendererOn('close-with-fiflag', () => {
-      if (closeToTrayEligibleRef.current) {
-        setCloseToTrayVisible(true);
-      } else {
-        bridge.closeAppCheck();
-      }
+      setCloseToTrayVisible(true);
     });
     bridge.ipcRendererOn('close-app-confirm', () => {
       if (quitConfirmVisibleRef.current) {
@@ -335,7 +337,7 @@ export function App(): ReactElement {
     });
     bridge.ipcRendererOn('update-desktop-streaming-statistics', (stats) => {
       bridge.logRendererStreamingPayload('desktop-streaming-statistics', stats);
-      setStreamingStats(stats);
+      setStreamingStats((prev) => mergeDesktopStreamingStats(prev, stats));
     });
     bridge.ipcRendererOn('update-desktop-streaming-hmd-event', (evt) => {
       bridge.logRendererStreamingPayload('desktop-streaming-hmd-event', evt);
@@ -403,12 +405,10 @@ export function App(): ReactElement {
       setDpvrControlsEnabled(enabled);
     });
     bridge.ipcRendererOn('set-settings-state', (incoming) => {
-      setSettings(incoming);
-      if (
-        !preview.theme &&
-        (incoming.general.theme === 'light' || incoming.general.theme === 'dark')
-      ) {
-        setTheme(incoming.general.theme);
+      const safe = sanitizeIncomingSettings(incoming);
+      setSettings(safe);
+      if (!preview.theme && (safe.general.theme === 'light' || safe.general.theme === 'dark')) {
+        setTheme(safe.general.theme);
       }
     });
     bridge.ipcRendererOn('feedback-result', (res) => {
@@ -651,10 +651,13 @@ export function App(): ReactElement {
           keyPath[0] === 'codec' ||
           keyPath[0] === 'asw')
       ) {
-        void apis.detectSteamvrProcess().then((res) => {
-          setSteamvrRunning(res.processExists);
-          setSteamvrConfig(res.defaultStreamingConfig);
-        });
+        void apis
+          .detectSteamvrProcess()
+          .then((res) => {
+            setSteamvrRunning(res.processExists);
+            setSteamvrConfig(res.defaultStreamingConfig);
+          })
+          .catch(() => undefined);
       }
     };
 
@@ -697,10 +700,13 @@ export function App(): ReactElement {
     setSettings(next);
     apis.updateMultiSettings(next);
     if (scope === 'game') {
-      void apis.detectSteamvrProcess().then((res) => {
-        setSteamvrRunning(res.processExists);
-        setSteamvrConfig(res.defaultStreamingConfig);
-      });
+      void apis
+        .detectSteamvrProcess()
+        .then((res) => {
+          setSteamvrRunning(res.processExists);
+          setSteamvrConfig(res.defaultStreamingConfig);
+        })
+        .catch(() => undefined);
     }
   };
 
@@ -729,6 +735,8 @@ export function App(): ReactElement {
   };
 
   const handleOpenAutoOptimize = (): void => {
+    autoOptimizeReqIdRef.current += 1;
+    const reqId = autoOptimizeReqIdRef.current;
     setAutoOptimizeOpen(true);
     setAutoOptimizeLoading(true);
     setAutoOptimizeError(null);
@@ -741,13 +749,19 @@ export function App(): ReactElement {
     void linuxExt
       .getOptimalConfig()
       .then((rec) => {
-        setAutoOptimizeRec(rec);
+        if (autoOptimizeReqIdRef.current === reqId) {
+          setAutoOptimizeRec(rec);
+        }
       })
       .catch(() => {
-        setAutoOptimizeError(tRef.current('autoOptimize.loadFailed'));
+        if (autoOptimizeReqIdRef.current === reqId) {
+          setAutoOptimizeError(tRef.current('autoOptimize.loadFailed'));
+        }
       })
       .finally(() => {
-        setAutoOptimizeLoading(false);
+        if (autoOptimizeReqIdRef.current === reqId) {
+          setAutoOptimizeLoading(false);
+        }
       });
   };
 
@@ -907,13 +921,17 @@ export function App(): ReactElement {
                 apis.updatePerfPanelState(enabled);
               }}
               onAddVirtualDisplay={() => {
-                void linuxExt?.addVirtualDisplay(2560, 1440, 90);
+                void Promise.resolve(linuxExt?.addVirtualDisplay(2560, 1440, 90)).catch(
+                  () => undefined,
+                );
               }}
               onRemoveVirtualDisplay={(id) => {
-                void linuxExt?.removeVirtualDisplay(id);
+                void Promise.resolve(linuxExt?.removeVirtualDisplay(id)).catch(() => undefined);
               }}
               onArrangeDisplays={() => {
-                void linuxExt?.arrangeDisplaysHorizontally();
+                void Promise.resolve(linuxExt?.arrangeDisplaysHorizontally()).catch(
+                  () => undefined,
+                );
               }}
             />
           ) : null}
@@ -929,21 +947,25 @@ export function App(): ReactElement {
               discoveredDevices={discoveredDevices}
               onConnectDevice={(id) => {
                 setConnectingDeviceId(id);
-                void Promise.resolve(linuxExt?.connectDevice(id)).finally(() => {
-                  setConnectingDeviceId((prev) => (prev === id ? null : prev));
-                });
+                void Promise.resolve(linuxExt?.connectDevice(id))
+                  .catch(() => undefined)
+                  .finally(() => {
+                    setConnectingDeviceId((prev) => (prev === id ? null : prev));
+                  });
               }}
               onConnectManualIp={(ip) => {
                 const token = `manual:${ip}`;
                 setConnectingDeviceId(token);
-                void Promise.resolve(linuxExt?.connectManualIp(ip)).finally(() => {
-                  setConnectingDeviceId((prev) => (prev === token ? null : prev));
-                });
+                void Promise.resolve(linuxExt?.connectManualIp(ip))
+                  .catch(() => undefined)
+                  .finally(() => {
+                    setConnectingDeviceId((prev) => (prev === token ? null : prev));
+                  });
               }}
               onRecheckService={() => apis.startSoftwareDetect()}
               onReinstallService={() => apis.reinstallService()}
               onOpenTroubleshoot={() =>
-                apis.openExternalLink('https://github.com/OpenPICOConnect/OpenPICOConnect')
+                apis.openExternalLink('https://github.com/mFallW1nd/OpenPICOConnect')
               }
             />
           ) : null}
@@ -992,8 +1014,8 @@ export function App(): ReactElement {
               }
               onRestartSteamVR={() => apis.restartSteamVR()}
               onCheckUpdate={() => {
-                void apis.checkAppUpdate();
-                void apis.showUpgradeModal(false);
+                void Promise.resolve(apis.checkAppUpdate()).catch(() => undefined);
+                void Promise.resolve(apis.showUpgradeModal(false)).catch(() => undefined);
               }}
               onUpdateXrRuntime={async (runtime: XrRuntimeType) => {
                 const ok = await apis.updateXrRuntime(runtime);
@@ -1020,7 +1042,13 @@ export function App(): ReactElement {
               onRecheckAll={() => {
                 apis.startHardwareDetect();
                 apis.startSteamvrDetect();
-                void linuxExt?.getLinuxDiagnostics().then(setLinuxReport);
+                void Promise.resolve(linuxExt?.getLinuxDiagnostics())
+                  .then((report) => {
+                    if (report) {
+                      setLinuxReport(report);
+                    }
+                  })
+                  .catch(() => undefined);
               }}
               onOpenAutoOptimize={handleOpenAutoOptimize}
               onSelectSteamvrPath={(path) => apis.selectSteamvrPath(path)}
@@ -1056,20 +1084,25 @@ export function App(): ReactElement {
             <SupportView
               exportingLogs={exportingLogs}
               onOpenHelpCenter={() =>
-                apis.openExternalLink('https://github.com/OpenPICOConnect/OpenPICOConnect#readme')
+                apis.openExternalLink('https://github.com/mFallW1nd/OpenPICOConnect#readme')
               }
               onOpenCommunity={() =>
-                apis.openExternalLink('https://github.com/OpenPICOConnect/OpenPICOConnect/issues')
+                apis.openExternalLink('https://github.com/mFallW1nd/OpenPICOConnect/issues')
               }
               onExportLogs={() => {
                 void handleExportLogs();
               }}
               onOpenFeedbackGroup={() => {
-                void apis.getFeedbackGroupLink().then((url) => {
-                  apis.openExternalLink(
-                    url.trim() || 'https://github.com/OpenPICOConnect/OpenPICOConnect',
-                  );
-                });
+                void apis
+                  .getFeedbackGroupLink()
+                  .then((url) => {
+                    apis.openExternalLink(
+                      url.trim() || 'https://github.com/mFallW1nd/OpenPICOConnect',
+                    );
+                  })
+                  .catch(() => {
+                    apis.openExternalLink('https://github.com/mFallW1nd/OpenPICOConnect');
+                  });
               }}
             />
           ) : null}
@@ -1127,7 +1160,11 @@ export function App(): ReactElement {
           applying={autoOptimizeApplying}
           error={autoOptimizeError}
           recommendation={autoOptimizeRec}
-          onClose={() => setAutoOptimizeOpen(false)}
+          onClose={() => {
+            autoOptimizeReqIdRef.current += 1;
+            setAutoOptimizeOpen(false);
+            setAutoOptimizeLoading(false);
+          }}
           onApply={handleApplyAutoOptimize}
         />
 

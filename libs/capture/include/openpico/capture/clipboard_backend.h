@@ -40,6 +40,16 @@ class IClipboardBackend {
 
 [[nodiscard]] std::unique_ptr<IClipboardBackend> CreateLinuxClipboardBackend();
 
+namespace detail {
+
+[[nodiscard]] bool RunClipboardSubprocessRead(const char* const argv[], int timeout_ms,
+                                              size_t max_bytes, std::vector<uint8_t>* out);
+[[nodiscard]] bool RunClipboardSubprocessWrite(const char* const argv[],
+                                               std::span<const uint8_t> data, int timeout_ms,
+                                               int64_t exit_grace_ms = 400);
+
+}  // namespace detail
+
 class MockClipboardBackend final : public IClipboardBackend {
  public:
   MockClipboardBackend() = default;

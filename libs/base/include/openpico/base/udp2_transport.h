@@ -6,6 +6,7 @@
 #include <mutex>
 
 #include <boost/asio/ip/udp.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
 #include "openpico/base/task_queue.h"
@@ -46,6 +47,7 @@ class TransportSessionUdp2 : public ITransportSession,
   std::shared_ptr<TaskQueue> task_queue_;
   boost::asio::strand<boost::asio::any_io_executor> strand_;
   boost::asio::ip::udp::socket socket_;
+  boost::asio::steady_timer recv_backoff_timer_;
   boost::asio::ip::udp::endpoint sender_endpoint_;
   std::array<std::byte, kMaxDatagramRecvBytes> recv_buf_{};
 

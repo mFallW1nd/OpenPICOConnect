@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifdef OPENPICO_HAS_ZLIB
@@ -6,8 +7,10 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "openpico/shell/settings_store.h"
 #include "openpico/shell/tray_strings.h"
 #include "openpico/shell/virtual_display_queue.h"
+#include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
 namespace {
@@ -745,6 +749,205 @@ TEST(ServiceSupervisorTest, ParsesNvidiaSmiAndPrefersDiscreteGpu) {
   EXPECT_EQ(LinuxServiceSupervisor::SelectPreferredGpuName(
                 {"AMD Radeon(TM) Graphics", "AMD Radeon RX 7900 XTX"}, false),
             "AMD Radeon RX 7900 XTX");
+}
+
+TEST(WebKitIpcCodecTest, SafeJsonDumpEscapesInvalidUtf8AndLineSeparators) {
+  const std::string bad_utf8("HMD-\xFF\xFE\x80-Name");
+  const std::string line_seps("A\xE2\x80\xA8" "B\xE2\x80\xA9" "C");
+  const json payload = json::array({true, bad_utf8, line_seps});
+
+  const std::string js_emit = FormatEmitIpcEventJs("wireless-connect-confirm", payload);
+  for (const char c : js_emit) {
+    EXPECT_LT(static_cast<unsigned char>(c), 0x80U) << "JS emit must be pure ASCII";
+  }
+  EXPECT_EQ(js_emit.find("\xE2\x80\xA8"), std::string::npos);
+  EXPECT_EQ(js_emit.find("\xE2\x80\xA9"), std::string::npos);
+  EXPECT_NE(js_emit.find("u2028"), std::string::npos);
+  EXPECT_NE(js_emit.find("u2029"), std::string::npos);
+  EXPECT_NE(js_emit.find("ufffd"), std::string::npos);
+
+  const std::string js_linux = FormatEmitLinuxEventJs("devices-updated", {{"name", bad_utf8}});
+  for (const char c : js_linux) {
+    EXPECT_LT(static_cast<unsigned char>(c), 0x80U);
+  }
+  const std::string js_resolve = FormatResolveInvokeJs(42, false, bad_utf8);
+  for (const char c : js_resolve) {
+    EXPECT_LT(static_cast<unsigned char>(c), 0x80U);
+  }
+}
+
+TEST(WebKitIpcCodecTest, ParseScriptMessageJsonRejectsMistypedFieldsWithoutThrowing) {
+  EXPECT_FALSE(ParseScriptMessageJson("{not-json").has_value());
+  EXPECT_FALSE(ParseScriptMessageJson("[]").has_value());
+  EXPECT_FALSE(ParseScriptMessageJson(R"({"kind":123,"channel":"foo"})").has_value());
+  EXPECT_FALSE(ParseScriptMessageJson(R"({"kind":"send","channel":["bad"]})").has_value());
+  EXPECT_FALSE(
+      ParseScriptMessageJson(R"({"kind":"invoke","channel":"foo","id":"bad"})").has_value());
+  EXPECT_FALSE(
+      ParseScriptMessageJson(R"({"kind":"invoke","channel":"foo","id":1.5})").has_value());
+  EXPECT_FALSE(
+      ParseScriptMessageJson(R"({"kind":"invoke","channel":"foo","id":18446744073709551615})")
+          .has_value());
+
+  const auto valid_send =
+      ParseScriptMessageJson(R"({"kind":"send","channel":"update-device-pose","args":"bad"})");
+  ASSERT_TRUE(valid_send.has_value());
+  EXPECT_EQ(valid_send->kind, "send");
+  EXPECT_EQ(valid_send->channel, "update-device-pose");
+  EXPECT_EQ(valid_send->id, 0);
+  EXPECT_TRUE(valid_send->args.is_array());
+  EXPECT_TRUE(valid_send->args.empty());
+
+  const auto valid_invoke = ParseScriptMessageJson(
+      R"({"kind":"invoke","channel":"get-settings","id":7,"args":[true,42]})");
+  ASSERT_TRUE(valid_invoke.has_value());
+  EXPECT_EQ(valid_invoke->kind, "invoke");
+  EXPECT_EQ(valid_invoke->id, 7);
+  ASSERT_EQ(valid_invoke->args.size(), 2U);
+  EXPECT_EQ(valid_invoke->args[1], 42);
+}
+
+TEST(SettingsStoreTest, WriteFileAtomicRejectsSymlinkTargetAndEnforces0600) {
+  ScopedTempDir tmp;
+  const auto victim = tmp.Path() / "victim.txt";
+  const auto link = tmp.Path() / "settings.json";
+  {
+    std::ofstream ofs(victim);
+    ofs << "KEEP_ME";
+  }
+  std::filesystem::create_symlink(victim, link);
+
+  EXPECT_FALSE(SettingsStore::WriteFileAtomic(link, "OVERWRITTEN"));
+  std::ifstream ifs(victim);
+  std::string contents;
+  std::getline(ifs, contents);
+  EXPECT_EQ(contents, "KEEP_ME");
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+
+  const auto regular = tmp.Path() / "real.json";
+  ASSERT_TRUE(SettingsStore::WriteFileAtomic(regular, "{}\n"));
+  struct stat st {};
+  ASSERT_EQ(::lstat(regular.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+}
+
+TEST(SettingsStoreTest, NormalizesMalformedVstChromaKeyAndExtremeNumbers) {
+  json raw = SettingsStore::DefaultSettings();
+  raw["game"]["bitDepth"] = 1e30;
+  raw["game"]["refreshRate"] = -1e30;
+  raw["lab"]["faceTrackingMode"] = 1e40;
+  raw["lab"]["faceTrackingTransferProtocol"] = 9e18;
+  raw["lab"]["dpvrClarityMode"] = -9e18;
+  raw["lab"]["vstChromaKey"] = {
+      {"enabled", "not-bool"},
+      {"algorithm", 1e30},
+      {"applyStage", -50},
+      {"keyColor", "invalid"},
+      {"similarity", -10.0},
+      {"smoothness", 99.0},
+      {"spill", "bad"},
+      {"saturationGuard", 2.5},
+      {"svWeight", -0.5},
+      {"transparency", 1e20},
+      {"debugView", 999},
+      {"edgeSmoothing", 42},
+      {"unknownEvilKey", "drop-me"},
+      {"historyColors",
+       json::array({nullptr, "bad", json::array({1.0, 2.0}), json::array({-1.0, 0.0, 0.0}),
+                    json::array({0.2, 0.4, 0.6}), json::array({255.0, 128.0, 0.0})})},
+  };
+
+  const json norm = SettingsStore::ValidateAndNormalizeSettings(raw);
+  EXPECT_EQ(norm["game"]["bitDepth"], 8);
+  EXPECT_EQ(norm["game"]["refreshRate"], 72);
+  EXPECT_EQ(norm["lab"]["faceTrackingMode"], 0);
+  EXPECT_EQ(norm["lab"]["faceTrackingTransferProtocol"], 0);
+  EXPECT_EQ(norm["lab"]["dpvrClarityMode"], 3);
+
+  const auto& vst = norm["lab"]["vstChromaKey"];
+  EXPECT_FALSE(vst.contains("unknownEvilKey"));
+  EXPECT_EQ(vst["enabled"], false);
+  EXPECT_EQ(vst["algorithm"], 3);
+  EXPECT_EQ(vst["applyStage"], 0);
+  ASSERT_TRUE(vst["keyColor"].is_array() && vst["keyColor"].size() == 3U);
+  EXPECT_DOUBLE_EQ(vst["keyColor"][0].get<double>(), 1.0);
+  EXPECT_DOUBLE_EQ(vst["similarity"].get<double>(), 0.1);
+  EXPECT_DOUBLE_EQ(vst["smoothness"].get<double>(), 0.03);
+  EXPECT_DOUBLE_EQ(vst["spill"].get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(vst["transparency"].get<double>(), 1.0);
+  EXPECT_EQ(vst["debugView"], 10);
+  EXPECT_EQ(vst["edgeSmoothing"], true);
+  ASSERT_EQ(vst["historyColors"].size(), 2U);
+  EXPECT_DOUBLE_EQ(vst["historyColors"][0][0].get<double>(), 0.2);
+  EXPECT_DOUBLE_EQ(vst["historyColors"][1][0].get<double>(), 1.0);
+  EXPECT_NEAR(vst["historyColors"][1][1].get<double>(), 128.0 / 255.0, 1e-6);
+
+  // NaN mutation on bitrate must safely fall back without UB.
+  const json nan_mut = SettingsStore::ApplyMutation(
+      norm, "game", {"bitrate", "sd"}, json(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_GE(nan_mut["game"]["bitrate"]["sd"].get<int32_t>(), 20);
+}
+
+TEST(ServiceSupervisorTest, SanitizeTarEntryPathBlocksTraversalAndPreservesPrefix) {
+  EXPECT_EQ(LinuxServiceSupervisor::SanitizeTarEntryPath("../../etc/passwd"), "etc/passwd");
+  EXPECT_EQ(LinuxServiceSupervisor::SanitizeTarEntryPath("/abs\\..\\..\\.hidden/file.log"),
+            "abs/hidden/file.log");
+
+  const std::string deep =
+      "PICO_Connect_logs/logs/" + std::string(110, 'a') + "/../evil.log";
+  const std::string sanitized = LinuxServiceSupervisor::SanitizeTarEntryPath(deep);
+  EXPECT_LE(sanitized.size(), 99U);
+  EXPECT_TRUE(sanitized.starts_with("PICO_Connect_logs/logs/"));
+  EXPECT_EQ(sanitized.find(".."), std::string::npos);
+}
+
+TEST(ServiceSupervisorTest, ExternalCommandTimeoutKillsHungChildPromptly) {
+  EXPECT_EQ(LinuxServiceSupervisor::RunExternalCommand({"true"}, 1000), 0);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const int rc = LinuxServiceSupervisor::RunExternalCommand({"sleep", "10"}, 100);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  EXPECT_EQ(rc, -1);
+  EXPECT_LT(elapsed_ms, 1500);
+}
+
+TEST(ServiceSupervisorTest, ExportLogsArchiveEnforcesFileCountCap) {
+  ScopedTempDir tmp;
+  const auto cfg_dir = tmp.Path() / "cfg";
+  const auto log_dir = tmp.Path() / "logs";
+  std::filesystem::create_directories(cfg_dir);
+  std::filesystem::create_directories(log_dir);
+  for (size_t i = 0; i < LinuxServiceSupervisor::kMaxArchiveTotalFiles + 15U; ++i) {
+    std::ofstream ofs(log_dir / ("log_" + std::to_string(i) + ".txt"));
+    ofs << "x";
+  }
+
+  LinuxServiceSupervisor supervisor("/tmp/nonexistent-openpico-cap.sock",
+                                    "openpico-server.service");
+  const auto archive_path = tmp.Path() / "capped.tar.gz";
+  const LogExportResult res = supervisor.ExportLogsArchiveWithDiagnostics(
+      archive_path, cfg_dir, log_dir, json{{"sessionType", "wayland"}});
+  EXPECT_EQ(res.status, "success");
+  EXPECT_LE(res.copied_files, LinuxServiceSupervisor::kMaxArchiveTotalFiles + 4U);
+
+  std::string raw_tar;
+#ifdef OPENPICO_HAS_ZLIB
+  gzFile gz = ::gzopen(archive_path.c_str(), "rb");
+  ASSERT_NE(gz, nullptr);
+  char buf[4096];
+  int n = 0;
+  while ((n = ::gzread(gz, buf, sizeof(buf))) > 0) {
+    raw_tar.append(buf, static_cast<size_t>(n));
+  }
+  EXPECT_EQ(::gzclose(gz), Z_OK);
+#else
+  std::ifstream ifs(archive_path, std::ios::binary);
+  raw_tar.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+#endif
+  EXPECT_NE(raw_tar.find("reached maximum file count"), std::string::npos);
 }
 
 }  // namespace

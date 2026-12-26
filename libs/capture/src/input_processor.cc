@@ -39,6 +39,10 @@ constexpr int32_t kOutgoingTouchpadCode = 102;      // 0x66
 constexpr int32_t kTouchpadPhaseEnded = 8;
 constexpr int32_t kTouchpadPhaseCancelled = 16;
 
+bool IsFiniteValue(double v) noexcept {
+  return std::isfinite(v);
+}
+
 bool IsAutoRepeatableEvdev(uint16_t evdev_code) noexcept {
   // Printable/editing keys (excluding modifiers LeftCtrl=29 and LeftShift=42) plus Space(57),
   // Navigation/Arrows(102..109: Home/Up/PgUp/Left/Right/End/Down/PgDn), and Delete(111).
@@ -266,10 +270,10 @@ void InputProcessor::SetKeyboardLayout(KeyboardLayoutKind layout) noexcept {
 void InputProcessor::SetActiveDisplayGeometry(double origin_x, double origin_y, double width,
                                               double height) {
   std::lock_guard<std::mutex> lock(mutex_);
-  display_origin_x_ = origin_x;
-  display_origin_y_ = origin_y;
-  display_width_ = width > 0.0 ? width : 1920.0;
-  display_height_ = height > 0.0 ? height : 1080.0;
+  display_origin_x_ = IsFiniteValue(origin_x) ? origin_x : 0.0;
+  display_origin_y_ = IsFiniteValue(origin_y) ? origin_y : 0.0;
+  display_width_ = (IsFiniteValue(width) && width > 0.0) ? width : 1920.0;
+  display_height_ = (IsFiniteValue(height) && height > 0.0) ? height : 1080.0;
   desktop_origin_x_ = display_origin_x_;
   desktop_origin_y_ = display_origin_y_;
   desktop_width_ = display_width_;
@@ -281,7 +285,8 @@ void InputProcessor::SetDisplayGeometries(std::vector<DisplayGeometry> geometrie
   std::lock_guard<std::mutex> lock(mutex_);
   display_geometries_.clear();
   for (const auto& g : geometries) {
-    if (g.width > 0.0 && g.height > 0.0) {
+    if (IsFiniteValue(g.origin_x) && IsFiniteValue(g.origin_y) && IsFiniteValue(g.width) &&
+        IsFiniteValue(g.height) && g.width > 0.0 && g.height > 0.0) {
       display_geometries_.push_back(g);
     }
   }
@@ -389,12 +394,21 @@ void InputProcessor::ProcessMouseEventLocked(const common::InputDeviceEvent& eve
     // Scroll event (WP-7 §6.2): rel_z == is_precise, abs_x == dh, abs_y == dv, abs_z == phase.
     // Normalized backend contract: !is_precise carries wheel detents (1.0 = 1 detent), while
     // is_precise carries continuous trackpad pixel deltas.
-    const bool is_precise = static_cast<int32_t>(event.rel_z) == 1;
-    const double dh = static_cast<double>(event.abs_x);
-    const double dv = static_cast<double>(event.abs_y);
+    if (!std::isfinite(event.abs_x) || !std::isfinite(event.abs_y) || !std::isfinite(event.rel_z) ||
+        !std::isfinite(event.abs_z)) {
+      return;
+    }
+    const bool is_precise = (event.rel_z >= 0.5F && event.rel_z <= 1.5F);
+    constexpr double kMaxScrollDelta = 10000.0;
+    const double dh = std::clamp(static_cast<double>(event.abs_x), -kMaxScrollDelta,
+                                 kMaxScrollDelta);
+    const double dv = std::clamp(static_cast<double>(event.abs_y), -kMaxScrollDelta,
+                                 kMaxScrollDelta);
     int32_t mapped_phase = 0;
     if (is_precise) {
-      const auto raw_phase = static_cast<int32_t>(event.abs_z);
+      const int32_t raw_phase = (event.abs_z >= -100.0F && event.abs_z <= 100.0F)
+                                    ? static_cast<int32_t>(event.abs_z)
+                                    : 0;
       if (raw_phase == 1) {
         mapped_phase = 1;  // Began
       } else if (raw_phase == 3) {
@@ -557,6 +571,11 @@ void InputProcessor::ReleaseAllRemoteInputsLocked() {
 
 void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t now_ms) {
   if (event.action == kMotionActionDropped) return;
+  if (event.subtype == kMotionSubtypeScroll) {
+    if (!std::isfinite(event.scroll_v)) return;
+  } else if (!std::isfinite(event.x_ratio) || !std::isfinite(event.y_ratio)) {
+    return;
+  }
 
   ShowCursorCallback show_cb;
   {
@@ -570,8 +589,10 @@ void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t n
     }
 
     if (event.subtype == kMotionSubtypeScroll) {
-      backend_->InjectScroll(0.0, static_cast<double>(event.scroll_v), /*is_precise=*/false, 0,
-                             kAntiEchoTag);
+      constexpr double kMaxMotionScrollDetents = 1000.0;
+      const double dv = std::clamp(static_cast<double>(event.scroll_v), -kMaxMotionScrollDetents,
+                                   kMaxMotionScrollDetents);
+      backend_->InjectScroll(0.0, dv, /*is_precise=*/false, 0, kAntiEchoTag);
     } else {
       double target_origin_x = display_origin_x_;
       double target_origin_y = display_origin_y_;
@@ -655,6 +676,11 @@ void InputProcessor::ProcessControllerButtonEvent(const common::ControllerButton
     backend_->InjectPointerButton(2u, right_btn, 1u, kAntiEchoTag);
   }
 
+  const float joy_x =
+      std::isfinite(event.joystick_x) ? std::clamp(event.joystick_x, -1.0F, 1.0F) : 0.0F;
+  const float joy_y =
+      std::isfinite(event.joystick_y) ? std::clamp(event.joystick_y, -1.0F, 1.0F) : 0.0F;
+
   if (event.side_type == common::SideType::kLeft && in_display_region_) {
     // Left joystick -> edge-triggered directional arrow taps with hysteresis (no 90 Hz spam).
     auto tap_arrow = [&](uint16_t evdev) {
@@ -662,11 +688,11 @@ void InputProcessor::ProcessControllerButtonEvent(const common::ControllerButton
       backend_->InjectKey(evdev, false, false, kAntiEchoTag);
     };
     int next_x_dir = left_stick_x_dir_;
-    if (event.joystick_x > kLeftStickArrowThreshold) {
+    if (joy_x > kLeftStickArrowThreshold) {
       next_x_dir = 1;
-    } else if (event.joystick_x < -kLeftStickArrowThreshold) {
+    } else if (joy_x < -kLeftStickArrowThreshold) {
       next_x_dir = -1;
-    } else if (std::abs(event.joystick_x) < kLeftStickArrowReleaseThreshold) {
+    } else if (std::abs(joy_x) < kLeftStickArrowReleaseThreshold) {
       next_x_dir = 0;
     }
     if (next_x_dir != left_stick_x_dir_) {
@@ -679,11 +705,11 @@ void InputProcessor::ProcessControllerButtonEvent(const common::ControllerButton
     }
 
     int next_y_dir = left_stick_y_dir_;
-    if (event.joystick_y > kLeftStickArrowThreshold) {
+    if (joy_y > kLeftStickArrowThreshold) {
       next_y_dir = 1;
-    } else if (event.joystick_y < -kLeftStickArrowThreshold) {
+    } else if (joy_y < -kLeftStickArrowThreshold) {
       next_y_dir = -1;
-    } else if (std::abs(event.joystick_y) < kLeftStickArrowReleaseThreshold) {
+    } else if (std::abs(joy_y) < kLeftStickArrowReleaseThreshold) {
       next_y_dir = 0;
     }
     if (next_y_dir != left_stick_y_dir_) {
@@ -706,10 +732,8 @@ void InputProcessor::ProcessControllerButtonEvent(const common::ControllerButton
       }
       backend_->InjectPointerButton(4u, middle_btn, 1u, kAntiEchoTag);
     }
-    const float jx =
-        std::abs(event.joystick_x) >= kControllerScrollDeadzone ? event.joystick_x : 0.0F;
-    const float jy =
-        std::abs(event.joystick_y) >= kControllerScrollDeadzone ? event.joystick_y : 0.0F;
+    const float jx = std::abs(joy_x) >= kControllerScrollDeadzone ? joy_x : 0.0F;
+    const float jy = std::abs(joy_y) >= kControllerScrollDeadzone ? joy_y : 0.0F;
     if (jx != 0.0F || jy != 0.0F) {
       const double dh = static_cast<double>(jx) * kControllerScrollDetentScale;
       const double dv = static_cast<double>(jy) * kControllerScrollDetentScale;
@@ -910,6 +934,9 @@ bool InputProcessor::OnHostMouseDelta(double dx, double dy, double abs_x, double
                                       int64_t now_ms, uint32_t echo_tag) {
   // Anti-echo tag guard (0x91C0): never echo back our own injected events!
   if (echo_tag == kAntiEchoTag) return false;
+  if (!IsFiniteValue(dx) || !IsFiniteValue(dy) || !IsFiniteValue(abs_x) || !IsFiniteValue(abs_y)) {
+    return false;
+  }
 
   std::optional<common::InputDeviceEvent> to_emit;
   OutgoingEventCallback out_cb;
@@ -968,6 +995,7 @@ bool InputProcessor::OnHostMouseButton(uint32_t button_index, bool down, uint32_
 bool InputProcessor::OnHostScroll(double dv, double dh, bool is_precise, int32_t phase,
                                   bool has_momentum, int64_t now_ms, uint32_t echo_tag) {
   if (echo_tag == kAntiEchoTag) return false;
+  if (!IsFiniteValue(dv) || !IsFiniteValue(dh)) return false;
 
   std::optional<common::InputDeviceEvent> to_emit;
   OutgoingEventCallback out_cb;

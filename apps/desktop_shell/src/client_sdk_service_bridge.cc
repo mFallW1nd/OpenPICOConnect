@@ -1,5 +1,7 @@
 #include "openpico/shell/client_sdk_service_bridge.h"
 
+#include "openpico/shell/webkit_ipc_codec.h"
+
 #include <spdlog/spdlog.h>
 
 #include <nlohmann/json.hpp>
@@ -147,7 +149,8 @@ ClientSdkServiceBridge::ClientSdkServiceBridge(std::string pipe_path,
 
   cb.on_usb_fault_event = [st](std::string_view payload) {
     spdlog::warn("ClientSdkServiceBridge: UsbFaultEvent payload={}", payload);
-    const std::string json_payload = nlohmann::json{{"payload", std::string(payload)}}.dump();
+    const std::string json_payload =
+        SafeJsonDump(nlohmann::json{{"payload", std::string(payload)}});
     std::lock_guard<std::recursive_mutex> lock(st->mutex);
     if (st->observer != nullptr) {
       st->observer->OnReceiveJsonEvent("UsbFaultEvent", json_payload);
@@ -156,7 +159,7 @@ ClientSdkServiceBridge::ClientSdkServiceBridge(std::string pipe_path,
 
   cb.on_toggle_virtual_keyboard = [st](int32_t vk_state) {
     spdlog::info("ClientSdkServiceBridge: ToggleVirtualKeyboardEvent state={}", vk_state);
-    const std::string json_payload = nlohmann::json{{"state", vk_state}}.dump();
+    const std::string json_payload = SafeJsonDump(nlohmann::json{{"state", vk_state}});
     std::lock_guard<std::recursive_mutex> lock(st->mutex);
     if (st->observer != nullptr) {
       st->observer->OnReceiveJsonEvent("ToggleVirtualKeyboardEvent", json_payload);

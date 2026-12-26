@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -16,6 +17,28 @@ namespace openpico::media::audio {
 
 // Injectable monotonic millisecond clock (defaults to openpico::base::TimestampMs).
 using AudioClockFn = std::function<int64_t()>;
+
+inline constexpr uint32_t kMinAudioSampleRateHz = 8000u;
+inline constexpr uint32_t kMaxAudioSampleRateHz = 384000u;
+inline constexpr uint32_t kMinAudioChannels = 1u;
+inline constexpr uint32_t kMaxAudioChannels = 8u;
+inline constexpr uint32_t kMinJitterBufferMs = 1u;
+inline constexpr uint32_t kMaxJitterBufferMs = 10000u;
+
+[[nodiscard]] constexpr bool IsValidPcmCodecConfig(
+    const common::AudioCodecConfig& cfg) noexcept {
+  if (cfg.codec_type != common::AudioCodecType::kPcm) {
+    return false;
+  }
+  if (cfg.sample_rate < kMinAudioSampleRateHz || cfg.sample_rate > kMaxAudioSampleRateHz) {
+    return false;
+  }
+  if (cfg.channels < kMinAudioChannels || cfg.channels > kMaxAudioChannels) {
+    return false;
+  }
+  return cfg.sample_depth == 8u || cfg.sample_depth == 16u || cfg.sample_depth == 24u ||
+         cfg.sample_depth == 32u;
+}
 
 [[nodiscard]] common::AudioCodecConfig DefaultPcmCodecConfig() noexcept;
 
@@ -227,7 +250,7 @@ class AudioSink {
   size_t PullRenderData(std::span<std::byte> out, AudioPullResult* out_pull_result = nullptr);
 
   [[nodiscard]] bool IsStarted() const noexcept {
-    return started_.load(std::memory_order_acquire);
+    return (lifecycle_state_.load(std::memory_order_acquire) & kRunningBit) != 0u;
   }
   [[nodiscard]] bool IsHoldoffComplete() const noexcept {
     return begin_pull_.load(std::memory_order_acquire);
@@ -249,6 +272,36 @@ class AudioSink {
   [[nodiscard]] const AudioStatistic& OutputStats() const noexcept { return output_stats_; }
 
  private:
+  static constexpr uint64_t kRunningBit = uint64_t{1};
+  static constexpr uint64_t kActiveStep = uint64_t{2};
+
+  class ActiveOpGuard {
+   public:
+    explicit ActiveOpGuard(std::atomic<uint64_t>& state) noexcept : state_(state) {
+      uint64_t cur = state_.load(std::memory_order_acquire);
+      while ((cur & kRunningBit) != 0u) {
+        if (state_.compare_exchange_weak(cur, cur + kActiveStep, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+          acquired_ = true;
+          return;
+        }
+      }
+    }
+    ~ActiveOpGuard() noexcept {
+      if (acquired_) {
+        state_.fetch_sub(kActiveStep, std::memory_order_acq_rel);
+      }
+    }
+    ActiveOpGuard(const ActiveOpGuard&) = delete;
+    ActiveOpGuard& operator=(const ActiveOpGuard&) = delete;
+    [[nodiscard]] bool Acquired() const noexcept { return acquired_; }
+
+   private:
+    std::atomic<uint64_t>& state_;
+    bool acquired_ = false;
+  };
+
+  void StopAndQuiesceLocked() noexcept;
   void MaybeLogHealthOnNetworkThread(int64_t now_ms) noexcept;
 
   AudioClockFn clock_fn_;
@@ -257,7 +310,10 @@ class AudioSink {
   AudioStatistic input_stats_;
   AudioStatistic output_stats_;
 
-  std::atomic<bool> started_{false};
+  // Control-plane lock (Init/Start/Stop/Reset only; NEVER locked on RT pull or network RX).
+  std::mutex control_mutex_;
+  // Bit 0 = running, upper bits = active in-flight OnAudioData / PullRenderData calls.
+  std::atomic<uint64_t> lifecycle_state_{0};
   std::atomic<bool> begin_pull_{false};
   std::atomic<int64_t> start_time_ms_{0};
   std::atomic<uint64_t> rx_packet_count_{0};

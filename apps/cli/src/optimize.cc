@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,11 +15,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -30,6 +34,7 @@
 #include "openpico/cli/control_shim_client.h"
 #include "openpico/common/enums.h"
 #include "openpico/media/video/encoder_probe.h"
+#include "subprocess_utils.h"
 
 namespace openpico::cli {
 
@@ -179,16 +184,11 @@ std::optional<std::string> CaptureStdoutNoShell(const std::vector<std::string>& 
   }
   read_fd.Reset();
 
-  if (timed_out) {
-    (void)::kill(pid, SIGKILL);
-  }
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return std::nullopt;
-    }
+  if (!detail::WaitChildBounded(pid, deadline, timed_out, &status)) {
+    return std::nullopt;
   }
-  if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     return std::nullopt;
   }
   return out;
@@ -738,23 +738,138 @@ void ApplyRecommendationToSettingsJson(nlohmann::json* doc,
   audio["desktopSpatialAudioEnabled"] = rec.desktop_spatial_audio;
 }
 
+uint64_t GenerateRandomToken64() {
+  uint64_t val = 0ULL;
+  if (::getrandom(&val, sizeof(val), 0) == static_cast<ssize_t>(sizeof(val))) {
+    return val;
+  }
+  std::random_device rd;
+  return (static_cast<uint64_t>(rd()) << 32U) ^ static_cast<uint64_t>(rd());
+}
+
+bool EnsureSecureUidOwnedDir0700(const std::filesystem::path& dir) {
+  if (dir.empty()) {
+    return false;
+  }
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    return false;
+  }
+  base::UniqueFd dir_fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  if (!dir_fd.Valid()) {
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(dir_fd.Get(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+    return false;
+  }
+  if ((st.st_mode & 0777) != 0700 && ::fchmod(dir_fd.Get(), 0700) != 0) {
+    return false;
+  }
+  return true;
+}
+
+bool ReadRegularFileNoFollow(const std::filesystem::path& path, size_t max_bytes,
+                             std::string* out_content, std::string* out_error) {
+  base::UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (!fd.Valid()) {
+    if (out_error != nullptr) {
+      *out_error = (errno == ELOOP)
+                       ? ("Refusing to read symlink settings file: " + path.string())
+                       : ("Failed to open settings file: " + path.string());
+    }
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (out_error != nullptr) {
+      *out_error = "Settings path is not a regular file: " + path.string();
+    }
+    return false;
+  }
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > max_bytes) {
+    if (out_error != nullptr) {
+      *out_error = "Settings file exceeds maximum supported size: " + path.string();
+    }
+    return false;
+  }
+
+  out_content->clear();
+  out_content->reserve(static_cast<size_t>(st.st_size));
+  std::array<char, 8192> buf{};
+  while (true) {
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
+    if (n > 0) {
+      if (out_content->size() + static_cast<size_t>(n) > max_bytes) {
+        if (out_error != nullptr) {
+          *out_error = "Settings file exceeds maximum supported size: " + path.string();
+        }
+        return false;
+      }
+      out_content->append(buf.data(), static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      if (out_error != nullptr) {
+        *out_error = "Failed while reading settings file: " + path.string();
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 bool WriteFileAtomic0600(const std::filesystem::path& path, std::string_view content) {
+  struct stat target_st {};
+  if (::lstat(path.c_str(), &target_st) == 0) {
+    if (S_ISLNK(target_st.st_mode) || !S_ISREG(target_st.st_mode)) {
+      return false;
+    }
+  }
+
   std::error_code ec;
   if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::filesystem::path parent = path.parent_path();
+    struct stat parent_st {};
+    if (::lstat(parent.c_str(), &parent_st) == 0 && S_ISLNK(parent_st.st_mode)) {
+      return false;
+    }
+    std::filesystem::create_directories(parent, ec);
     if (ec) {
       return false;
     }
   }
 
-  const uint64_t seq = g_atomic_write_seq.fetch_add(1U, std::memory_order_relaxed);
-  std::filesystem::path tmp_path = path;
-  tmp_path += ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
-
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  // Create unpredictable 0600 temp file with O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC.
+  std::filesystem::path tmp_path;
+  int fd = -1;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const uint64_t seq = g_atomic_write_seq.fetch_add(1U, std::memory_order_relaxed);
+    const uint64_t rand_tok = GenerateRandomToken64();
+    char suffix[64] = {};
+    std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu.%016llx",
+                  static_cast<long>(::getpid()), static_cast<unsigned long long>(seq),
+                  static_cast<unsigned long long>(rand_tok));
+    tmp_path = path;
+    tmp_path += suffix;
+    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      break;
+    }
+    if (errno != EEXIST) {
+      return false;
+    }
+  }
   if (fd < 0) {
     return false;
   }
+
+  struct stat tmp_st {};
+  if (::fstat(fd, &tmp_st) != 0 || !S_ISREG(tmp_st.st_mode) || tmp_st.st_uid != ::geteuid()) {
+    (void)::close(fd);
+    (void)::unlink(tmp_path.c_str());
+    return false;
+  }
+  (void)::fchmod(fd, 0600);
 
   size_t written = 0U;
   while (written < content.size()) {
@@ -764,7 +879,7 @@ bool WriteFileAtomic0600(const std::filesystem::path& path, std::string_view con
         continue;
       }
       (void)::close(fd);
-      std::filesystem::remove(tmp_path, ec);
+      (void)::unlink(tmp_path.c_str());
       return false;
     }
     written += static_cast<size_t>(n);
@@ -772,17 +887,22 @@ bool WriteFileAtomic0600(const std::filesystem::path& path, std::string_view con
 
   if (::fsync(fd) != 0) {
     (void)::close(fd);
-    std::filesystem::remove(tmp_path, ec);
+    (void)::unlink(tmp_path.c_str());
     return false;
   }
   if (::close(fd) != 0) {
-    std::filesystem::remove(tmp_path, ec);
+    (void)::unlink(tmp_path.c_str());
+    return false;
+  }
+
+  if (::lstat(path.c_str(), &target_st) == 0 && S_ISLNK(target_st.st_mode)) {
+    (void)::unlink(tmp_path.c_str());
     return false;
   }
 
   std::filesystem::rename(tmp_path, path, ec);
   if (ec) {
-    std::filesystem::remove(tmp_path, ec);
+    (void)::unlink(tmp_path.c_str());
     return false;
   }
   return true;
@@ -881,8 +1001,17 @@ std::string ResolveDefaultSettingsPath() {
     return (std::filesystem::path(home) / ".config" / "openpicoconnect" / "settings.json")
         .string();
   }
-  return (std::filesystem::temp_directory_path() / "openpicoconnect-config" / "settings.json")
-      .string();
+  std::error_code ec;
+  std::filesystem::path tmp_root = std::filesystem::temp_directory_path(ec);
+  if (ec || tmp_root.empty()) {
+    tmp_root = "/tmp";
+  }
+  const std::string uid_str = std::to_string(static_cast<unsigned long>(::geteuid()));
+  const std::filesystem::path secure_dir = tmp_root / ("openpicoconnect-config-" + uid_str);
+  if (!EnsureSecureUidOwnedDir0700(secure_dir)) {
+    return {};
+  }
+  return (secure_dir / "settings.json").string();
 }
 
 std::string NormalizeResolutionForSettings(
@@ -1020,19 +1149,33 @@ CommandResult RunOptimizeCommand(const CliOptions& opts, const CliRuntimeConfig&
   const std::string settings_path_str = opts.optimize_config_path.empty()
                                             ? ResolveDefaultSettingsPath()
                                             : opts.optimize_config_path;
+  if (settings_path_str.empty()) {
+    CommandResult err{};
+    err.exit_code = kExitError;
+    err.json_output = {
+        {"applied", false},
+        {"dryRun", opts.optimize_dry_run},
+        {"changedCount", 0U},
+        {"settings_path", ""},
+        {"error", "Failed to verify secure UID-owned fallback config directory"},
+    };
+    err.human_output = "Error: failed to verify secure UID-owned fallback config directory\n";
+    return err;
+  }
   const std::filesystem::path settings_path(settings_path_str);
 
   const common::HardwareProfileInput profile = ProbeLiveHardwareProfile(opts, runtime);
   const common::OptimalStreamingRecommendation rec = common::ComputeOptimalStreamingConfig(profile);
   const std::string target_res_key = NormalizeResolutionForSettings(rec);
 
-  // Load existing settings.json if present (preserving all unrelated keys cleanly).
-  std::error_code ec;
-  const bool file_exists = std::filesystem::exists(settings_path, ec);
+  // Load existing settings.json safely (refusing symlinks & preserving unrelated keys).
+  struct stat target_st {};
+  const bool file_exists = (::lstat(settings_path.c_str(), &target_st) == 0);
   nlohmann::json settings_doc = DefaultSettingsSkeleton();
   if (file_exists) {
-    std::ifstream in(settings_path, std::ios::binary);
-    if (!in.is_open()) {
+    std::string raw_json;
+    std::string read_err;
+    if (!ReadRegularFileNoFollow(settings_path, 1024U * 1024U, &raw_json, &read_err)) {
       CommandResult err{};
       err.exit_code = kExitError;
       err.json_output = {
@@ -1040,12 +1183,12 @@ CommandResult RunOptimizeCommand(const CliOptions& opts, const CliRuntimeConfig&
           {"dryRun", opts.optimize_dry_run},
           {"changedCount", 0U},
           {"settings_path", settings_path_str},
-          {"error", "Failed to read settings file: " + settings_path_str},
+          {"error", read_err},
       };
-      err.human_output = "Error: failed to read '" + settings_path_str + "'\n";
+      err.human_output = "Error: " + read_err + "\n";
       return err;
     }
-    auto parsed = nlohmann::json::parse(in, nullptr, false);
+    auto parsed = nlohmann::json::parse(raw_json.begin(), raw_json.end(), nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) {
       CommandResult err{};
       err.exit_code = kExitError;
@@ -1071,7 +1214,9 @@ CommandResult RunOptimizeCommand(const CliOptions& opts, const CliRuntimeConfig&
   if (!opts.optimize_dry_run) {
     if (!changes.empty() || !file_exists) {
       ApplyRecommendationToSettingsJson(&settings_doc, rec, target_res_key);
-      if (WriteFileAtomic0600(settings_path, settings_doc.dump(2) + "\n")) {
+      const std::string serialized =
+          settings_doc.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+      if (WriteFileAtomic0600(settings_path, serialized)) {
         applied = true;
       } else {
         write_error = "Failed to atomically write settings file: " + settings_path_str;

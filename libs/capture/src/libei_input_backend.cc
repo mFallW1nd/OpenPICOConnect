@@ -1,6 +1,8 @@
 #include "openpico/capture/input_backend.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <utility>
 
@@ -93,6 +95,10 @@ class LibeiInputBackend final : public IInputBackend {
   bool InjectPointerAbsolute(double x, double y, double /*display_w*/, double /*display_h*/,
                              bool is_drag, double rel_dx, double rel_dy,
                              uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(x) || !std::isfinite(y) ||
+        (is_drag && (!std::isfinite(rel_dx) || !std::isfinite(rel_dy)))) {
+      return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (ei_ctx_ == nullptr) return false;
     PumpEventsLocked();
@@ -139,15 +145,27 @@ class LibeiInputBackend final : public IInputBackend {
 
   bool InjectScroll(double dx, double dy, bool is_precise, int32_t /*phase*/,
                     uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (ei_ctx_ == nullptr) return false;
     PumpEventsLocked();
     ei_device* dev = pointer_abs_ != nullptr ? pointer_abs_ : pointer_rel_;
     if (dev == nullptr) return false;
+    if (dev == pointer_abs_ && !emulating_pointer_abs_) {
+      ei_device_start_emulating(dev, ++emulate_seq_);
+      emulating_pointer_abs_ = true;
+    } else if (dev == pointer_rel_ && !emulating_pointer_rel_) {
+      ei_device_start_emulating(dev, ++emulate_seq_);
+      emulating_pointer_rel_ = true;
+    }
+    constexpr double kScrollClamp = 10000.0;
+    const double cdx = std::clamp(dx, -kScrollClamp, kScrollClamp);
+    const double cdy = std::clamp(dy, -kScrollClamp, kScrollClamp);
     if (is_precise) {
-      ei_device_scroll_delta(dev, dx, dy);
+      ei_device_scroll_delta(dev, cdx, cdy);
     } else {
-      ei_device_scroll_discrete(dev, static_cast<int32_t>(dx), static_cast<int32_t>(dy));
+      ei_device_scroll_discrete(dev, static_cast<int32_t>(std::lround(cdx)),
+                                static_cast<int32_t>(std::lround(cdy)));
     }
     ei_device_frame(dev, static_cast<uint64_t>(base::TimestampUs()));
     return true;
@@ -156,8 +174,9 @@ class LibeiInputBackend final : public IInputBackend {
   bool InjectKey(uint16_t evdev_code, bool down, bool /*is_repeat*/,
                  uint32_t /*echo_tag*/) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (ei_ctx_ == nullptr || keyboard_ == nullptr) return false;
+    if (ei_ctx_ == nullptr) return false;
     PumpEventsLocked();
+    if (keyboard_ == nullptr) return false;
     if (!emulating_keyboard_) {
       ei_device_start_emulating(keyboard_, ++emulate_seq_);
       emulating_keyboard_ = true;
@@ -219,6 +238,32 @@ class LibeiInputBackend final : public IInputBackend {
         }
         if (keyboard_ == nullptr && ei_device_has_capability(dev, EI_DEVICE_CAP_KEYBOARD)) {
           keyboard_ = ei_device_ref(dev);
+        }
+      } else if (type == EI_EVENT_DEVICE_REMOVED) {
+        ei_device* dev = ei_event_get_device(ev);
+        if (dev != nullptr) {
+          if (dev == pointer_abs_) {
+            ei_device_unref(pointer_abs_);
+            pointer_abs_ = nullptr;
+            emulating_pointer_abs_ = false;
+          }
+          if (dev == pointer_rel_) {
+            ei_device_unref(pointer_rel_);
+            pointer_rel_ = nullptr;
+            emulating_pointer_rel_ = false;
+          }
+          if (dev == keyboard_) {
+            ei_device_unref(keyboard_);
+            keyboard_ = nullptr;
+            emulating_keyboard_ = false;
+          }
+        }
+      } else if (type == EI_EVENT_DEVICE_PAUSED) {
+        ei_device* dev = ei_event_get_device(ev);
+        if (dev != nullptr) {
+          if (dev == pointer_abs_) emulating_pointer_abs_ = false;
+          if (dev == pointer_rel_) emulating_pointer_rel_ = false;
+          if (dev == keyboard_) emulating_keyboard_ = false;
         }
       }
       ei_event_unref(ev);

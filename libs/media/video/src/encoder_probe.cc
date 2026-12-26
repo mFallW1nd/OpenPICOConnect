@@ -42,6 +42,7 @@ struct DrmRenderNodeInfo {
   std::string dev_path;
   std::string sys_name;
   std::string driver_name;
+  std::string pci_bus_id;
   uint16_t vendor_id = 0U;
   uint16_t device_id = 0U;
 };
@@ -82,6 +83,11 @@ std::vector<DrmRenderNodeInfo> EnumerateRenderNodes() {
     info.vendor_id = ReadHexU16(sys_dev / "vendor");
     info.device_id = ReadHexU16(sys_dev / "device");
     info.driver_name = ReadDriverName(sys_dev);
+    const auto dev_link = std::filesystem::read_symlink(sys_dev, ec);
+    if (!ec && !dev_link.empty()) {
+      info.pci_bus_id = dev_link.filename().string();
+    }
+    ec.clear();
     nodes.push_back(std::move(info));
   }
 
@@ -107,8 +113,6 @@ constexpr NvencGuid kNvencCodecH264{
     0x6bc82762U, 0x4e63U, 0x4ca4U, {0xaaU, 0x85U, 0x1eU, 0x50U, 0xf3U, 0x21U, 0xf6U, 0xbfU}};
 constexpr NvencGuid kNvencCodecHevc{
     0x790cdc88U, 0x4522U, 0x4d7bU, {0x94U, 0x25U, 0xbdU, 0xa9U, 0x97U, 0x5fU, 0x76U, 0x03U}};
-constexpr NvencGuid kNvencCodecAv1{
-    0x0a352289U, 0x0a7cU, 0x46a2U, {0x99U, 0xe0U, 0xf7U, 0xd4U, 0x0aU, 0x07U, 0x00U, 0xa6U}};
 
 constexpr uint32_t kNvencApiVer12 = 12U;
 constexpr uint32_t MakeNvencStructVer(uint32_t v) noexcept {
@@ -179,6 +183,8 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
   auto cu_init = reinterpret_cast<int (*)(unsigned)>(dlsym(cu_lib, "cuInit"));
   auto cu_dev_cnt = reinterpret_cast<int (*)(int*)>(dlsym(cu_lib, "cuDeviceGetCount"));
   auto cu_dev_get = reinterpret_cast<int (*)(int*, int)>(dlsym(cu_lib, "cuDeviceGet"));
+  auto cu_dev_by_pci =
+      reinterpret_cast<int (*)(int*, const char*)>(dlsym(cu_lib, "cuDeviceGetByPCIBusId"));
   auto cu_dev_name =
       reinterpret_cast<int (*)(char*, int, int)>(dlsym(cu_lib, "cuDeviceGetName"));
   auto cu_ctx_create =
@@ -191,9 +197,14 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
       cu_ctx_create != nullptr && cu_ctx_destroy != nullptr && cu_init(0U) == 0 &&
       cu_dev_cnt(&dev_count) == 0 && dev_count > 0) {
     int cu_dev = 0;
+    bool dev_ok = false;
+    if (!node.pci_bus_id.empty() && cu_dev_by_pci != nullptr) {
+      dev_ok = (cu_dev_by_pci(&cu_dev, node.pci_bus_id.c_str()) == 0);
+    } else {
+      dev_ok = (cu_dev_get(&cu_dev, 0) == 0);
+    }
     void* cu_ctx = nullptr;
-    if (cu_dev_get(&cu_dev, 0) == 0 && cu_ctx_create(&cu_ctx, 0U, cu_dev) == 0 &&
-        cu_ctx != nullptr) {
+    if (dev_ok && cu_ctx_create(&cu_ctx, 0U, cu_dev) == 0 && cu_ctx != nullptr) {
       if (cu_dev_name != nullptr) {
         char name_buf[128] = {};
         if (cu_dev_name(name_buf, static_cast<int>(sizeof(name_buf)), cu_dev) == 0 &&
@@ -227,10 +238,10 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
             std::vector<NvencGuid> guids(guid_cnt);
             uint32_t out_cnt = 0U;
             if (get_guids(enc, guids.data(), guid_cnt, &out_cnt) == 0) {
-              for (uint32_t i = 0U; i < out_cnt; ++i) {
+              const uint32_t safe_cnt = std::min(out_cnt, guid_cnt);
+              for (uint32_t i = 0U; i < safe_cnt; ++i) {
                 if (GuidEqual(guids[i], kNvencCodecH264)) cap.supports_h264 = true;
                 if (GuidEqual(guids[i], kNvencCodecHevc)) cap.supports_hevc_8bit = true;
-                if (GuidEqual(guids[i], kNvencCodecAv1)) cap.supports_av1 = true;
               }
             }
           }
@@ -311,15 +322,17 @@ bool ProbeVaapiNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
     std::vector<VAProfile> profiles(static_cast<size_t>(max_profiles));
     int num_profiles = 0;
     if (vaQueryConfigProfiles(dpy, profiles.data(), &num_profiles) == VA_STATUS_SUCCESS) {
+      const int safe_profiles = std::clamp(num_profiles, 0, max_profiles);
       std::vector<VAEntrypoint> eps(static_cast<size_t>(max_entrypoints));
-      for (int i = 0; i < num_profiles; ++i) {
+      for (int i = 0; i < safe_profiles; ++i) {
         int num_eps = 0;
         if (vaQueryConfigEntrypoints(dpy, profiles[static_cast<size_t>(i)], eps.data(), &num_eps) !=
             VA_STATUS_SUCCESS) {
           continue;
         }
+        const int safe_eps = std::clamp(num_eps, 0, max_entrypoints);
         bool has_enc = false;
-        for (int j = 0; j < num_eps; ++j) {
+        for (int j = 0; j < safe_eps; ++j) {
           const VAEntrypoint ep = eps[static_cast<size_t>(j)];
           if (ep == VAEntrypointEncSlice || ep == VAEntrypointEncSliceLP) {
             has_enc = true;
@@ -459,16 +472,12 @@ std::vector<GpuEncoderCapability> ProbeSystemEncoders() {
   std::vector<GpuEncoderCapability> caps;
   const std::vector<DrmRenderNodeInfo> nodes = EnumerateRenderNodes();
 
-  bool nvenc_probed = false;
   for (const auto& node : nodes) {
     const bool is_nvidia = (node.vendor_id == 0x10deU) || (node.driver_name == "nvidia");
     if (is_nvidia) {
-      if (!nvenc_probed) {
-        GpuEncoderCapability nv_cap{};
-        if (ProbeNvencNode(node, &nv_cap)) {
-          caps.push_back(std::move(nv_cap));
-          nvenc_probed = true;
-        }
+      GpuEncoderCapability nv_cap{};
+      if (ProbeNvencNode(node, &nv_cap)) {
+        caps.push_back(std::move(nv_cap));
       }
     } else {
 #if defined(OPENPICO_HAS_VAAPI)

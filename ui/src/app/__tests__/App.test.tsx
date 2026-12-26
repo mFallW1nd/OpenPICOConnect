@@ -585,4 +585,80 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(screen.queryByTestId('clear-trusted-devices-btn')).not.toBeInTheDocument();
     expect(screen.getByTestId('app-toast')).toHaveTextContent('Trusted devices cleared');
   });
+
+  it('handles close-with-fiflag without bounce, collapses virtual display list freely, merges partial telemetry without flicker, and survives malformed vstChromaKey', async () => {
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
+
+    // close-with-fiflag opens Close-to-Tray modal directly with zero bounce to close-app-check
+    const closeChecksBefore = bridge
+      .getSentLog()
+      .filter((e) => e.channel === 'close-app-check').length;
+    act(() => {
+      bridge.emit('close-with-fiflag');
+    });
+    expect(screen.getByText('Close Window')).toBeInTheDocument();
+    expect(bridge.getSentLog().filter((e) => e.channel === 'close-app-check').length).toBe(
+      closeChecksBefore,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Minimize to Tray' }));
+    expect(screen.queryByText('Close Window')).not.toBeInTheDocument();
+
+    // Malformed vstChromaKey from disk does not crash Settings rendering
+    const brokenSettings = structuredClone(bridge.getSettings());
+    (brokenSettings.lab as unknown as Record<string, unknown>).vstChromaKey = {
+      enabled: true,
+      keyColor: 'bad',
+      historyColors: null,
+    };
+    act(() => {
+      bridge.emit('set-settings-state', brokenSettings, false, true);
+    });
+
+    // Connect USB -> add virtual display -> list auto-expands -> clicking header collapses it cleanly
+    const usbCard = screen.getByTestId('device-card-pico-4-ultra-usb');
+    const usbBtn = usbCard.querySelector('button');
+    if (usbBtn) {
+      fireEvent.click(usbBtn);
+    }
+    expect(await screen.findByTestId('desktop-perf-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Display' }));
+    expect(await screen.findByRole('button', { name: 'Remove' })).toBeInTheDocument();
+
+    const summaryBtn = screen.getByRole('button', { name: /Virtual Displays/ });
+    fireEvent.click(summaryBtn);
+    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument();
+
+    // Partial telemetry missing gpu/streams/decode MUST NOT flash '—' or hide panel
+    act(() => {
+      bridge.emit('update-desktop-streaming-statistics', {
+        bitrate_kbps: '51200',
+        frame_rate: '90',
+        encode_time_cost: '4',
+        transport_delay: '5',
+        decode_time_cost: '6',
+        total_delay: '15',
+        content_type: 'kStreamingContentDesktop',
+        gpu_device_type: 'NVIDIA GeForce RTX 3060',
+        video_stream_stats: [
+          {
+            description: 'DP-1',
+            width: '3840',
+            height: '2160',
+            frame_rate: '90',
+            bitrate_kbps: '51200',
+          },
+        ],
+      });
+    });
+    act(() => {
+      bridge.emit('update-desktop-streaming-statistics', {
+        bitrate_kbps: '46080',
+        video_stream_stats: [],
+      });
+    });
+    expect(screen.getByTestId('desktop-perf-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('45 Mbps');
+    expect(screen.getByTestId('perf-total-latency')).toHaveTextContent('15 ms');
+  });
 });

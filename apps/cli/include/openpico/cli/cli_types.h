@@ -132,6 +132,9 @@ struct CliRuntimeConfig {
   std::string frame_socket_override;  // Optional frames.sock override for tests
   std::string journalctl_override;    // Optional journalctl binary override for tests
   std::optional<common::HardwareProfileInput> hardware_profile_override;
+  uint32_t subprocess_timeout_ms_override = 0U;  // Optional subprocess timeout cap for tests
+  uint32_t logs_max_files_override = 0U;         // Optional logs export file cap for tests
+  uint64_t logs_max_bytes_override = 0U;         // Optional logs export byte cap for tests
 };
 
 }  // namespace openpico::cli

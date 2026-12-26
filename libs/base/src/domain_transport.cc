@@ -1,7 +1,9 @@
 #include "openpico/base/domain_transport.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -23,6 +25,58 @@ namespace {
 constexpr size_t kDomainRecvChunkBytes = 64U * 1024U;
 constexpr int kDomainListenBacklog = 128;
 constexpr int kDomainPollTimeoutMs = 100;
+constexpr int kDomainAcceptBackoffMs = 50;
+
+bool ShouldLogRateLimited(uint64_t count) noexcept {
+  return count <= 5U || (count % 64U) == 0U;
+}
+
+bool SafeUnlinkStaleDomainSocket(const std::string& path) noexcept {
+  if (path.empty()) {
+    return false;
+  }
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) != 0) {
+    return errno == ENOENT;
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    OPENPICO_LOG_ERROR("Domain transport refusing to unlink non-socket path '{}'", path);
+    return false;
+  }
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    OPENPICO_LOG_WARN("Domain transport failed to unlink stale socket '{}' (errno={})", path,
+                      errno);
+    return false;
+  }
+  return true;
+}
+
+bool VerifyDomainPeerSameUid(int fd) noexcept {
+  if (fd < 0) {
+    return false;
+  }
+  ucred cred{};
+  socklen_t cred_len = sizeof(cred);
+  if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+      cred_len != sizeof(cred)) {
+    OPENPICO_LOG_WARN("Domain transport SO_PEERCRED query failed (errno={})", errno);
+    return false;
+  }
+  const uid_t expected_uid = ::geteuid();
+  if (cred.uid != expected_uid) {
+    OPENPICO_LOG_WARN("Domain transport rejected peer uid={} (expected uid={})", cred.uid,
+                      expected_uid);
+    return false;
+  }
+  return true;
+}
+
+UniqueFd DupSocketForRecv(int fd) noexcept {
+  if (fd < 0) {
+    return UniqueFd{};
+  }
+  return UniqueFd(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+}
 
 void ApplyDomainBufOptions(int fd, uint32_t sndbuf, uint32_t rcvbuf) noexcept {
   if (fd < 0) {
@@ -176,6 +230,13 @@ TransportSessionDomain::TransportSessionDomain(
 TransportSessionDomain::~TransportSessionDomain() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    if (socket_.is_open()) {
+      boost::system::error_code ec;
+      socket_.shutdown(boost::asio::local::stream_protocol::socket::shutdown_both, ec);
+    }
+  }
   if (fd_recv_thread_.joinable()) {
     fd_recv_thread_.request_stop();
     if (fd_recv_thread_.get_id() == std::this_thread::get_id()) {
@@ -215,9 +276,24 @@ bool TransportSessionDomain::Start() {
   }
 
   if (config_.fd_sharing_flag) {
+    UniqueFd recv_fd;
+    {
+      std::lock_guard<std::mutex> lock(send_mutex_);
+      if (!socket_.is_open()) {
+        running_.store(false, std::memory_order_release);
+        return false;
+      }
+      recv_fd = DupSocketForRecv(socket_.native_handle());
+    }
+    if (!recv_fd.Valid()) {
+      running_.store(false, std::memory_order_release);
+      return false;
+    }
     auto weak_self = weak_from_this();
-    fd_recv_thread_ = std::jthread(
-        [weak_self](std::stop_token st) { FdRecvLoop(weak_self, std::move(st)); });
+    fd_recv_thread_ = std::jthread([weak_self, recv_fd = std::move(recv_fd)](
+                                       std::stop_token st) mutable {
+      FdRecvLoop(weak_self, std::move(recv_fd), std::move(st));
+    });
   } else {
     auto weak_self = weak_from_this();
     boost::asio::post(strand_, [weak_self]() {
@@ -235,6 +311,13 @@ void TransportSessionDomain::Close() {
 
   if (fd_recv_thread_.joinable()) {
     fd_recv_thread_.request_stop();
+    {
+      std::lock_guard<std::mutex> lock(send_mutex_);
+      if (socket_.is_open()) {
+        boost::system::error_code ec;
+        socket_.shutdown(boost::asio::local::stream_protocol::socket::shutdown_both, ec);
+      }
+    }
     if (fd_recv_thread_.get_id() == std::this_thread::get_id()) {
       fd_recv_thread_.detach();
     } else {
@@ -242,31 +325,33 @@ void TransportSessionDomain::Close() {
     }
   }
 
-  if (!config_.fd_sharing_flag && task_queue_->IsRunning() && !task_queue_->IsCurrentThread()) {
-    auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      std::lock_guard<std::mutex> lock(send_mutex_);
-      boost::system::error_code ec;
-      if (socket_.is_open()) {
-        socket_.cancel(ec);
-        socket_.close(ec);
+  if (!config_.fd_sharing_flag && !task_queue_->IsCurrentThread()) {
+    if (task_queue_->IsRunning()) {
+      auto self = weak_from_this().lock();
+      bool closed_on_strand = false;
+      if (self != nullptr) {
+        auto weak_self = weak_from_this();
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        boost::asio::post(strand_, [weak_self, done]() {
+          if (auto locked = weak_self.lock()) {
+            std::lock_guard<std::mutex> lock(locked->send_mutex_);
+            boost::system::error_code ec;
+            if (locked->socket_.is_open()) {
+              locked->socket_.cancel(ec);
+              locked->socket_.close(ec);
+            }
+          }
+          done->set_value();
+        });
+        closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
       }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      std::lock_guard<std::mutex> lock(send_mutex_);
-      boost::system::error_code ec;
-      if (socket_.is_open()) {
-        socket_.cancel(ec);
-        socket_.close(ec);
+      if (closed_on_strand) {
+        return;
       }
+    } else {
+      (void)task_queue_->WaitUntilStopped();
     }
-    (void)self;
-    return;
   }
 
   std::lock_guard<std::mutex> lock(send_mutex_);
@@ -349,24 +434,19 @@ void TransportSessionDomain::StartRawAsyncRecv() {
 }
 
 void TransportSessionDomain::FdRecvLoop(std::weak_ptr<TransportSessionDomain> weak_self,
-                                        std::stop_token stop_token) {
+                                        UniqueFd recv_fd, std::stop_token stop_token) {
+  if (!recv_fd.Valid()) {
+    return;
+  }
   while (!stop_token.stop_requested()) {
     auto self = weak_self.lock();
     if (!self || !self->running_.load(std::memory_order_acquire) ||
         self->closed_.load(std::memory_order_acquire)) {
       return;
     }
-    int fd_handle = -1;
-    {
-      std::lock_guard<std::mutex> lock(self->send_mutex_);
-      if (!self->socket_.is_open()) {
-        return;
-      }
-      fd_handle = self->socket_.native_handle();
-    }
 
     pollfd pfd{
-        .fd = fd_handle,
+        .fd = recv_fd.Get(),
         .events = POLLIN | POLLERR | POLLHUP | POLLNVAL,
         .revents = 0,
     };
@@ -451,7 +531,8 @@ TransportServerDomain::TransportServerDomain(const TransportServerConfig& config
       owns_task_queue_(task_queue == nullptr),
       task_queue_(task_queue ? std::move(task_queue) : std::make_shared<TaskQueue>("domain-srv")),
       strand_(boost::asio::make_strand(task_queue_->Executor())),
-      acceptor_(strand_) {
+      acceptor_(strand_),
+      accept_backoff_timer_(strand_) {
   if (owns_task_queue_) {
     task_queue_->Start();
   }
@@ -462,8 +543,12 @@ TransportServerDomain::~TransportServerDomain() {
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
   }
+  accept_backoff_timer_.cancel();
   boost::system::error_code ec;
   acceptor_.close(ec);
+  if (!socket_path_.empty()) {
+    (void)SafeUnlinkStaleDomainSocket(socket_path_);
+  }
 }
 
 bool TransportServerDomain::Start(std::weak_ptr<ITransportServerObserver> observer) {
@@ -482,6 +567,11 @@ bool TransportServerDomain::Start(std::weak_ptr<ITransportServerObserver> observ
     observer_ = std::move(observer);
   }
 
+  if (!SafeUnlinkStaleDomainSocket(socket_path_)) {
+    running_.store(false, std::memory_order_release);
+    return false;
+  }
+
   boost::system::error_code ec;
   const boost::asio::local::stream_protocol::endpoint ep(socket_path_);
   acceptor_.open(ep.protocol(), ec);
@@ -494,6 +584,9 @@ bool TransportServerDomain::Start(std::weak_ptr<ITransportServerObserver> observ
   ec.clear();
   ApplyDomainBufOptions(acceptor_.native_handle(), config_.accept_buffer_bytes,
                         config_.accept_buffer_bytes);
+  const mode_t mode = config_.socket_mode != 0U ? static_cast<mode_t>(config_.socket_mode)
+                                                : static_cast<mode_t>(0600U);
+  (void)::fchmod(acceptor_.native_handle(), mode);
 
   acceptor_.bind(ep, ec);
   if (ec) {
@@ -502,9 +595,12 @@ bool TransportServerDomain::Start(std::weak_ptr<ITransportServerObserver> observ
     return false;
   }
 
+  (void)::chmod(socket_path_.c_str(), mode);
+
   acceptor_.listen(kDomainListenBacklog, ec);
   if (ec) {
     acceptor_.close(ec);
+    (void)SafeUnlinkStaleDomainSocket(socket_path_);
     running_.store(false, std::memory_order_release);
     return false;
   }
@@ -524,26 +620,33 @@ void TransportServerDomain::Stop() {
     if (task_queue_->IsRunning()) {
       if (!task_queue_->IsCurrentThread()) {
         auto self = weak_from_this().lock();
-        std::promise<void> done;
-        auto fut = done.get_future();
-        boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-          boost::system::error_code ec;
-          acceptor_.cancel(ec);
-          acceptor_.close(ec);
-          done.set_value();
-        });
-        try {
-          fut.get();
-        } catch (const std::future_error&) {
+        bool closed_on_strand = false;
+        if (self != nullptr) {
+          auto weak_self = weak_from_this();
+          auto done = std::make_shared<std::promise<void>>();
+          auto fut = done->get_future();
+          boost::asio::post(strand_, [weak_self, done]() {
+            if (auto locked = weak_self.lock()) {
+              locked->accept_backoff_timer_.cancel();
+              boost::system::error_code ec;
+              locked->acceptor_.cancel(ec);
+              locked->acceptor_.close(ec);
+            }
+            done->set_value();
+          });
+          closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
+        }
+        if (!closed_on_strand) {
+          accept_backoff_timer_.cancel();
           boost::system::error_code ec;
           acceptor_.cancel(ec);
           acceptor_.close(ec);
         }
-        (void)self;
       } else {
         auto weak_self = weak_from_this();
         boost::asio::post(strand_, [weak_self]() {
           if (auto self = weak_self.lock()) {
+            self->accept_backoff_timer_.cancel();
             boost::system::error_code ec;
             self->acceptor_.cancel(ec);
             self->acceptor_.close(ec);
@@ -551,8 +654,13 @@ void TransportServerDomain::Stop() {
         });
       }
     } else {
+      (void)task_queue_->WaitUntilStopped();
+      accept_backoff_timer_.cancel();
       boost::system::error_code ec;
       acceptor_.close(ec);
+    }
+    if (!socket_path_.empty()) {
+      (void)SafeUnlinkStaleDomainSocket(socket_path_);
     }
   }
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
@@ -577,6 +685,12 @@ void TransportServerDomain::StartAccept() {
       return;
     }
     if (!ec) {
+      if (!VerifyDomainPeerSameUid(sock->native_handle())) {
+        boost::system::error_code close_ec;
+        sock->close(close_ec);
+        self->StartAccept();
+        return;
+      }
       TransportSessionConfig sess_cfg{};
       sess_cfg.type = TransportType::kDomain;
       sess_cfg.framing = self->config_.session_framing;
@@ -596,8 +710,24 @@ void TransportServerDomain::StartAccept() {
       } else {
         session->Close();
       }
+      self->StartAccept();
+      return;
     }
-    self->StartAccept();
+    if (ec == boost::asio::error::operation_aborted) {
+      return;
+    }
+    const uint64_t err_n = ++self->accept_error_count_;
+    if (ShouldLogRateLimited(err_n)) {
+      OPENPICO_LOG_WARN("Domain accept error (backing off {} ms, count={}): {}",
+                        kDomainAcceptBackoffMs, err_n, ec.message());
+    }
+    self->accept_backoff_timer_.expires_after(std::chrono::milliseconds(kDomainAcceptBackoffMs));
+    self->accept_backoff_timer_.async_wait([weak_self](const boost::system::error_code& timer_ec) {
+      auto locked = weak_self.lock();
+      if (locked && !timer_ec && locked->running_.load(std::memory_order_acquire)) {
+        locked->StartAccept();
+      }
+    });
   });
 }
 
@@ -623,6 +753,13 @@ TransportClientDomain::TransportClientDomain(const TransportClientConfig& config
 TransportClientDomain::~TransportClientDomain() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    if (socket_.is_open()) {
+      boost::system::error_code ec;
+      socket_.shutdown(boost::asio::local::stream_protocol::socket::shutdown_both, ec);
+    }
+  }
   if (fd_recv_thread_.joinable()) {
     fd_recv_thread_.request_stop();
     if (fd_recv_thread_.get_id() == std::this_thread::get_id()) {
@@ -678,9 +815,26 @@ bool TransportClientDomain::Start() {
                         config_.recv_buffer_bytes);
 
   if (config_.fd_sharing_flag) {
+    UniqueFd recv_fd;
+    {
+      std::lock_guard<std::mutex> lock(send_mutex_);
+      if (!socket_.is_open()) {
+        running_.store(false, std::memory_order_release);
+        return false;
+      }
+      recv_fd = DupSocketForRecv(socket_.native_handle());
+    }
+    if (!recv_fd.Valid()) {
+      boost::system::error_code close_ec;
+      socket_.close(close_ec);
+      running_.store(false, std::memory_order_release);
+      return false;
+    }
     auto weak_self = weak_from_this();
-    fd_recv_thread_ = std::jthread(
-        [weak_self](std::stop_token st) { FdRecvLoop(weak_self, std::move(st)); });
+    fd_recv_thread_ = std::jthread([weak_self, recv_fd = std::move(recv_fd)](
+                                       std::stop_token st) mutable {
+      FdRecvLoop(weak_self, std::move(recv_fd), std::move(st));
+    });
   } else {
     auto weak_self = weak_from_this();
     boost::asio::post(strand_, [weak_self]() {
@@ -698,6 +852,13 @@ void TransportClientDomain::Close() {
 
   if (fd_recv_thread_.joinable()) {
     fd_recv_thread_.request_stop();
+    {
+      std::lock_guard<std::mutex> lock(send_mutex_);
+      if (socket_.is_open()) {
+        boost::system::error_code ec;
+        socket_.shutdown(boost::asio::local::stream_protocol::socket::shutdown_both, ec);
+      }
+    }
     if (fd_recv_thread_.get_id() == std::this_thread::get_id()) {
       fd_recv_thread_.detach();
     } else {
@@ -705,34 +866,41 @@ void TransportClientDomain::Close() {
     }
   }
 
-  if (!config_.fd_sharing_flag && task_queue_->IsRunning() && !task_queue_->IsCurrentThread()) {
-    auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      std::lock_guard<std::mutex> lock(send_mutex_);
-      boost::system::error_code ec;
-      if (socket_.is_open()) {
-        socket_.cancel(ec);
-        socket_.close(ec);
+  if (!config_.fd_sharing_flag && !task_queue_->IsCurrentThread()) {
+    if (task_queue_->IsRunning()) {
+      auto self = weak_from_this().lock();
+      bool closed_on_strand = false;
+      if (self != nullptr) {
+        auto weak_self = weak_from_this();
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        boost::asio::post(strand_, [weak_self, done]() {
+          if (auto locked = weak_self.lock()) {
+            std::lock_guard<std::mutex> lock(locked->send_mutex_);
+            boost::system::error_code ec;
+            if (locked->socket_.is_open()) {
+              locked->socket_.cancel(ec);
+              locked->socket_.close(ec);
+            }
+          }
+          done->set_value();
+        });
+        closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
       }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      std::lock_guard<std::mutex> lock(send_mutex_);
-      boost::system::error_code ec;
-      if (socket_.is_open()) {
-        socket_.cancel(ec);
-        socket_.close(ec);
+      if (!closed_on_strand) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        boost::system::error_code ec;
+        if (socket_.is_open()) {
+          socket_.cancel(ec);
+          socket_.close(ec);
+        }
       }
+      if (owns_task_queue_ && task_queue_ != nullptr) {
+        task_queue_->Stop();
+      }
+      return;
     }
-    (void)self;
-    if (owns_task_queue_ && task_queue_ != nullptr) {
-      task_queue_->Stop();
-    }
-    return;
+    (void)task_queue_->WaitUntilStopped();
   }
 
   {
@@ -819,24 +987,19 @@ void TransportClientDomain::StartRawAsyncRecv() {
 }
 
 void TransportClientDomain::FdRecvLoop(std::weak_ptr<TransportClientDomain> weak_self,
-                                       std::stop_token stop_token) {
+                                       UniqueFd recv_fd, std::stop_token stop_token) {
+  if (!recv_fd.Valid()) {
+    return;
+  }
   while (!stop_token.stop_requested()) {
     auto self = weak_self.lock();
     if (!self || !self->running_.load(std::memory_order_acquire) ||
         self->closed_.load(std::memory_order_acquire)) {
       return;
     }
-    int fd_handle = -1;
-    {
-      std::lock_guard<std::mutex> lock(self->send_mutex_);
-      if (!self->socket_.is_open()) {
-        return;
-      }
-      fd_handle = self->socket_.native_handle();
-    }
 
     pollfd pfd{
-        .fd = fd_handle,
+        .fd = recv_fd.Get(),
         .events = POLLIN | POLLERR | POLLHUP | POLLNVAL,
         .revents = 0,
     };

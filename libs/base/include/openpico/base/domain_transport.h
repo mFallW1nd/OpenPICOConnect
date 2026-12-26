@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <boost/asio/local/stream_protocol.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
 #include "openpico/base/framing.h"
@@ -50,7 +51,7 @@ class TransportSessionDomain : public ITransportSession,
 
  private:
   void StartRawAsyncRecv();
-  static void FdRecvLoop(std::weak_ptr<TransportSessionDomain> weak_self,
+  static void FdRecvLoop(std::weak_ptr<TransportSessionDomain> weak_self, UniqueFd recv_fd,
                          std::stop_token stop_token);
   void FailAndClose(int32_t error_code, std::string_view reason);
 
@@ -92,6 +93,8 @@ class TransportServerDomain : public ITransportServer,
   std::shared_ptr<TaskQueue> task_queue_;
   boost::asio::strand<boost::asio::any_io_executor> strand_;
   boost::asio::local::stream_protocol::acceptor acceptor_;
+  boost::asio::steady_timer accept_backoff_timer_;
+  uint64_t accept_error_count_ = 0U;
 
   mutable std::mutex observer_mutex_;
   std::weak_ptr<ITransportServerObserver> observer_;
@@ -119,7 +122,7 @@ class TransportClientDomain : public ITransportClient,
 
  private:
   void StartRawAsyncRecv();
-  static void FdRecvLoop(std::weak_ptr<TransportClientDomain> weak_self,
+  static void FdRecvLoop(std::weak_ptr<TransportClientDomain> weak_self, UniqueFd recv_fd,
                          std::stop_token stop_token);
   void FailAndClose(int32_t error_code, std::string_view reason);
 

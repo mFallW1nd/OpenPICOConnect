@@ -83,11 +83,20 @@ export function PicoDropdown<T extends string | number = string>({
         triggerRef.current?.focus();
       }
     };
+    const handleAncestorScroll = (event: Event): void => {
+      const target = event.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) {
+        return;
+      }
+      setOpen(false);
+    };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('scroll', handleAncestorScroll, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('scroll', handleAncestorScroll, true);
     };
   }, [open, selectedIndex]);
 
@@ -125,6 +134,22 @@ export function PicoDropdown<T extends string | number = string>({
           setOpen(false);
         }
       }
+    } else if (event.key === 'Home' && open) {
+      event.preventDefault();
+      const firstIdx = options.findIndex((o) => !o.disabled);
+      if (firstIdx >= 0) {
+        setActiveIndex(firstIdx);
+      }
+    } else if (event.key === 'End' && open) {
+      event.preventDefault();
+      for (let i = options.length - 1; i >= 0; i -= 1) {
+        if (!options[i]?.disabled) {
+          setActiveIndex(i);
+          break;
+        }
+      }
+    } else if (event.key === 'Tab' && open) {
+      setOpen(false);
     } else if (event.key === 'Escape' && open) {
       event.preventDefault();
       setOpen(false);

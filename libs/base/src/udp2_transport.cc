@@ -11,6 +11,9 @@
 #include "openpico/base/log.h"
 
 namespace openpico::base {
+namespace {
+constexpr int kUdpRecvErrorBackoffMs = 50;
+}  // namespace
 
 TransportSessionUdp2::TransportSessionUdp2(const TransportSessionConfig& config,
                                            std::shared_ptr<TaskQueue> task_queue)
@@ -19,6 +22,7 @@ TransportSessionUdp2::TransportSessionUdp2(const TransportSessionConfig& config,
       task_queue_(task_queue ? std::move(task_queue) : std::make_shared<TaskQueue>("udp2-io")),
       strand_(boost::asio::make_strand(task_queue_->Executor())),
       socket_(strand_),
+      recv_backoff_timer_(strand_),
       local_endpoint_(config.local_addr),
       remote_endpoint_(config.remote_addr) {
   if (owns_task_queue_) {
@@ -31,6 +35,7 @@ TransportSessionUdp2::~TransportSessionUdp2() {
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
   }
+  recv_backoff_timer_.cancel();
   boost::system::error_code ec;
   socket_.close(ec);
 }
@@ -125,26 +130,33 @@ void TransportSessionUdp2::Close() {
     if (task_queue_->IsRunning()) {
       if (!task_queue_->IsCurrentThread()) {
         auto self = weak_from_this().lock();
-        std::promise<void> done;
-        auto fut = done.get_future();
-        boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-          boost::system::error_code ec;
-          socket_.cancel(ec);
-          socket_.close(ec);
-          done.set_value();
-        });
-        try {
-          fut.get();
-        } catch (const std::future_error&) {
+        bool closed_on_strand = false;
+        if (self != nullptr) {
+          auto weak_self = weak_from_this();
+          auto done = std::make_shared<std::promise<void>>();
+          auto fut = done->get_future();
+          boost::asio::post(strand_, [weak_self, done]() {
+            if (auto locked = weak_self.lock()) {
+              locked->recv_backoff_timer_.cancel();
+              boost::system::error_code ec;
+              locked->socket_.cancel(ec);
+              locked->socket_.close(ec);
+            }
+            done->set_value();
+          });
+          closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
+        }
+        if (!closed_on_strand) {
+          recv_backoff_timer_.cancel();
           boost::system::error_code ec;
           socket_.cancel(ec);
           socket_.close(ec);
         }
-        (void)self;
       } else {
         auto weak_self = weak_from_this();
         boost::asio::post(strand_, [weak_self]() {
           if (auto self = weak_self.lock()) {
+            self->recv_backoff_timer_.cancel();
             boost::system::error_code ec;
             self->socket_.cancel(ec);
             self->socket_.close(ec);
@@ -152,6 +164,8 @@ void TransportSessionUdp2::Close() {
         });
       }
     } else {
+      (void)task_queue_->WaitUntilStopped();
+      recv_backoff_timer_.cancel();
       boost::system::error_code ec;
       socket_.close(ec);
     }
@@ -251,10 +265,23 @@ void TransportSessionUdp2::StartAsyncRecv() {
           if (obs != nullptr) {
             obs->OnReceiveData(kChannelInvalid, std::move(packet), peer);
           }
-        } else if (ec && ec != boost::asio::error::operation_aborted) {
-          OPENPICO_LOG_DEBUG("UDP2 async_receive_from error (re-arming): {}", ec.message());
+        } else if (ec == boost::asio::error::operation_aborted) {
+          return;
+        } else if (ec) {
+          OPENPICO_LOG_DEBUG("UDP2 async_receive_from error (backing off {} ms): {}",
+                             kUdpRecvErrorBackoffMs, ec.message());
+          self->recv_backoff_timer_.expires_after(
+              std::chrono::milliseconds(kUdpRecvErrorBackoffMs));
+          self->recv_backoff_timer_.async_wait(
+              [weak_self](const boost::system::error_code& timer_ec) {
+                auto locked = weak_self.lock();
+                if (locked && !timer_ec && locked->running_.load(std::memory_order_acquire)) {
+                  locked->StartAsyncRecv();
+                }
+              });
+          return;
         }
-        // Always re-arm on error while running (matching upstream StartAyncRecv).
+        // Re-arm immediately after normal packet delivery.
         self->StartAsyncRecv();
       });
 }

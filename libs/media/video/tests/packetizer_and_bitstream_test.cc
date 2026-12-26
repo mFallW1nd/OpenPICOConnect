@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -434,6 +435,44 @@ TEST(BitstreamParserTest, H265SpsMain10AndFullRangeAcrossCodecs) {
              0x01, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x78, 0xAC, 0x2F});
   H265SpsInfo bad_info{};
   EXPECT_FALSE(ParseH265SpsInfo(bad_sps, &bad_info));
+
+  // Truncated H.264 High-profile SPS hitting EOF inside ReadUe/SkipH264ScalingList (zero UB).
+  const std::vector<std::byte> trunc_h264_sps =
+      Bytes({0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x29, 0xAC, 0x00, 0x00});
+  EXPECT_EQ(ParseVideoFullRange(common::VideoCodecType::kH264, trunc_h264_sps), -1);
+
+  // H.264 High-profile SPS with scaling list containing large negative se(v) delta_scale.
+  const std::vector<std::byte> neg_scale_sps =
+      Bytes({0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x29, 0xAA, 0xE0, 0x00, 0x20, 0x00});
+  EXPECT_EQ(ParseVideoFullRange(common::VideoCodecType::kH264, neg_scale_sps), -1);
+
+  // Truncated AV1 OBU_SEQUENCE_HEADER hitting EOF inside uvlc() must fail cleanly.
+  const std::vector<std::byte> trunc_av1 = Bytes({0x0A, 0x02, 0x00, 0x00});
+  int32_t av1_fr = -1;
+  EXPECT_FALSE(Av1Parser(trunc_av1).GetVideoFullRange(&av1_fr));
+}
+
+TEST(VideoPacketizerTest, AdversarialWireTimestampsAvoidSignedOverflow) {
+  common::VideoFrameExtensionList exts;
+  auto ts = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+  ts->capture_start_timestamp_ns = std::numeric_limits<int64_t>::max();
+  ts->gpu_render_time_ns = 1000000LL;
+  exts.Set(std::move(ts));
+
+  common::VideoFrameExtensionCodecInfo ci{};
+  ci.codec_type = common::VideoCodecType::kH264;
+  ci.frame_type = common::VideoFrameType::kKeyFrame;
+  ci.start_timestamp_ms = std::numeric_limits<int64_t>::min();
+  ci.finish_timestamp_ms = std::numeric_limits<int64_t>::max();
+
+  const std::vector<std::byte> bs = Bytes({0x00, 0x00, 0x00, 0x01, 0x65, 0x88});
+  const auto wire = SerializeVideoPacket(common::PackageType::kDynamicExtension, 7U, bs, exts, &ci);
+  ReceivedFrameTiming timing{};
+  auto decoded = DeserializeVideoPacket(common::PackageType::kDynamicExtension, wire, &timing);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_TRUE(timing.valid);
+  EXPECT_EQ(timing.pre_encode_ms, 0);
+  EXPECT_EQ(timing.encode_duration_ms, std::numeric_limits<int64_t>::max());
 }
 
 TEST(MeshUtilsTest, AadtResolutionAlignmentCurvesAndGridBorderCut) {
@@ -443,6 +482,14 @@ TEST(MeshUtilsTest, AadtResolutionAlignmentCurvesAndGridBorderCut) {
   EXPECT_EQ(AADTProcessorHelper::CalculateAADTResolution(3600, true), 1500);
   EXPECT_EQ(AADTProcessorHelper::AlignValue(1080, 64), 1088);
   EXPECT_EQ(AADTProcessorHelper::AlignValue(1920, 64), 1920);
+  // Exact integer alignment without 24-bit float rounding loss above 2^24.
+  EXPECT_EQ(AADTProcessorHelper::AlignValue(20000001, 64), 20000064);
+
+  // Oversized mesh dimensions rejected cleanly without OOM / index overflow.
+  MeshUtils big_mesh;
+  EXPECT_FALSE(big_mesh.Init({5000, 5000}, {-1.0F, 1.0F, -1.0F, 1.0F},
+                             {0.0F, 1.0F, 0.0F, 1.0F}, MeshType::kCompression,
+                             BorderCutType::kNone, false, true));
 
   // Curve 1 symmetry & exact breakpoints.
   EXPECT_FLOAT_EQ(MeshUtils::EvalCurve1(0.0F), 0.0F);

@@ -219,7 +219,10 @@ export function VstColorPickerModal({
         }}
       >
         <div className="vst-hue-track" />
-        <div className="vst-strip-thumb" style={{ left: `${(hsv.h / 359) * 100}%` }} />
+        <div
+          className="vst-strip-thumb"
+          style={{ left: `calc(8px + (100% - 16px) * ${hsv.h / 359})` }}
+        />
       </div>
 
       {/* Transparency Checkerboard Strip */}
@@ -254,7 +257,10 @@ export function VstColorPickerModal({
             style={{ background: `linear-gradient(90deg, transparent, ${currentHex})` }}
           />
         </div>
-        <div className="vst-strip-thumb" style={{ left: `${transparencyPct}%` }} />
+        <div
+          className="vst-strip-thumb"
+          style={{ left: `calc(8px + (100% - 16px) * ${transparencyPct / 100})` }}
+        />
       </div>
 
       {/* Color Hex readout + 4-column Borderless R/G/B/T% Pill Inputs */}

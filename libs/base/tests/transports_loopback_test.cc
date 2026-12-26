@@ -23,6 +23,7 @@
 
 #include "openpico/base/domain_transport.h"
 #include "openpico/base/local_stream_transport.h"
+#include "openpico/base/shm_ring.h"
 #include "openpico/base/task_queue.h"
 #include "openpico/base/tcp3_transport.h"
 #include "openpico/base/udp2_transport.h"
@@ -998,41 +999,55 @@ TEST(Usb2BackpressureTest, EnforcesEightMiBInflightCapAndRecoversAfterCompletion
   session->SetObserver(obs);
   ASSERT_TRUE(session->Start());
 
-  // Oversized single frame above 8 MiB is rejected immediately.
+  // Oversized single video frame above 8 MiB is rejected immediately.
+  TransportMediaMetadata video_meta{
+      .media_type = 2U, .frame_index = 99U, .droppable = true, .is_closed_rap = false};
   EXPECT_FALSE(session->SendData(
-      0U, std::vector<std::byte>(kMaxUsbInflightOutBytes + 1U, std::byte{0xAA})));
+      3U, std::vector<std::byte>(kMaxUsbInflightOutBytes + 1U, std::byte{0xAA}), video_meta));
   EXPECT_EQ(session->QueuedBytes(), 0U);
   EXPECT_EQ(session->BulkOutDropCount(), 1U);
   EXPECT_EQ(harness.SubmittedOutCount(), 0U);
 
-  // Fill exactly 8 MiB across 8 x 1 MiB transfers.
+  // Fill exactly 8 MiB across 8 x 1 MiB video transfers (ch=3, media_type=2).
   constexpr std::size_t kOneMiB = 1024U * 1024U;
   for (int i = 0; i < 8; ++i) {
-    ASSERT_TRUE(session->SendData(0U, std::vector<std::byte>(kOneMiB, std::byte{0x55})));
+    video_meta.frame_index = static_cast<uint32_t>(i);
+    ASSERT_TRUE(session->SendData(3U, std::vector<std::byte>(kOneMiB, std::byte{0x55}),
+                                  video_meta));
   }
   EXPECT_EQ(session->QueuedBytes(), kMaxUsbInflightOutBytes);
   EXPECT_EQ(harness.SubmittedOutCount(), 8U);
 
-  // Any further write exceeding 8 MiB is dropped without submitting to libusb.
-  TransportMediaMetadata video_meta{
-      .media_type = 2U, .frame_index = 99U, .droppable = true, .is_closed_rap = false};
-  EXPECT_FALSE(session->SendData(0U, std::vector<std::byte>(1U, std::byte{0x01}), video_meta));
+  // Any further video write exceeding 8 MiB is dropped without submitting to libusb.
+  EXPECT_FALSE(session->SendData(3U, std::vector<std::byte>(1U, std::byte{0x01}), video_meta));
   EXPECT_FALSE(
-      session->SendData(0U, std::vector<std::byte>(256U * 1024U, std::byte{0x02}), video_meta));
+      session->SendData(3U, std::vector<std::byte>(256U * 1024U, std::byte{0x02}), video_meta));
   EXPECT_EQ(session->QueuedBytes(), kMaxUsbInflightOutBytes);
   EXPECT_EQ(session->BulkOutDropCount(), 3U);
   EXPECT_EQ(harness.SubmittedOutCount(), 8U);
 
-  // Completing 2 transfers frees 2 MiB and lets subsequent writes proceed.
+  // Control / KeepAlive / RPC (ch=0 or media_type!=2) MUST succeed using reserved headroom even
+  // while video is completely saturated at 8 MiB!
+  const auto ctrl_pkt = BytesFromString("USB_CH0_KEEPALIVE");
+  const auto audio_pkt = BytesFromString("USB_AUDIO_FRAME");
+  ASSERT_TRUE(session->SendData(kChannelControlRpc, ctrl_pkt, {.media_type = 0U}));
+  ASSERT_TRUE(session->SendData(2U, audio_pkt, {.media_type = 0U}));
+  EXPECT_EQ(session->QueuedBytes(), kMaxUsbInflightOutBytes + ctrl_pkt.size() + audio_pkt.size());
+  EXPECT_EQ(harness.SubmittedOutCount(), 10U);
+  EXPECT_EQ(session->BulkOutDropCount(), 3U);
+
+  // Completing 2 video transfers + 2 control transfers frees 2 MiB and lets video writes proceed.
   const auto pending = harness.PendingOutTransfers();
-  ASSERT_EQ(pending.size(), 8U);
+  ASSERT_EQ(pending.size(), 10U);
   ASSERT_TRUE(harness.CompleteOutTransfer(pending[0].transfer, /*COMPLETED=*/0));
   ASSERT_TRUE(harness.CompleteOutTransfer(pending[1].transfer, /*COMPLETED=*/0));
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[8].transfer, /*COMPLETED=*/0));
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[9].transfer, /*COMPLETED=*/0));
   EXPECT_EQ(session->QueuedBytes(), 6U * kOneMiB);
 
-  ASSERT_TRUE(session->SendData(0U, std::vector<std::byte>(kOneMiB, std::byte{0x77})));
+  ASSERT_TRUE(session->SendData(3U, std::vector<std::byte>(kOneMiB, std::byte{0x77}), video_meta));
   EXPECT_EQ(session->QueuedBytes(), 7U * kOneMiB);
-  EXPECT_EQ(harness.SubmittedOutCount(), 9U);
+  EXPECT_EQ(harness.SubmittedOutCount(), 11U);
 
   // Close cancels all 7 pending OUT transfers; once cancelled callbacks finish, QueuedBytes == 0.
   session->Close();
@@ -1333,6 +1348,262 @@ TEST(Tcp3LoopbackTest, Tcp3DropQueuedMediaPreservesControlAndReportsKernelQueued
   raw_cli.close();
   server->Stop();
   tq->Stop();
+}
+
+TEST(Tcp3LoopbackTest, ReconnectRetryStripsDuplicatePrc1HelloAndServerClosesTruncatedDrain) {
+  // Part A: Client hitting reconnect_confirm_timeout_ms retries reconnect without emitting
+  // duplicate PRC1 hello frames ahead of queued control payloads.
+  {
+    boost::asio::io_context raw_ioc;
+    boost::asio::ip::tcp::acceptor acc(
+        raw_ioc, boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0U));
+
+    auto tq = std::make_shared<TaskQueue>("tcp3-prc1-retry", 1U);
+    tq->Start();
+
+    TransportClientConfig cli_cfg{};
+    cli_cfg.type = TransportType::kTcp;
+    cli_cfg.remote_addr = {.host = "127.0.0.1", .port = acc.local_endpoint().port()};
+    cli_cfg.framing = {.enable_packet = true, .enable_channel = true};
+
+    Tcp3TimingConfig timing{};
+    timing.recovery_window_ms = 3000U;
+    timing.reconnect_attempt_timeout_ms = 80U;
+    timing.reconnect_confirm_timeout_ms = 80U;
+
+    auto client = std::make_shared<TransportClientTcp3>(cli_cfg, tq, timing);
+    auto cli_obs = std::make_shared<RecordingSessionObserver>();
+    client->SetObserver(cli_obs);
+    ASSERT_TRUE(client->Start());
+
+    boost::asio::ip::tcp::socket peer1(raw_ioc);
+    acc.accept(peer1);
+    std::array<std::byte, 17> hello1{};
+    boost::asio::read(peer1, boost::asio::buffer(hello1));
+    uint64_t token1 = 0U;
+    size_t prefix1 = 0U;
+    ASSERT_EQ(ClassifyHelloPrefix(hello1, &token1, &prefix1), HelloClassification::kMatched);
+    EXPECT_EQ(token1, client->ReconnectToken());
+
+    // Drop peer1 so client enters recovery.
+    peer1.close();
+    ASSERT_TRUE(cli_obs->WaitForRecovering(1, std::chrono::milliseconds(1000)));
+
+    // Accept reconnect attempt #1 (peer2), hold silently without replying so
+    // reconnect_confirm_timer_ fires and triggers a second AttemptReconnect + EnqueueReconnectHello.
+    boost::asio::ip::tcp::socket peer2(raw_ioc);
+    acc.accept(peer2);
+
+    boost::asio::ip::tcp::socket peer3(raw_ioc);
+    acc.accept(peer3);
+    peer2.close();
+
+    // First 17 bytes on peer3 MUST be exactly one PRC1 hello.
+    std::array<std::byte, 17> hello3{};
+    boost::asio::read(peer3, boost::asio::buffer(hello3));
+    uint64_t token3 = 0U;
+    size_t prefix3 = 0U;
+    ASSERT_EQ(ClassifyHelloPrefix(hello3, &token3, &prefix3), HelloClassification::kMatched);
+    EXPECT_EQ(token3, token1);
+
+    // Send a server confirmation frame on peer3 so client exits recovery cleanly.
+    std::vector<std::byte> confirm_wire;
+    ASSERT_TRUE(EncodeFrame(FramingMode{.enable_packet = true, .enable_channel = true},
+                            kChannelControlRpc, BytesFromString("CONFIRM"), confirm_wire));
+    boost::asio::write(peer3, boost::asio::buffer(confirm_wire));
+    ASSERT_TRUE(cli_obs->WaitForRecovered(1, std::chrono::milliseconds(1000)));
+
+    // Next frame from client MUST be AFTER_RETRY on ch=0 (never a duplicate 0xFE PRC1 hello).
+    ASSERT_TRUE(client->SendData(kChannelControlRpc, BytesFromString("AFTER_RETRY")));
+
+    PacketParser parser(FramingMode{.enable_packet = true, .enable_channel = true});
+    std::vector<std::pair<uint8_t, std::string>> frames;
+    std::array<std::byte, 256> rx{};
+    while (frames.empty()) {
+      const size_t n = peer3.read_some(boost::asio::buffer(rx));
+      ASSERT_GT(n, 0U);
+      ASSERT_TRUE(parser.Feed(std::span<const std::byte>(rx.data(), n),
+                              [&frames](uint8_t ch, std::span<const std::byte> payload) {
+                                frames.emplace_back(ch, StringFromBytes(payload));
+                              }));
+    }
+    ASSERT_EQ(frames.size(), 1U);
+    EXPECT_EQ(frames[0].first, kChannelControlRpc);
+    EXPECT_EQ(frames[0].second, "AFTER_RETRY");
+
+    client->Close();
+    peer3.close();
+    acc.close();
+    tq->Stop();
+  }
+
+  // Part B: Server DrainReconnectHello closes socket on premature EOF instead of promoting it.
+  {
+    auto tq = std::make_shared<TaskQueue>("tcp3-drain-eof", 1U);
+    tq->Start();
+    TransportServerConfig srv_cfg{};
+    srv_cfg.type = TransportType::kTcp;
+    srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+    auto srv = std::make_shared<TransportServerTcp3>(srv_cfg, tq);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(srv->Start(obs));
+
+    boost::asio::io_context raw_ioc;
+    boost::asio::ip::tcp::socket raw_cli(raw_ioc);
+    raw_cli.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
+                                                   srv->BoundEndpoint().port));
+    // Write only 8 bytes of a 17-byte PRC1 hello and close immediately.
+    const auto full_hello = BuildPrc1Hello(/*enable_channel=*/true, 0xAABBCCDDEEFF0011ULL);
+    boost::asio::write(raw_cli, boost::asio::buffer(full_hello.data(), 8U));
+    raw_cli.close();
+
+    EXPECT_FALSE(obs->WaitForSessions(1U, std::chrono::milliseconds(150)));
+    srv->Stop();
+    tq->Stop();
+  }
+}
+
+TEST(TransportTeardownTest, CloseRacingWithTaskQueueStopNeverDeadlocks) {
+  const std::string suffix = std::to_string(::getpid());
+  const std::string ls_name = "openpico_race_ls_" + suffix;
+  const std::string dom_path = "/tmp/openpico_race_dom_" + suffix;
+
+  const auto start_tp = std::chrono::steady_clock::now();
+  for (int iter = 0; iter < 15; ++iter) {
+    auto tq = std::make_shared<TaskQueue>("race-tq", 2U);
+    tq->Start();
+
+    TransportServerConfig tcp_cfg{};
+    tcp_cfg.type = TransportType::kTcp;
+    tcp_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto tcp_srv = CreateTransportServer(tcp_cfg, tq);
+    auto tcp_obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(tcp_srv->Start(tcp_obs));
+
+    TransportClientConfig cli_cfg{};
+    cli_cfg.type = TransportType::kTcp;
+    cli_cfg.remote_addr = {.host = "127.0.0.1", .port = tcp_srv->BoundEndpoint().port};
+    auto tcp_cli = CreateTransportClient(cli_cfg, tq);
+    ASSERT_TRUE(tcp_cli->Start());
+
+    TransportServerConfig ls_cfg{};
+    ls_cfg.type = TransportType::kLocalStream;
+    ls_cfg.local_addr.host = ls_name;
+    auto ls_srv = CreateTransportServer(ls_cfg, tq);
+    auto ls_obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(ls_srv->Start(ls_obs));
+
+    TransportSessionConfig udp_cfg{};
+    udp_cfg.type = TransportType::kUdp;
+    udp_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto udp = CreateTransportSession(udp_cfg, tq);
+    ASSERT_TRUE(udp->Start());
+
+    TransportServerConfig dom_cfg{};
+    dom_cfg.type = TransportType::kDomain;
+    dom_cfg.local_addr.host = dom_path;
+    auto dom_srv = CreateTransportServer(dom_cfg, tq);
+    auto dom_obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(dom_srv->Start(dom_obs));
+
+    // Race TaskQueue::Stop() directly against transport Close()/Stop() from another thread.
+    std::thread stopper([&tq]() { tq->Stop(); });
+    tcp_cli->Close();
+    tcp_srv->Stop();
+    ls_srv->Stop();
+    udp->Close();
+    dom_srv->Stop();
+    stopper.join();
+
+    // Also stress concurrent Start/Stop lifecycle serialization on TaskQueue.
+    std::thread starter([&tq]() { tq->Start(); });
+    tq->Stop();
+    starter.join();
+    tq->Stop();
+  }
+  (void)::unlink(dom_path.c_str());
+
+  const auto elapsed = std::chrono::steady_clock::now() - start_tp;
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count(), 15);
+}
+
+TEST(DomainLoopbackTest, RefusesNonSocketSetsMode0600AndShmUses0600) {
+  const std::string pid_str = std::to_string(::getpid());
+  const std::string reg_path = "/tmp/openpico_dom_nonsock_" + pid_str;
+  {
+    std::ofstream out(reg_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << "keep_domain_file";
+  }
+
+  TransportServerConfig bad_cfg{};
+  bad_cfg.type = TransportType::kDomain;
+  bad_cfg.local_addr.host = reg_path;
+  auto bad_srv = CreateTransportServer(bad_cfg);
+  auto bad_obs = std::make_shared<RecordingServerObserver>();
+  EXPECT_FALSE(bad_srv->Start(bad_obs));
+
+  struct stat reg_st{};
+  ASSERT_EQ(::lstat(reg_path.c_str(), &reg_st), 0);
+  EXPECT_TRUE(S_ISREG(reg_st.st_mode));
+  (void)::unlink(reg_path.c_str());
+
+  // Valid Domain server sets mode 0600 and accepts same-UID SO_PEERCRED client.
+  const std::string sock_path = "/tmp/openpico_dom_sec_" + pid_str;
+  (void)::unlink(sock_path.c_str());
+  auto tq = std::make_shared<TaskQueue>("dom-sec", 1U);
+  tq->Start();
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kDomain;
+  srv_cfg.local_addr.host = sock_path;
+  srv_cfg.fd_sharing_flag = true;
+  srv_cfg.socket_mode = 0600U;
+  auto srv = CreateTransportServer(srv_cfg, tq);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(srv->Start(srv_obs));
+
+  struct stat sock_st{};
+  ASSERT_EQ(::lstat(sock_path.c_str(), &sock_st), 0);
+  EXPECT_TRUE(S_ISSOCK(sock_st.st_mode));
+  EXPECT_EQ(sock_st.st_mode & 0777U, 0600U);
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kDomain;
+  cli_cfg.remote_addr.host = sock_path;
+  cli_cfg.fd_sharing_flag = true;
+  auto cli = CreateTransportClient(cli_cfg, tq);
+  ASSERT_TRUE(cli->Start());
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  sess->SetObserver(sess_obs);
+  ASSERT_TRUE(sess->Start());
+
+  UniqueFd memfd(::memfd_create("openpico_dom_sec_fd", MFD_CLOEXEC));
+  ASSERT_TRUE(memfd.Valid());
+  ASSERT_TRUE(cli->SendFd(memfd.Get(), BytesFromString("same_uid_ok")));
+  ASSERT_TRUE(sess_obs->WaitForFds(1U, std::chrono::milliseconds(1000)));
+  auto [rx_fd, rx_meta] = sess_obs->TakeFirstFd();
+  EXPECT_TRUE(rx_fd.Valid());
+  EXPECT_EQ(rx_meta, "same_uid_ok");
+
+  cli->Close();
+  sess->Close();
+  srv->Stop();
+  tq->Stop();
+
+  // Verify SharedSingleBuffer creates SHM with strict 0600 permissions.
+  const std::string shm_name = "openpico_shm_perm_" + pid_str;
+  SharedSingleBuffer shm;
+  ASSERT_TRUE(shm.Init(shm_name, 4096U));
+  const std::string dev_shm_path = "/dev/shm/" + shm_name;
+  struct stat shm_st{};
+  ASSERT_EQ(::stat(dev_shm_path.c_str(), &shm_st), 0);
+  EXPECT_EQ(shm_st.st_mode & 0777U, 0600U);
+  shm.Close();
+  SharedSingleBuffer::Unlink(shm_name);
 }
 
 }  // namespace

@@ -21,7 +21,13 @@ namespace openpico::base {
 namespace {
 
 constexpr size_t kLocalStreamRecvChunkBytes = 64U * 1024U;
+constexpr size_t kLocalStreamMaxSendQueueBytes = 16U * 1024U * 1024U;
 constexpr int kLocalStreamListenBacklog = 128;
+constexpr int kAcceptErrorBackoffMs = 50;
+
+bool ShouldLogRateLimited(uint64_t count) noexcept {
+  return count <= 5U || (count % 64U) == 0U;
+}
 
 void ApplyUnixBufOptions(int fd, uint32_t sndbuf, uint32_t rcvbuf) noexcept {
   if (fd < 0) {
@@ -154,35 +160,43 @@ void TransportSessionLocalStream::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
   if (!task_queue_->IsRunning()) {
+    (void)task_queue_->WaitUntilStopped();
+    watchdog_timer_.cancel();
     boost::system::error_code ec;
     socket_.close(ec);
     return;
   }
   if (!task_queue_->IsCurrentThread()) {
     auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      watchdog_timer_.cancel();
-      boost::system::error_code ec;
-      socket_.cancel(ec);
-      socket_.close(ec);
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        send_queue_.clear();
-        sending_ = false;
+    if (self != nullptr) {
+      auto weak_self = weak_from_this();
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(strand_, [weak_self, done]() {
+        if (auto locked = weak_self.lock()) {
+          locked->watchdog_timer_.cancel();
+          boost::system::error_code ec;
+          locked->socket_.cancel(ec);
+          locked->socket_.close(ec);
+          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
+          locked->send_queue_.clear();
+          locked->queued_send_bytes_ = 0U;
+          locked->sending_ = false;
+        }
+        done->set_value();
+      });
+      if (WaitForTaskQueueFuture(*task_queue_, fut)) {
+        return;
       }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      watchdog_timer_.cancel();
-      boost::system::error_code ec;
-      socket_.cancel(ec);
-      socket_.close(ec);
     }
-    (void)self;
+    watchdog_timer_.cancel();
+    boost::system::error_code ec;
+    socket_.cancel(ec);
+    socket_.close(ec);
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    send_queue_.clear();
+    queued_send_bytes_ = 0U;
+    sending_ = false;
     return;
   }
   auto weak_self = weak_from_this();
@@ -197,6 +211,7 @@ void TransportSessionLocalStream::Close() {
     self->socket_.close(ec);
     std::lock_guard<std::mutex> lock(self->queue_mutex_);
     self->send_queue_.clear();
+    self->queued_send_bytes_ = 0U;
     self->sending_ = false;
   });
 }
@@ -210,8 +225,20 @@ bool TransportSessionLocalStream::SendData(uint8_t channel_id, std::vector<std::
   if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
     return false;
   }
+  const size_t framed_len = framed.size();
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (framed_len > kLocalStreamMaxSendQueueBytes ||
+        queued_send_bytes_ > kLocalStreamMaxSendQueueBytes - framed_len) {
+      const uint64_t drop_n = ++send_drop_count_;
+      if (ShouldLogRateLimited(drop_n)) {
+        OPENPICO_LOG_WARN(
+            "LocalStream session send queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+            queued_send_bytes_, framed_len, kLocalStreamMaxSendQueueBytes, drop_n);
+      }
+      return false;
+    }
+    queued_send_bytes_ += framed_len;
     send_queue_.push_back(std::move(framed));
   }
   auto weak_self = weak_from_this();
@@ -303,6 +330,11 @@ void TransportSessionLocalStream::StartAsyncSend() {
     sending_ = true;
     next = std::make_shared<std::vector<std::byte>>(std::move(send_queue_.front()));
     send_queue_.pop_front();
+    if (queued_send_bytes_ >= next->size()) {
+      queued_send_bytes_ -= next->size();
+    } else {
+      queued_send_bytes_ = 0U;
+    }
   }
 
   auto weak_self = weak_from_this();
@@ -358,7 +390,8 @@ TransportServerLocalStream::TransportServerLocalStream(const TransportServerConf
       owns_task_queue_(task_queue == nullptr),
       task_queue_(task_queue ? std::move(task_queue) : std::make_shared<TaskQueue>("lstream-srv")),
       strand_(boost::asio::make_strand(task_queue_->Executor())),
-      acceptor_(strand_) {
+      acceptor_(strand_),
+      accept_backoff_timer_(strand_) {
   config_.session_framing.enable_packet = true;
   if (owns_task_queue_) {
     task_queue_->Start();
@@ -370,6 +403,7 @@ TransportServerLocalStream::~TransportServerLocalStream() {
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
   }
+  accept_backoff_timer_.cancel();
   boost::system::error_code ec;
   acceptor_.close(ec);
   if (!resolved_path_.empty()) {
@@ -450,26 +484,33 @@ void TransportServerLocalStream::Stop() {
     if (task_queue_->IsRunning()) {
       if (!task_queue_->IsCurrentThread()) {
         auto self = weak_from_this().lock();
-        std::promise<void> done;
-        auto fut = done.get_future();
-        boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-          boost::system::error_code ec;
-          acceptor_.cancel(ec);
-          acceptor_.close(ec);
-          done.set_value();
-        });
-        try {
-          fut.get();
-        } catch (const std::future_error&) {
+        bool closed_on_strand = false;
+        if (self != nullptr) {
+          auto weak_self = weak_from_this();
+          auto done = std::make_shared<std::promise<void>>();
+          auto fut = done->get_future();
+          boost::asio::post(strand_, [weak_self, done]() {
+            if (auto locked = weak_self.lock()) {
+              locked->accept_backoff_timer_.cancel();
+              boost::system::error_code ec;
+              locked->acceptor_.cancel(ec);
+              locked->acceptor_.close(ec);
+            }
+            done->set_value();
+          });
+          closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
+        }
+        if (!closed_on_strand) {
+          accept_backoff_timer_.cancel();
           boost::system::error_code ec;
           acceptor_.cancel(ec);
           acceptor_.close(ec);
         }
-        (void)self;
       } else {
         auto weak_self = weak_from_this();
         boost::asio::post(strand_, [weak_self]() {
           if (auto self = weak_self.lock()) {
+            self->accept_backoff_timer_.cancel();
             boost::system::error_code ec;
             self->acceptor_.cancel(ec);
             self->acceptor_.close(ec);
@@ -477,6 +518,8 @@ void TransportServerLocalStream::Stop() {
         });
       }
     } else {
+      (void)task_queue_->WaitUntilStopped();
+      accept_backoff_timer_.cancel();
       boost::system::error_code ec;
       acceptor_.close(ec);
     }
@@ -531,8 +574,24 @@ void TransportServerLocalStream::StartAccept() {
       } else {
         session->Close();
       }
+      self->StartAccept();
+      return;
     }
-    self->StartAccept();
+    if (ec == boost::asio::error::operation_aborted) {
+      return;
+    }
+    const uint64_t err_n = ++self->accept_error_count_;
+    if (ShouldLogRateLimited(err_n)) {
+      OPENPICO_LOG_WARN("LocalStream accept error (backing off {} ms, count={}): {}",
+                        kAcceptErrorBackoffMs, err_n, ec.message());
+    }
+    self->accept_backoff_timer_.expires_after(std::chrono::milliseconds(kAcceptErrorBackoffMs));
+    self->accept_backoff_timer_.async_wait([weak_self](const boost::system::error_code& timer_ec) {
+      auto locked = weak_self.lock();
+      if (locked && !timer_ec && locked->running_.load(std::memory_order_acquire)) {
+        locked->StartAccept();
+      }
+    });
   });
 }
 
@@ -618,33 +677,44 @@ void TransportClientLocalStream::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
   if (!task_queue_->IsRunning()) {
+    (void)task_queue_->WaitUntilStopped();
     boost::system::error_code ec;
     socket_.close(ec);
+    if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
+      task_queue_->Stop();
+    }
     return;
   }
   if (!task_queue_->IsCurrentThread()) {
     auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      boost::system::error_code ec;
-      socket_.cancel(ec);
-      socket_.close(ec);
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        send_queue_.clear();
-        sending_ = false;
-      }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      boost::system::error_code ec;
-      socket_.cancel(ec);
-      socket_.close(ec);
+    bool closed_on_strand = false;
+    if (self != nullptr) {
+      auto weak_self = weak_from_this();
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(strand_, [weak_self, done]() {
+        if (auto locked = weak_self.lock()) {
+          boost::system::error_code ec;
+          locked->socket_.cancel(ec);
+          locked->socket_.close(ec);
+          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
+          locked->send_queue_.clear();
+          locked->queued_send_bytes_ = 0U;
+          locked->sending_ = false;
+        }
+        done->set_value();
+      });
+      closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
     }
-    (void)self;
+    if (!closed_on_strand) {
+      boost::system::error_code ec;
+      socket_.cancel(ec);
+      socket_.close(ec);
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      send_queue_.clear();
+      queued_send_bytes_ = 0U;
+      sending_ = false;
+    }
     if (owns_task_queue_ && task_queue_ != nullptr) {
       task_queue_->Stop();
     }
@@ -661,6 +731,7 @@ void TransportClientLocalStream::Close() {
     self->socket_.close(ec);
     std::lock_guard<std::mutex> lock(self->queue_mutex_);
     self->send_queue_.clear();
+    self->queued_send_bytes_ = 0U;
     self->sending_ = false;
   });
 }
@@ -674,8 +745,20 @@ bool TransportClientLocalStream::SendData(uint8_t channel_id, std::vector<std::b
   if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
     return false;
   }
+  const size_t framed_len = framed.size();
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (framed_len > kLocalStreamMaxSendQueueBytes ||
+        queued_send_bytes_ > kLocalStreamMaxSendQueueBytes - framed_len) {
+      const uint64_t drop_n = ++send_drop_count_;
+      if (ShouldLogRateLimited(drop_n)) {
+        OPENPICO_LOG_WARN(
+            "LocalStream client send queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+            queued_send_bytes_, framed_len, kLocalStreamMaxSendQueueBytes, drop_n);
+      }
+      return false;
+    }
+    queued_send_bytes_ += framed_len;
     send_queue_.push_back(std::move(framed));
   }
   auto weak_self = weak_from_this();
@@ -743,6 +826,11 @@ void TransportClientLocalStream::StartAsyncSend() {
     sending_ = true;
     next = std::make_shared<std::vector<std::byte>>(std::move(send_queue_.front()));
     send_queue_.pop_front();
+    if (queued_send_bytes_ >= next->size()) {
+      queued_send_bytes_ -= next->size();
+    } else {
+      queued_send_bytes_ = 0U;
+    }
   }
 
   auto weak_self = weak_from_this();

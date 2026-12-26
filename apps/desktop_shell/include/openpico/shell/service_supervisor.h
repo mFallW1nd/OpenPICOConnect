@@ -112,6 +112,14 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
 
   // Exposed pure helpers for deterministic unit-testing of archive, redaction,
   // DRM render-node probing, network filtering, and encoder capability classification.
+  static constexpr size_t kMaxArchiveTotalBytes = 32U * 1024U * 1024U;
+  static constexpr size_t kMaxArchiveTotalFiles = 500U;
+
+  [[nodiscard]] static int RunExternalCommand(const std::vector<std::string>& argv,
+                                              int timeout_ms = 2000);
+
+  [[nodiscard]] static std::string SanitizeTarEntryPath(std::string_view raw_name);
+
   [[nodiscard]] static bool HasAnyDrmRenderNode();
 
   [[nodiscard]] static std::string RedactSensitiveConfigContent(

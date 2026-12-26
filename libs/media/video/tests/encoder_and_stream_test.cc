@@ -70,6 +70,10 @@ class GateTestMockEncoder final : public IVideoEncoder {
                                                           bool force_idr) override {
     ++encode_calls;
     if (force_idr) ++force_idr_calls;
+    if (fail_next_encode) {
+      fail_next_encode = false;
+      return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+    }
 
     EncodedVideoFrame out{};
     out.frame_index = input.frame_index;
@@ -110,6 +114,7 @@ class GateTestMockEncoder final : public IVideoEncoder {
 
   VideoEncoderParams params_{};
   bool suppress_rap_outputs = false;
+  bool fail_next_encode = false;
   uint32_t encode_calls = 0U;
   uint32_t force_idr_calls = 0U;
   uint32_t keyframe_callbacks = 0U;
@@ -310,6 +315,31 @@ TEST(HardwareEncoderLiveTest, NvencLiveEncodeAndHotReconfigure) {
     RawVideoSurface zero_dim = MakeBgraSurface(bgra, 256U, 256U, 8U);
     zero_dim.width = 0U;
     EXPECT_FALSE(enc->Encode(zero_dim, false).has_value());
+
+    // Null plane pointer and mismatched pixel-format/bit-depth MUST fail (no silent gray, QG-1).
+    RawVideoSurface null_plane{};
+    null_plane.storage = RawVideoSurface::Storage::kCpuBgra;
+    null_plane.width = 256U;
+    null_plane.height = 256U;
+    EXPECT_FALSE(enc->Encode(null_plane, false).has_value());
+
+    RawVideoSurface wrong_depth = MakeBgraSurface(bgra, 256U, 256U, 9U);
+    wrong_depth.storage = (depth == common::VideoBitDepth::k10Bit)
+                              ? RawVideoSurface::Storage::kCpuNv12
+                              : RawVideoSurface::Storage::kCpuP010;
+    EXPECT_FALSE(enc->Encode(wrong_depth, false).has_value());
+  }
+
+  // Odd or >16384 dimensions rejected cleanly at Initialize().
+  {
+    auto nv_bad = CreateNvencEncoder();
+    VideoEncoderParams odd_p{};
+    odd_p.codec = common::VideoCodecType::kH264;
+    odd_p.width = 257U;
+    odd_p.height = 256U;
+    EXPECT_FALSE(nv_bad->Initialize(odd_p).ok());
+    odd_p.width = 20000U;
+    EXPECT_FALSE(nv_bad->Initialize(odd_p).ok());
   }
 
   // If GPU does not support AV1 (e.g. RTX 3060 Ampere), NVENC must cleanly return kNotSupported;
@@ -422,6 +452,25 @@ TEST(HardwareEncoderLiveTest, VaapiLiveEncodeAndHotBitrateUpdate) {
     std::vector<uint8_t> small_bgra;
     auto padded_small = enc->Encode(MakeBgraSurface(small_bgra, 192U, 192U, 8U), false);
     EXPECT_TRUE(padded_small.has_value());
+
+    // Null plane and bit-depth mismatch rejected (zero silent gray fallback, QG-1).
+    RawVideoSurface null_surf{};
+    null_surf.storage = RawVideoSurface::Storage::kCpuBgra;
+    null_surf.width = 256U;
+    null_surf.height = 256U;
+    EXPECT_FALSE(enc->Encode(null_surf, false).has_value());
+
+    RawVideoSurface wrong_fmt = MakeBgraSurface(bgra, 256U, 256U, 9U);
+    wrong_fmt.storage = (depth == common::VideoBitDepth::k10Bit)
+                            ? RawVideoSurface::Storage::kCpuNv12
+                            : RawVideoSurface::Storage::kCpuP010;
+    EXPECT_FALSE(enc->Encode(wrong_fmt, false).has_value());
+
+    // Encode >256 consecutive P-frames to prove monotonic 32-bit POC (zero wrap at 32/256!).
+    for (uint32_t f = 10U; f < 275U; ++f) {
+      auto pf = enc->Encode(MakeBgraSurface(bgra, 256U, 256U, f), false);
+      ASSERT_TRUE(pf.has_value()) << "VA-API POC > 256 failed at frame " << f;
+    }
   }
 }
 
@@ -1200,6 +1249,48 @@ TEST(VideoSendStreamTest, ConcurrentAccessIsThreadSafeUnderTsan) {
 
   EXPECT_GT(sent_packets.load(std::memory_order_relaxed), 0U);
   send.Shutdown();
+}
+
+TEST(VideoSendStreamTest, EncodeFailureRestoresIdrGateAndKeyframeRequest) {
+  auto mock = std::make_unique<GateTestMockEncoder>();
+  GateTestMockEncoder* mock_ptr = mock.get();
+
+  std::vector<bool> sent_rap;
+  VideoSendStream send;
+  VideoSendStreamConfig cfg{};
+  cfg.stream_id = "fail_gate";
+  cfg.package_type = common::PackageType::kRaw;
+  cfg.encoder_params.codec = common::VideoCodecType::kH264;
+  cfg.idr_gate_retry_timeout_ms = 500;
+  ASSERT_TRUE(send.Initialize(
+                      cfg,
+                      [&](std::vector<std::byte>, const base::TransportMediaMetadata& meta) {
+                        sent_rap.push_back(meta.is_closed_rap);
+                        return true;
+                      },
+                      std::move(mock))
+                  .ok());
+
+  std::vector<uint8_t> bgra;
+  // Arm ABR IDR gate, then fail the first encode -> MUST stay kAwaitingIdr (no 500ms stall!).
+  send.RequestKeyframe(/*arm_idr_gate=*/true, 1000);
+  mock_ptr->fail_next_encode = true;
+  EXPECT_FALSE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 0U), {}, 1010).ok());
+  EXPECT_EQ(send.Counters().idr_gate_state, IdrGateState::kAwaitingIdr);
+
+  // Only 10ms later (< 500ms timeout!) next frame MUST immediately retry IDR and release gate!
+  ASSERT_TRUE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 1U), {}, 1020).ok());
+  ASSERT_EQ(sent_rap.size(), 1U);
+  EXPECT_TRUE(sent_rap[0]);
+  EXPECT_EQ(send.Counters().idr_gate_state, IdrGateState::kNormal);
+
+  // Normal-state keyframe request + encode failure MUST NOT lose the keyframe request.
+  send.RequestKeyframe(/*arm_idr_gate=*/false, 3000);
+  mock_ptr->fail_next_encode = true;
+  EXPECT_FALSE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 2U), {}, 3010).ok());
+  ASSERT_TRUE(send.SubmitFrame(MakeBgraSurface(bgra, 64U, 64U, 3U), {}, 3020).ok());
+  ASSERT_EQ(sent_rap.size(), 2U);
+  EXPECT_TRUE(sent_rap[1]);
 }
 
 }  // namespace

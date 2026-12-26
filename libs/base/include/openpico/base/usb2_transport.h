@@ -58,6 +58,9 @@ inline constexpr uint32_t kUsbPollIntervalMs = 300U;
 inline constexpr uint32_t kUsbBulkInTimeoutMs = 1000U;
 inline constexpr uint32_t kUsbBulkOutTimeoutMs = 2000U;
 inline constexpr std::size_t kMaxUsbInflightOutBytes = 8U * 1024U * 1024U;
+// Dedicated bulk-OUT headroom reserved for Control/KeepAlive/RPC/Input/Audio above the 8 MiB
+// video cap so video bursts can never starve ch0 RPC or KeepAlive frames on USB2.
+inline constexpr std::size_t kUsbControlReserveOutBytes = 2U * 1024U * 1024U;
 
 // Checks (vid, pid) against allowlist; populates out_interface if matched.
 [[nodiscard]] bool MatchesUsbAllowlist(uint16_t vendor_id, uint16_t product_id,

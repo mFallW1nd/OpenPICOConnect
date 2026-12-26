@@ -178,6 +178,7 @@ bool PeerServiceConnection::Start(std::weak_ptr<IPeerServiceConnectionObserver> 
     state_ = PeerConnectionState::kStarted;
     observer_ = std::move(observer);
     const int64_t now_ms = base::TimestampMs();
+    started_ts_ms_ = now_ms;
     last_rx_ts_ms_ = now_ms;
     last_keepalive_ts_ms_ = now_ms;
     first_packet_verified_ = !first_packet_guard_active_;
@@ -189,10 +190,6 @@ bool PeerServiceConnection::Start(std::weak_ptr<IPeerServiceConnectionObserver> 
   if (owns_task_queue_ && !task_queue_->IsRunning()) {
     task_queue_->Start();
   }
-
-  // Bind session on mux without letting mux overwrite our observer bridge.
-  mux_->AttachSession(sess, conn_type_);
-  mux_->DetachSession();
 
   std::weak_ptr<RpcEndpoint> weak_rpc = rpc_;
   mux_->SetControlReceiveCallback([weak_rpc](uint8_t ch, std::vector<std::byte> payload) {
@@ -210,7 +207,10 @@ bool PeerServiceConnection::Start(std::weak_ptr<IPeerServiceConnectionObserver> 
     (void)clock_sync_->Start();
   }
 
+  // Bind session on mux, then install our observer bridge before detaching mux's internal bridge.
+  mux_->AttachSession(sess, conn_type_);
   sess->SetObserver(bridge);
+  mux_->DetachSession();
   (void)sess->Start();
 
   ScheduleKeepAlive(0U);
@@ -312,10 +312,8 @@ bool PeerServiceConnection::RebindTransportSession(
     task_queue_->Start();
   }
 
-  // Rebind ChannelMultiplexer and every live BoundMediaChannel transparently to new_session.
-  mux_->RebindSession(new_session);
-  mux_->DetachSession();
-
+  // Ensure control callback, RPC endpoint, and ClockSync are live BEFORE rebinding mux_ and
+  // swapping new_session's observer so zero post-rebind USB2 RX packets can ever be dropped.
   std::weak_ptr<RpcEndpoint> weak_rpc = rpc_;
   mux_->SetControlReceiveCallback([weak_rpc](uint8_t ch, std::vector<std::byte> payload) {
     if (auto rpc = weak_rpc.lock()) {
@@ -331,7 +329,18 @@ bool PeerServiceConnection::RebindTransportSession(
     (void)clock_sync_->Start();
   }
 
+  // Rebind ChannelMultiplexer and every live BoundMediaChannel transparently to new_session.
+  // Keep mux_'s observer live across the handoff and install new_bridge BEFORE detaching mux_.
+  std::weak_ptr<PeerServiceConnection> weak_self = weak_from_this();
+  mux_->SetClosedCallback([weak_self](int32_t err, std::string_view reason) {
+    if (auto self = weak_self.lock()) {
+      self->OnTransportClosedInternal(err, reason);
+    }
+  });
+  mux_->RebindSession(new_session);
   new_session->SetObserver(new_bridge);
+  mux_->DetachSession();
+  mux_->SetClosedCallback(nullptr);
   (void)new_session->Start();
 
   ScheduleKeepAlive(config_.keepalive_interval_ms);
@@ -1087,14 +1096,22 @@ void PeerServiceConnection::ScheduleWatchdog() {
 
 void PeerServiceConnection::RunWatchdogTick() {
   bool inactive_timeout = false;
+  bool handshake_timeout = false;
+  PeerConnectionState state_snapshot = PeerConnectionState::kIdle;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    state_snapshot = state_;
     if (state_ == PeerConnectionState::kStopped || state_ == PeerConnectionState::kIdle) {
       return;
     }
     const int64_t now_ms = base::TimestampMs();
-    if (state_ == PeerConnectionState::kConnected && !recovering_ &&
-        now_ms >= recovery_grace_until_ms_) {
+    if ((state_ == PeerConnectionState::kStarted ||
+         state_ == PeerConnectionState::kConnecting) &&
+        config_.handshake_timeout_ms > 0 &&
+        (now_ms - started_ts_ms_) >= config_.handshake_timeout_ms) {
+      handshake_timeout = true;
+    } else if (state_ == PeerConnectionState::kConnected && !recovering_ &&
+               now_ms >= recovery_grace_until_ms_) {
       const int64_t ref_ts = std::max(last_rx_ts_ms_, connected_ts_ms_);
       if (now_ms - ref_ts >= config_.inactivity_timeout_ms) {
         inactive_timeout = true;
@@ -1102,6 +1119,12 @@ void PeerServiceConnection::RunWatchdogTick() {
     }
   }
 
+  if (handshake_timeout) {
+    OPENPICO_LOG_WARN("PeerServiceConnection handshake timeout in state {} (limit={} ms)",
+                      ToString(state_snapshot), config_.handshake_timeout_ms);
+    DisconnectWithReason(common::errors::service::kTransportInactiveTimeout, false);
+    return;
+  }
   if (inactive_timeout) {
     OPENPICO_LOG_WARN("PeerServiceConnection transport inactive timeout (connection_id={})",
                       ConnectionId());

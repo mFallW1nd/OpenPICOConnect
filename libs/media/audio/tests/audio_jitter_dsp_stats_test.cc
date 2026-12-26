@@ -299,7 +299,7 @@ TEST(AudioJitterDspStatsTest, AudioDspHannFadeCrossfadeSmoothMuteAnd50HzHpf) {
   EXPECT_EQ(mute_seg_ws, mute_seg);
 
   // 4. Exact 50 Hz 1-pole HPF DC rejection test (g_10040d290 cutoff = 50.0 Hz @ 48 kHz).
-  // Time constant tau = 1/(2*pi*50) = 3.183 ms (~153 samples); after 2400 samples (50 ms) DC < 1e-6.
+  // Time constant tau = 1/(2*pi*50) = 3.183 ms (~153 samples); after 2400 samples (50 ms) DC <1e-6.
   std::vector<float> dc_in(2400, 0.8F);
   std::vector<float> hp_out(2400, 0.0F);
   ASSERT_TRUE(AudioDsp::ApplyOnePoleHighpass(dc_in, 48000, 50.0, hp_out));
@@ -511,6 +511,142 @@ TEST(AudioJitterDspStatsTest, ConfiguredTargetLatencyAdjustsOverrunCeilingSafely
   EXPECT_EQ(sink.PullRenderData(out, &pull_30), kChunkBytes10Ms);
   EXPECT_EQ(sink.JitterBuffer().LastTargetMs(), 40);
   EXPECT_GT(pull_30.drop_count, 0u);
+}
+
+TEST(AudioJitterDspStatsTest, AudioSinkConcurrentResetVsRtPullAndRxTsan) {
+  std::atomic<int64_t> fake_ms{1000};
+  AudioSink sink([&]() { return fake_ms.load(std::memory_order_relaxed); });
+  ASSERT_TRUE(sink.Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+  sink.Start();
+
+  const auto chunk = MakeConstantS16Chunk(5000);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> bad_obs{0};
+
+  std::jthread rx_thread([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      fake_ms.fetch_add(10, std::memory_order_relaxed);
+      // Push burst chunks to actively exercise the overrun drop loop during concurrent Reset().
+      for (int i = 0; i < 6; ++i) {
+        (void)sink.OnAudioData(chunk);
+      }
+      std::this_thread::yield();
+    }
+  });
+
+  std::jthread rt_thread([&]() {
+    std::vector<std::byte> out(kChunkBytes10Ms);
+    while (!stop.load(std::memory_order_acquire)) {
+      (void)sink.PullRenderData(out);
+    }
+  });
+
+  std::jthread observer_thread([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      const size_t readable = sink.JitterBuffer().ReadableBytes();
+      const AudioJitterBufferStats st = sink.JitterStats();
+      if (readable > AudioJitterBufferSimple::kRingCapacityBytes || st.buffered_ms > 6000u) {
+        bad_obs.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  for (int i = 0; i < 60; ++i) {
+    fake_ms.fetch_add(1100, std::memory_order_relaxed);
+    std::this_thread::yield();
+    sink.Reset();
+    sink.Start();
+  }
+
+  stop.store(true, std::memory_order_release);
+  rx_thread.join();
+  rt_thread.join();
+  observer_thread.join();
+  EXPECT_EQ(bad_obs.load(std::memory_order_relaxed), 0u);
+}
+
+TEST(AudioJitterDspStatsTest, JitterBufferBoundsFadeAlignmentAndLargePullFloor) {
+  AudioJitterBufferSimple jb;
+  const auto valid_codec = DefaultPcmCodecConfig();
+
+  // Reject unbounded channels (OOM DoS), invalid rates, depths, and int32-truncating ms values.
+  AudioJitterBufferConfig bad = {100, valid_codec};
+  bad.codec.channels = 0;
+  EXPECT_FALSE(jb.Init(bad));
+  bad.codec.channels = 9;
+  EXPECT_FALSE(jb.Init(bad));
+  bad.codec.channels = 1000000;
+  EXPECT_FALSE(jb.Init(bad));
+
+  bad = {100, valid_codec};
+  bad.codec.sample_rate = 7999;
+  EXPECT_FALSE(jb.Init(bad));
+  bad.codec.sample_rate = 384001;
+  EXPECT_FALSE(jb.Init(bad));
+  bad.codec.sample_rate = 0xFFFFFFFFu;
+  EXPECT_FALSE(jb.Init(bad));
+
+  bad = {100, valid_codec};
+  bad.codec.sample_depth = 12;
+  EXPECT_FALSE(jb.Init(bad));
+
+  bad = {0, valid_codec};
+  EXPECT_FALSE(jb.Init(bad));
+  bad = {10001, valid_codec};
+  EXPECT_FALSE(jb.Init(bad));
+  bad = {0xFFFFFFFFu, valid_codec};
+  EXPECT_FALSE(jb.Init(bad));
+
+  // Valid init: verify CanApplyFade requires whole stereo frame alignment (4 B, not 2 B).
+  int64_t now_ms = 1000;
+  AudioJitterBufferSimple jb_ok([&]() { return now_ms; });
+  ASSERT_TRUE(jb_ok.Init({100, valid_codec}));
+  EXPECT_FALSE(jb_ok.CanApplyFade(6u));  // 3 samples = 1.5 stereo frames!
+  EXPECT_TRUE(jb_ok.CanApplyFade(8u));   // 4 samples = 2 stereo frames.
+
+  // Verify direct caller pulling out.size() > MsToBufferSize(40ms) does not drop into underrun.
+  auto chunk = MakeConstantS16Chunk(7000);
+  for (int i = 0; i < 6; ++i) {  // 60 ms buffered > 40 ms adaptive target.
+    ASSERT_TRUE(jb_ok.InsertPacketAt(chunk, now_ms + i * 10));
+  }
+  std::vector<std::byte> large_pull(kChunkBytes10Ms * 6u);  // 60 ms pull.
+  const AudioPullResult res = jb_ok.PullAudioDataAt(large_pull, now_ms + 60);
+  EXPECT_EQ(res.drop_count, 0u);
+  EXPECT_NE(res.fade_status, AudioFadeStatus::kMute);
+}
+
+TEST(AudioJitterDspStatsTest, AudioDspNanInfSanitization) {
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const double inf_d = std::numeric_limits<double>::infinity();
+
+  std::vector<float> takeover(32, 1.0F);
+  EXPECT_TRUE(AudioDsp::BuildProgressiveSlopeMuteTakeover(nan_f, 0.1F, takeover));
+  for (float v : takeover) {
+    EXPECT_TRUE(std::isfinite(v));
+  }
+  EXPECT_TRUE(AudioDsp::BuildProgressiveSlopeMuteTakeover(0.5F, inf_f, takeover));
+  for (float v : takeover) {
+    EXPECT_TRUE(std::isfinite(v));
+  }
+
+  const std::vector<float> dirty_in = {nan_f, 0.5F, inf_f, -inf_f, -0.5F, 0.25F};
+  std::vector<float> out(dirty_in.size(), 1.0F);
+  for (double cutoff : {nan_d, inf_d, -10.0, 50.0, 8000.0}) {
+    EXPECT_TRUE(AudioDsp::ApplyOnePoleLowpass(dirty_in, 48000, cutoff, out));
+    for (float v : out) {
+      EXPECT_TRUE(std::isfinite(v));
+      EXPECT_GE(v, -1.0F);
+      EXPECT_LE(v, 1.0F);
+    }
+    EXPECT_TRUE(AudioDsp::ApplyOnePoleHighpass(dirty_in, 48000, cutoff, out));
+    for (float v : out) {
+      EXPECT_TRUE(std::isfinite(v));
+      EXPECT_GE(v, -1.0F);
+      EXPECT_LE(v, 1.0F);
+    }
+  }
 }
 
 }  // namespace

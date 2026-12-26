@@ -25,12 +25,74 @@
 
 #include "openpico/capture/system_info.h"
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
 
 namespace {
 
-int RunCommandNoShell(const std::vector<std::string>& argv) {
+bool ReapChildWithDeadline(pid_t pid,
+                           std::chrono::steady_clock::time_point deadline,
+                           int* out_status) {
+  int status = 0;
+  for (;;) {
+    const pid_t rc = ::waitpid(pid, &status, WNOHANG);
+    if (rc == pid) {
+      if (out_status != nullptr) {
+        *out_status = status;
+      }
+      return true;
+    }
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      break;
+    }
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const auto sleep_ms = std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+  }
+
+  (void)::kill(pid, SIGTERM);
+  const auto grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+  for (;;) {
+    const pid_t rc = ::waitpid(pid, &status, WNOHANG);
+    if (rc == pid) {
+      if (out_status != nullptr) {
+        *out_status = status;
+      }
+      return false;
+    }
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= grace_deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  (void)::kill(pid, SIGKILL);
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      break;
+    }
+  }
+  if (out_status != nullptr) {
+    *out_status = status;
+  }
+  return false;
+}
+
+int RunCommandNoShell(const std::vector<std::string>& argv, int timeout_ms = 2000) {
   if (argv.empty()) return -1;
   std::vector<char*> c_argv;
   c_argv.reserve(argv.size() + 1);
@@ -52,9 +114,11 @@ int RunCommandNoShell(const std::vector<std::string>& argv) {
     ::execvp(c_argv[0], c_argv.data());
     ::_exit(127);
   }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) return -1;
+  if (!ReapChildWithDeadline(pid, deadline, &status)) {
+    return -1;
   }
   if (WIFEXITED(status)) {
     return WEXITSTATUS(status);
@@ -175,24 +239,13 @@ CommandCaptureResult CaptureCommandStdoutNoShell(const std::vector<std::string>&
 
   int status = 0;
   if (!eof) {
-    if (::waitpid(pid, &status, WNOHANG) == 0) {
-      (void)::kill(pid, SIGKILL);
-      while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-          break;
-        }
-      }
-    }
+    (void)ReapChildWithDeadline(pid, std::chrono::steady_clock::now(), &status);
     res.ok = capped && !res.output.empty();
     return res;
   }
 
-  while (::waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return res;
-    }
-  }
-  res.ok = WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+  const bool completed = ReapChildWithDeadline(pid, deadline, &status);
+  res.ok = completed && WIFEXITED(status) && (WEXITSTATUS(status) == 0);
   return res;
 }
 
@@ -555,6 +608,15 @@ void WriteOctalField(char* dst, size_t width, uint64_t value) {
   }
 }
 
+struct ArchiveCollectionBudget {
+  size_t max_total_bytes = LinuxServiceSupervisor::kMaxArchiveTotalBytes;
+  size_t max_total_files = LinuxServiceSupervisor::kMaxArchiveTotalFiles;
+  size_t total_bytes = 0;
+  size_t total_files = 0;
+  bool truncated_by_files = false;
+  bool truncated_by_bytes = false;
+};
+
 void BuildTarBytes(const std::vector<std::pair<std::string, std::string>>& entries,
                    std::string* out_tar) {
   out_tar->clear();
@@ -563,10 +625,7 @@ void BuildTarBytes(const std::vector<std::pair<std::string, std::string>>& entri
       std::chrono::duration_cast<std::chrono::seconds>(now_tp).count());
 
   for (const auto& [raw_name, content] : entries) {
-    std::string name = raw_name;
-    if (name.size() > 99) {
-      name = name.substr(name.size() - 99);
-    }
+    const std::string name = LinuxServiceSupervisor::SanitizeTarEntryPath(raw_name);
 
     std::array<char, 512> hdr{};
     std::memcpy(hdr.data(), name.data(), name.size());
@@ -601,6 +660,7 @@ void BuildTarBytes(const std::vector<std::pair<std::string, std::string>>& entri
 void CollectDirectoryFiles(const std::filesystem::path& root,
                            const std::string& archive_prefix,
                            bool redact_sensitive,
+                           ArchiveCollectionBudget* budget,
                            std::vector<std::pair<std::string, std::string>>* out_entries,
                            size_t* copied,
                            size_t* failed) {
@@ -617,6 +677,14 @@ void CollectDirectoryFiles(const std::filesystem::path& root,
     std::error_code entry_ec;
     if (entry.is_symlink(entry_ec) || entry_ec) continue;
     if (!entry.is_regular_file(entry_ec) || entry_ec) continue;
+    if (budget->total_files >= budget->max_total_files) {
+      budget->truncated_by_files = true;
+      break;
+    }
+    if (budget->total_bytes >= budget->max_total_bytes) {
+      budget->truncated_by_bytes = true;
+      break;
+    }
     std::ifstream ifs(entry.path(), std::ios::binary);
     if (!ifs.is_open()) {
       ++(*failed);
@@ -627,8 +695,14 @@ void CollectDirectoryFiles(const std::filesystem::path& root,
       ++(*failed);
       continue;
     }
+    const size_t remaining_bytes = budget->max_total_bytes - budget->total_bytes;
+    const size_t sz_size = static_cast<size_t>(sz);
+    if (sz_size > remaining_bytes) {
+      budget->truncated_by_bytes = true;
+    }
+    const size_t read_cap = std::min({sz_size, kMaxSingleFileBytes, remaining_bytes});
     std::string content;
-    content.resize(std::min<size_t>(static_cast<size_t>(sz), kMaxSingleFileBytes));
+    content.resize(read_cap);
     if (!content.empty()) {
       ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
       content.resize(static_cast<size_t>(ifs.gcount()));
@@ -636,17 +710,83 @@ void CollectDirectoryFiles(const std::filesystem::path& root,
     if (redact_sensitive) {
       content = LinuxServiceSupervisor::RedactSensitiveConfigContent(
           entry.path().filename().string(), content);
+      if (content.size() > remaining_bytes) {
+        content.resize(remaining_bytes);
+        budget->truncated_by_bytes = true;
+      }
     }
     auto rel = std::filesystem::relative(entry.path(), root, entry_ec);
-    const std::string arc_name =
+    const std::string raw_arc_name =
         archive_prefix + "/" +
         (entry_ec ? entry.path().filename().string() : rel.generic_string());
+    const std::string arc_name = LinuxServiceSupervisor::SanitizeTarEntryPath(raw_arc_name);
+    budget->total_bytes += content.size();
+    ++budget->total_files;
     out_entries->emplace_back(arc_name, std::move(content));
     ++(*copied);
   }
 }
 
 }  // namespace
+
+int LinuxServiceSupervisor::RunExternalCommand(const std::vector<std::string>& argv,
+                                               int timeout_ms) {
+  return RunCommandNoShell(argv, timeout_ms);
+}
+
+std::string LinuxServiceSupervisor::SanitizeTarEntryPath(std::string_view raw_name) {
+  std::vector<std::string> segments;
+  size_t pos = 0;
+  while (pos < raw_name.size()) {
+    size_t next = raw_name.find_first_of("/\\", pos);
+    if (next == std::string_view::npos) {
+      next = raw_name.size();
+    }
+    const std::string_view raw_seg = raw_name.substr(pos, next - pos);
+    pos = next + 1;
+    if (raw_seg.empty() || raw_seg == "." || raw_seg == "..") {
+      continue;
+    }
+    std::string clean;
+    clean.reserve(raw_seg.size());
+    for (const char c : raw_seg) {
+      const unsigned char uc = static_cast<unsigned char>(c);
+      if (uc < 0x20U || uc == 0x7FU) {
+        continue;
+      }
+      clean.push_back(c);
+    }
+    size_t lead = 0;
+    while (lead < clean.size() && clean[lead] == '.') {
+      ++lead;
+    }
+    clean.erase(0, lead);
+    if (!clean.empty()) {
+      segments.push_back(std::move(clean));
+    }
+  }
+
+  std::string out;
+  for (size_t i = 0; i < segments.size(); ++i) {
+    if (i > 0) {
+      out.push_back('/');
+    }
+    out += segments[i];
+  }
+  if (out.empty()) {
+    return "PICO_Connect_logs/unnamed";
+  }
+  if (out.size() > 99U) {
+    out.resize(99U);
+    while (!out.empty() && out.back() == '/') {
+      out.pop_back();
+    }
+    if (out.empty()) {
+      return "PICO_Connect_logs/unnamed";
+    }
+  }
+  return out;
+}
 
 LinuxServiceSupervisor::LinuxServiceSupervisor(std::string pipe_path, std::string daemon_unit)
     : pipe_path_(std::move(pipe_path)), daemon_unit_(std::move(daemon_unit)) {}
@@ -724,7 +864,7 @@ ServiceStatusSnapshot LinuxServiceSupervisor::ProbeServiceStatus() {
 ServiceStatusSnapshot LinuxServiceSupervisor::RestartOrStartDaemon() {
   bool started = false;
   if (!daemon_unit_.empty()) {
-    if (RunCommandNoShell({"systemctl", "--user", "restart", daemon_unit_}) == 0) {
+    if (RunCommandNoShell({"systemctl", "--user", "restart", daemon_unit_}, 5000) == 0) {
       started = true;
     }
   }
@@ -922,7 +1062,7 @@ std::string LinuxServiceSupervisor::RedactSensitiveConfigContent(
     nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
     if (!parsed.is_discarded()) {
       RedactJsonRecursive(parsed);
-      return parsed.dump(2) + "\n";
+      return SafeJsonDump(parsed, 2) + "\n";
     }
   }
   return RedactKeyValueLines(content);
@@ -1243,10 +1383,19 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchiveWithDiagnostics(
   size_t failed = 0;
   nlohmann::json issues = nlohmann::json::array();
 
-  CollectDirectoryFiles(log_dir, "PICO_Connect_logs/logs", /*redact_sensitive=*/false, &entries,
-                        &copied, &failed);
-  CollectDirectoryFiles(config_dir, "PICO_Connect_logs/config", /*redact_sensitive=*/true,
+  ArchiveCollectionBudget budget;
+  CollectDirectoryFiles(log_dir, "PICO_Connect_logs/logs", /*redact_sensitive=*/false, &budget,
                         &entries, &copied, &failed);
+  CollectDirectoryFiles(config_dir, "PICO_Connect_logs/config", /*redact_sensitive=*/true,
+                        &budget, &entries, &copied, &failed);
+  if (budget.truncated_by_files) {
+    issues.push_back("archive truncated: reached maximum file count (" +
+                     std::to_string(budget.max_total_files) + ")");
+  }
+  if (budget.truncated_by_bytes) {
+    issues.push_back("archive truncated: reached maximum total size (" +
+                     std::to_string(budget.max_total_bytes / (1024U * 1024U)) + " MiB)");
+  }
 
   constexpr size_t kMaxJournalBytes = 2U * 1024U * 1024U;
   constexpr int kJournalTimeoutMs = 2000;
@@ -1274,7 +1423,7 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchiveWithDiagnostics(
   }
 
   const std::string sysinfo_entry = "PICO_Connect_logs/diagnostics/system_info.json";
-  entries.emplace_back(sysinfo_entry, diagnostics.dump(2) + "\n");
+  entries.emplace_back(sysinfo_entry, SafeJsonDump(diagnostics, 2) + "\n");
   file_list.push_back(sysinfo_entry);
   ++copied;
 
@@ -1288,7 +1437,7 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchiveWithDiagnostics(
       {"files", file_list},
       {"issues", std::move(issues)},
   };
-  entries.emplace_back("PICO_Connect_logs/manifest.json", manifest.dump(2) + "\n");
+  entries.emplace_back("PICO_Connect_logs/manifest.json", SafeJsonDump(manifest, 2) + "\n");
   ++copied;
 
   if (!WriteTarGzArchive(destination_path, entries)) {

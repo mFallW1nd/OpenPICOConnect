@@ -1,19 +1,26 @@
 #include "openpico/media/audio/audio_device_manager.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
-#include <fstream>
+#include <cstring>
+#include <limits>
+#include <random>
 #include <system_error>
-
-#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 
 #include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
+#include "openpico/common/desktop_stream_params.h"
 #include "openpico/common/error_codes.h"
 
 namespace openpico::media::audio {
@@ -48,15 +55,156 @@ constexpr std::array<common::AudioCodecConfig, 14> kPreferredAudioFormats = {{
     MakePcmFormat(2, 192000),
 }};
 
-bool DefaultIsPidAlive(int64_t pid) noexcept {
-  if (pid <= 0) {
+constexpr size_t kMaxRestoreFileBytes = 64u * 1024u;
+
+class FdGuard {
+ public:
+  explicit FdGuard(int fd) noexcept : fd_(fd) {}
+  ~FdGuard() noexcept { Close(); }
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+
+  [[nodiscard]] int Get() const noexcept { return fd_; }
+  int Close() noexcept {
+    if (fd_ < 0) {
+      return 0;
+    }
+    const int rc = ::close(fd_);
+    fd_ = -1;
+    return rc;
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+bool StartsWithOpenPicoCaseInsensitive(std::string_view name) noexcept {
+  constexpr std::string_view kPrefix = "openpico";
+  if (name.size() < kPrefix.size()) {
     return false;
   }
-  const int rc = ::kill(static_cast<pid_t>(pid), 0);
-  if (rc == 0) {
+  for (size_t i = 0; i < kPrefix.size(); ++i) {
+    const auto c = static_cast<unsigned char>(name[i]);
+    if (std::tolower(c) != static_cast<unsigned char>(kPrefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsProcessOpenPicoBinary(pid_t pid) noexcept {
+  // Check /proc/<pid>/comm first (short kernel task name, max 15 chars + '\n').
+  const std::string comm_path = "/proc/" + std::to_string(static_cast<long long>(pid)) + "/comm";
+  const int fd = ::open(comm_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    FdGuard guard(fd);
+    char buf[64]{};
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1u);
+    if (n > 0) {
+      std::string_view comm(buf, static_cast<size_t>(n));
+      while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) {
+        comm.remove_suffix(1u);
+      }
+      if (StartsWithOpenPicoCaseInsensitive(comm)) {
+        return true;
+      }
+    }
+  }
+
+  // Fallback to /proc/<pid>/exe symlink basename (handles renamed threads or >15-char binaries).
+  const std::string exe_path = "/proc/" + std::to_string(static_cast<long long>(pid)) + "/exe";
+  char link_buf[4096]{};
+  const ssize_t link_len = ::readlink(exe_path.c_str(), link_buf, sizeof(link_buf) - 1u);
+  if (link_len > 0) {
+    std::string_view target(link_buf, static_cast<size_t>(link_len));
+    if (const size_t slash = target.rfind('/'); slash != std::string_view::npos) {
+      target.remove_prefix(slash + 1u);
+    }
+    if (StartsWithOpenPicoCaseInsensitive(target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DefaultIsPidAlive(int64_t pid) noexcept {
+  if (pid <= 0 || pid > static_cast<int64_t>(std::numeric_limits<pid_t>::max())) {
+    return false;
+  }
+  const auto native_pid = static_cast<pid_t>(pid);
+  if (::kill(native_pid, 0) != 0) {
+    // ESRCH -> dead; EPERM -> recycled PID owned by another UID (not our daemon).
+    return false;
+  }
+  return IsProcessOpenPicoBinary(native_pid);
+}
+
+bool EnsureSecureParentDir(const std::filesystem::path& parent) {
+  if (parent.empty()) {
     return true;
   }
-  return errno == EPERM;
+  struct stat st{};
+  bool existed = (::lstat(parent.c_str(), &st) == 0);
+  if (!existed) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec || ::lstat(parent.c_str(), &st) != 0) {
+      return false;
+    }
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    // Reject symlinks or non-directory parent paths.
+    return false;
+  }
+  const uid_t my_uid = ::geteuid();
+  if ((st.st_mode & S_ISVTX) == 0 && st.st_uid != my_uid) {
+    return false;
+  }
+  const std::string dir_name = parent.filename().string();
+  if ((!existed || dir_name.starts_with("openpico")) && st.st_uid == my_uid) {
+    (void)::chmod(parent.c_str(), 0700);
+  }
+  return true;
+}
+
+bool WriteAllFd(int fd, std::string_view data) noexcept {
+  size_t written_total = 0;
+  while (written_total < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + written_total, data.size() - written_total);
+    if (n > 0) {
+      written_total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool FsyncFd(int fd) noexcept {
+  while (true) {
+    if (::fsync(fd) == 0) {
+      return true;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+}
+
+uint64_t NextTempNonce() noexcept {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t s = seq.fetch_add(1u, std::memory_order_relaxed);
+  try {
+    std::random_device rd;
+    const uint64_t r = (static_cast<uint64_t>(rd()) << 32u) ^ static_cast<uint64_t>(rd());
+    return r ^ (s * 0x9E3779B97F4A7C15ULL);
+  } catch (...) {
+    return (static_cast<uint64_t>(base::TimestampMs()) << 16u) ^ s;
+  }
 }
 
 }  // namespace
@@ -74,18 +222,19 @@ bool AudioDeviceManager::IsPicoDeviceId(std::string_view device_id) noexcept {
 std::filesystem::path AudioDeviceManager::DefaultRestoreStatePath() {
   // Prefer $XDG_RUNTIME_DIR (tmpfs per-boot, immune to cross-reboot PID reuse; PIT-AUDIO-01).
   if (const char* xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
-      xdg_runtime != nullptr && xdg_runtime[0] != '\0') {
-    return std::filesystem::path(xdg_runtime) / "openpicoconnect" / "audio_restore.json";
+      xdg_runtime != nullptr && xdg_runtime[0] == '/') {
+    return std::filesystem::path(common::DefaultRuntimeDir()) / "audio_restore.json";
   }
   if (const char* xdg_state = std::getenv("XDG_STATE_HOME");
-      xdg_state != nullptr && xdg_state[0] != '\0') {
+      xdg_state != nullptr && xdg_state[0] == '/') {
     return std::filesystem::path(xdg_state) / "openpicoconnect" / "audio_restore.json";
   }
-  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
     return std::filesystem::path(home) / ".local" / "state" / "openpicoconnect" /
            "audio_restore.json";
   }
-  return std::filesystem::temp_directory_path() / "openpicoconnect" / "audio_restore.json";
+  // UID-scoped /tmp fallback (/tmp/openpicoconnect_<uid>/audio_restore.json).
+  return std::filesystem::path(common::DefaultRuntimeDir()) / "audio_restore.json";
 }
 
 AudioOutputRoute AudioDeviceManager::ParseOutputRoute(std::string_view output_str) noexcept {
@@ -183,10 +332,10 @@ void AudioDeviceManager::Reset() {
   }
 
   // Layer-1 clean teardown: restore defaults BEFORE destroying virtual nodes!
-  // Only delete audio_restore.json if this instance created/owns it (never clobber another PID).
+  // Only delete audio_restore.json if this instance owns it AND both restores succeeded.
   (void)RestoreRoleLocked(AudioDeviceRole::kMicrophone, &need_reset_mic_);
   (void)RestoreRoleLocked(AudioDeviceRole::kSpeaker, &need_reset_speaker_);
-  if (owns_restore_file_) {
+  if (owns_restore_file_ && !need_reset_mic_ && !need_reset_speaker_) {
     RemoveRestoreFileLocked();
   }
 
@@ -449,8 +598,8 @@ common::Result AudioDeviceManager::RestoreRoleLocked(AudioDeviceRole role, bool*
     target = PickFallbackLocked(role);
   }
 
-  *need_reset_flag = false;
   if (!target.has_value()) {
+    *need_reset_flag = false;
     return common::Result::Ok();
   }
 
@@ -459,13 +608,16 @@ common::Result AudioDeviceManager::RestoreRoleLocked(AudioDeviceRole role, bool*
     if (!res) {
       OPENPICO_LOG_WARN("AudioDeviceManager failed to restore default speaker '{}': {}",
                         target->id, res.ToString());
-    } else {
-      OPENPICO_LOG_INFO("AudioDeviceManager restored default speaker -> '{}'", target->id);
+      return res;
     }
+    OPENPICO_LOG_INFO("AudioDeviceManager restored default speaker -> '{}'", target->id);
+    *need_reset_flag = false;
     saved_prev_speaker_id_.clear();
     if (!need_reset_mic_) {
-      RemoveRestoreFileLocked();
-    } else {
+      if (owns_restore_file_) {
+        RemoveRestoreFileLocked();
+      }
+    } else if (owns_restore_file_) {
       PersistRestoreFileLocked();
     }
     return res;
@@ -475,13 +627,16 @@ common::Result AudioDeviceManager::RestoreRoleLocked(AudioDeviceRole role, bool*
   if (!res) {
     OPENPICO_LOG_WARN("AudioDeviceManager failed to restore default mic '{}': {}", target->id,
                       res.ToString());
-  } else {
-    OPENPICO_LOG_INFO("AudioDeviceManager restored default mic -> '{}'", target->id);
+    return res;
   }
+  OPENPICO_LOG_INFO("AudioDeviceManager restored default mic -> '{}'", target->id);
+  *need_reset_flag = false;
   saved_prev_mic_id_.clear();
   if (!need_reset_speaker_) {
-    RemoveRestoreFileLocked();
-  } else {
+    if (owns_restore_file_) {
+      RemoveRestoreFileLocked();
+    }
+  } else if (owns_restore_file_) {
     PersistRestoreFileLocked();
   }
   return res;
@@ -573,39 +728,27 @@ common::Result AudioDeviceManager::ApplyChangeAudioConfigJson(std::string_view j
 
   if (const auto it = doc.find("changeDefaultMic"); it != doc.end() && it->is_boolean()) {
     const bool change_default = it->get<bool>();
+    const common::Result r =
+        change_default ? SetVirtualMicrophoneDefault() : ResetMicrophoneDeviceSelect();
+    if (!r) {
+      return r;
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       config_state_.change_default_mic = change_default;
-    }
-    if (change_default) {
-      const common::Result r = SetVirtualMicrophoneDefault();
-      if (!r) {
-        return r;
-      }
-    } else {
-      const common::Result r = ResetMicrophoneDeviceSelect();
-      if (!r) {
-        return r;
-      }
     }
   }
 
   if (const auto it = doc.find("output"); it != doc.end() && it->is_string()) {
     const AudioOutputRoute route = ParseOutputRoute(it->get<std::string>());
+    const common::Result r =
+        (route == AudioOutputRoute::kHmd) ? SetVirtualSpeakerDefault() : ResetSpeakerDeviceSelect();
+    if (!r) {
+      return r;
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       config_state_.output = route;
-    }
-    if (route == AudioOutputRoute::kHmd) {
-      const common::Result r = SetVirtualSpeakerDefault();
-      if (!r) {
-        return r;
-      }
-    } else {
-      const common::Result r = ResetSpeakerDeviceSelect();
-      if (!r) {
-        return r;
-      }
     }
     new_output = route;
   }
@@ -717,40 +860,79 @@ std::vector<AudioDeviceHistoryEntry> AudioDeviceManager::HistorySnapshot() const
 }
 
 std::optional<AudioRestoreState> AudioDeviceManager::ReadRestoreFileLocked() const {
-  std::error_code ec;
-  if (!std::filesystem::exists(restore_state_path_, ec) || ec) {
+  // Open with O_NOFOLLOW | O_NONBLOCK to prevent symlink traversal and FIFO hangs.
+  const int fd =
+      ::open(restore_state_path_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
     return std::nullopt;
   }
-  std::ifstream in(restore_state_path_);
-  if (!in.is_open()) {
+  FdGuard guard(fd);
+
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     return std::nullopt;
   }
-  const auto doc = nlohmann::json::parse(in, nullptr, false);
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxRestoreFileBytes) {
+    return std::nullopt;
+  }
+
+  std::string content;
+  content.reserve(static_cast<size_t>(st.st_size));
+  char buf[4096];
+  while (true) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      if (content.size() + static_cast<size_t>(n) > kMaxRestoreFileBytes) {
+        return std::nullopt;
+      }
+      content.append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return std::nullopt;
+  }
+
+  const auto doc = nlohmann::json::parse(content.begin(), content.end(), nullptr, false);
   if (doc.is_discarded() || !doc.is_object()) {
     return std::nullopt;
   }
-  AudioRestoreState st{};
+  AudioRestoreState state{};
   if (const auto it = doc.find("pid"); it != doc.end() && it->is_number_integer()) {
-    st.pid = it->get<int64_t>();
+    state.pid = it->get<int64_t>();
   }
   if (const auto it = doc.find("prev_sink"); it != doc.end() && it->is_string()) {
-    st.prev_sink = it->get<std::string>();
+    state.prev_sink = it->get<std::string>();
   }
   if (const auto it = doc.find("prev_source"); it != doc.end() && it->is_string()) {
-    st.prev_source = it->get<std::string>();
+    state.prev_source = it->get<std::string>();
   }
   if (const auto it = doc.find("timestamp_ms"); it != doc.end() && it->is_number_integer()) {
-    st.timestamp_ms = it->get<int64_t>();
+    state.timestamp_ms = it->get<int64_t>();
   }
-  return st;
+  return state;
 }
 
 void AudioDeviceManager::PersistRestoreFileLocked() {
-  std::error_code ec;
   const auto parent = restore_state_path_.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
+  if (!EnsureSecureParentDir(parent)) {
+    OPENPICO_LOG_WARN("Refusing to write audio restore file into insecure parent: {}",
+                      parent.string());
+    return;
   }
+
+  // Refuse to clobber a non-regular target (e.g. symlink or FIFO placed at restore_state_path_).
+  struct stat dst_st{};
+  if (::lstat(restore_state_path_.c_str(), &dst_st) == 0 && !S_ISREG(dst_st.st_mode)) {
+    OPENPICO_LOG_WARN("Refusing to overwrite non-regular audio restore path: {}",
+                      restore_state_path_.string());
+    return;
+  }
+
   const int64_t now_ms = clock_fn_ ? clock_fn_() : base::TimestampMs();
   const nlohmann::json doc = {
       {"pid", current_pid_},
@@ -758,25 +940,44 @@ void AudioDeviceManager::PersistRestoreFileLocked() {
       {"prev_source", saved_prev_mic_id_},
       {"timestamp_ms", now_ms},
   };
+  const std::string payload =
+      doc.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + '\n';
 
-  auto tmp_path = restore_state_path_;
-  tmp_path += ".tmp";
-  {
-    std::ofstream out(tmp_path, std::ios::trunc);
-    if (!out.is_open()) {
-      OPENPICO_LOG_WARN("Failed to write audio restore file: {}", tmp_path.string());
-      return;
+  // Open an exclusive, non-symlink 0600 temp file in the same directory for atomic replace.
+  std::filesystem::path tmp_path;
+  int fd = -1;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const uint64_t nonce = NextTempNonce();
+    const std::string tmp_name = "." + restore_state_path_.filename().string() + "." +
+                                 std::to_string(static_cast<long long>(::getpid())) + "." +
+                                 std::to_string(nonce) + ".tmp";
+    tmp_path = parent.empty() ? std::filesystem::path(tmp_name) : (parent / tmp_name);
+    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      break;
     }
-    out << doc.dump(2) << '\n';
-    out.flush();
+    if (errno != EEXIST) {
+      break;
+    }
   }
-  std::filesystem::permissions(
-      tmp_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-      std::filesystem::perm_options::replace, ec);
-  ec.clear();
+  if (fd < 0) {
+    OPENPICO_LOG_WARN("Failed to create temp audio restore file: {}", tmp_path.string());
+    return;
+  }
+
+  FdGuard guard(fd);
+  (void)::fchmod(fd, 0600);
+  if (!WriteAllFd(fd, payload) || !FsyncFd(fd) || guard.Close() != 0) {
+    OPENPICO_LOG_WARN("Failed to write/fsync audio restore temp file: {}", tmp_path.string());
+    (void)::unlink(tmp_path.c_str());
+    return;
+  }
+
+  std::error_code ec;
   std::filesystem::rename(tmp_path, restore_state_path_, ec);
   if (ec) {
     OPENPICO_LOG_WARN("Failed to atomically rename audio restore file: {}", ec.message());
+    (void)::unlink(tmp_path.c_str());
     return;
   }
   owns_restore_file_ = true;
@@ -799,43 +1000,59 @@ bool AudioDeviceManager::RecoverStaleRestoreFileLocked() {
 
   OPENPICO_LOG_WARN("Recovering stale audio_restore.json from crashed pid={}", stale->pid);
 
+  bool all_restores_ok = true;
+
   const std::string cur_spk = backend_->GetDefaultSpeakerId();
+  std::string target_spk;
   if (!stale->prev_sink.empty() && !IsPicoDeviceId(stale->prev_sink)) {
     if (FindDeviceInSnapshotLocked(stale->prev_sink, AudioDeviceRole::kSpeaker).has_value()) {
-      (void)backend_->SetDefaultSpeaker(stale->prev_sink);
-      recovered_from_stale_restore_ = true;
+      target_spk = stale->prev_sink;
     } else if (IsPicoDeviceId(cur_spk)) {
       if (const auto fb = PickFallbackLocked(AudioDeviceRole::kSpeaker); fb.has_value()) {
-        (void)backend_->SetDefaultSpeaker(fb->id);
-        recovered_from_stale_restore_ = true;
+        target_spk = fb->id;
       }
     }
   } else if (IsPicoDeviceId(cur_spk)) {
     if (const auto fb = PickFallbackLocked(AudioDeviceRole::kSpeaker); fb.has_value()) {
-      (void)backend_->SetDefaultSpeaker(fb->id);
+      target_spk = fb->id;
+    }
+  }
+  if (!target_spk.empty()) {
+    if (backend_->SetDefaultSpeaker(target_spk).ok()) {
       recovered_from_stale_restore_ = true;
+    } else {
+      OPENPICO_LOG_WARN("AudioDeviceManager failed stale speaker restore -> '{}'", target_spk);
+      all_restores_ok = false;
     }
   }
 
   const std::string cur_mic = backend_->GetDefaultMicrophoneId();
+  std::string target_mic;
   if (!stale->prev_source.empty() && !IsPicoDeviceId(stale->prev_source)) {
     if (FindDeviceInSnapshotLocked(stale->prev_source, AudioDeviceRole::kMicrophone).has_value()) {
-      (void)backend_->SetDefaultMicrophone(stale->prev_source);
-      recovered_from_stale_restore_ = true;
+      target_mic = stale->prev_source;
     } else if (IsPicoDeviceId(cur_mic)) {
       if (const auto fb = PickFallbackLocked(AudioDeviceRole::kMicrophone); fb.has_value()) {
-        (void)backend_->SetDefaultMicrophone(fb->id);
-        recovered_from_stale_restore_ = true;
+        target_mic = fb->id;
       }
     }
   } else if (IsPicoDeviceId(cur_mic)) {
     if (const auto fb = PickFallbackLocked(AudioDeviceRole::kMicrophone); fb.has_value()) {
-      (void)backend_->SetDefaultMicrophone(fb->id);
+      target_mic = fb->id;
+    }
+  }
+  if (!target_mic.empty()) {
+    if (backend_->SetDefaultMicrophone(target_mic).ok()) {
       recovered_from_stale_restore_ = true;
+    } else {
+      OPENPICO_LOG_WARN("AudioDeviceManager failed stale mic restore -> '{}'", target_mic);
+      all_restores_ok = false;
     }
   }
 
-  RemoveRestoreFileLocked();
+  if (all_restores_ok) {
+    RemoveRestoreFileLocked();
+  }
   return false;
 }
 

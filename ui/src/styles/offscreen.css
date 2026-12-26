@@ -74,7 +74,7 @@ body.overlay-body {
 
 .overlay-tab-btn:disabled,
 .overlay-reset-btn:disabled {
-  opacity: 0.28;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -182,6 +182,11 @@ body.overlay-body {
   color: #ffffff;
 }
 
+.preset-chip-btn.active {
+  background: rgba(0, 255, 148, 0.16);
+  color: #00ff94;
+}
+
 .pose-section-title {
   margin: 0 0 8px;
   font-size: 13px;
@@ -242,8 +247,8 @@ body.overlay-body {
   height: 48px;
   border: none;
   border-radius: 12px;
-  background: hsla(0, 0%, 100%, 0.04);
-  color: #ff454b;
+  background: hsla(0, 0%, 100%, 0.05);
+  color: #ff6b70;
   font-size: 15px;
   font-weight: 700;
   cursor: pointer;

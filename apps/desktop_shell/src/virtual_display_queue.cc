@@ -1,5 +1,7 @@
 #include "openpico/shell/virtual_display_queue.h"
 
+#include "openpico/shell/webkit_ipc_codec.h"
+
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
@@ -282,7 +284,7 @@ std::vector<BufferedJsonEvent> VirtualDisplayQueue::CompactAndOrderEvents(
               .rank = EventTypeOrderRank(ev.type),
               .sub_rank = 0,
               .original_index = i,
-              .event = BufferedJsonEvent{ev.type, parsed.dump()},
+              .event = BufferedJsonEvent{ev.type, SafeJsonDump(parsed)},
           });
           continue;
         }
@@ -295,7 +297,10 @@ std::vector<BufferedJsonEvent> VirtualDisplayQueue::CompactAndOrderEvents(
       }
     } else if (ev.type == "UpdateDisplayEvent") {
       // Removals before additions (matching WP-8 `SFI#84488` sort on Number(addFlag)).
-      int add_rank = parsed.value("add_flag", false) ? 1 : 0;
+      const bool add_flag =
+          parsed.contains("add_flag") && parsed["add_flag"].is_boolean() &&
+          parsed["add_flag"].get<bool>();
+      const int add_rank = add_flag ? 1 : 0;
       kept.push_back(RankedEvent{
           .rank = EventTypeOrderRank(ev.type),
           .sub_rank = add_rank,

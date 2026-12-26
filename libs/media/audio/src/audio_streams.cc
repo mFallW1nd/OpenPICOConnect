@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 #include "openpico/base/log.h"
 #include "openpico/common/error_codes.h"
@@ -15,9 +16,8 @@ namespace openpico::media::audio {
 // -----------------------------------------------------------------------------
 
 common::Result AudioSendStream::SetLocalParam(const common::AudioStream& param) {
-  if (param.audio_codec_config.codec_type != common::AudioCodecType::kPcm ||
-      param.audio_codec_config.sample_rate == 0 || param.audio_codec_config.channels == 0 ||
-      param.audio_codec_config.sample_depth == 0) {
+  if (!IsValidPcmCodecConfig(param.audio_codec_config) ||
+      param.connection_config.channel > 255u) {
     return common::errors::engine::kInvalidLocalSessionParam;
   }
   if (!IsSupportedAudioPackageType(param.package_config.package_type)) {
@@ -25,10 +25,10 @@ common::Result AudioSendStream::SetLocalParam(const common::AudioStream& param) 
   }
   std::lock_guard<std::mutex> lock(mutex_);
   local_param_ = param;
-  expected_sample_rate_.store(param.audio_codec_config.sample_rate, std::memory_order_release);
-  channel_id_.store(static_cast<uint8_t>(param.connection_config.channel & 0xFFu),
-                    std::memory_order_release);
-  configured_.store(true, std::memory_order_release);
+  const uint64_t packed = PackStreamConfig(
+      param.audio_codec_config.sample_rate,
+      static_cast<uint8_t>(param.connection_config.channel));
+  packed_config_.store(packed, std::memory_order_release);
   return common::Result::Ok();
 }
 
@@ -45,10 +45,14 @@ common::Result AudioSendStream::SetRemoteParam(const common::AudioStream& param)
 }
 
 void AudioSendStream::Reset() {
-  configured_.store(false, std::memory_order_release);
-  expected_sample_rate_.store(0, std::memory_order_release);
-  channel_id_.store(0, std::memory_order_release);
-  send_callback_.store(nullptr, std::memory_order_release);
+  // Clear send_callback_ first and atomically clear packed_config_ so OnCapturedAudio()
+  // can never race Reset() to emit PCM on channel 0.
+  std::shared_ptr<const MediaSendCallback> old_cb;
+  {
+    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+    old_cb = std::move(send_callback_);
+  }
+  packed_config_.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     local_param_ = {};
@@ -60,15 +64,21 @@ void AudioSendStream::Reset() {
   sent_bytes_.store(0, std::memory_order_relaxed);
   failed_sends_.store(0, std::memory_order_relaxed);
   rate_mismatches_.store(0, std::memory_order_relaxed);
+  old_cb.reset();
 }
 
 void AudioSendStream::SetSendCallback(MediaSendCallback callback) {
+  std::shared_ptr<const MediaSendCallback> next_cb;
   if (callback) {
-    auto wrapped = std::make_shared<const MediaSendCallback>(std::move(callback));
-    send_callback_.store(std::move(wrapped), std::memory_order_release);
-  } else {
-    send_callback_.store(nullptr, std::memory_order_release);
+    next_cb = std::make_shared<const MediaSendCallback>(std::move(callback));
   }
+  std::shared_ptr<const MediaSendCallback> old_cb;
+  {
+    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+    old_cb = std::move(send_callback_);
+    send_callback_ = std::move(next_cb);
+  }
+  old_cb.reset();
 }
 
 bool AudioSendStream::OnCapturedAudio(std::span<const std::byte> pcm_s16le,
@@ -79,11 +89,13 @@ bool AudioSendStream::OnCapturedAudio(std::span<const std::byte> pcm_s16le,
   if (bypass_.load(std::memory_order_acquire)) {
     return true;
   }
-  if (!configured_.load(std::memory_order_acquire)) {
+  const uint64_t cfg = packed_config_.load(std::memory_order_acquire);
+  if ((cfg & kConfigFlagBit) == 0u) {
     return false;
   }
 
-  const uint32_t expected_rate = expected_sample_rate_.load(std::memory_order_acquire);
+  const uint32_t expected_rate = static_cast<uint32_t>(cfg & 0xFFFFFFFFu);
+  const uint8_t channel_id = static_cast<uint8_t>((cfg >> 32u) & 0xFFu);
   if (format.sample_rate != expected_rate) {
     const uint64_t mismatches = rate_mismatches_.fetch_add(1, std::memory_order_relaxed);
     if (mismatches < 3u || (mismatches % 1000u) == 0u) {
@@ -93,14 +105,16 @@ bool AudioSendStream::OnCapturedAudio(std::span<const std::byte> pcm_s16le,
     return false;
   }
 
-  const std::shared_ptr<const MediaSendCallback> cb =
-      send_callback_.load(std::memory_order_acquire);
+  std::shared_ptr<const MediaSendCallback> cb;
+  {
+    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+    cb = send_callback_;
+  }
   if (!cb || !(*cb)) {
     return false;
   }
 
   stats_.InputAudio(pcm_s16le);
-  const uint8_t channel_id = channel_id_.load(std::memory_order_acquire);
 
   // Exact WP-6 §4.2 wire format: ZERO audio-layer header bytes — raw PCM payload verbatim.
   base::DataBuffer wire_payload(pcm_s16le);
@@ -137,10 +151,36 @@ AudioStatistic AudioSendStream::StatsSnapshot() const {
 // AudioReceiveStream (WP-6 §4.2: 0-byte audio wire header -> AudioSink)
 // -----------------------------------------------------------------------------
 
+AudioReceiveStream::~AudioReceiveStream() {
+  static_assert(std::atomic<AudioSink*>::is_always_lock_free);
+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
+  std::shared_ptr<AudioSink> old_sink;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    old_sink = SwapSinkLocked(nullptr);
+  }
+  old_sink.reset();
+}
+
+std::shared_ptr<AudioSink> AudioReceiveStream::SwapSinkLocked(std::shared_ptr<AudioSink> new_sink) {
+  // Unpublish raw RT sink pointer and wait for all active RT/RX pulls to drain before swapping,
+  // ensuring zero spinlocks and zero ~AudioSink() heap frees on PipeWire's RT thread.
+  sink_access_state_.fetch_and(~kSinkPublishedBit, std::memory_order_acq_rel);
+  while ((sink_access_state_.load(std::memory_order_acquire) & ~kSinkPublishedBit) != 0u) {
+    std::this_thread::yield();
+  }
+  std::shared_ptr<AudioSink> old_sink = std::move(owned_sink_);
+  owned_sink_ = std::move(new_sink);
+  rt_sink_.store(owned_sink_.get(), std::memory_order_release);
+  if (owned_sink_ != nullptr) {
+    sink_access_state_.fetch_or(kSinkPublishedBit, std::memory_order_release);
+  }
+  return old_sink;
+}
+
 common::Result AudioReceiveStream::SetLocalParam(const common::AudioStream& param) {
-  if (param.audio_codec_config.codec_type != common::AudioCodecType::kPcm ||
-      param.audio_codec_config.sample_rate == 0 || param.audio_codec_config.channels == 0 ||
-      param.audio_codec_config.sample_depth == 0) {
+  if (!IsValidPcmCodecConfig(param.audio_codec_config) ||
+      param.connection_config.channel > 255u) {
     return common::errors::engine::kInvalidLocalSessionParam;
   }
   if (!IsSupportedAudioPackageType(param.package_config.package_type)) {
@@ -148,8 +188,9 @@ common::Result AudioReceiveStream::SetLocalParam(const common::AudioStream& para
   }
   std::lock_guard<std::mutex> lock(mutex_);
   local_param_ = param;
-  expected_channel_.store(param.connection_config.channel, std::memory_order_release);
-  configured_.store(true, std::memory_order_release);
+  const uint64_t packed =
+      kRxConfigFlagBit | static_cast<uint64_t>(param.connection_config.channel);
+  packed_config_.store(packed, std::memory_order_release);
   return common::Result::Ok();
 }
 
@@ -166,26 +207,33 @@ common::Result AudioReceiveStream::SetRemoteParam(const common::AudioStream& par
 }
 
 void AudioReceiveStream::Reset() {
-  configured_.store(false, std::memory_order_release);
-  expected_channel_.store(0, std::memory_order_release);
+  packed_config_.store(0, std::memory_order_release);
+  std::shared_ptr<AudioSink> old_sink;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     local_param_ = {};
     remote_param_ = {};
+    old_sink = SwapSinkLocked(nullptr);
   }
-  sink_.store(nullptr, std::memory_order_release);
   bypass_.store(false, std::memory_order_release);
   received_packets_.store(0, std::memory_order_relaxed);
   received_bytes_.store(0, std::memory_order_relaxed);
   channel_mismatches_.store(0, std::memory_order_relaxed);
+  old_sink.reset();
 }
 
 void AudioReceiveStream::AttachSink(std::shared_ptr<AudioSink> sink) {
-  sink_.store(std::move(sink), std::memory_order_release);
+  std::shared_ptr<AudioSink> old_sink;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    old_sink = SwapSinkLocked(std::move(sink));
+  }
+  old_sink.reset();
 }
 
 std::shared_ptr<AudioSink> AudioReceiveStream::Sink() const {
-  return sink_.load(std::memory_order_acquire);
+  std::lock_guard<std::mutex> lock(mutex_);
+  return owned_sink_;
 }
 
 void AudioReceiveStream::SetMicVolume(float volume_0_to_1) noexcept {
@@ -203,18 +251,23 @@ bool AudioReceiveStream::OnReceiveMediaData(uint8_t channel_id,
   if (bypass_.load(std::memory_order_acquire)) {
     return true;
   }
-  if (!configured_.load(std::memory_order_acquire)) {
+  const uint64_t cfg = packed_config_.load(std::memory_order_acquire);
+  if ((cfg & kRxConfigFlagBit) == 0u) {
     return false;
   }
 
-  const uint32_t expected_ch = expected_channel_.load(std::memory_order_acquire);
+  const uint32_t expected_ch = static_cast<uint32_t>(cfg & 0xFFu);
   if (expected_ch != 0 && static_cast<uint32_t>(channel_id) != expected_ch) {
     channel_mismatches_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
 
-  const std::shared_ptr<AudioSink> sink = sink_.load(std::memory_order_acquire);
-  if (!sink) {
+  SinkAccessGuard sink_guard(sink_access_state_);
+  if (!sink_guard.Acquired()) {
+    return false;
+  }
+  AudioSink* const sink = rt_sink_.load(std::memory_order_acquire);
+  if (sink == nullptr) {
     return false;
   }
 
@@ -229,9 +282,11 @@ size_t AudioReceiveStream::PullRenderedSamples(std::span<int16_t> out_samples,
     return 0;
   }
 
-  // Zero mutex contention on RT audio render thread.
-  const std::shared_ptr<AudioSink> sink = sink_.load(std::memory_order_acquire);
-  if (!sink) {
+  // Strictly lock-free, spinlock-free RT audio render pull (never invokes ~AudioSink()).
+  SinkAccessGuard sink_guard(sink_access_state_);
+  AudioSink* const sink =
+      sink_guard.Acquired() ? rt_sink_.load(std::memory_order_acquire) : nullptr;
+  if (sink == nullptr) {
     std::memset(out_samples.data(), 0, out_samples.size_bytes());
     return 0;
   }

@@ -143,7 +143,7 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
 
   const virtualDisplayCount = props.virtualDisplays.filter((d) => d.isVirtual).length;
   const canAddVirtual = virtualDisplayCount < 3;
-  const showDisplayList = displaysExpanded || virtualDisplayCount > 0;
+  const showDisplayList = displaysExpanded;
 
   const hasLatencyBreakdown =
     telemetry.encodeTimeMs !== null ||
@@ -364,7 +364,10 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
               type="button"
               className="btn-secondary sm"
               disabled={!canAddVirtual}
-              onClick={props.onAddVirtualDisplay}
+              onClick={() => {
+                setDisplaysExpanded(true);
+                props.onAddVirtualDisplay();
+              }}
             >
               {t('connected.addVirtualDisplay')}
             </button>

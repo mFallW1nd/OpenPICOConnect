@@ -177,6 +177,9 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
   void ApplyClipboardSettingFromJson(std::string_view json);
   void LoadRemoteConfigFromFileAsync(std::filesystem::path file_path);
 
+  // Serializes GpuMonitor / ClipboardMonitor Start/Stop against Finalize (always locked BEFORE
+  // state_mutex_, never while holding state_mutex_).
+  std::mutex monitor_lifecycle_mutex_;
   mutable std::mutex state_mutex_;
   CoreCallbacks callbacks_{};
   CoreHandlerDependencies pending_deps_{};

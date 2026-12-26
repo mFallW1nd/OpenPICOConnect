@@ -15,6 +15,10 @@ namespace {
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
 constexpr float kPiF = std::numbers::pi_v<float>;
 
+inline float SanitizeUnitFloat(float sample) noexcept {
+  return std::isfinite(sample) ? std::clamp(sample, -1.0F, 1.0F) : 0.0F;
+}
+
 }  // namespace
 
 bool AudioDsp::ApplyLinearFadeIn(std::span<const int16_t> in, int32_t fade_samples,
@@ -130,6 +134,12 @@ bool AudioDsp::BuildProgressiveSlopeMuteTakeover(float start_value, float start_
   if (out.empty()) {
     return true;
   }
+  if (!std::isfinite(start_value) || !std::isfinite(start_slope)) {
+    std::fill(out.begin(), out.end(), 0.0F);
+    return true;
+  }
+  start_value = std::clamp(start_value, -1.0F, 1.0F);
+  start_slope = std::clamp(start_slope, -2.0F, 2.0F);
   if (out.size() == 1u) {
     out[0] = 0.0F;
     return true;
@@ -200,9 +210,9 @@ bool AudioDsp::ApplyOnePoleLowpass(std::span<const float> in, int32_t sample_rat
   if (in.empty()) {
     return true;
   }
-  if (in.size() < 2u || sample_rate < 1 || cutoff_hz <= 0.0) {
-    if (in.data() != out.data()) {
-      std::memcpy(out.data(), in.data(), in.size_bytes());
+  if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[i] = SanitizeUnitFloat(in[i]);
     }
     return true;
   }
@@ -211,11 +221,11 @@ bool AudioDsp::ApplyOnePoleLowpass(std::span<const float> in, int32_t sample_rat
   const double rc = 1.0 / (kTwoPi * cutoff_hz);
   const double alpha = dt / (dt + rc);
 
-  float prev_y = std::clamp(in[0], -1.0F, 1.0F);
+  float prev_y = SanitizeUnitFloat(in[0]);
   out[0] = prev_y;
   for (size_t i = 1; i < in.size(); ++i) {
     const double y_d = static_cast<double>(prev_y);
-    const double x_d = static_cast<double>(in[i]);
+    const double x_d = static_cast<double>(SanitizeUnitFloat(in[i]));
     prev_y = std::clamp(static_cast<float>(y_d + alpha * (x_d - y_d)), -1.0F, 1.0F);
     out[i] = prev_y;
   }
@@ -230,9 +240,9 @@ bool AudioDsp::ApplyOnePoleHighpass(std::span<const float> in, int32_t sample_ra
   if (in.empty()) {
     return true;
   }
-  if (in.size() < 2u || sample_rate < 1 || cutoff_hz <= 0.0) {
-    if (in.data() != out.data()) {
-      std::memcpy(out.data(), in.data(), in.size_bytes());
+  if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[i] = SanitizeUnitFloat(in[i]);
     }
     return true;
   }
@@ -241,12 +251,13 @@ bool AudioDsp::ApplyOnePoleHighpass(std::span<const float> in, int32_t sample_ra
   const double rc = 1.0 / (kTwoPi * cutoff_hz);
   const double alpha = rc / (dt + rc);
 
-  out[0] = in[0];
-  double prev_y = static_cast<double>(in[0]);
-  double prev_x = static_cast<double>(in[0]);
+  const float x0 = SanitizeUnitFloat(in[0]);
+  out[0] = x0;
+  double prev_y = static_cast<double>(x0);
+  double prev_x = static_cast<double>(x0);
 
   for (size_t i = 1; i < in.size(); ++i) {
-    const double x_d = static_cast<double>(in[i]);
+    const double x_d = static_cast<double>(SanitizeUnitFloat(in[i]));
     prev_y = alpha * (prev_y + x_d - prev_x);
     prev_x = x_d;
     out[i] = std::clamp(static_cast<float>(prev_y), -1.0F, 1.0F);

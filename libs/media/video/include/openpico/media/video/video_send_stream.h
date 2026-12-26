@@ -103,6 +103,8 @@ class VideoSendStream {
   [[nodiscard]] EncoderBackendType ActiveBackend() const noexcept;
 
  private:
+  // Lock hierarchy: submit_mutex_ -> mutex_ (only Initialize/SubmitFrame take submit_mutex_).
+  mutable std::mutex submit_mutex_;
   mutable std::mutex mutex_;
   VideoSendStreamConfig config_{};
   SendPacketCallback send_cb_;

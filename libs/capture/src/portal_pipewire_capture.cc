@@ -1,6 +1,7 @@
 #include "openpico/capture/capture_backend.h"
 
 #include <fcntl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -8,14 +9,17 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -65,26 +69,115 @@ std::mutex& TokenFileMutex() {
 
 std::atomic<uint64_t> g_atomic_write_seq{1};
 
+std::string GenerateRandomHex64() {
+  uint64_t val = 0;
+  if (::getrandom(&val, sizeof(val), 0) != static_cast<ssize_t>(sizeof(val))) {
+    std::random_device rd;
+    val = (static_cast<uint64_t>(rd()) << 32u) ^ static_cast<uint64_t>(rd());
+  }
+  char buf[17] = {};
+  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(val));
+  return std::string(buf);
+}
+
+bool EnsurePrivateDir0700(const std::filesystem::path& dir, uid_t expected_uid) {
+  if (dir.empty()) return false;
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    return false;
+  }
+  struct stat st{};
+  if (::lstat(dir.c_str(), &st) != 0) return false;
+  if (!S_ISDIR(st.st_mode) || st.st_uid != expected_uid) return false;
+  if ((st.st_mode & 0077) != 0) {
+    if (::chmod(dir.c_str(), 0700) != 0) return false;
+    if (::lstat(dir.c_str(), &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != expected_uid || (st.st_mode & 0077) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ReadJsonFileNoFollow(const std::filesystem::path& path, nlohmann::json* out,
+                          bool* out_rejected_non_regular = nullptr) {
+  if (out_rejected_non_regular != nullptr) *out_rejected_non_regular = false;
+  if (path.empty() || out == nullptr) return false;
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ELOOP && out_rejected_non_regular != nullptr) {
+      *out_rejected_non_regular = true;
+    }
+    return false;
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      st.st_size > 1024 * 1024) {
+    ::close(fd);
+    if (out_rejected_non_regular != nullptr) *out_rejected_non_regular = true;
+    return false;
+  }
+  std::string text;
+  text.reserve(static_cast<size_t>(st.st_size));
+  char buf[4096];
+  while (true) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      if (text.size() + static_cast<size_t>(n) > 1024u * 1024u) {
+        ::close(fd);
+        return false;
+      }
+      text.append(buf, static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      ::close(fd);
+      return false;
+    }
+  }
+  ::close(fd);
+  try {
+    auto parsed = nlohmann::json::parse(text);
+    if (!parsed.is_object()) return false;
+    *out = std::move(parsed);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json& j) {
+  if (path.empty()) return false;
+  // Never overwrite a pre-existing symlink, directory, or special file.
+  struct stat dst_st{};
+  if (::lstat(path.c_str(), &dst_st) == 0 && !S_ISREG(dst_st.st_mode)) {
+    return false;
+  }
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
   }
-  const uint64_t seq = g_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
-  const std::filesystem::path tmp_path = path.string() + ".tmp." +
-                                         std::to_string(static_cast<int64_t>(::getpid())) + "." +
-                                         std::to_string(seq);
-  const std::string text = j.dump(2) + "\n";
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  const std::string text = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+
+  int fd = -1;
+  std::filesystem::path tmp_path;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const uint64_t seq = g_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
+    tmp_path = path.string() + ".tmp." + std::to_string(static_cast<int64_t>(::getpid())) + "." +
+               std::to_string(seq) + "." + GenerateRandomHex64();
+    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) break;
+    if (errno != EEXIST) return false;
+  }
   if (fd < 0) return false;
+
   size_t written = 0;
   while (written < text.size()) {
     const ssize_t n = ::write(fd, text.data() + written, text.size() - written);
     if (n < 0) {
       if (errno == EINTR) continue;
       ::close(fd);
-      std::filesystem::remove(tmp_path, ec);
+      (void)::unlink(tmp_path.c_str());
       return false;
     }
     written += static_cast<size_t>(n);
@@ -92,12 +185,15 @@ bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json
   const int sync_rc = ::fsync(fd);
   const int close_rc = ::close(fd);
   if (sync_rc != 0 || close_rc != 0) {
-    std::filesystem::remove(tmp_path, ec);
+    (void)::unlink(tmp_path.c_str());
     return false;
   }
-  std::filesystem::rename(tmp_path, path, ec);
-  if (ec) {
-    std::filesystem::remove(tmp_path, ec);
+  if (::lstat(path.c_str(), &dst_st) == 0 && !S_ISREG(dst_st.st_mode)) {
+    (void)::unlink(tmp_path.c_str());
+    return false;
+  }
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    (void)::unlink(tmp_path.c_str());
     return false;
   }
   return true;
@@ -234,12 +330,37 @@ struct PortalWaitCancelHandle {
   bool cancelled = false;
   GMainContext* context = nullptr;
   GMainLoop* loop = nullptr;
+  GCancellable* cancellable = nullptr;
+
+  static gboolean QuitLoopIdleCallback(gpointer user_data) {
+    auto* loop_ptr = static_cast<GMainLoop*>(user_data);
+    if (loop_ptr != nullptr) {
+      g_main_loop_quit(loop_ptr);
+    }
+    return G_SOURCE_REMOVE;
+  }
+
+  static void UnrefMainLoop(gpointer user_data) {
+    if (user_data != nullptr) {
+      g_main_loop_unref(static_cast<GMainLoop*>(user_data));
+    }
+  }
 
   void Cancel() {
     std::lock_guard<std::mutex> lock(mutex);
     cancelled = true;
+    if (cancellable != nullptr) {
+      g_cancellable_cancel(cancellable);
+    }
     if (context != nullptr && loop != nullptr) {
-      g_main_loop_quit(loop);
+      // Attach a high-priority idle GSource onto main_ctx so even if Cancel() fires before
+      // g_main_loop_run(loop) sets is_running=TRUE, quit executes inside g_main_loop_run()
+      // (eliminating the GLib lost-wakeup race).
+      GSource* idle = g_idle_source_new();
+      g_source_set_priority(idle, G_PRIORITY_HIGH);
+      g_source_set_callback(idle, &QuitLoopIdleCallback, g_main_loop_ref(loop), &UnrefMainLoop);
+      g_source_attach(idle, context);
+      g_source_unref(idle);
       g_main_context_wakeup(context);
     }
   }
@@ -266,6 +387,7 @@ void OnPortalRequestResponse(GDBusConnection* /*conn*/, const gchar* /*sender_na
                              gpointer user_data) {
   auto* st = static_cast<PortalRequestState*>(user_data);
   if (st == nullptr || st->got_response || parameters == nullptr) return;
+  if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ua{sv})"))) return;
   guint32 code = 2u;
   GVariant* dict = nullptr;
   g_variant_get(parameters, "(u@a{sv})", &code, &dict);
@@ -372,154 +494,196 @@ class PortalPipeWireCapture final : public ICaptureBackend {
           bool primary = false;
         };
         std::unordered_map<std::string, LogicalMonitorGeometry> logical_by_connector;
-        if (g_variant_n_children(res) >= 3) {
+        const gsize res_children = g_variant_is_container(res) ? g_variant_n_children(res) : 0;
+        if (res_children >= 3) {
           GVariant* logicals = g_variant_get_child_value(res, 2);
-          const gsize nl = g_variant_n_children(logicals);
-          for (gsize li = 0; li < nl; ++li) {
-            GVariant* lm = g_variant_get_child_value(logicals, li);
-            gint32 lx = 0;
-            gint32 ly = 0;
-            gdouble lscale = 1.0;
-            guint32 transform = 0;
-            gboolean is_primary = FALSE;
-            GVariant* lm_mons = nullptr;
-            GVariant* lm_props = nullptr;
-            g_variant_get(lm, "(iidub@a(ssss)@a{sv})", &lx, &ly, &lscale, &transform, &is_primary,
-                          &lm_mons, &lm_props);
-            uint32_t rot = 0;
-            switch (transform & 3u) {
-              case 1u:
-                rot = 90u;
-                break;
-              case 2u:
-                rot = 180u;
-                break;
-              case 3u:
-                rot = 270u;
-                break;
-              default:
-                rot = 0u;
-                break;
-            }
-            const LogicalMonitorGeometry geom{
-                .x = static_cast<double>(lx),
-                .y = static_cast<double>(ly),
-                .scale = lscale > 0.0 ? static_cast<double>(lscale) : 1.0,
-                .rotate_deg = rot,
-                .primary = (is_primary != FALSE),
-            };
-            if (lm_mons != nullptr) {
-              const gsize nmons = g_variant_n_children(lm_mons);
-              for (gsize mi = 0; mi < nmons; ++mi) {
-                GVariant* ms = g_variant_get_child_value(lm_mons, mi);
-                const gchar* c_conn = nullptr;
-                const gchar* c_vend = nullptr;
-                const gchar* c_prod = nullptr;
-                const gchar* c_ser = nullptr;
-                g_variant_get(ms, "(&s&s&s&s)", &c_conn, &c_vend, &c_prod, &c_ser);
-                if (c_conn != nullptr && *c_conn != '\0') {
-                  logical_by_connector[std::string(c_conn)] = geom;
-                }
-                g_variant_unref(ms);
+          if (logicals != nullptr && g_variant_is_container(logicals)) {
+            const gsize nl = g_variant_n_children(logicals);
+            for (gsize li = 0; li < nl; ++li) {
+              GVariant* lm = g_variant_get_child_value(logicals, li);
+              if (lm == nullptr) continue;
+              if (!g_variant_is_of_type(lm, G_VARIANT_TYPE("(iiduba(ssss)a{sv})"))) {
+                g_variant_unref(lm);
+                continue;
               }
-              g_variant_unref(lm_mons);
+              gint32 lx = 0;
+              gint32 ly = 0;
+              gdouble lscale = 1.0;
+              guint32 transform = 0;
+              gboolean is_primary = FALSE;
+              GVariant* lm_mons = nullptr;
+              GVariant* lm_props = nullptr;
+              g_variant_get(lm, "(iidub@a(ssss)@a{sv})", &lx, &ly, &lscale, &transform,
+                            &is_primary, &lm_mons, &lm_props);
+              uint32_t rot = 0;
+              switch (transform & 3u) {
+                case 1u:
+                  rot = 90u;
+                  break;
+                case 2u:
+                  rot = 180u;
+                  break;
+                case 3u:
+                  rot = 270u;
+                  break;
+                default:
+                  rot = 0u;
+                  break;
+              }
+              const LogicalMonitorGeometry geom{
+                  .x = static_cast<double>(lx),
+                  .y = static_cast<double>(ly),
+                  .scale = (std::isfinite(lscale) && lscale > 0.0) ? static_cast<double>(lscale)
+                                                                   : 1.0,
+                  .rotate_deg = rot,
+                  .primary = (is_primary != FALSE),
+              };
+              if (lm_mons != nullptr && g_variant_is_container(lm_mons)) {
+                const gsize nmons = g_variant_n_children(lm_mons);
+                for (gsize mi = 0; mi < nmons; ++mi) {
+                  GVariant* ms = g_variant_get_child_value(lm_mons, mi);
+                  if (ms == nullptr) continue;
+                  if (g_variant_is_of_type(ms, G_VARIANT_TYPE("(ssss)"))) {
+                    const gchar* c_conn = nullptr;
+                    const gchar* c_vend = nullptr;
+                    const gchar* c_prod = nullptr;
+                    const gchar* c_ser = nullptr;
+                    g_variant_get(ms, "(&s&s&s&s)", &c_conn, &c_vend, &c_prod, &c_ser);
+                    if (c_conn != nullptr && *c_conn != '\0') {
+                      logical_by_connector[std::string(c_conn)] = geom;
+                    }
+                  }
+                  g_variant_unref(ms);
+                }
+              }
+              if (lm_mons != nullptr) g_variant_unref(lm_mons);
+              if (lm_props != nullptr) g_variant_unref(lm_props);
+              g_variant_unref(lm);
             }
-            if (lm_props != nullptr) g_variant_unref(lm_props);
-            g_variant_unref(lm);
           }
-          g_variant_unref(logicals);
+          if (logicals != nullptr) g_variant_unref(logicals);
         }
 
         // Parse monitors tuple (serial, monitors, logical_monitors, properties).
-        GVariant* monitors = g_variant_get_child_value(res, 1);
-        const gsize n = g_variant_n_children(monitors);
-        bool any_primary = false;
-        for (gsize i = 0; i < n; ++i) {
-          GVariant* mon = g_variant_get_child_value(monitors, i);
-          GVariant* spec = g_variant_get_child_value(mon, 0);
-          const gchar* connector = nullptr;
-          const gchar* vendor = nullptr;
-          const gchar* product = nullptr;
-          const gchar* serial = nullptr;
-          g_variant_get(spec, "(&s&s&s&s)", &connector, &vendor, &product, &serial);
+        if (res_children >= 2) {
+          GVariant* monitors = g_variant_get_child_value(res, 1);
+          if (monitors != nullptr && g_variant_is_container(monitors)) {
+            const gsize n = g_variant_n_children(monitors);
+            bool any_primary = false;
+            for (gsize i = 0; i < n; ++i) {
+              GVariant* mon = g_variant_get_child_value(monitors, i);
+              if (mon == nullptr) continue;
+              if (!g_variant_is_container(mon) || g_variant_n_children(mon) < 2) {
+                g_variant_unref(mon);
+                continue;
+              }
+              GVariant* spec = g_variant_get_child_value(mon, 0);
+              if (spec == nullptr || !g_variant_is_of_type(spec, G_VARIANT_TYPE("(ssss)"))) {
+                if (spec != nullptr) g_variant_unref(spec);
+                g_variant_unref(mon);
+                continue;
+              }
+              const gchar* connector = nullptr;
+              const gchar* vendor = nullptr;
+              const gchar* product = nullptr;
+              const gchar* serial = nullptr;
+              g_variant_get(spec, "(&s&s&s&s)", &connector, &vendor, &product, &serial);
 
-          DisplayInfo d{};
-          d.name = (product != nullptr && *product != '\0')
-                       ? std::string(product)
-                       : (connector != nullptr ? std::string(connector)
-                                               : ("Wayland Display " + std::to_string(i + 1)));
-          if (IsPicoVirtualDisplayName(d.name)) {
-            d.type = DisplayType::kVirtual;
-          } else if (IsPicoPhysicalDisplayName(d.name)) {
-            d.type = DisplayType::kPicoPhysical;
-          } else {
-            d.type = DisplayType::kPhysical;
-          }
-          d.primary = false;
-          d.id = MakeCaptureObjectId(static_cast<uint32_t>(i + 1), d.type);
+              DisplayInfo d{};
+              d.name = (product != nullptr && *product != '\0')
+                           ? std::string(product)
+                           : (connector != nullptr
+                                  ? std::string(connector)
+                                  : ("Wayland Display " + std::to_string(i + 1)));
+              if (IsPicoVirtualDisplayName(d.name)) {
+                d.type = DisplayType::kVirtual;
+              } else if (IsPicoPhysicalDisplayName(d.name)) {
+                d.type = DisplayType::kPicoPhysical;
+              } else {
+                d.type = DisplayType::kPhysical;
+              }
+              d.primary = false;
+              d.id = MakeCaptureObjectId(static_cast<uint32_t>(i + 1), d.type);
 
-          GVariant* modes = g_variant_get_child_value(mon, 1);
-          const gsize nm = g_variant_n_children(modes);
-          for (gsize m = 0; m < nm; ++m) {
-            GVariant* mode = g_variant_get_child_value(modes, m);
-            const gchar* mode_id = nullptr;
-            gint32 w = 0;
-            gint32 h = 0;
-            gdouble hz = 60.0;
-            gdouble pref_scale = 1.0;
-            GVariant* supported_scales = nullptr;
-            GVariant* props = nullptr;
-            g_variant_get(mode, "(&siidd@ad@a{sv})", &mode_id, &w, &h, &hz, &pref_scale,
-                          &supported_scales, &props);
-            bool is_current = false;
-            bool is_preferred = false;
-            if (props != nullptr) {
-              gboolean flag = FALSE;
-              if (g_variant_lookup(props, "is-current", "b", &flag) && flag) {
-                is_current = true;
+              GVariant* modes = g_variant_get_child_value(mon, 1);
+              if (modes != nullptr && g_variant_is_container(modes)) {
+                const gsize nm = g_variant_n_children(modes);
+                for (gsize m = 0; m < nm; ++m) {
+                  GVariant* mode = g_variant_get_child_value(modes, m);
+                  if (mode == nullptr) continue;
+                  if (!g_variant_is_of_type(mode, G_VARIANT_TYPE("(siiddada{sv})"))) {
+                    g_variant_unref(mode);
+                    continue;
+                  }
+                  const gchar* mode_id = nullptr;
+                  gint32 w = 0;
+                  gint32 h = 0;
+                  gdouble hz = 60.0;
+                  gdouble pref_scale = 1.0;
+                  GVariant* supported_scales = nullptr;
+                  GVariant* props = nullptr;
+                  g_variant_get(mode, "(&siidd@ad@a{sv})", &mode_id, &w, &h, &hz, &pref_scale,
+                                &supported_scales, &props);
+                  bool is_current = false;
+                  bool is_preferred = false;
+                  if (props != nullptr) {
+                    gboolean flag = FALSE;
+                    if (g_variant_lookup(props, "is-current", "b", &flag) && flag) {
+                      is_current = true;
+                    }
+                    if (g_variant_lookup(props, "is-preferred", "b", &flag) && flag) {
+                      is_preferred = true;
+                    }
+                    g_variant_unref(props);
+                  }
+                  if (supported_scales != nullptr) g_variant_unref(supported_scales);
+                  if (w > 0 && h > 0 && static_cast<uint32_t>(w) <= kMaxSupportedDim &&
+                      static_cast<uint32_t>(h) <= kMaxSupportedDim) {
+                    const double safe_hz = (std::isfinite(hz) && hz >= 1.0 && hz <= 1000.0)
+                                               ? static_cast<double>(hz)
+                                               : 60.0;
+                    const double safe_scale =
+                        (std::isfinite(pref_scale) && pref_scale > 0.0 && pref_scale <= 16.0)
+                            ? static_cast<double>(pref_scale)
+                            : 1.0;
+                    if (is_current) {
+                      d.current_resolution_index =
+                          static_cast<uint64_t>(d.supported_resolutions.size());
+                      d.refresh_rate = static_cast<uint32_t>(std::lround(safe_hz));
+                    }
+                    d.supported_resolutions.push_back(DisplayModeInfo{
+                        static_cast<double>(w), static_cast<double>(h), is_preferred, safe_scale});
+                  }
+                  g_variant_unref(mode);
+                }
               }
-              if (g_variant_lookup(props, "is-preferred", "b", &flag) && flag) {
-                is_preferred = true;
+              if (modes != nullptr) g_variant_unref(modes);
+              if (d.supported_resolutions.empty()) {
+                d.supported_resolutions.push_back(DisplayModeInfo{1920.0, 1080.0, true, 1.0});
               }
-              g_variant_unref(props);
+              if (connector != nullptr) {
+                if (const auto lit = logical_by_connector.find(std::string(connector));
+                    lit != logical_by_connector.end()) {
+                  d.coord_x = lit->second.x;
+                  d.coord_y = lit->second.y;
+                  d.rotate_deg = lit->second.rotate_deg;
+                  d.primary = lit->second.primary;
+                  if (d.current_resolution_index < d.supported_resolutions.size()) {
+                    d.supported_resolutions[d.current_resolution_index].scale = lit->second.scale;
+                  }
+                }
+              }
+              if (d.primary) any_primary = true;
+              g_variant_unref(spec);
+              g_variant_unref(mon);
+              displays.push_back(std::move(d));
             }
-            if (supported_scales != nullptr) g_variant_unref(supported_scales);
-            if (w > 0 && h > 0) {
-              if (is_current) {
-                d.current_resolution_index = static_cast<uint64_t>(d.supported_resolutions.size());
-                d.refresh_rate = static_cast<uint32_t>(hz > 0.0 ? hz : 60.0);
-              }
-              d.supported_resolutions.push_back(DisplayModeInfo{
-                  static_cast<double>(w), static_cast<double>(h), is_preferred,
-                  pref_scale > 0.0 ? pref_scale : 1.0});
-            }
-            g_variant_unref(mode);
-          }
-          g_variant_unref(modes);
-          if (d.supported_resolutions.empty()) {
-            d.supported_resolutions.push_back(DisplayModeInfo{1920.0, 1080.0, true, 1.0});
-          }
-          if (connector != nullptr) {
-            if (const auto lit = logical_by_connector.find(std::string(connector));
-                lit != logical_by_connector.end()) {
-              d.coord_x = lit->second.x;
-              d.coord_y = lit->second.y;
-              d.rotate_deg = lit->second.rotate_deg;
-              d.primary = lit->second.primary;
-              if (d.current_resolution_index < d.supported_resolutions.size()) {
-                d.supported_resolutions[d.current_resolution_index].scale = lit->second.scale;
-              }
+            if (!displays.empty() && !any_primary) {
+              displays[0].primary = true;
             }
           }
-          if (d.primary) any_primary = true;
-          g_variant_unref(spec);
-          g_variant_unref(mon);
-          displays.push_back(std::move(d));
+          if (monitors != nullptr) g_variant_unref(monitors);
         }
-        if (!displays.empty() && !any_primary) {
-          displays[0].primary = true;
-        }
-        g_variant_unref(monitors);
         g_variant_unref(res);
       }
       g_object_unref(bus);
@@ -541,8 +705,20 @@ class PortalPipeWireCapture final : public ICaptureBackend {
   bool StartCapture(uint64_t object_id, double width, double height, int32_t fps,
                     FrameCallback on_frame, ErrorStoppedCallback on_error_stopped,
                     SizeChangeCallback on_size_change) override {
-    if (width <= 0.0 || height <= 0.0 || fps <= 0) return false;
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0 ||
+        width > static_cast<double>(kMaxSupportedDim) ||
+        height > static_cast<double>(kMaxSupportedDim) || fps <= 0) {
+      return false;
+    }
     StopCapture(object_id);
+
+    uint64_t start_stop_all_epoch = 0;
+    uint64_t start_id_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      start_stop_all_epoch = stop_all_epoch_;
+      start_id_epoch = per_id_stop_epoch_[object_id];
+    }
 
     auto ctx = std::make_unique<StreamContext>();
     ctx->object_id = object_id;
@@ -558,16 +734,22 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     int pw_fd = -1;
     std::string session_handle;
     uint32_t negotiated_cursor_mode = kPortalCursorEmbedded;
-    if (!OpenPortalStream(object_id, &pw_fd, &pw_node_id, &session_handle,
-                          &negotiated_cursor_mode)) {
+    if (!OpenPortalStream(object_id, start_stop_all_epoch, start_id_epoch, &pw_fd, &pw_node_id,
+                          &session_handle, &negotiated_cursor_mode)) {
       OPENPICO_LOG_WARN("PortalPipeWireCapture: ScreenCast portal unavailable or cancelled");
       return false;
     }
 
     ctx->portal_session_handle = std::move(session_handle);
     ctx->cursor_mode = negotiated_cursor_mode;
-    ctx->show_cursor_ptr = &show_cursor_;
+    ctx->show_cursor = show_cursor_;
     ctx->pw_fd = pw_fd;
+
+    if (IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
+      DestroyStream(std::move(ctx));
+      return false;
+    }
+
     ctx->loop = pw_thread_loop_new("openpico-pw-capture", nullptr);
     if (ctx->loop == nullptr) {
       DestroyStream(std::move(ctx));
@@ -635,6 +817,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps)));
 
+    if (IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
+      DestroyStream(std::move(ctx));
+      return false;
+    }
+
     const int conn_res = pw_stream_connect(
         ctx->stream, PW_DIRECTION_INPUT, pw_node_id,
         static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
@@ -645,30 +832,60 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       return false;
     }
 
+    const uint32_t started_w = ctx->target_width;
+    const uint32_t started_h = ctx->target_height;
+    const int32_t started_fps = ctx->target_fps;
+    const uint32_t started_cursor = ctx->cursor_mode;
+
+    std::unique_ptr<StreamContext> replaced;
+    bool aborted = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_all_epoch_ != start_stop_all_epoch ||
+          per_id_stop_epoch_[object_id] != start_id_epoch) {
+        aborted = true;
+      } else {
+        if (auto it = streams_.find(object_id); it != streams_.end()) {
+          replaced = std::move(it->second);
+          streams_.erase(it);
+        }
+        streams_[object_id] = std::move(ctx);
+      }
+    }
+    if (replaced != nullptr) {
+      DestroyStream(std::move(replaced));
+    }
+    if (aborted) {
+      DestroyStream(std::move(ctx));
+      return false;
+    }
+
     OPENPICO_LOG_INFO(
         "PortalPipeWireCapture: started stream object_id={} node={} target={}x{}@{}fps cursor={}",
-        object_id, pw_node_id, ctx->target_width, ctx->target_height, ctx->target_fps,
-        ctx->cursor_mode);
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    streams_[object_id] = std::move(ctx);
+        object_id, pw_node_id, started_w, started_h, started_fps, started_cursor);
     return true;
   }
 
   void StopCapture(uint64_t object_id) override {
-    std::shared_ptr<PortalWaitCancelHandle> waiter;
+    std::vector<std::shared_ptr<PortalWaitCancelHandle>> waiters;
     std::unique_ptr<StreamContext> ctx;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (const auto wit = active_waiters_.find(object_id); wit != active_waiters_.end()) {
-        waiter = wit->second;
+      ++per_id_stop_epoch_[object_id];
+      for (const auto& [wid, entry] : active_waiters_) {
+        (void)wid;
+        if (entry.first == object_id && entry.second != nullptr) {
+          waiters.push_back(entry.second);
+        }
       }
       if (const auto it = streams_.find(object_id); it != streams_.end()) {
         ctx = std::move(it->second);
         streams_.erase(it);
       }
     }
-    if (waiter != nullptr) waiter->Cancel();
+    for (const auto& waiter : waiters) {
+      waiter->Cancel();
+    }
     DestroyStream(std::move(ctx));
   }
 
@@ -677,10 +894,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     std::unordered_map<uint64_t, std::unique_ptr<StreamContext>> all;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      ++stop_all_epoch_;
       waiters.reserve(active_waiters_.size());
-      for (const auto& [id, w] : active_waiters_) {
-        (void)id;
-        if (w != nullptr) waiters.push_back(w);
+      for (const auto& [wid, entry] : active_waiters_) {
+        (void)wid;
+        if (entry.second != nullptr) waiters.push_back(entry.second);
       }
       all.swap(streams_);
     }
@@ -693,7 +911,9 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     }
   }
 
-  void SetShowCursor(bool show) override { show_cursor_.store(show, std::memory_order_release); }
+  void SetShowCursor(bool show) override {
+    show_cursor_->store(show, std::memory_order_release);
+  }
 
   void RequestPermission(bool reset) override {
     if (reset) {
@@ -715,7 +935,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     bool was_streaming = false;
     bool error_notified = false;
     std::atomic<bool> stopping{false};
-    std::atomic<bool>* show_cursor_ptr = nullptr;
+    std::shared_ptr<std::atomic<bool>> show_cursor;
     std::string portal_session_handle;
     int pw_fd = -1;
     pw_thread_loop* loop = nullptr;
@@ -735,37 +955,74 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     FrameCallback on_frame;
     ErrorStoppedCallback on_error_stopped;
     SizeChangeCallback on_size_change;
+
+    void CleanupResources() {
+      stopping.store(true, std::memory_order_release);
+      if (loop != nullptr) {
+        if (pw_thread_loop_in_thread(loop)) {
+          // Safety guard: never self-lock/self-join pw_thread_loop from inside its own thread.
+          OPENPICO_LOG_WARN(
+              "PortalPipeWireCapture: StreamContext destroyed directly on PipeWire loop thread");
+          return;
+        }
+        if (stream != nullptr) {
+          pw_thread_loop_lock(loop);
+          (void)pw_stream_disconnect(stream);
+          pw_thread_loop_unlock(loop);
+        }
+        pw_thread_loop_stop(loop);
+      }
+      if (stream != nullptr) {
+        pw_stream_destroy(stream);
+        stream = nullptr;
+      }
+      if (core != nullptr) {
+        pw_core_disconnect(core);
+        core = nullptr;
+      }
+      if (context != nullptr) {
+        pw_context_destroy(context);
+        context = nullptr;
+      }
+      if (loop != nullptr) {
+        pw_thread_loop_destroy(loop);
+        loop = nullptr;
+      }
+      if (pw_fd >= 0) {
+        ::close(pw_fd);
+        pw_fd = -1;
+      }
+      if (!portal_session_handle.empty()) {
+        const std::string handle = std::move(portal_session_handle);
+        portal_session_handle.clear();
+        ClosePortalSession(handle);
+      }
+    }
+
+    ~StreamContext() { CleanupResources(); }
   };
+
+  bool IsStartAborted(uint64_t object_id, uint64_t start_stop_all_epoch,
+                      uint64_t start_id_epoch) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_all_epoch_ != start_stop_all_epoch) return true;
+    const auto it = per_id_stop_epoch_.find(object_id);
+    const uint64_t cur_id_epoch = it != per_id_stop_epoch_.end() ? it->second : 0u;
+    return cur_id_epoch != start_id_epoch;
+  }
 
   static void DestroyStream(std::unique_ptr<StreamContext> ctx) {
     if (ctx == nullptr) return;
     ctx->stopping.store(true, std::memory_order_release);
-    if (ctx->loop != nullptr) {
-      if (ctx->stream != nullptr) {
-        pw_thread_loop_lock(ctx->loop);
-        (void)pw_stream_disconnect(ctx->stream);
-        pw_thread_loop_unlock(ctx->loop);
-      }
-      pw_thread_loop_stop(ctx->loop);
+    if (ctx->loop != nullptr && pw_thread_loop_in_thread(ctx->loop)) {
+      // Self-join guard: if a callback synchronously invokes StopCapture() from inside the
+      // PipeWire thread loop, defer lock+stop+destroy to a short reaper thread so the loop
+      // exits its callback cleanly without deadlocking or self-joining.
+      auto holder = std::make_shared<std::unique_ptr<StreamContext>>(std::move(ctx));
+      std::thread([holder]() { DestroyStream(std::move(*holder)); }).detach();
+      return;
     }
-    if (ctx->stream != nullptr) {
-      pw_stream_destroy(ctx->stream);
-    }
-    if (ctx->core != nullptr) {
-      pw_core_disconnect(ctx->core);
-    }
-    if (ctx->context != nullptr) {
-      pw_context_destroy(ctx->context);
-    }
-    if (ctx->loop != nullptr) {
-      pw_thread_loop_destroy(ctx->loop);
-    }
-    if (ctx->pw_fd >= 0) {
-      ::close(ctx->pw_fd);
-    }
-    if (!ctx->portal_session_handle.empty()) {
-      ClosePortalSession(ctx->portal_session_handle);
-    }
+    ctx->CleanupResources();
   }
 
   static void OnStreamStateChanged(void* userdata, pw_stream_state /*old_state*/,
@@ -798,7 +1055,18 @@ class PortalPipeWireCapture final : public ICaptureBackend {
 
     const uint32_t w = ctx->video_info.size.width;
     const uint32_t h = ctx->video_info.size.height;
-    if (w == 0 || h == 0) return;
+    if (w == 0 || h == 0 || w > kMaxSupportedDim || h > kMaxSupportedDim) {
+      OPENPICO_LOG_WARN("PortalPipeWireCapture: rejecting out-of-range stream size {}x{}", w, h);
+      return;
+    }
+
+    const uint64_t stride64 = static_cast<uint64_t>(w) * 4ULL;
+    const uint64_t size64 = stride64 * static_cast<uint64_t>(h);
+    if (stride64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        size64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      OPENPICO_LOG_WARN("PortalPipeWireCapture: rejecting overflowing stream buffer {}x{}", w, h);
+      return;
+    }
 
     OPENPICO_LOG_INFO("PortalPipeWireCapture: negotiated {}x{} fmt={} modifier={:#x}", w, h,
                       static_cast<uint32_t>(ctx->video_info.format), ctx->video_info.modifier);
@@ -806,8 +1074,8 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     // Respond with SPA_PARAM_Buffers preferring CPU-accessible linear MemFd / MemPtr
     // so both NVENC (CPU BGRA upload) and VA-API receive crisp linear BGRA frames without
     // tiled GPU modifier issues.
-    const int32_t stride = static_cast<int32_t>(w * 4u);
-    const int32_t size = static_cast<int32_t>(static_cast<uint64_t>(w) * h * 4ULL);
+    const int32_t stride = static_cast<int32_t>(stride64);
+    const int32_t size = static_cast<int32_t>(size64);
     const int32_t data_types = (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
 
     uint8_t pod_buf[1024];
@@ -952,8 +1220,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
             }
           }
           const bool want_cursor =
-              ctx->show_cursor_ptr == nullptr ||
-              ctx->show_cursor_ptr->load(std::memory_order_acquire);
+              ctx->show_cursor == nullptr || ctx->show_cursor->load(std::memory_order_acquire);
           if (have_frame_data && ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
               !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty() &&
               cursor->id == ctx->cached_cursor_id) {
@@ -986,12 +1253,15 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     pw_stream_queue_buffer(ctx->stream, pw_buf);
   }
 
-  bool CallPortalRequest(GDBusConnection* bus, uint64_t object_id, const char* method_name,
-                         GVariant* params, const std::string& expected_req_path,
-                         uint32_t timeout_ms, uint32_t* out_response_code,
-                         GVariant** out_results) {
+  bool CallPortalRequest(GDBusConnection* bus, uint64_t object_id, uint64_t start_stop_all_epoch,
+                         uint64_t start_id_epoch, const char* method_name, GVariant* params,
+                         const std::string& expected_req_path, uint32_t timeout_ms,
+                         uint32_t* out_response_code, GVariant** out_results,
+                         bool* out_cancelled = nullptr) {
+    if (out_cancelled != nullptr) *out_cancelled = false;
     GMainContext* main_ctx = g_main_context_new();
     GMainLoop* loop = g_main_loop_new(main_ctx, FALSE);
+    GCancellable* cancellable = g_cancellable_new();
     g_main_context_push_thread_default(main_ctx);
 
     auto cancel_handle = std::make_shared<PortalWaitCancelHandle>();
@@ -999,10 +1269,37 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       std::lock_guard<std::mutex> lock(cancel_handle->mutex);
       cancel_handle->context = main_ctx;
       cancel_handle->loop = loop;
+      cancel_handle->cancellable = cancellable;
     }
+
+    uint64_t waiter_id = 0;
+    bool aborted_before_wait = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      active_waiters_[object_id] = cancel_handle;
+      if (stop_all_epoch_ != start_stop_all_epoch ||
+          per_id_stop_epoch_[object_id] != start_id_epoch) {
+        aborted_before_wait = true;
+      } else {
+        waiter_id = ++next_waiter_id_;
+        active_waiters_[waiter_id] = {object_id, cancel_handle};
+      }
+    }
+    if (aborted_before_wait) {
+      if (params != nullptr && g_variant_is_floating(params)) {
+        g_variant_unref(g_variant_ref_sink(params));
+      }
+      if (out_cancelled != nullptr) *out_cancelled = true;
+      {
+        std::lock_guard<std::mutex> lock(cancel_handle->mutex);
+        cancel_handle->context = nullptr;
+        cancel_handle->loop = nullptr;
+        cancel_handle->cancellable = nullptr;
+      }
+      g_main_context_pop_thread_default(main_ctx);
+      g_object_unref(cancellable);
+      g_main_loop_unref(loop);
+      g_main_context_unref(main_ctx);
+      return false;
     }
 
     PortalRequestState state{};
@@ -1018,12 +1315,16 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     GVariant* reply = g_dbus_connection_call_sync(
         bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.ScreenCast", method_name, params, G_VARIANT_TYPE("(o)"),
-        G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kPortalFastTimeoutMs), nullptr, &err);
+        G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kPortalFastTimeoutMs), cancellable, &err);
 
     bool ok = false;
+    bool was_cancelled = false;
     if (err != nullptr || reply == nullptr) {
       if (err != nullptr) {
-        OPENPICO_LOG_WARN("PortalPipeWireCapture: {} failed: {}", method_name, err->message);
+        was_cancelled = g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED) != FALSE;
+        if (!was_cancelled) {
+          OPENPICO_LOG_WARN("PortalPipeWireCapture: {} failed: {}", method_name, err->message);
+        }
         g_error_free(err);
       }
     } else {
@@ -1052,7 +1353,12 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         g_source_unref(timeout_src);
       }
 
-      if (state.got_response) {
+      {
+        std::lock_guard<std::mutex> lock(cancel_handle->mutex);
+        was_cancelled = cancel_handle->cancelled;
+      }
+
+      if (state.got_response && !was_cancelled) {
         if (out_response_code != nullptr) *out_response_code = state.response_code;
         if (out_results != nullptr) {
           *out_results = state.results;
@@ -1065,25 +1371,33 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       }
     }
 
+    if (out_cancelled != nullptr) {
+      *out_cancelled = was_cancelled || IsStartAborted(object_id, start_stop_all_epoch,
+                                                       start_id_epoch);
+    }
+
     if (sub_id != 0u) {
       g_dbus_connection_signal_unsubscribe(bus, sub_id);
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      active_waiters_.erase(object_id);
+      active_waiters_.erase(waiter_id);
     }
     {
       std::lock_guard<std::mutex> lock(cancel_handle->mutex);
       cancel_handle->context = nullptr;
       cancel_handle->loop = nullptr;
+      cancel_handle->cancellable = nullptr;
     }
     g_main_context_pop_thread_default(main_ctx);
+    g_object_unref(cancellable);
     g_main_loop_unref(loop);
     g_main_context_unref(main_ctx);
     return ok;
   }
 
   bool OpenPortalStreamAttempt(GDBusConnection* bus, const std::string& sender, uint64_t object_id,
+                               uint64_t start_stop_all_epoch, uint64_t start_id_epoch,
                                uint32_t source_types, uint32_t cursor_mode,
                                const std::filesystem::path& token_path,
                                const std::string& token_key, const std::string& restore_token,
@@ -1106,10 +1420,13 @@ class PortalPipeWireCapture final : public ICaptureBackend {
 
     uint32_t resp_code = 2u;
     GVariant* results = nullptr;
-    if (!CallPortalRequest(bus, object_id, "CreateSession", g_variant_new("(a{sv})", &create_opts),
-                           create_req_path, kPortalFastTimeoutMs, &resp_code, &results) ||
+    bool req_cancelled = false;
+    if (!CallPortalRequest(bus, object_id, start_stop_all_epoch, start_id_epoch, "CreateSession",
+                           g_variant_new("(a{sv})", &create_opts), create_req_path,
+                           kPortalFastTimeoutMs, &resp_code, &results, &req_cancelled) ||
         resp_code != 0u || results == nullptr) {
       if (results != nullptr) g_variant_unref(results);
+      if (out_cancelled != nullptr && req_cancelled) *out_cancelled = true;
       return false;
     }
 
@@ -1145,11 +1462,14 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     }
 
     resp_code = 2u;
-    if (!CallPortalRequest(bus, object_id, "SelectSources",
+    req_cancelled = false;
+    if (!CallPortalRequest(bus, object_id, start_stop_all_epoch, start_id_epoch, "SelectSources",
                            g_variant_new("(oa{sv})", session_handle.c_str(), &select_opts),
-                           select_req_path, kPortalFastTimeoutMs, &resp_code, &results) ||
+                           select_req_path, kPortalFastTimeoutMs, &resp_code, &results,
+                           &req_cancelled) ||
         resp_code != 0u) {
       if (results != nullptr) g_variant_unref(results);
+      if (out_cancelled != nullptr && req_cancelled) *out_cancelled = true;
       ClosePortalSession(session_handle);
       return false;
     }
@@ -1169,14 +1489,16 @@ class PortalPipeWireCapture final : public ICaptureBackend {
                           g_variant_new_string(start_tok.c_str()));
 
     resp_code = 2u;
+    req_cancelled = false;
     const bool start_replied = CallPortalRequest(
-        bus, object_id, "Start",
+        bus, object_id, start_stop_all_epoch, start_id_epoch, "Start",
         g_variant_new("(osa{sv})", session_handle.c_str(), "", &start_opts), start_req_path,
-        kPortalInteractiveTimeoutMs, &resp_code, &results);
+        kPortalInteractiveTimeoutMs, &resp_code, &results, &req_cancelled);
     if (!start_replied || resp_code != 0u || results == nullptr) {
       if (results != nullptr) g_variant_unref(results);
-      if (out_cancelled != nullptr && (!start_replied || resp_code == 1u)) {
-        *out_cancelled = !start_replied || (restore_token.empty() && resp_code == 1u);
+      if (out_cancelled != nullptr && (req_cancelled || !start_replied || resp_code == 1u)) {
+        *out_cancelled =
+            req_cancelled || !start_replied || (restore_token.empty() && resp_code == 1u);
       }
       ClosePortalSession(session_handle);
       return false;
@@ -1204,7 +1526,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     g_variant_unref(results);
     results = nullptr;
 
-    if (node_id == 0u) {
+    if (node_id == 0u || IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
+      if (out_cancelled != nullptr &&
+          IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
+        *out_cancelled = true;
+      }
       ClosePortalSession(session_handle);
       return false;
     }
@@ -1251,9 +1577,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     return true;
   }
 
-  bool OpenPortalStream(uint64_t object_id, int* out_fd, uint32_t* out_node_id,
-                        std::string* out_session_handle, uint32_t* out_cursor_mode) {
+  bool OpenPortalStream(uint64_t object_id, uint64_t start_stop_all_epoch, uint64_t start_id_epoch,
+                        int* out_fd, uint32_t* out_node_id, std::string* out_session_handle,
+                        uint32_t* out_cursor_mode) {
     if (out_fd == nullptr || out_node_id == nullptr || out_session_handle == nullptr) return false;
+    if (IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) return false;
 
     GError* err = nullptr;
     GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -1287,19 +1615,20 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         LoadPortalRestoreTokenForDisplay(token_path, is_virtual, object_id);
 
     bool cancelled = false;
-    bool ok = OpenPortalStreamAttempt(bus, sender, object_id, source_types, cursor_mode, token_path,
-                                      token_key, saved_token, out_fd, out_node_id,
-                                      out_session_handle, &cancelled);
-    if (!ok && !saved_token.empty() && !cancelled) {
+    bool ok = OpenPortalStreamAttempt(bus, sender, object_id, start_stop_all_epoch, start_id_epoch,
+                                      source_types, cursor_mode, token_path, token_key, saved_token,
+                                      out_fd, out_node_id, out_session_handle, &cancelled);
+    if (!ok && !saved_token.empty() && !cancelled &&
+        !IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
       OPENPICO_LOG_WARN(
           "PortalPipeWireCapture: saved restore_token for '{}' failed; clearing and retrying "
           "interactively",
           token_key);
       ClearPortalRestoreToken(token_path, token_key);
       ClearPortalRestoreToken(token_path, legacy_key);
-      ok = OpenPortalStreamAttempt(bus, sender, object_id, source_types, cursor_mode, token_path,
-                                   token_key, "", out_fd, out_node_id, out_session_handle,
-                                   &cancelled);
+      ok = OpenPortalStreamAttempt(bus, sender, object_id, start_stop_all_epoch, start_id_epoch,
+                                   source_types, cursor_mode, token_path, token_key, "", out_fd,
+                                   out_node_id, out_session_handle, &cancelled);
     }
 
     g_object_unref(bus);
@@ -1307,8 +1636,12 @@ class PortalPipeWireCapture final : public ICaptureBackend {
   }
 
   mutable std::mutex mutex_;
-  std::atomic<bool> show_cursor_{true};
-  std::unordered_map<uint64_t, std::shared_ptr<PortalWaitCancelHandle>> active_waiters_;
+  std::shared_ptr<std::atomic<bool>> show_cursor_ = std::make_shared<std::atomic<bool>>(true);
+  uint64_t stop_all_epoch_ = 0;
+  std::unordered_map<uint64_t, uint64_t> per_id_stop_epoch_;
+  uint64_t next_waiter_id_ = 0;
+  std::unordered_map<uint64_t, std::pair<uint64_t, std::shared_ptr<PortalWaitCancelHandle>>>
+      active_waiters_;
   std::unordered_map<uint64_t, std::unique_ptr<StreamContext>> streams_;
 };
 
@@ -1464,7 +1797,9 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
                                  uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
                                  std::vector<uint8_t>* dst_bgra) {
   if (cursor_pixels == nullptr || dst_bgra == nullptr || cursor_w == 0 || cursor_h == 0 ||
-      src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 ||
+      src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || cursor_w > kMaxSupportedDim ||
+      cursor_h > kMaxSupportedDim || src_w > kMaxSupportedDim || src_h > kMaxSupportedDim ||
+      dst_w > kMaxSupportedDim || dst_h > kMaxSupportedDim ||
       static_cast<uint64_t>(cursor_stride) < static_cast<uint64_t>(cursor_w) * 4ULL) {
     return false;
   }
@@ -1473,21 +1808,26 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
 
   const double scale_x = static_cast<double>(dst_w) / static_cast<double>(src_w);
   const double scale_y = static_cast<double>(dst_h) / static_cast<double>(src_h);
-  const int32_t top_left_x =
-      static_cast<int32_t>(std::lround(static_cast<double>(cursor_x - hotspot_x) * scale_x));
-  const int32_t top_left_y =
-      static_cast<int32_t>(std::lround(static_cast<double>(cursor_y - hotspot_y) * scale_y));
-  const auto scaled_w = std::max<uint32_t>(
-      1u, static_cast<uint32_t>(std::lround(static_cast<double>(cursor_w) * scale_x)));
-  const auto scaled_h = std::max<uint32_t>(
-      1u, static_cast<uint32_t>(std::lround(static_cast<double>(cursor_h) * scale_y)));
+  const int64_t raw_x = static_cast<int64_t>(cursor_x) - static_cast<int64_t>(hotspot_x);
+  const int64_t raw_y = static_cast<int64_t>(cursor_y) - static_cast<int64_t>(hotspot_y);
+  constexpr double kCoordLimit = 1e15;
+  constexpr double kMaxScaledDim =
+      static_cast<double>(kMaxSupportedDim) * static_cast<double>(kMaxSupportedDim);
+  const int64_t top_left_x = static_cast<int64_t>(
+      std::llround(std::clamp(static_cast<double>(raw_x) * scale_x, -kCoordLimit, kCoordLimit)));
+  const int64_t top_left_y = static_cast<int64_t>(
+      std::llround(std::clamp(static_cast<double>(raw_y) * scale_y, -kCoordLimit, kCoordLimit)));
+  const int64_t scaled_w = std::max<int64_t>(
+      1, static_cast<int64_t>(std::llround(
+             std::clamp(static_cast<double>(cursor_w) * scale_x, 1.0, kMaxScaledDim))));
+  const int64_t scaled_h = std::max<int64_t>(
+      1, static_cast<int64_t>(std::llround(
+             std::clamp(static_cast<double>(cursor_h) * scale_y, 1.0, kMaxScaledDim))));
 
-  const int32_t x_start = std::max<int32_t>(0, top_left_x);
-  const int32_t y_start = std::max<int32_t>(0, top_left_y);
-  const int32_t x_end = std::min<int32_t>(static_cast<int32_t>(dst_w),
-                                          top_left_x + static_cast<int32_t>(scaled_w));
-  const int32_t y_end = std::min<int32_t>(static_cast<int32_t>(dst_h),
-                                          top_left_y + static_cast<int32_t>(scaled_h));
+  const int64_t x_start = std::max<int64_t>(0, top_left_x);
+  const int64_t y_start = std::max<int64_t>(0, top_left_y);
+  const int64_t x_end = std::min<int64_t>(static_cast<int64_t>(dst_w), top_left_x + scaled_w);
+  const int64_t y_end = std::min<int64_t>(static_cast<int64_t>(dst_h), top_left_y + scaled_h);
   if (x_start >= x_end || y_start >= y_end) return true;
 
   const bool swap_rb =
@@ -1498,18 +1838,18 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
   const size_t idx_r = swap_rb ? 0u : 2u;
 
   uint8_t* dst = dst_bgra->data();
-  for (int32_t dy = y_start; dy < y_end; ++dy) {
+  for (int64_t dy = y_start; dy < y_end; ++dy) {
+    const uint64_t rel_y = static_cast<uint64_t>(dy - top_left_y);
     const uint32_t cy = std::min<uint32_t>(
-        cursor_h - 1u,
-        static_cast<uint32_t>(
-            (static_cast<uint64_t>(dy - top_left_y) * cursor_h) / scaled_h));
+        cursor_h - 1u, static_cast<uint32_t>((rel_y * static_cast<uint64_t>(cursor_h)) /
+                                             static_cast<uint64_t>(scaled_h)));
     const uint8_t* crow = cursor_pixels + static_cast<size_t>(cy) * cursor_stride;
     uint8_t* drow = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_w) * 4u;
-    for (int32_t dx = x_start; dx < x_end; ++dx) {
+    for (int64_t dx = x_start; dx < x_end; ++dx) {
+      const uint64_t rel_x = static_cast<uint64_t>(dx - top_left_x);
       const uint32_t cx = std::min<uint32_t>(
-          cursor_w - 1u,
-          static_cast<uint32_t>(
-              (static_cast<uint64_t>(dx - top_left_x) * cursor_w) / scaled_w));
+          cursor_w - 1u, static_cast<uint32_t>((rel_x * static_cast<uint64_t>(cursor_w)) /
+                                               static_cast<uint64_t>(scaled_w)));
       const uint8_t* spx = crow + static_cast<size_t>(cx) * 4u;
       const uint32_t a = force_opaque ? 255u : static_cast<uint32_t>(spx[3]);
       if (a == 0u) continue;
@@ -1562,34 +1902,43 @@ std::string LoadPortalRestoreTokenForDisplay(const std::filesystem::path& path, 
   return LoadPortalRestoreToken(path, is_virtual ? "virtual" : "monitor");
 }
 
-std::filesystem::path DefaultPortalTokenFilePath() {
-  if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg != nullptr && *xdg != '\0') {
-    return std::filesystem::path(xdg) / "openpicoconnect" / "portal_tokens.json";
+std::filesystem::path ResolvePortalTokenFilePath(std::string_view xdg_state_home,
+                                                 std::string_view home, uid_t effective_uid,
+                                                 const std::filesystem::path& tmp_root) {
+  if (!xdg_state_home.empty() && xdg_state_home.front() == '/') {
+    return std::filesystem::path(xdg_state_home) / "openpicoconnect" / "portal_tokens.json";
   }
-  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+  if (!home.empty() && home.front() == '/') {
     return std::filesystem::path(home) / ".local" / "state" / "openpicoconnect" /
            "portal_tokens.json";
   }
-  return "/tmp/openpicoconnect_portal_tokens.json";
+  const auto private_dir =
+      tmp_root / ("openpicoconnect_" + std::to_string(static_cast<uint64_t>(effective_uid)));
+  if (!EnsurePrivateDir0700(private_dir, effective_uid)) {
+    return {};
+  }
+  return private_dir / "portal_tokens.json";
+}
+
+std::filesystem::path DefaultPortalTokenFilePath() {
+  const char* xdg = std::getenv("XDG_STATE_HOME");
+  const char* home = std::getenv("HOME");
+  return ResolvePortalTokenFilePath(xdg != nullptr ? std::string_view(xdg) : "",
+                                    home != nullptr ? std::string_view(home) : "", ::geteuid());
 }
 
 std::string LoadPortalRestoreToken(const std::filesystem::path& path, std::string_view key) {
   if (path.empty() || key.empty()) return {};
   std::lock_guard<std::mutex> lock(TokenFileMutex());
-  std::ifstream in(path);
-  if (!in.is_open()) return {};
-  try {
-    const auto j = nlohmann::json::parse(in);
-    if (!j.is_object()) return {};
-    const std::string k(key);
-    if (j.contains(k) && j[k].is_string()) {
-      return j[k].get<std::string>();
-    }
-    if (key == "monitor" && j.contains("screencast_restore_token") &&
-        j["screencast_restore_token"].is_string()) {
-      return j["screencast_restore_token"].get<std::string>();
-    }
-  } catch (...) {
+  nlohmann::json j;
+  if (!ReadJsonFileNoFollow(path, &j)) return {};
+  const std::string k(key);
+  if (j.contains(k) && j[k].is_string()) {
+    return j[k].get<std::string>();
+  }
+  if (key == "monitor" && j.contains("screencast_restore_token") &&
+      j["screencast_restore_token"].is_string()) {
+    return j["screencast_restore_token"].get<std::string>();
   }
   return {};
 }
@@ -1599,13 +1948,9 @@ bool SavePortalRestoreToken(const std::filesystem::path& path, std::string_view 
   if (path.empty() || key.empty() || token.empty()) return false;
   std::lock_guard<std::mutex> lock(TokenFileMutex());
   nlohmann::json j = nlohmann::json::object();
-  if (std::ifstream in(path); in.is_open()) {
-    try {
-      auto existing = nlohmann::json::parse(in);
-      if (existing.is_object()) j = std::move(existing);
-    } catch (...) {
-    }
-  }
+  bool rejected_non_regular = false;
+  (void)ReadJsonFileNoFollow(path, &j, &rejected_non_regular);
+  if (rejected_non_regular) return false;
   j[std::string(key)] = std::string(token);
   return WriteJsonAtomically(path, j);
 }
@@ -1614,13 +1959,8 @@ void ClearPortalRestoreToken(const std::filesystem::path& path, std::string_view
   if (path.empty() || key.empty()) return;
   std::lock_guard<std::mutex> lock(TokenFileMutex());
   nlohmann::json j = nlohmann::json::object();
-  if (std::ifstream in(path); in.is_open()) {
-    try {
-      auto existing = nlohmann::json::parse(in);
-      if (existing.is_object()) j = std::move(existing);
-    } catch (...) {
-    }
-  }
+  bool rejected_non_regular = false;
+  if (!ReadJsonFileNoFollow(path, &j, &rejected_non_regular) || rejected_non_regular) return;
   j.erase(std::string(key));
   if (key == "monitor") {
     j.erase("screencast_restore_token");

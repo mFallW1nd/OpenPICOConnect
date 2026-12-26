@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -841,6 +842,241 @@ TEST(AudioDeviceManagerAndPipeWireTest, PipeWireLiveBidirectionalLoopbackRealAud
   pw_backend.Shutdown();
 }
 #endif  // OPENPICO_HAS_PIPEWIRE
+
+TEST(AudioDeviceManagerAndPipeWireTest, RestoreFileSecuritySymlinkSizeCapAndNonUtf8Dump) {
+  // 1. Symlink at audio_restore.json MUST NOT be followed on read or overwritten on write.
+  const auto target_path = MakeTempRestorePath("symlink_target_secret");
+  const auto link_path = MakeTempRestorePath("symlink_restore_entry");
+  {
+    const nlohmann::json victim = {
+        {"pid", 999999},
+        {"prev_sink", "alsa_output.pci-builtin.analog-stereo"},
+        {"prev_source", "alsa_input.pci-builtin.analog-stereo"},
+        {"timestamp_ms", 123},
+    };
+    std::ofstream out(target_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << victim.dump(2) << '\n';
+  }
+  std::error_code ec;
+  std::filesystem::remove(link_path, ec);
+  std::filesystem::create_symlink(target_path, link_path, ec);
+  ASSERT_FALSE(ec);
+
+  auto backend = std::make_shared<NullTestAudioBackend>();
+  AudioDeviceManagerOptions opts{};
+  opts.restore_state_path = link_path;
+  opts.is_pid_alive_fn = [](int64_t) { return false; };
+  AudioDeviceManager mgr_sym(backend, opts);
+  ASSERT_TRUE(mgr_sym.Init().ok());
+  EXPECT_FALSE(mgr_sym.RecoveredFromStaleRestore());
+  // Symlink target must remain untouched when PersistRestoreFileLocked refuses symlink target.
+  ASSERT_TRUE(mgr_sym.SetVirtualSpeakerDefault().ok());
+  EXPECT_TRUE(std::filesystem::is_symlink(link_path));
+  mgr_sym.Reset();
+  std::filesystem::remove(link_path, ec);
+  std::filesystem::remove(target_path, ec);
+
+  // 2. Oversized (> 64 KiB) restore file must be rejected cleanly without OOM.
+  const auto big_path = MakeTempRestorePath("oversized_restore");
+  {
+    std::ofstream out(big_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << std::string(70000u, ' ');
+  }
+  auto backend2 = std::make_shared<NullTestAudioBackend>();
+  AudioDeviceManagerOptions opts2{};
+  opts2.restore_state_path = big_path;
+  opts2.is_pid_alive_fn = [](int64_t) { return false; };
+  AudioDeviceManager mgr_big(backend2, opts2);
+  ASSERT_TRUE(mgr_big.Init().ok());
+  EXPECT_FALSE(mgr_big.RecoveredFromStaleRestore());
+  mgr_big.Reset();
+  std::filesystem::remove(big_path, ec);
+
+  // 3. Non-UTF-8 bytes in device ID must NEVER throw nlohmann::json::type_error / std::terminate.
+  const auto utf8_path = MakeTempRestorePath("non_utf8_device_id");
+  auto backend3 = std::make_shared<NullTestAudioBackend>();
+  const std::string bad_utf8_id = std::string("alsa_output.\xFF\xFE\x80.analog");
+  AudioDeviceInfo bad_dev{bad_utf8_id, "Weird ALSA Sink", AudioDeviceRole::kSpeaker,
+                          AudioDeviceTransportType::kBuiltIn, false, false, true, 1.0F, false};
+  backend3->SetSpeakers({bad_dev});
+  ASSERT_TRUE(backend3->SetDefaultSpeaker(bad_utf8_id).ok());
+
+  AudioDeviceManagerOptions opts3{};
+  opts3.restore_state_path = utf8_path;
+  AudioDeviceManager mgr_utf8(backend3, opts3);
+  ASSERT_TRUE(mgr_utf8.Init().ok());
+  ASSERT_TRUE(mgr_utf8.SetVirtualSpeakerDefault().ok());
+  ASSERT_TRUE(std::filesystem::exists(utf8_path));
+  struct stat st{};
+  ASSERT_EQ(::lstat(utf8_path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+  mgr_utf8.Reset();
+  EXPECT_FALSE(std::filesystem::exists(utf8_path));
+}
+
+TEST(AudioDeviceManagerAndPipeWireTest, FailedRestoreRetainsRestoreFileAndConfigState) {
+  class ToggleFailRestoreBackend final : public IAudioBackend {
+   public:
+    bool fail_physical_restore = false;
+    bool fail_virtual_switch = false;
+
+    common::Result Initialize() override { return inner_.Initialize(); }
+    void Shutdown() override { inner_.Shutdown(); }
+    bool IsInitialized() const noexcept override { return inner_.IsInitialized(); }
+    common::Result StartSpeakerCapture(AudioOutputRoute r, AudioCaptureCallback cb) override {
+      return inner_.StartSpeakerCapture(r, std::move(cb));
+    }
+    void StopSpeakerCapture() override { inner_.StopSpeakerCapture(); }
+    bool IsCapturing() const noexcept override { return inner_.IsCapturing(); }
+    common::Result StartVirtualMicrophone(bool s, AudioRenderCallback cb) override {
+      return inner_.StartVirtualMicrophone(s, std::move(cb));
+    }
+    void StopVirtualMicrophone() override { inner_.StopVirtualMicrophone(); }
+    bool IsRendering() const noexcept override { return inner_.IsRendering(); }
+    void SetMicMute(bool m) override { inner_.SetMicMute(m); }
+    void SetMicVolume(float v) override { inner_.SetMicVolume(v); }
+    std::vector<AudioDeviceInfo> GetSpeakers() const override { return inner_.GetSpeakers(); }
+    std::vector<AudioDeviceInfo> GetMicrophones() const override { return inner_.GetMicrophones(); }
+    std::string GetDefaultSpeakerId() const override { return inner_.GetDefaultSpeakerId(); }
+    std::string GetDefaultMicrophoneId() const override { return inner_.GetDefaultMicrophoneId(); }
+    common::Result SetDefaultSpeaker(std::string_view id) override {
+      if (AudioDeviceManager::IsPicoDeviceId(id) && fail_virtual_switch) {
+        return common::errors::engine::kAudioDeviceInternalError;
+      }
+      if (!AudioDeviceManager::IsPicoDeviceId(id) && fail_physical_restore) {
+        return common::errors::engine::kAudioDeviceInternalError;
+      }
+      return inner_.SetDefaultSpeaker(id);
+    }
+    common::Result SetDefaultMicrophone(std::string_view id) override {
+      if (AudioDeviceManager::IsPicoDeviceId(id) && fail_virtual_switch) {
+        return common::errors::engine::kAudioDeviceInternalError;
+      }
+      if (!AudioDeviceManager::IsPicoDeviceId(id) && fail_physical_restore) {
+        return common::errors::engine::kAudioDeviceInternalError;
+      }
+      return inner_.SetDefaultMicrophone(id);
+    }
+
+   private:
+    NullTestAudioBackend inner_;
+  };
+
+  const auto restore_path = MakeTempRestorePath("failed_restore_retain");
+  auto backend = std::make_shared<ToggleFailRestoreBackend>();
+  AudioDeviceManagerOptions opts{};
+  opts.restore_state_path = restore_path;
+  opts.is_pid_alive_fn = [](int64_t) { return false; };
+
+  AudioDeviceManager mgr(backend, opts);
+  ASSERT_TRUE(mgr.Init().ok());
+
+  // 1. Failed backend switch in ApplyChangeAudioConfigJson must NOT mutate config_state_.
+  backend->fail_virtual_switch = true;
+  EXPECT_EQ(mgr.ConfigState().output, AudioOutputRoute::kBoth);
+  EXPECT_EQ(mgr.ApplyChangeAudioConfigJson(R"({"output":"hmd"})"),
+            common::errors::engine::kAudioDeviceInternalError);
+  EXPECT_EQ(mgr.ConfigState().output, AudioOutputRoute::kBoth);
+  backend->fail_virtual_switch = false;
+
+  // 2. Switch to virtual speaker succeeds; then failed restore must retain audio_restore.json
+  //    AND keep retry state so a subsequent restore succeeds!
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(R"({"output":"hmd"})").ok());
+  EXPECT_EQ(mgr.ConfigState().output, AudioOutputRoute::kHmd);
+  ASSERT_TRUE(std::filesystem::exists(restore_path));
+
+  backend->fail_physical_restore = true;
+  EXPECT_EQ(mgr.ResetSpeakerDeviceSelect(), common::errors::engine::kAudioDeviceInternalError);
+  EXPECT_TRUE(std::filesystem::exists(restore_path));
+
+  // Retry once backend recovers -> must now restore physical speaker and remove restore file!
+  backend->fail_physical_restore = false;
+  ASSERT_TRUE(mgr.ResetSpeakerDeviceSelect().ok());
+  EXPECT_EQ(backend->GetDefaultSpeakerId(), "alsa_output.pci-builtin.analog-stereo");
+  EXPECT_FALSE(std::filesystem::exists(restore_path));
+  mgr.Reset();
+
+  // 3. Stale recovery on Init() failing SetDefault* must NOT set recovered flag or delete file.
+  {
+    const nlohmann::json stale = {
+        {"pid", 999999},
+        {"prev_sink", "alsa_output.pci-builtin.analog-stereo"},
+        {"prev_source", "alsa_input.pci-builtin.analog-stereo"},
+        {"timestamp_ms", 456},
+    };
+    std::ofstream out(restore_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << stale.dump(2) << '\n';
+  }
+  auto backend2 = std::make_shared<ToggleFailRestoreBackend>();
+  ASSERT_TRUE(backend2->SetDefaultSpeaker(kPicoVirtualSpeakerNodeName).ok());
+  backend2->fail_physical_restore = true;
+
+  AudioDeviceManager mgr2(backend2, opts);
+  ASSERT_TRUE(mgr2.Init().ok());
+  EXPECT_FALSE(mgr2.RecoveredFromStaleRestore());
+  EXPECT_TRUE(std::filesystem::exists(restore_path));
+  mgr2.Reset();
+  EXPECT_TRUE(std::filesystem::exists(restore_path));
+
+  std::error_code ec;
+  std::filesystem::remove(restore_path, ec);
+}
+
+TEST(AudioDeviceManagerAndPipeWireTest, DefaultPidCheckRejectsTruncationAndNonPicoPid) {
+  auto write_stale_file = [](const std::filesystem::path& p, int64_t pid) {
+    const nlohmann::json doc = {
+        {"pid", pid},
+        {"prev_sink", "alsa_output.pci-builtin.analog-stereo"},
+        {"prev_source", "alsa_input.pci-builtin.analog-stereo"},
+        {"timestamp_ms", 789},
+    };
+    std::ofstream out(p, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << doc.dump(2) << '\n';
+  };
+
+  // Exercises real DefaultIsPidAlive (is_pid_alive_fn unset!):
+  // 0x100000000 truncates to pid_t(0), 0xFFFFFFFF to pid_t(-1), and PID 1 is non-openpico init.
+  for (int64_t bogus_pid : {int64_t{0x100000000LL}, int64_t{0xFFFFFFFFLL}, int64_t{1}}) {
+    const auto path = MakeTempRestorePath("pid_trunc_" + std::to_string(bogus_pid));
+    write_stale_file(path, bogus_pid);
+    auto backend = std::make_shared<NullTestAudioBackend>();
+    ASSERT_TRUE(backend->SetDefaultSpeaker(kPicoVirtualSpeakerNodeName).ok());
+
+    AudioDeviceManagerOptions opts{};
+    opts.restore_state_path = path;
+    opts.current_pid = static_cast<int64_t>(::getpid()) + 100000;
+    AudioDeviceManager mgr(backend, opts);
+    ASSERT_TRUE(mgr.Init().ok());
+    EXPECT_TRUE(mgr.RecoveredFromStaleRestore()) << "failed recovery for pid=" << bogus_pid;
+    EXPECT_EQ(backend->GetDefaultSpeakerId(), "alsa_output.pci-builtin.analog-stereo");
+    EXPECT_FALSE(std::filesystem::exists(path));
+    mgr.Reset();
+  }
+
+  // Live openpico process (our own openpico_media_audio_test binary) MUST be recognized as alive!
+  const auto live_path = MakeTempRestorePath("pid_live_openpico");
+  write_stale_file(live_path, static_cast<int64_t>(::getpid()));
+  auto live_backend = std::make_shared<NullTestAudioBackend>();
+  ASSERT_TRUE(live_backend->SetDefaultSpeaker(kPicoVirtualSpeakerNodeName).ok());
+
+  AudioDeviceManagerOptions live_opts{};
+  live_opts.restore_state_path = live_path;
+  live_opts.current_pid = static_cast<int64_t>(::getpid()) + 1;
+  AudioDeviceManager live_mgr(live_backend, live_opts);
+  ASSERT_TRUE(live_mgr.Init().ok());
+  EXPECT_FALSE(live_mgr.RecoveredFromStaleRestore());
+  EXPECT_EQ(live_backend->GetDefaultSpeakerId(), kPicoVirtualSpeakerNodeName);
+  EXPECT_TRUE(std::filesystem::exists(live_path));
+  live_mgr.Reset();
+  EXPECT_TRUE(std::filesystem::exists(live_path));
+
+  std::error_code ec;
+  std::filesystem::remove(live_path, ec);
+}
 
 }  // namespace
 }  // namespace openpico::media::audio

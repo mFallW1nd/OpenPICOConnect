@@ -34,6 +34,7 @@ inline constexpr int64_t kUsbGraceStabilityResetMs = 5000;
 inline constexpr uint32_t kSwitchAllocRpcTimeoutMs = 500U;
 inline constexpr uint32_t kSwitchAllocRetryDelayMs = 500U;
 inline constexpr uint32_t kSwitchAllocMaxRetries = 1U;
+inline constexpr size_t kMaxPendingConnections = 64U;
 
 struct UsbFallbackTelemetryEvent {
   std::string stage;  // "fallback_occur" | "fallback_success" | "fallback_fail"
@@ -54,6 +55,7 @@ struct PeerServiceManagerConfig {
   uint32_t keepalive_rpc_timeout_ms = kKeepAliveRpcTimeoutMs;
   uint32_t inactivity_watchdog_interval_ms = kInactivityWatchdogIntervalMs;
   int64_t inactivity_timeout_ms = kTransportInactivityTimeoutMs;
+  int64_t handshake_timeout_ms = kHandshakeTimeoutMs;
   uint32_t connect_rpc_timeout_ms = kConnectPeerRpcTimeoutMs;
   uint32_t clock_sync_initial_delay_ms = kClockSyncInitialDelayMs;
   uint32_t clock_sync_interval_ms = kClockSyncIntervalMs;
@@ -68,6 +70,7 @@ struct PeerServiceManagerConfig {
   // Switch AllocateLocalChannel timeout and 1-shot timeout retry delay.
   uint32_t switch_alloc_rpc_timeout_ms = kSwitchAllocRpcTimeoutMs;
   uint32_t switch_alloc_retry_delay_ms = kSwitchAllocRetryDelayMs;
+  size_t max_pending_connections = kMaxPendingConnections;
 };
 
 class IPeerServiceManagerObserver {
@@ -190,6 +193,7 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   [[nodiscard]] std::shared_ptr<PeerServiceConnection> FindConnection(
       std::string_view connection_id) const;
   [[nodiscard]] std::vector<std::shared_ptr<PeerServiceConnection>> ConnectedPeers() const;
+  [[nodiscard]] size_t PendingConnectionCount() const;
   [[nodiscard]] std::shared_ptr<UsbFaultTelemetry> GetUsbFaultTelemetry(
       std::string_view connection_id) const;
   [[nodiscard]] bool HasPendingUsbGraceRecovery(std::string_view device_id) const;
@@ -245,6 +249,19 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
     base::TaskQueue::TimerHandle stability_timer;
   };
 
+  struct UsbRecoveryOutcome {
+    std::shared_ptr<PeerServiceConnection> recovered_conn;
+    std::shared_ptr<PeerServiceConnection> failed_conn;
+    std::shared_ptr<UsbFaultTelemetry> usb_telemetry;
+    std::shared_ptr<IPeerServiceManagerObserver> observer;
+    UsbFallbackTelemetryEvent fallback_event{};
+    std::string stream_outcome;
+    std::string stop_origin;
+    int64_t now_ms = 0;
+    bool emit_success = false;
+    bool emit_failure = false;
+  };
+
   static ConnectConfigFields ParseConnectConfigFields(std::string_view json_text) noexcept;
   static std::string BuildConfigJsonWithAudioBypassFalse(std::string_view json_text);
 
@@ -265,6 +282,12 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   void ScheduleSwitchAllocRetry(const std::shared_ptr<SwitchConnectionManager>& sw,
                                 const std::string& connection_id, uint32_t next_retries,
                                 const common::Result& last_error);
+  UsbRecoveryOutcome CompleteUsbGraceRecoveryLocked(
+      const std::string& dev_key, PendingUsbGrace grace,
+      std::shared_ptr<base::ITransportSession> new_session);
+  UsbRecoveryOutcome AbortExtractedUsbGraceLocked(const std::string& dev_key, PendingUsbGrace grace,
+                                                  std::string_view outcome);
+  void DispatchUsbRecoveryOutcome(const UsbRecoveryOutcome& result);
   void HandleUsbGraceTimeout(const std::string& device_id, const std::string& connection_id);
   void SendPeerResetConnectPermission(const std::string& connection_id,
                                       const common::Result& reason);
@@ -284,6 +307,8 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   std::shared_ptr<ConnectionObserverAdapter> connection_observer_;
 
   std::mutex lifecycle_mutex_;
+  std::mutex usb_recovery_mutex_;
+  std::mutex switch_reg_mutex_;
   mutable std::mutex mutex_;
   std::weak_ptr<IPeerServiceManagerObserver> observer_;
   std::shared_ptr<ServiceDetector> detector_;

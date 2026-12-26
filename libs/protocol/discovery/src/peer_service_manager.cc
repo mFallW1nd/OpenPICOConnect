@@ -253,9 +253,12 @@ void PeerServiceManager::StopLocked() {
 
   pico_connect_switch_->SetPeerEventCallback(nullptr);
   pico_connect_switch_->SetPeerPreparedCallback(nullptr);
-  for (const auto& peer_id : switch_peer_ids) {
-    pico_connect_switch_->RemovePeerConnection(peer_id);
-    pdc_switch_->RemovePeerConnection(peer_id);
+  {
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
+    for (const auto& peer_id : switch_peer_ids) {
+      pico_connect_switch_->RemovePeerConnection(peer_id);
+      pdc_switch_->RemovePeerConnection(peer_id);
+    }
   }
 
   for (auto& conn : to_stop) {
@@ -264,6 +267,12 @@ void PeerServiceManager::StopLocked() {
   to_stop.clear();
   if (det != nullptr) {
     det->Stop();
+  }
+
+  // Drain any in-flight USB grace rebind handoff so no live TransportSessionUsb2 remains open
+  // after Stop() returns.
+  {
+    std::lock_guard<std::mutex> rec_lock(usb_recovery_mutex_);
   }
 
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
@@ -332,6 +341,7 @@ std::shared_ptr<PeerServiceConnection> PeerServiceManager::AttachTransportSessio
   conn_cfg.keepalive_rpc_timeout_ms = config_.keepalive_rpc_timeout_ms;
   conn_cfg.inactivity_watchdog_interval_ms = config_.inactivity_watchdog_interval_ms;
   conn_cfg.inactivity_timeout_ms = config_.inactivity_timeout_ms;
+  conn_cfg.handshake_timeout_ms = config_.handshake_timeout_ms;
   conn_cfg.connect_rpc_timeout_ms = config_.connect_rpc_timeout_ms;
   conn_cfg.clock_sync_initial_delay_ms = config_.clock_sync_initial_delay_ms;
   conn_cfg.clock_sync_interval_ms = config_.clock_sync_interval_ms;
@@ -354,29 +364,70 @@ std::shared_ptr<PeerServiceConnection> PeerServiceManager::AttachTransportSessio
     return std::make_pair(it->second.connection_id, it->second.trace_id);
   };
 
-  auto conn = std::make_shared<PeerServiceConnection>(std::move(session), std::move(conn_cfg),
-                                                      task_queue_);
+  const bool is_usb = (session->Type() == base::TransportType::kUsb);
+  const size_t max_pending = (config_.max_pending_connections > 0U)
+                                 ? config_.max_pending_connections
+                                 : kMaxPendingConnections;
+  auto conn =
+      std::make_shared<PeerServiceConnection>(session, std::move(conn_cfg), task_queue_);
   std::shared_ptr<ConnectionObserverAdapter> conn_obs;
+  std::shared_ptr<PeerServiceConnection> evicted_conn;
+  bool rejected_cap = false;
+  bool rejected_stopped = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_.load(std::memory_order_acquire)) {
-      return nullptr;
+      rejected_stopped = true;
+    } else {
+      if (pending_connections_.size() >= max_pending) {
+        if (is_usb) {
+          for (auto it = pending_connections_.begin(); it != pending_connections_.end(); ++it) {
+            if (it->connection != nullptr &&
+                it->connection->ConnectionType() != common::ConnectionType::kUsb) {
+              evicted_conn = std::move(it->connection);
+              pending_connections_.erase(it);
+              break;
+            }
+          }
+        }
+        if (pending_connections_.size() >= max_pending) {
+          rejected_cap = true;
+        }
+      }
+      if (!rejected_cap) {
+        if (connection_observer_ == nullptr) {
+          connection_observer_ = std::make_shared<ConnectionObserverAdapter>(weak_from_this());
+        }
+        conn_obs = connection_observer_;
+        pending_connections_.push_back(PendingConnectionRecord{
+            .connection = conn,
+            .outbound = outbound,
+            .remote_service_id = std::string(remote_service_id),
+        });
+      }
     }
-    if (connection_observer_ == nullptr) {
-      connection_observer_ = std::make_shared<ConnectionObserverAdapter>(weak_from_this());
+  }
+
+  if (evicted_conn != nullptr) {
+    evicted_conn->Stop(common::errors::service::kTransportInactiveTimeout);
+  }
+  if (rejected_stopped || rejected_cap) {
+    if (rejected_cap) {
+      OPENPICO_LOG_WARN(
+          "PeerServiceManager pending connections cap ({}) reached; rejecting incoming session",
+          max_pending);
     }
-    conn_obs = connection_observer_;
-    pending_connections_.push_back(PendingConnectionRecord{
-        .connection = conn,
-        .outbound = outbound,
-        .remote_service_id = std::string(remote_service_id),
-    });
+    session->Close();
+    return nullptr;
   }
 
   if (!conn->Start(conn_obs)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::erase_if(pending_connections_,
-                  [&](const PendingConnectionRecord& rec) { return rec.connection == conn; });
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      std::erase_if(pending_connections_,
+                    [&](const PendingConnectionRecord& rec) { return rec.connection == conn; });
+    }
+    conn->Stop(common::errors::service::kDisconnectByPeer);
     return nullptr;
   }
   return conn;
@@ -396,69 +447,96 @@ std::shared_ptr<PeerServiceConnection> PeerServiceManager::TryRecoverUsbSession(
     return nullptr;
   }
 
-  const int64_t now_ms = base::TimestampMs();
   const std::string dev_key(device_id);
-  std::shared_ptr<PeerServiceConnection> conn;
-  std::shared_ptr<UsbFaultTelemetry> usb_telemetry;
-  std::string conn_id;
-  std::string trace_id;
-  int64_t elapsed_ms = 0;
-  int64_t remaining_budget_ms = 0;
-  std::shared_ptr<IPeerServiceManagerObserver> obs;
+  UsbRecoveryOutcome outcome{};
+  {
+    std::lock_guard<std::mutex> rec_lock(usb_recovery_mutex_);
+    std::optional<PendingUsbGrace> extracted;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = pending_usb_grace_.find(dev_key);
+      if (it == pending_usb_grace_.end()) {
+        return nullptr;
+      }
+      it->second.timeout_timer.Cancel();
+      extracted = std::move(it->second);
+      pending_usb_grace_.erase(it);
+    }
+    outcome =
+        CompleteUsbGraceRecoveryLocked(dev_key, std::move(*extracted), std::move(new_session));
+  }
+  DispatchUsbRecoveryOutcome(outcome);
+  return outcome.recovered_conn;
+}
 
+PeerServiceManager::UsbRecoveryOutcome PeerServiceManager::CompleteUsbGraceRecoveryLocked(
+    const std::string& dev_key, PendingUsbGrace grace,
+    std::shared_ptr<base::ITransportSession> new_session) {
+  if (!new_session || !grace.record.connection || !running_.load(std::memory_order_acquire)) {
+    return AbortExtractedUsbGraceLocked(dev_key, std::move(grace), "rebind_aborted");
+  }
+
+  const int64_t now_ms = base::TimestampMs();
+  const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - grace.started_ms);
+  const std::string conn_id = grace.connection_id;
+  const std::string trace_id = grace.trace_id;
+  std::shared_ptr<PeerServiceConnection> conn = grace.record.connection;
+
+  // Rebind BEFORE publishing grace.record back into active_connections_ so callers never observe
+  // an un-rebound connection (and Stop() drains usb_recovery_mutex_ before returning).
+  const bool rebound = conn->RebindTransportSession(new_session, conn_id, trace_id);
+  if (!rebound || !running_.load(std::memory_order_acquire)) {
+    if (rebound) {
+      conn->Stop(common::errors::service::kDisconnectByPeer);
+    }
+    return AbortExtractedUsbGraceLocked(
+        dev_key, std::move(grace), rebound ? "manager_stopped" : "rebind_failed");
+  }
+
+  int64_t remaining_budget_ms = 0;
+  std::shared_ptr<UsbFaultTelemetry> usb_telemetry = grace.record.usb_telemetry;
+  std::shared_ptr<IPeerServiceManagerObserver> obs;
+  bool stopped_during_rebind = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pending_usb_grace_.find(dev_key);
-    if (it == pending_usb_grace_.end()) {
-      return nullptr;
-    }
+    if (!running_.load(std::memory_order_acquire)) {
+      stopped_during_rebind = true;
+    } else {
+      auto& budget = usb_budgets_[dev_key];
+      budget.spent_ms += elapsed_ms;
+      remaining_budget_ms = std::max<int64_t>(0, config_.usb_grace_budget_ms - budget.spent_ms);
+      budget.stability_timer.Cancel();
 
-    PendingUsbGrace grace = std::move(it->second);
-    pending_usb_grace_.erase(it);
-    grace.timeout_timer.Cancel();
-
-    elapsed_ms = std::max<int64_t>(0, now_ms - grace.started_ms);
-    auto& budget = usb_budgets_[dev_key];
-    budget.spent_ms += elapsed_ms;
-    remaining_budget_ms = std::max<int64_t>(0, config_.usb_grace_budget_ms - budget.spent_ms);
-    budget.stability_timer.Cancel();
-
-    if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-      auto weak_self = weak_from_this();
-      budget.stability_timer = task_queue_->PostDelayed(
-          std::chrono::milliseconds(config_.usb_grace_stability_reset_ms), [weak_self, dev_key]() {
-            if (auto self = weak_self.lock()) {
-              std::lock_guard<std::mutex> lk(self->mutex_);
-              auto b_it = self->usb_budgets_.find(dev_key);
-              if (b_it != self->usb_budgets_.end()) {
-                b_it->second.spent_ms = 0;
+      if (task_queue_ != nullptr && task_queue_->IsRunning()) {
+        auto weak_self = weak_from_this();
+        budget.stability_timer = task_queue_->PostDelayed(
+            std::chrono::milliseconds(config_.usb_grace_stability_reset_ms),
+            [weak_self, dev_key]() {
+              if (auto self = weak_self.lock()) {
+                std::lock_guard<std::mutex> lk(self->mutex_);
+                auto b_it = self->usb_budgets_.find(dev_key);
+                if (b_it != self->usb_budgets_.end()) {
+                  b_it->second.spent_ms = 0;
+                }
               }
-            }
-          });
+            });
+      }
+
+      grace.record.is_streaming = true;
+      active_connections_[conn_id] = std::move(grace.record);
+      obs = observer_.lock();
     }
-
-    conn = grace.record.connection;
-    usb_telemetry = grace.record.usb_telemetry;
-    conn_id = grace.connection_id;
-    trace_id = grace.trace_id;
-    grace.record.is_streaming = true;
-    active_connections_[conn_id] = std::move(grace.record);
-    obs = observer_.lock();
+  }
+  if (stopped_during_rebind) {
+    conn->Stop(common::errors::service::kDisconnectByPeer);
+    return AbortExtractedUsbGraceLocked(dev_key, std::move(grace), "manager_stopped");
   }
 
-  if (!conn || !conn->RebindTransportSession(std::move(new_session), conn_id, trace_id)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    active_connections_.erase(conn_id);
-    return nullptr;
-  }
-
-  if (usb_telemetry != nullptr) {
-    usb_telemetry->RecordLayerSuccess(UsbFaultLayer::kTransport, now_ms);
-    (void)usb_telemetry->ReportStreamOutcome("recovered", elapsed_ms, elapsed_ms, now_ms,
-                                             "usb_grace_recovery", "");
-  }
-
-  const UsbFallbackTelemetryEvent evt{
+  UsbRecoveryOutcome out{};
+  out.recovered_conn = std::move(conn);
+  out.usb_telemetry = std::move(usb_telemetry);
+  out.observer = std::move(obs);
+  out.fallback_event = UsbFallbackTelemetryEvent{
       .stage = "fallback_success",
       .device_id = dev_key,
       .connection_id = conn_id,
@@ -466,14 +544,111 @@ std::shared_ptr<PeerServiceConnection> PeerServiceManager::TryRecoverUsbSession(
       .remaining_budget_ms = remaining_budget_ms,
       .elapsed_ms = elapsed_ms,
   };
-  OPENPICO_LOG_INFO(
-      "[SLARDAR][USB_EVENT] stage=fallback_success device_id={} conn_id={} elapsed_ms={}",
-      dev_key, conn_id, elapsed_ms);
-  if (obs != nullptr) {
-    obs->OnUsbFallbackEvent(evt);
-    obs->OnUsbGraceRecovered(conn);
+  out.stream_outcome = "recovered";
+  out.stop_origin = "usb_grace_recovery";
+  out.now_ms = now_ms;
+  out.emit_success = true;
+  return out;
+}
+
+PeerServiceManager::UsbRecoveryOutcome PeerServiceManager::AbortExtractedUsbGraceLocked(
+    const std::string& dev_key, PendingUsbGrace grace, std::string_view outcome) {
+  const int64_t now_ms = base::TimestampMs();
+  const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - grace.started_ms);
+  grace.timeout_timer.Cancel();
+  grace.record.pico_switch_alloc_retry_timer.Cancel();
+  grace.record.pdc_switch_alloc_retry_timer.Cancel();
+
+  std::shared_ptr<PeerServiceConnection> conn = std::move(grace.record.connection);
+  std::shared_ptr<UsbFaultTelemetry> usb_telemetry = std::move(grace.record.usb_telemetry);
+  std::shared_ptr<IPeerServiceManagerObserver> obs;
+  {
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
+    bool remove_from_switches = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      usb_budgets_.erase(dev_key);
+      obs = observer_.lock();
+      if (target_connection_id_ == grace.connection_id) {
+        target_connection_id_.clear();
+        target_connection_type_ = common::ConnectionType::kUndefined;
+        if (connect_client_inited_) {
+          connect_state_ = ps_rpc::pico_connect::kPICOConnectStateIdle;
+        }
+      }
+      remove_from_switches = !active_connections_.contains(grace.connection_id);
+    }
+    if (remove_from_switches && !grace.connection_id.empty()) {
+      pico_connect_switch_->RemovePeerConnection(grace.connection_id);
+      pdc_switch_->RemovePeerConnection(grace.connection_id);
+    }
   }
-  return conn;
+
+  UsbRecoveryOutcome out{};
+  if (!running_.load(std::memory_order_acquire)) {
+    if (conn != nullptr) {
+      conn->Stop(common::errors::service::kDisconnectByPeer);
+    }
+    return out;
+  }
+
+  out.failed_conn = std::move(conn);
+  out.usb_telemetry = std::move(usb_telemetry);
+  out.observer = std::move(obs);
+  out.fallback_event = UsbFallbackTelemetryEvent{
+      .stage = "fallback_fail",
+      .device_id = dev_key,
+      .connection_id = grace.connection_id,
+      .trace_id = grace.trace_id,
+      .remaining_budget_ms = 0,
+      .elapsed_ms = elapsed_ms,
+  };
+  out.stream_outcome = std::string(outcome);
+  out.stop_origin = "usb_grace_aborted";
+  out.now_ms = now_ms;
+  out.emit_failure = true;
+  return out;
+}
+
+void PeerServiceManager::DispatchUsbRecoveryOutcome(const UsbRecoveryOutcome& result) {
+  if (result.emit_success) {
+    if (result.usb_telemetry != nullptr) {
+      result.usb_telemetry->RecordLayerSuccess(UsbFaultLayer::kTransport, result.now_ms);
+      (void)result.usb_telemetry->ReportStreamOutcome(result.stream_outcome,
+                                                      result.fallback_event.elapsed_ms,
+                                                      result.fallback_event.elapsed_ms,
+                                                      result.now_ms, result.stop_origin, "");
+    }
+    OPENPICO_LOG_INFO(
+        "[SLARDAR][USB_EVENT] stage=fallback_success device_id={} conn_id={} elapsed_ms={}",
+        result.fallback_event.device_id, result.fallback_event.connection_id,
+        result.fallback_event.elapsed_ms);
+    if (result.observer != nullptr && result.recovered_conn != nullptr) {
+      result.observer->OnUsbFallbackEvent(result.fallback_event);
+      result.observer->OnUsbGraceRecovered(result.recovered_conn);
+    }
+    return;
+  }
+
+  if (result.emit_failure) {
+    if (result.usb_telemetry != nullptr) {
+      (void)result.usb_telemetry->ReportStreamOutcome(result.stream_outcome,
+                                                      result.fallback_event.elapsed_ms,
+                                                      result.fallback_event.elapsed_ms,
+                                                      result.now_ms, result.stop_origin, "");
+    }
+    OPENPICO_LOG_ERROR(
+        "[SLARDAR][USB_EVENT] stage=fallback_fail device_id={} conn_id={} elapsed_ms={}",
+        result.fallback_event.device_id, result.fallback_event.connection_id,
+        result.fallback_event.elapsed_ms);
+    if (result.observer != nullptr) {
+      result.observer->OnUsbFallbackEvent(result.fallback_event);
+      if (result.failed_conn != nullptr) {
+        result.observer->OnPeerDisconnected(result.failed_conn,
+                                            common::errors::service::kUsbSessionOffline);
+      }
+    }
+  }
 }
 
 common::Result PeerServiceManager::InitializeConnectClient(
@@ -874,6 +1049,11 @@ std::vector<std::shared_ptr<PeerServiceConnection>> PeerServiceManager::Connecte
   return out;
 }
 
+size_t PeerServiceManager::PendingConnectionCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pending_connections_.size();
+}
+
 std::shared_ptr<UsbFaultTelemetry> PeerServiceManager::GetUsbFaultTelemetry(
     std::string_view connection_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -967,7 +1147,7 @@ std::string PeerServiceManager::BuildConfigJsonWithAudioBypassFalse(std::string_
     j["audio"] = nlohmann::json::object();
   }
   j["audio"]["bypass"] = false;
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void PeerServiceManager::HandleDetectorSession(std::shared_ptr<base::ITransportSession> session,
@@ -995,35 +1175,62 @@ void PeerServiceManager::HandlePeerConnectedInternal(
   const std::string device_id = conn->RemoteDeviceInfo().device_id;
   std::string remote_svc_id = conn->RemoteServiceInfo().service_id;
 
-  // Automatic USB2 replug recovery: if this newly handshaked USB connection matches an active
-  // 5,000 ms USB grace window, detach its live transport session without closing it and hand it
-  // to TryRecoverUsbSession() so the preserved PeerServiceConnection rebinds all channels.
+  // Automatic USB2 replug recovery: atomically extract & cancel any matching 5,000 ms USB grace
+  // window under usb_recovery_mutex_ + mutex_ BEFORE detaching conn so HandleUsbGraceTimeout
+  // cannot race between match and recovery, and Stop() drains any in-flight handoff cleanly.
   if (conn->ConnectionType() == common::ConnectionType::kUsb) {
-    std::string matched_grace_key;
+    bool handled_as_grace = false;
+    UsbRecoveryOutcome outcome{};
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!device_id.empty() && pending_usb_grace_.contains(device_id)) {
-        matched_grace_key = device_id;
-      } else if (!remote_svc_id.empty()) {
-        for (const auto& [key, grace] : pending_usb_grace_) {
-          if (grace.record.remote_service_id == remote_svc_id) {
-            matched_grace_key = key;
-            break;
+      std::lock_guard<std::mutex> rec_lock(usb_recovery_mutex_);
+      std::optional<PendingUsbGrace> matched_grace;
+      std::string matched_grace_key;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_.load(std::memory_order_acquire)) {
+          return;
+        }
+        auto grace_it = pending_usb_grace_.end();
+        if (!device_id.empty()) {
+          grace_it = pending_usb_grace_.find(device_id);
+        }
+        if (grace_it == pending_usb_grace_.end() && !remote_svc_id.empty()) {
+          for (auto it = pending_usb_grace_.begin(); it != pending_usb_grace_.end(); ++it) {
+            if (it->second.record.remote_service_id == remote_svc_id) {
+              grace_it = it;
+              break;
+            }
+          }
+        }
+        if (grace_it != pending_usb_grace_.end()) {
+          matched_grace_key = grace_it->first;
+          grace_it->second.timeout_timer.Cancel();
+          matched_grace = std::move(grace_it->second);
+          pending_usb_grace_.erase(grace_it);
+          std::erase_if(pending_connections_,
+                        [&](const PendingConnectionRecord& rec) { return rec.connection == conn; });
+        }
+      }
+
+      if (matched_grace.has_value()) {
+        handled_as_grace = true;
+        auto live_session = conn->DetachTransportSession();
+        if (live_session == nullptr) {
+          outcome = AbortExtractedUsbGraceLocked(matched_grace_key, std::move(*matched_grace),
+                                                 "detach_failed");
+        } else {
+          outcome = CompleteUsbGraceRecoveryLocked(matched_grace_key, std::move(*matched_grace),
+                                                   live_session);
+          if (outcome.recovered_conn == nullptr) {
+            live_session->Close();
           }
         }
       }
-      if (!matched_grace_key.empty()) {
-        std::erase_if(pending_connections_,
-                      [&](const PendingConnectionRecord& rec) { return rec.connection == conn; });
-      }
     }
 
-    if (!matched_grace_key.empty()) {
-      auto live_session = conn->DetachTransportSession();
-      if (live_session != nullptr &&
-          TryRecoverUsbSession(matched_grace_key, std::move(live_session)) != nullptr) {
-        return;
-      }
+    if (handled_as_grace) {
+      DispatchUsbRecoveryOutcome(outcome);
+      return;
     }
   }
 
@@ -1063,35 +1270,41 @@ void PeerServiceManager::HandlePeerConnectedInternal(
   }
 
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = pending_connections_.begin(); it != pending_connections_.end(); ++it) {
-      if (it->connection == conn) {
-        outbound = it->outbound;
-        if (remote_svc_id.empty()) {
-          remote_svc_id = it->remote_service_id;
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
+    bool registered = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (running_.load(std::memory_order_acquire)) {
+        for (auto it = pending_connections_.begin(); it != pending_connections_.end(); ++it) {
+          if (it->connection == conn) {
+            outbound = it->outbound;
+            if (remote_svc_id.empty()) {
+              remote_svc_id = it->remote_service_id;
+            }
+            pending_connections_.erase(it);
+            break;
+          }
         }
-        pending_connections_.erase(it);
-        break;
+        active_connections_[conn_id] = ActiveConnectionRecord{
+            .connection = conn,
+            .usb_telemetry = usb_telemetry,
+            .outbound = outbound,
+            .remote_service_id = remote_svc_id,
+            .is_streaming = false,
+        };
+        obs = observer_.lock();
+        registered = true;
       }
     }
-
-    active_connections_[conn_id] = ActiveConnectionRecord{
-        .connection = conn,
-        .usb_telemetry = usb_telemetry,
-        .outbound = outbound,
-        .remote_service_id = remote_svc_id,
-        .is_streaming = false,
-    };
-    obs = observer_.lock();
+    if (!registered) {
+      return;
+    }
+    (void)pico_connect_switch_->AddPeerConnection(conn_id, conn->ControlRpc(), conn->Multiplexer());
+    (void)pdc_switch_->AddPeerConnection(conn_id, conn->ControlRpc(), conn->Multiplexer());
   }
 
   if (!running_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  (void)pico_connect_switch_->AddPeerConnection(conn_id, conn->ControlRpc(), conn->Multiplexer());
-  (void)pdc_switch_->AddPeerConnection(conn_id, conn->ControlRpc(), conn->Multiplexer());
-  if (!running_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
     pico_connect_switch_->RemovePeerConnection(conn_id);
     pdc_switch_->RemovePeerConnection(conn_id);
     return;
@@ -1235,8 +1448,16 @@ void PeerServiceManager::HandlePeerDisconnectedInternal(
   }
 
   if (remove_from_switches) {
-    pico_connect_switch_->RemovePeerConnection(conn_id);
-    pdc_switch_->RemovePeerConnection(conn_id);
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
+    bool still_inactive = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      still_inactive = !active_connections_.contains(conn_id);
+    }
+    if (still_inactive) {
+      pico_connect_switch_->RemovePeerConnection(conn_id);
+      pdc_switch_->RemovePeerConnection(conn_id);
+    }
   }
   if (was_pending_outbound && !pending_remote_svc_id.empty() && det != nullptr &&
       conn->ConnectionType() == common::ConnectionType::kTcp) {
@@ -1412,40 +1633,46 @@ void PeerServiceManager::HandleUsbGraceTimeout(const std::string& device_id,
   UsbFallbackTelemetryEvent fail_event{};
 
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pending_usb_grace_.find(device_id);
-    if (it == pending_usb_grace_.end() || it->second.connection_id != connection_id) {
-      return;
-    }
-    PendingUsbGrace grace = std::move(it->second);
-    pending_usb_grace_.erase(it);
-
-    const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - grace.started_ms);
-    usb_budgets_.erase(device_id);
-    conn = grace.record.connection;
-    usb_telemetry = grace.record.usb_telemetry;
-    obs = observer_.lock();
-
-    if (target_connection_id_ == connection_id) {
-      target_connection_id_.clear();
-      target_connection_type_ = common::ConnectionType::kUndefined;
-      if (connect_client_inited_) {
-        connect_state_ = ps_rpc::pico_connect::kPICOConnectStateIdle;
+    std::lock_guard<std::mutex> sw_lock(switch_reg_mutex_);
+    bool remove_from_switches = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = pending_usb_grace_.find(device_id);
+      if (it == pending_usb_grace_.end() || it->second.connection_id != connection_id) {
+        return;
       }
+      PendingUsbGrace grace = std::move(it->second);
+      pending_usb_grace_.erase(it);
+
+      const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - grace.started_ms);
+      usb_budgets_.erase(device_id);
+      conn = grace.record.connection;
+      usb_telemetry = grace.record.usb_telemetry;
+      obs = observer_.lock();
+
+      if (target_connection_id_ == connection_id) {
+        target_connection_id_.clear();
+        target_connection_type_ = common::ConnectionType::kUndefined;
+        if (connect_client_inited_) {
+          connect_state_ = ps_rpc::pico_connect::kPICOConnectStateIdle;
+        }
+      }
+
+      fail_event = UsbFallbackTelemetryEvent{
+          .stage = "fallback_fail",
+          .device_id = device_id,
+          .connection_id = connection_id,
+          .trace_id = grace.trace_id,
+          .remaining_budget_ms = 0,
+          .elapsed_ms = elapsed_ms,
+      };
+      remove_from_switches = !active_connections_.contains(connection_id);
     }
-
-    fail_event = UsbFallbackTelemetryEvent{
-        .stage = "fallback_fail",
-        .device_id = device_id,
-        .connection_id = connection_id,
-        .trace_id = grace.trace_id,
-        .remaining_budget_ms = 0,
-        .elapsed_ms = elapsed_ms,
-    };
+    if (remove_from_switches) {
+      pico_connect_switch_->RemovePeerConnection(connection_id);
+      pdc_switch_->RemovePeerConnection(connection_id);
+    }
   }
-
-  pico_connect_switch_->RemovePeerConnection(connection_id);
-  pdc_switch_->RemovePeerConnection(connection_id);
 
   if (usb_telemetry != nullptr) {
     (void)usb_telemetry->ReportStreamOutcome("grace_timeout", fail_event.elapsed_ms,

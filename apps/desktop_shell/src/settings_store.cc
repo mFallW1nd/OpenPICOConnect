@@ -1,6 +1,7 @@
 #include "openpico/shell/settings_store.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -8,9 +9,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <random>
 #include <sstream>
 
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
 
@@ -95,12 +100,21 @@ nlohmann::json PoseToJson(const ControllerPose& p) {
 ControllerPose JsonToPose(const nlohmann::json& j, const ControllerPose& fallback) {
   if (!j.is_object()) return fallback;
   ControllerPose p = fallback;
-  if (j.contains("x") && j.at("x").is_number()) p.x = j.at("x").get<double>();
-  if (j.contains("y") && j.at("y").is_number()) p.y = j.at("y").get<double>();
-  if (j.contains("z") && j.at("z").is_number()) p.z = j.at("z").get<double>();
-  if (j.contains("pitch") && j.at("pitch").is_number()) p.pitch = j.at("pitch").get<double>();
-  if (j.contains("yaw") && j.at("yaw").is_number()) p.yaw = j.at("yaw").get<double>();
-  if (j.contains("roll") && j.at("roll").is_number()) p.roll = j.at("roll").get<double>();
+  auto read_finite = [&](std::string_view key, double& dst) {
+    const auto it = j.find(std::string(key));
+    if (it != j.end() && it->is_number()) {
+      const double v = it->get<double>();
+      if (std::isfinite(v)) {
+        dst = v;
+      }
+    }
+  };
+  read_finite("x", p.x);
+  read_finite("y", p.y);
+  read_finite("z", p.z);
+  read_finite("pitch", p.pitch);
+  read_finite("yaw", p.yaw);
+  read_finite("roll", p.roll);
   return p;
 }
 
@@ -108,7 +122,113 @@ double ReadNumberOr(const nlohmann::json& obj, std::string_view key, double def_
   if (!obj.is_object()) return def_val;
   auto it = obj.find(std::string(key));
   if (it == obj.end() || !it->is_number()) return def_val;
-  return it->get<double>();
+  const double v = it->get<double>();
+  return std::isfinite(v) ? v : def_val;
+}
+
+int32_t ReadIntOr(const nlohmann::json& obj, std::string_view key, int32_t def_val) noexcept {
+  if (!obj.is_object()) return def_val;
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end()) return def_val;
+  if (it->is_number_unsigned()) {
+    const uint64_t v = it->get<uint64_t>();
+    if (v > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return def_val;
+    }
+    return static_cast<int32_t>(v);
+  }
+  if (it->is_number_integer()) {
+    const int64_t v = it->get<int64_t>();
+    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+      return def_val;
+    }
+    return static_cast<int32_t>(v);
+  }
+  if (it->is_number_float()) {
+    const double d = it->get<double>();
+    constexpr double kMinI32 = static_cast<double>(std::numeric_limits<int32_t>::min());
+    constexpr double kMaxI32 = static_cast<double>(std::numeric_limits<int32_t>::max());
+    if (!std::isfinite(d) || d < kMinI32 || d > kMaxI32) {
+      return def_val;
+    }
+    const double rounded = std::round(d);
+    if (rounded < kMinI32 || rounded > kMaxI32) {
+      return def_val;
+    }
+    return static_cast<int32_t>(rounded);
+  }
+  return def_val;
+}
+
+std::optional<nlohmann::json> ParseRgbNormalizedTriplet(const nlohmann::json& j) {
+  if (!j.is_array() || j.size() != 3U) {
+    return std::nullopt;
+  }
+  std::array<double, 3> rgb{};
+  double max_c = 0.0;
+  for (size_t i = 0; i < 3U; ++i) {
+    if (!j[i].is_number()) {
+      return std::nullopt;
+    }
+    const double v = j[i].get<double>();
+    if (!std::isfinite(v) || v < 0.0 || v > 255.0) {
+      return std::nullopt;
+    }
+    rgb[i] = v;
+    if (v > max_c) {
+      max_c = v;
+    }
+  }
+  if (max_c > 1.0) {
+    for (double& c : rgb) {
+      c = std::clamp(c / 255.0, 0.0, 1.0);
+    }
+  }
+  return nlohmann::json::array({rgb[0], rgb[1], rgb[2]});
+}
+
+bool VerifyOwnedDir0700(const std::filesystem::path& dir) {
+  struct stat st {};
+  if (::lstat(dir.c_str(), &st) != 0) {
+    return false;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+    return false;
+  }
+  (void)::chmod(dir.c_str(), 0700);
+  return true;
+}
+
+std::filesystem::path EnsureUidScopedTempDir(std::string_view leaf) {
+  std::error_code ec;
+  std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+  if (ec || base.empty()) {
+    base = "/tmp";
+  }
+  const std::string uid_str = std::to_string(static_cast<unsigned long>(::geteuid()));
+  const std::filesystem::path uid_root = base / ("openpicoconnect-" + uid_str);
+  (void)::mkdir(uid_root.c_str(), 0700);
+  if (VerifyOwnedDir0700(uid_root)) {
+    const std::filesystem::path leaf_dir = uid_root / std::string(leaf);
+    (void)::mkdir(leaf_dir.c_str(), 0700);
+    if (VerifyOwnedDir0700(leaf_dir)) {
+      return leaf_dir;
+    }
+  }
+  const std::string tmpl = (base / ("openpicoconnect-" + uid_str + "-XXXXXX")).string();
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  if (char* created = ::mkdtemp(buf.data()); created != nullptr) {
+    const std::filesystem::path private_root(created);
+    (void)::chmod(private_root.c_str(), 0700);
+    const std::filesystem::path leaf_dir = private_root / std::string(leaf);
+    (void)::mkdir(leaf_dir.c_str(), 0700);
+    if (VerifyOwnedDir0700(leaf_dir)) {
+      return leaf_dir;
+    }
+    return private_root;
+  }
+  return uid_root / std::string(leaf);
 }
 
 bool ReadBoolOr(const nlohmann::json& obj, std::string_view key, bool def_val) {
@@ -144,7 +264,7 @@ std::filesystem::path SettingsStore::DefaultConfigDir() {
   if (const char* home = std::getenv("HOME"); home != nullptr && *home) {
     return std::filesystem::path(home) / ".config" / "openpicoconnect";
   }
-  return std::filesystem::temp_directory_path() / "openpicoconnect-config";
+  return EnsureUidScopedTempDir("config");
 }
 
 std::filesystem::path SettingsStore::DefaultLogDir() {
@@ -154,23 +274,52 @@ std::filesystem::path SettingsStore::DefaultLogDir() {
   if (const char* home = std::getenv("HOME"); home != nullptr && *home) {
     return std::filesystem::path(home) / ".local" / "state" / "openpicoconnect" / "logs";
   }
-  return std::filesystem::temp_directory_path() / "openpicoconnect-logs";
+  return EnsureUidScopedTempDir("logs");
 }
 
 bool SettingsStore::WriteFileAtomic(const std::filesystem::path& path,
                                     std::string_view content) {
+  if (path.empty()) {
+    return false;
+  }
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
   }
 
-  const uint64_t seq = g_atomic_write_seq.fetch_add(1, std::memory_order_relaxed);
-  auto tmp_path = path;
-  tmp_path += ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
+  struct stat target_st {};
+  if (::lstat(path.c_str(), &target_st) == 0 && !S_ISREG(target_st.st_mode)) {
+    return false;
+  }
 
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  std::random_device rd;
+  int fd = -1;
+  std::filesystem::path tmp_path;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const uint64_t seq = g_atomic_write_seq.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t rnd =
+        (static_cast<uint64_t>(rd()) << 32U) ^ static_cast<uint64_t>(rd());
+    std::ostringstream suffix;
+    suffix << ".tmp." << static_cast<long>(::getpid()) << "." << seq << "." << std::hex << rnd;
+    tmp_path = path;
+    tmp_path += suffix.str();
+
+    fd = ::open(tmp_path.c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      break;
+    }
+    if (errno != EEXIST) {
+      return false;
+    }
+  }
   if (fd < 0) {
+    return false;
+  }
+  if (::fchmod(fd, 0600) != 0) {
+    ::close(fd);
+    std::filesystem::remove(tmp_path, ec);
     return false;
   }
 
@@ -193,6 +342,11 @@ bool SettingsStore::WriteFileAtomic(const std::filesystem::path& path,
   }
 
   if (::close(fd) != 0) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+
+  if (::lstat(path.c_str(), &target_st) == 0 && !S_ISREG(target_st.st_mode)) {
     std::filesystem::remove(tmp_path, ec);
     return false;
   }
@@ -399,7 +553,7 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     std::string codec = ReadStringOr(src_game, "codec", "avc");
     g["codec"] = ContainsString(kAllowedCodecs, codec) ? codec : "avc";
 
-    int32_t bit_depth = static_cast<int32_t>(ReadNumberOr(src_game, "bitDepth", 8));
+    int32_t bit_depth = ReadIntOr(src_game, "bitDepth", 8);
     if (g["codec"] != "hevc" || (bit_depth != 8 && bit_depth != 10)) {
       bit_depth = 8;
     }
@@ -419,7 +573,7 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
                                      static_cast<double>(def_br))));
     }
 
-    int32_t rr = static_cast<int32_t>(ReadNumberOr(src_game, "refreshRate", 72));
+    int32_t rr = ReadIntOr(src_game, "refreshRate", 72);
     if (rr != 72 && rr != 90 && rr != 120) rr = 72;
     g["refreshRate"] = rr;
 
@@ -542,11 +696,10 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
   {
     auto& l = out["lab"];
     l["quic"] = ReadBoolOr(src_lab, "quic", false);
-    int32_t ft_mode = static_cast<int32_t>(ReadNumberOr(src_lab, "faceTrackingMode", 0));
+    int32_t ft_mode = ReadIntOr(src_lab, "faceTrackingMode", 0);
     if (ft_mode != 0 && ft_mode != 1 && ft_mode != 4) ft_mode = 0;
     l["faceTrackingMode"] = ft_mode;
-    int32_t ft_proto =
-        static_cast<int32_t>(ReadNumberOr(src_lab, "faceTrackingTransferProtocol", 0));
+    int32_t ft_proto = ReadIntOr(src_lab, "faceTrackingTransferProtocol", 0);
     if (ft_proto != 0 && ft_proto != 2) ft_proto = 0;
     l["faceTrackingTransferProtocol"] = ft_proto;
     l["bodyTracking"] = ReadBoolOr(src_lab, "bodyTracking", false);
@@ -560,7 +713,7 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     l["alpha"] = ReadBoolOr(src_lab, "alpha", true);
     l["depth"] = ReadBoolOr(src_lab, "depth", false);
     l["dpvrMode"] = ReadBoolOr(src_lab, "dpvrMode", false);
-    int32_t dpvr_clarity = static_cast<int32_t>(ReadNumberOr(src_lab, "dpvrClarityMode", 3));
+    int32_t dpvr_clarity = ReadIntOr(src_lab, "dpvrClarityMode", 3);
     if (dpvr_clarity != 1 && dpvr_clarity != 2 && dpvr_clarity != 3) dpvr_clarity = 3;
     l["dpvrClarityMode"] = dpvr_clarity;
     std::string dpvr_cm = ReadStringOr(src_lab, "dpvrColorMode", "default");
@@ -570,9 +723,36 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     if (src_lab.contains("vstChromaKey") && src_lab.at("vstChromaKey").is_object()) {
       nlohmann::json vst = DefaultVstChromaKey();
       const auto& sv = src_lab.at("vstChromaKey");
-      for (auto it = sv.begin(); it != sv.end(); ++it) {
-        vst[it.key()] = it.value();
+      vst["enabled"] = ReadBoolOr(sv, "enabled", false);
+      vst["algorithm"] = std::clamp(ReadIntOr(sv, "algorithm", 3), 0, 10);
+      vst["applyStage"] = std::clamp(ReadIntOr(sv, "applyStage", 1), 0, 4);
+      if (sv.contains("keyColor")) {
+        if (const auto rgb = ParseRgbNormalizedTriplet(sv.at("keyColor")); rgb.has_value()) {
+          vst["keyColor"] = *rgb;
+        }
       }
+      vst["similarity"] = ClampOrDefault(ReadNumberOr(sv, "similarity", 0.1), 0.0, 1.0, 0.1);
+      vst["smoothness"] = ClampOrDefault(ReadNumberOr(sv, "smoothness", 0.03), 0.0, 1.0, 0.03);
+      vst["spill"] = ClampOrDefault(ReadNumberOr(sv, "spill", 0.0), 0.0, 1.0, 0.0);
+      vst["saturationGuard"] =
+          ClampOrDefault(ReadNumberOr(sv, "saturationGuard", 0.18), 0.0, 1.0, 0.18);
+      vst["svWeight"] = ClampOrDefault(ReadNumberOr(sv, "svWeight", 0.25), 0.0, 1.0, 0.25);
+      vst["transparency"] = ClampOrDefault(ReadNumberOr(sv, "transparency", 1.0), 0.0, 1.0, 1.0);
+      vst["debugView"] = std::clamp(ReadIntOr(sv, "debugView", 0), 0, 10);
+      vst["edgeSmoothing"] = ReadBoolOr(sv, "edgeSmoothing", true);
+      nlohmann::json history = nlohmann::json::array();
+      if (sv.contains("historyColors") && sv.at("historyColors").is_array()) {
+        constexpr size_t kMaxVstHistoryColors = 10U;
+        for (const auto& item : sv.at("historyColors")) {
+          if (const auto rgb = ParseRgbNormalizedTriplet(item); rgb.has_value()) {
+            history.push_back(*rgb);
+            if (history.size() >= kMaxVstHistoryColors) {
+              break;
+            }
+          }
+        }
+      }
+      vst["historyColors"] = std::move(history);
       l["vstChromaKey"] = std::move(vst);
     }
   }
@@ -598,7 +778,7 @@ nlohmann::json SettingsStore::LoadSettings() {
 
 bool SettingsStore::SaveSettings(const nlohmann::json& settings) {
   auto normalized = ValidateAndNormalizeSettings(settings);
-  return WriteFileAtomic(config_dir_ / "settings.json", normalized.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "settings.json", SafeJsonDump(normalized, 2) + "\n");
 }
 
 nlohmann::json SettingsStore::ApplyMutation(const nlohmann::json& current,
@@ -616,8 +796,10 @@ nlohmann::json SettingsStore::ApplyMutation(const nlohmann::json& current,
       const std::string& tier = key_path[1];
       if (ContainsString(kResolutionTiers, tier)) {
         const int32_t max_br = MaxBitrateMbps(g["codec"].get<std::string>(), tier);
+        const double def_br = static_cast<double>(DefaultBitrateForTier(tier));
         const int32_t clamped = static_cast<int32_t>(
-            std::lround(std::clamp(value.get<double>(), 20.0, static_cast<double>(max_br))));
+            std::lround(ClampOrDefault(value.get<double>(), 20.0,
+                                       static_cast<double>(max_br), def_br)));
         g["bitrate"][tier] = clamped;
       }
     } else if (key_path.size() == 2 && key_path[0] == "codec" && key_path[1] == "bitDepth" &&
@@ -668,7 +850,7 @@ std::string SettingsStore::LoadDiscoveryMode() {
 bool SettingsStore::SaveDiscoveryMode(std::string_view mode) {
   const std::string normalized = (mode == "private") ? "private" : "public";
   nlohmann::json obj = {{"discoveryMode", normalized}};
-  return WriteFileAtomic(config_dir_ / "discovery.json", obj.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "discovery.json", SafeJsonDump(obj, 2) + "\n");
 }
 
 bool SettingsStore::LoadGuestMode() {
@@ -684,7 +866,7 @@ bool SettingsStore::LoadGuestMode() {
 
 bool SettingsStore::SaveGuestMode(bool guest_mode) {
   nlohmann::json obj = {{"guestMode", guest_mode}};
-  return WriteFileAtomic(config_dir_ / "security.json", obj.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "security.json", SafeJsonDump(obj, 2) + "\n");
 }
 
 std::string SettingsStore::LoadVersion() {
@@ -723,7 +905,7 @@ nlohmann::json SettingsStore::LoadDetectResults() {
 }
 
 bool SettingsStore::SaveDetectResults(const nlohmann::json& results) {
-  return WriteFileAtomic(config_dir_ / "detect_results.json", results.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "detect_results.json", SafeJsonDump(results, 2) + "\n");
 }
 
 nlohmann::json SettingsStore::DefaultBoneSettings() {
@@ -814,12 +996,12 @@ std::vector<VirtualDisplayCacheEntry> SettingsStore::LoadVirtualDisplays(std::st
       if (!item.is_object()) continue;
       VirtualDisplayCacheEntry entry;
       entry.display_id = ReadStringOr(item, "displayId", "");
-      entry.width = static_cast<int32_t>(ReadNumberOr(item, "width", 2560));
-      entry.height = static_cast<int32_t>(ReadNumberOr(item, "height", 1440));
-      entry.frame_rate = static_cast<int32_t>(ReadNumberOr(item, "frameRate", 60));
-      entry.position_x = static_cast<int32_t>(ReadNumberOr(item, "positionX", 0));
-      entry.position_y = static_cast<int32_t>(ReadNumberOr(item, "positionY", 0));
-      entry.rotation = static_cast<int32_t>(ReadNumberOr(item, "rotation", 0));
+      entry.width = ReadIntOr(item, "width", 2560);
+      entry.height = ReadIntOr(item, "height", 1440);
+      entry.frame_rate = ReadIntOr(item, "frameRate", 60);
+      entry.position_x = ReadIntOr(item, "positionX", 0);
+      entry.position_y = ReadIntOr(item, "positionY", 0);
+      entry.rotation = ReadIntOr(item, "rotation", 0);
       if (!entry.display_id.empty()) {
         result.push_back(std::move(entry));
       }
@@ -864,7 +1046,7 @@ bool SettingsStore::SaveVirtualDisplays(std::string_view uid,
     root.push_back(nlohmann::json{{"uid", std::string(uid)}, {"vDisplayInfos", arr}});
   }
 
-  return WriteFileAtomic(config_dir_ / "user_virtual_displays.json", root.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "user_virtual_displays.json", SafeJsonDump(root, 2) + "\n");
 }
 
 bool SettingsStore::UpsertVirtualDisplay(std::string_view uid,
@@ -967,7 +1149,7 @@ bool SettingsStore::SaveControllerPose(std::string_view app_id, const Controller
       {"left", PoseToJson(pose.left)},
       {"right", PoseToJson(pose.right)},
   };
-  return WriteFileAtomic(config_dir_ / "controller_pose.json", root.dump(2) + "\n");
+  return WriteFileAtomic(config_dir_ / "controller_pose.json", SafeJsonDump(root, 2) + "\n");
 }
 
 nlohmann::json SettingsStore::BuildGameConfigWire(const nlohmann::json& settings,
@@ -1132,7 +1314,7 @@ nlohmann::json SettingsStore::BuildInitializeInfoEvent(
            {"memory_size", std::to_string(memory_gb) + " GB"},
            {"graphics_card", std::string(gpu_model)},
        }},
-      {"config_json_string", config_obj.dump()},
+      {"config_json_string", SafeJsonDump(config_obj)},
   };
 }
 

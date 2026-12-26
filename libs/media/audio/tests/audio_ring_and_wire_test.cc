@@ -437,5 +437,187 @@ TEST(AudioRingAndWireTest, LockFreeAudioStreamsConcurrentSendReceiveAndStatsTsan
   EXPECT_EQ(recv_stream.ReceivedPacketCount(), send_stream.SentPacketCount());
 }
 
+TEST(AudioRingAndWireTest, SpscRingObserverReadableBytesNeverUnderflowsTsan) {
+  LockFreeSpscRingBuffer ring(1024);
+  constexpr uint32_t kTotalSamples = 60000;
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> bad_observations{0};
+
+  std::jthread producer([&]() {
+    std::vector<int16_t> batch(97, 1234);
+    uint32_t sent = 0;
+    while (sent < kTotalSamples) {
+      const size_t n = std::min<size_t>(batch.size(), kTotalSamples - sent);
+      const size_t w = ring.WriteSamples(std::span<const int16_t>(batch.data(), n));
+      sent += static_cast<uint32_t>(w);
+      if (w == 0) {
+        std::this_thread::yield();
+      }
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::jthread consumer([&]() {
+    std::vector<int16_t> out(113);
+    uint32_t got = 0;
+    while (got < kTotalSamples) {
+      const size_t r = ring.ReadSamples(out);
+      got += static_cast<uint32_t>(r);
+      if (r == 0) {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  std::jthread observer([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      const size_t readable = ring.ReadableBytes();
+      const size_t writable = ring.WritableBytes();
+      if (readable > ring.Capacity() || writable > ring.Capacity()) {
+        bad_observations.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  producer.join();
+  consumer.join();
+  observer.join();
+  EXPECT_EQ(bad_observations.load(std::memory_order_relaxed), 0u);
+}
+
+TEST(AudioRingAndWireTest, StreamResetChannelValidationAndNoRtSinkDestructionTsan) {
+  // Channel > 255 and invalid PCM params must be rejected consistently across Send & Receive.
+  common::AudioStream cfg{};
+  ASSERT_TRUE(cfg.SetStreamId("audchk01"));
+  cfg.audio_codec_config = DefaultPcmCodecConfig();
+  cfg.connection_config.connection_type = common::ConnectionType::kTcp;
+  cfg.connection_config.direction = common::Direction::kSend;
+  cfg.connection_config.channel = 256;
+  cfg.package_config.package_type = common::PackageType::kDynamic;
+
+  AudioSendStream send_stream;
+  AudioReceiveStream recv_stream;
+  EXPECT_EQ(send_stream.SetLocalParam(cfg), common::errors::engine::kInvalidLocalSessionParam);
+  EXPECT_EQ(recv_stream.SetLocalParam(cfg), common::errors::engine::kInvalidLocalSessionParam);
+
+  cfg.connection_config.channel = 9;
+  cfg.audio_codec_config.channels = 999999;
+  EXPECT_EQ(send_stream.SetLocalParam(cfg), common::errors::engine::kInvalidLocalSessionParam);
+  EXPECT_EQ(recv_stream.SetLocalParam(cfg), common::errors::engine::kInvalidLocalSessionParam);
+
+  cfg.audio_codec_config = DefaultPcmCodecConfig();
+  ASSERT_TRUE(send_stream.SetLocalParam(cfg).ok());
+  cfg.connection_config.direction = common::Direction::kReceive;
+  ASSERT_TRUE(recv_stream.SetLocalParam(cfg).ok());
+
+  // Verify AudioSendStream::Reset() racing OnCapturedSamples() NEVER emits on channel 0.
+  std::atomic<uint64_t> ch0_leaks{0};
+  auto make_cb = [&]() {
+    return [&](uint8_t ch, base::DataBuffer) {
+      if (ch != 9u) {
+        ch0_leaks.fetch_add(1u, std::memory_order_relaxed);
+      }
+      return true;
+    };
+  };
+  send_stream.SetSendCallback(make_cb());
+
+  std::atomic<bool> stop_send_test{false};
+  const std::vector<int16_t> pcm(kChunkSamples10Ms, 1024);
+  std::jthread sender_thread([&]() {
+    while (!stop_send_test.load(std::memory_order_acquire)) {
+      (void)send_stream.OnCapturedSamples(pcm, 48000);
+    }
+  });
+  for (int i = 0; i < 60; ++i) {
+    send_stream.Reset();
+    ASSERT_TRUE(send_stream.SetLocalParam(cfg).ok());
+    send_stream.SetSendCallback(make_cb());
+    std::this_thread::yield();
+  }
+  stop_send_test.store(true, std::memory_order_release);
+  sender_thread.join();
+  EXPECT_EQ(ch0_leaks.load(std::memory_order_relaxed), 0u);
+
+  // Verify AudioReceiveStream::AttachSink/Reset NEVER executes ~AudioSink() on RT pull thread.
+  struct TrackedSinkHolder {
+    AudioSink sink;
+    std::atomic<std::thread::id>* rt_tid = nullptr;
+    std::atomic<uint32_t>* rt_destroy_hits = nullptr;
+    TrackedSinkHolder(AudioClockFn clk, std::atomic<std::thread::id>* tid,
+                      std::atomic<uint32_t>* hits)
+        : sink(std::move(clk)), rt_tid(tid), rt_destroy_hits(hits) {}
+    ~TrackedSinkHolder() {
+      if (rt_tid != nullptr && std::this_thread::get_id() == rt_tid->load()) {
+        rt_destroy_hits->fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  std::atomic<std::thread::id> rt_tid{};
+  std::atomic<uint32_t> rt_destroy_hits{0};
+  std::atomic<bool> stop_rx_test{false};
+  std::atomic<int64_t> fake_ms{2000};
+
+  auto make_tracked_sink = [&]() {
+    auto holder = std::make_shared<TrackedSinkHolder>(
+        [&]() { return fake_ms.load(std::memory_order_relaxed); }, &rt_tid, &rt_destroy_hits);
+    std::shared_ptr<AudioSink> sink_ptr(holder, &holder->sink);
+    EXPECT_TRUE(sink_ptr->Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+    sink_ptr->Start();
+    return sink_ptr;
+  };
+
+  recv_stream.AttachSink(make_tracked_sink());
+
+  std::jthread rt_thread([&]() {
+    rt_tid.store(std::this_thread::get_id(), std::memory_order_release);
+    std::vector<int16_t> out(kChunkSamples10Ms);
+    while (!stop_rx_test.load(std::memory_order_acquire)) {
+      (void)recv_stream.PullRenderedSamples(out);
+    }
+  });
+
+  std::jthread net_rx_thread([&]() {
+    const auto raw = std::as_bytes(std::span<const int16_t>(pcm));
+    while (!stop_rx_test.load(std::memory_order_acquire)) {
+      fake_ms.fetch_add(10, std::memory_order_relaxed);
+      (void)recv_stream.OnReceiveMediaData(9u, raw);
+    }
+  });
+
+  for (int i = 0; i < 40; ++i) {
+    recv_stream.AttachSink(make_tracked_sink());
+    std::this_thread::yield();
+    recv_stream.Reset();
+    ASSERT_TRUE(recv_stream.SetLocalParam(cfg).ok());
+    recv_stream.AttachSink(make_tracked_sink());
+  }
+  stop_rx_test.store(true, std::memory_order_release);
+  rt_thread.join();
+  net_rx_thread.join();
+  EXPECT_EQ(rt_destroy_hits.load(std::memory_order_relaxed), 0u);
+}
+
+TEST(AudioRingAndWireTest, ConvertS16ToF32AndGainNanInfSafety) {
+  const std::vector<int16_t> src = {-32768, -1000, 0, 1000, 32767};
+  std::vector<float> dst(src.size(), 1.0F);
+
+  for (float bad_gain : {std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::infinity(),
+                         -std::numeric_limits<float>::infinity()}) {
+    ConvertS16ToF32(src, dst, bad_gain);
+    for (float v : dst) {
+      EXPECT_TRUE(std::isfinite(v));
+      EXPECT_FLOAT_EQ(v, 0.0F);
+    }
+    std::vector<int16_t> s16_copy = src;
+    ApplyGainS16(s16_copy, bad_gain);
+    for (int16_t s : s16_copy) {
+      EXPECT_EQ(s, 0);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

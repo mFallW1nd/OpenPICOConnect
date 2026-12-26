@@ -47,6 +47,7 @@ common::Result VideoSendStream::Initialize(const VideoSendStreamConfig& config,
     }
   }
 
+  std::lock_guard<std::mutex> submit_lock(submit_mutex_);
   std::lock_guard<std::mutex> lock(mutex_);
   if (encoder_) {
     encoder_->Shutdown();
@@ -65,7 +66,6 @@ common::Result VideoSendStream::Initialize(const VideoSendStreamConfig& config,
   last_keyframe_req_ms_ = -10000;
   next_frame_index_ = 0U;
   current_target_kbps_ = config_.encoder_params.target_kbps;
-  inflight_frames_.store(0, std::memory_order_release);
 
   frames_submitted_ = 0U;
   frames_encoded_ = 0U;
@@ -118,6 +118,9 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
     ~InflightGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
   } guard{inflight_frames_};
 
+  // Serialize encode -> wire send ordering across concurrent SubmitFrame threads while still
+  // unlocking mutex_ around send_cb_copy so re-entrant control/counter callbacks never deadlock.
+  std::lock_guard<std::mutex> submit_lock(submit_mutex_);
   std::unique_lock<std::mutex> lock(mutex_);
   if (!initialized_ || !encoder_ || !send_cb_) {
     return common::errors::engine::kInvalidEncoder.ToResult();
@@ -126,6 +129,8 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
 
   // 3-state ABR IDR gate (WP-5 §4.3, VideoStreamEncoder::OnFrame 0x1001a5e58).
   bool force_idr = false;
+  bool gate_entered_inflight = false;
+  const bool prev_keyframe_requested = keyframe_requested_;
   if (idr_gate_state_ == IdrGateState::kIdrInFlight) {
     if ((ts_ms - idr_submit_ms_) >= config_.idr_gate_retry_timeout_ms) {
       // Timed out awaiting closed RAP -> retry IDR submission immediately.
@@ -139,6 +144,7 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
   if (idr_gate_state_ == IdrGateState::kAwaitingIdr) {
     idr_gate_state_ = IdrGateState::kIdrInFlight;
     idr_submit_ms_ = ts_ms;
+    gate_entered_inflight = true;
     force_idr = true;
     keyframe_requested_ = false;
   } else {
@@ -153,6 +159,16 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
     }
   }
 
+  auto restore_idr_on_failure = [&]() {
+    if (gate_entered_inflight && idr_gate_state_ == IdrGateState::kIdrInFlight) {
+      idr_gate_state_ = IdrGateState::kAwaitingIdr;
+    }
+    if (force_idr || prev_keyframe_requested) {
+      keyframe_requested_ = true;
+      if (encoder_) encoder_->RequestKeyframe();
+    }
+  };
+
   RawVideoSurface effective_surface = surface;
   if (effective_surface.frame_index == 0U && next_frame_index_ > 0U) {
     effective_surface.frame_index = next_frame_index_;
@@ -163,6 +179,7 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
   auto encoded = encoder_->Encode(effective_surface, force_idr);
   if (!encoded.has_value()) {
     ++encode_errors_;
+    restore_idr_on_failure();
     return encoded.error();
   }
   ++frames_encoded_;
@@ -206,6 +223,7 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
   std::vector<std::byte> wire_packet = SerializeVideoPacket(
       config_.package_type, frame_idx, encoded->bitstream, extensions, &codec_info);
   if (wire_packet.empty()) {
+    restore_idr_on_failure();
     return common::errors::engine::kMemoryError.ToResult();
   }
 

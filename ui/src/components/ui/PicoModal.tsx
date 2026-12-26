@@ -28,6 +28,22 @@ export function PicoModal({
   onClose,
 }: PicoModalProps): ReactElement | null {
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cardRef.current?.focus({ preventScroll: true });
+
+    return () => {
+      previousFocusRef.current?.focus();
+      previousFocusRef.current = null;
+    };
+  }, [visible]);
 
   useEffect(() => {
     if (!visible || !dismissible || !onClose) {
@@ -64,7 +80,7 @@ export function PicoModal({
       aria-modal="true"
       aria-labelledby={titleId}
     >
-      <div className={`pico-modal-card${compact ? ' compact' : ''}`}>
+      <div ref={cardRef} tabIndex={-1} className={`pico-modal-card${compact ? ' compact' : ''}`}>
         {title ? (
           <h2 id={titleId} className={`pico-modal-title ${align}`}>
             {title}

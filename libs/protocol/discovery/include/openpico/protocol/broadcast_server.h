@@ -28,6 +28,7 @@ inline constexpr std::string_view kBroadcastPassword =
 inline constexpr uint32_t kDefaultBroadcastIntervalMs = 500U;
 inline constexpr int64_t kDefaultBroadcastPeerExpiryMs = 1500;  // Expires at >= 1501 ms (0x5DD)
 inline constexpr size_t kBroadcastRolePrefixLength = 3U;        // "xre" vs "hmd"
+inline constexpr size_t kMaxBroadcastPeers = 128U;
 
 struct BroadcastServerConfig {
   uint16_t port = kDefaultBroadcastPort;
@@ -37,6 +38,7 @@ struct BroadcastServerConfig {
   bool enable_broadcast = true;
   uint32_t tx_interval_ms = kDefaultBroadcastIntervalMs;
   int64_t peer_expiry_ms = kDefaultBroadcastPeerExpiryMs;
+  size_t max_peers = kMaxBroadcastPeers;
   std::string password = std::string(kBroadcastPassword);
 };
 

@@ -1,5 +1,6 @@
 #include "openpico/capture/input_backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <utility>
@@ -69,10 +70,14 @@ class XTestInputBackend final : public IInputBackend {
   bool InjectPointerAbsolute(double x, double y, double /*display_w*/, double /*display_h*/,
                              bool /*is_drag*/, double /*rel_dx*/, double /*rel_dy*/,
                              uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (dpy_ == nullptr) return false;
-    XTestFakeMotionEvent(dpy_, -1, static_cast<int>(std::lround(x)),
-                         static_cast<int>(std::lround(y)), CurrentTime);
+    constexpr double kCoordBound = 65536.0;
+    const double cx = std::clamp(x, -kCoordBound, kCoordBound);
+    const double cy = std::clamp(y, -kCoordBound, kCoordBound);
+    XTestFakeMotionEvent(dpy_, -1, static_cast<int>(std::lround(cx)),
+                         static_cast<int>(std::lround(cy)), CurrentTime);
     XFlush(dpy_);
     return true;
   }
@@ -88,6 +93,7 @@ class XTestInputBackend final : public IInputBackend {
 
   bool InjectScroll(double dx, double dy, bool is_precise, int32_t phase,
                     uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (dpy_ == nullptr) return false;
     if (phase == 4) {
@@ -95,20 +101,21 @@ class XTestInputBackend final : public IInputBackend {
       scroll_acc_h_ = 0.0;
       return true;
     }
+    constexpr int kMaxXTestScrollSteps = 64;
     const double scale = is_precise ? (1.0 / 20.0) : 1.0;
-    scroll_acc_v_ += dy * scale;
-    scroll_acc_h_ += dx * scale;
-    const int steps_v = static_cast<int>(std::trunc(scroll_acc_v_));
-    const int steps_h = static_cast<int>(std::trunc(scroll_acc_h_));
-    scroll_acc_v_ -= static_cast<double>(steps_v);
-    scroll_acc_h_ -= static_cast<double>(steps_h);
+    const int steps_v =
+        detail::ConsumeClampedScrollSteps(&scroll_acc_v_, dy * scale, kMaxXTestScrollSteps);
+    const int steps_h =
+        detail::ConsumeClampedScrollSteps(&scroll_acc_h_, dx * scale, kMaxXTestScrollSteps);
+    const int count_v = steps_v < 0 ? -steps_v : steps_v;
+    const int count_h = steps_h < 0 ? -steps_h : steps_h;
 
-    for (int i = 0; i < std::abs(steps_v); ++i) {
+    for (int i = 0; i < count_v; ++i) {
       const unsigned int btn = steps_v > 0 ? 4u : 5u;
       XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
       XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
     }
-    for (int i = 0; i < std::abs(steps_h); ++i) {
+    for (int i = 0; i < count_h; ++i) {
       const unsigned int btn = steps_h < 0 ? 6u : 7u;
       XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
       XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
@@ -158,6 +165,29 @@ class XTestInputBackend final : public IInputBackend {
 #endif
 
 }  // namespace
+
+namespace detail {
+
+int ConsumeClampedScrollSteps(double* accumulator, double delta, int max_steps) noexcept {
+  if (accumulator == nullptr || max_steps <= 0) return 0;
+  if (!std::isfinite(*accumulator)) {
+    *accumulator = 0.0;
+  }
+  if (!std::isfinite(delta)) {
+    return 0;
+  }
+  const double limit = static_cast<double>(max_steps);
+  const double clamped_delta = std::clamp(delta, -limit, limit);
+  const double next = std::clamp(*accumulator + clamped_delta, -limit, limit);
+  const int steps = std::clamp(static_cast<int>(std::trunc(next)), -max_steps, max_steps);
+  *accumulator = next - static_cast<double>(steps);
+  if (!std::isfinite(*accumulator)) {
+    *accumulator = 0.0;
+  }
+  return steps;
+}
+
+}  // namespace detail
 
 std::unique_ptr<IInputBackend> CreateXTestInputBackend() {
 #if defined(OPENPICO_HAS_X11)

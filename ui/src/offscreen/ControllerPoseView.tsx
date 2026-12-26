@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { ControllerPose } from '../bridge/contract';
 import { PicoSlider } from '../components/ui';
 import {
+  areControllerPosesEqual,
   CONTROLLER_POSE_PRESETS,
   isControllerPoseZero,
   ZERO_CONTROLLER_POSE,
@@ -146,17 +147,21 @@ export function ControllerPoseView({
           {t('overlay.presetsTitle')}
         </div>
         <div className="preset-chip-row">
-          {CONTROLLER_POSE_PRESETS.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              className="preset-chip-btn"
-              data-testid={`pose-preset-${preset.id}`}
-              onClick={() => onChangePose({ ...preset.pose })}
-            >
-              {t(preset.i18nKey)}
-            </button>
-          ))}
+          {CONTROLLER_POSE_PRESETS.map((preset) => {
+            const active = areControllerPosesEqual(pose, preset.pose);
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`preset-chip-btn${active ? ' active' : ''}`}
+                aria-pressed={active}
+                data-testid={`pose-preset-${preset.id}`}
+                onClick={() => onChangePose({ ...preset.pose })}
+              >
+                {t(preset.i18nKey)}
+              </button>
+            );
+          })}
         </div>
 
         <h2 className="pose-section-title">{t('overlay.positionSection')}</h2>

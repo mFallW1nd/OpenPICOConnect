@@ -8,11 +8,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
 #include "openpico/common/desktop_stream_params.h"
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
 
@@ -109,14 +111,26 @@ int32_t JsonIntField(const json& obj, std::string_view key, int32_t fallback = 0
   if (it == obj.end()) {
     return fallback;
   }
-  if (it->is_number_integer()) {
-    return it->get<int32_t>();
-  }
+  constexpr int64_t kMinI32 = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
   if (it->is_number_unsigned()) {
-    return static_cast<int32_t>(it->get<uint64_t>());
+    const uint64_t v = it->get<uint64_t>();
+    return static_cast<int32_t>(std::min<uint64_t>(v, static_cast<uint64_t>(kMaxI32)));
+  }
+  if (it->is_number_integer()) {
+    const int64_t v = it->get<int64_t>();
+    return static_cast<int32_t>(std::clamp(v, kMinI32, kMaxI32));
   }
   if (it->is_number_float()) {
-    return static_cast<int32_t>(std::llround(it->get<double>()));
+    const double d = it->get<double>();
+    if (!std::isfinite(d)) {
+      return fallback;
+    }
+    const double clamped =
+        std::clamp(d, static_cast<double>(kMinI32), static_cast<double>(kMaxI32));
+    const double rounded = std::clamp(std::round(clamped), static_cast<double>(kMinI32),
+                                      static_cast<double>(kMaxI32));
+    return static_cast<int32_t>(rounded);
   }
   if (it->is_string()) {
     try {
@@ -161,7 +175,8 @@ double JsonDoubleField(const json& obj, std::string_view key, double fallback = 
   if (it == obj.end() || !it->is_number()) {
     return fallback;
   }
-  return it->get<double>();
+  const double v = it->get<double>();
+  return std::isfinite(v) ? v : fallback;
 }
 
 bool JsonBoolField(const json& obj, std::string_view key, bool fallback = false) {
@@ -201,14 +216,20 @@ std::optional<std::pair<int32_t, int32_t>> ParseMajorMinor(std::string_view vers
     return std::nullopt;
   }
   auto parse_digits = [](std::string_view sv) -> std::optional<int32_t> {
-    int32_t val = 0;
+    if (sv.empty()) {
+      return std::nullopt;
+    }
+    int64_t val = 0;
     for (const char ch : sv) {
       if (ch < '0' || ch > '9') {
         return std::nullopt;
       }
       val = val * 10 + (ch - '0');
+      if (val > std::numeric_limits<int32_t>::max()) {
+        return std::nullopt;
+      }
     }
-    return val;
+    return static_cast<int32_t>(val);
   };
   const auto maj = parse_digits(major_sv);
   const auto min = parse_digits(minor_sv);
@@ -1097,7 +1118,7 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
             {"transport", transport},
             {"address", addr},
         };
-        SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+        SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
       }
     }
     return {true, nullptr, ""};
@@ -1133,7 +1154,7 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
           {"ip", host},
           {"port", port},
       };
-      SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+      SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
     }
     return {true, nullptr, ""};
   }
@@ -1175,12 +1196,19 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
     uint32_t fps = 60;
     if (args_array.is_array()) {
       if (args_array.size() >= 2 && args_array[0].is_number() && args_array[1].is_number()) {
-        req_w = args_array[0].get<double>();
-        req_h = args_array[1].get<double>();
+        const double w = args_array[0].get<double>();
+        const double h = args_array[1].get<double>();
+        if (std::isfinite(w) && std::isfinite(h)) {
+          req_w = w;
+          req_h = h;
+        }
       }
       if (args_array.size() >= 3 && args_array[2].is_number()) {
-        const int32_t parsed = static_cast<int32_t>(std::llround(args_array[2].get<double>()));
-        fps = static_cast<uint32_t>(std::clamp(parsed, 30, 120));
+        const double raw_fps = args_array[2].get<double>();
+        if (std::isfinite(raw_fps)) {
+          const double clamped = std::clamp(raw_fps, 30.0, 120.0);
+          fps = static_cast<uint32_t>(std::lround(clamped));
+        }
       }
     }
     std::vector<CaptureObject> displays;
@@ -1845,7 +1873,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     const json cmd = {{"command", "start_connecting"},
                       {"action", "start_connecting"},
                       {"ready", true}};
-    SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+    SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
     return;
   }
 
@@ -1868,21 +1896,34 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
   if (channel == "wireless-connect-confirm-result") {
     const bool allow = args_array.is_array() && !args_array.empty() &&
                        args_array[0].is_boolean() && args_array[0].get<bool>();
+    const std::string target_token =
+        (args_array.is_array() && args_array.size() >= 2 && args_array[1].is_string())
+            ? args_array[1].get<std::string>()
+            : std::string{};
     std::optional<PendingConnectRequest> pending;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (!pending_wireless_confirm_.has_value()) {
+        return;
+      }
+      if (!target_token.empty() && target_token != pending_wireless_confirm_->request_id &&
+          target_token != pending_wireless_confirm_->confirm_token &&
+          target_token != pending_wireless_confirm_->device_id) {
+        spdlog::warn("DesktopOrchestrator: ignoring mismatched wireless-connect-confirm-result "
+                     "token='{}' while pending device='{}'",
+                     target_token, pending_wireless_confirm_->device_id);
+        return;
+      }
       pending = pending_wireless_confirm_;
       pending_wireless_confirm_.reset();
     }
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("wireless-connect-confirm", json::array({false}));
     }
-    if (pending.has_value()) {
-      if (allow) {
-        ApproveHmdConnection(*pending, /*trust_wireless_device=*/true);
-      } else {
-        ReplyConnectToExternalDevice(*pending, false);
-      }
+    if (allow) {
+      ApproveHmdConnection(*pending, /*trust_wireless_device=*/true);
+    } else {
+      ReplyConnectToExternalDevice(*pending, false);
     }
     return;
   }
@@ -1933,7 +1974,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
 
   if (channel == "log-renderer-streaming-payload") {
     if (args_array.is_array() && !args_array.empty()) {
-      spdlog::debug("renderer-streaming-payload: {}", args_array.dump());
+      spdlog::debug("renderer-streaming-payload: {}", SafeJsonDump(args_array));
     }
     return;
   }
@@ -2171,7 +2212,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       steamvr_was_running_ = true;
     }
     const json cmd = {{"command", "restart_steamvr"}, {"action", "restart_steamvr"}};
-    SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+    SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("set-restart-button-state", json::array({true, snap}));
     }
@@ -2203,7 +2244,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     // Offline-first Linux build: save local feedback draft instead of proprietary upload.
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_object()) {
       (void)SettingsStore::WriteFileAtomic(config_.config_dir / "feedback_draft.json",
-                                           args_array[0].dump(2) + "\n");
+                                           SafeJsonDump(args_array[0], 2) + "\n");
     }
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("feedback-result", json::array({{{"label", "success"}}}));
@@ -2221,15 +2262,34 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       pose.pitch = JsonDoubleField(p, "pitch", 0.0);
       pose.yaw = JsonDoubleField(p, "yaw", 0.0);
       pose.roll = JsonDoubleField(p, "roll", 0.0);
+      auto poses_equal = [](const ControllerPose& a, const ControllerPose& b) noexcept {
+        constexpr double kEps = 1e-4;
+        return std::abs(a.x - b.x) <= kEps && std::abs(a.y - b.y) <= kEps &&
+               std::abs(a.z - b.z) <= kEps && std::abs(a.pitch - b.pitch) <= kEps &&
+               std::abs(a.yaw - b.yaw) <= kEps && std::abs(a.roll - b.roll) <= kEps;
+      };
+      bool changed = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        controller_pose_.left = pose;
-        controller_pose_.right = pose;
-        (void)settings_store_->SaveControllerPose("default", controller_pose_);
+        if (!poses_equal(controller_pose_.left, pose) ||
+            !poses_equal(controller_pose_.right, pose)) {
+          controller_pose_.left = pose;
+          controller_pose_.right = pose;
+          (void)settings_store_->SaveControllerPose("default", controller_pose_);
+          changed = true;
+        }
       }
-      PushChangeConfig({{"game", {{"controllerOffset", {{"left", p}, {"right", p}}}}}});
+      if (!changed) {
+        return;
+      }
+      const json canonical = {
+          {"x", pose.x},         {"y", pose.y},     {"z", pose.z},
+          {"pitch", pose.pitch}, {"yaw", pose.yaw}, {"roll", pose.roll},
+      };
+      PushChangeConfig(
+          {{"game", {{"controllerOffset", {{"left", canonical}, {"right", canonical}}}}}});
       if (ui_sink_) {
-        ui_sink_->EmitIpcEvent("update-controller-pose", json::array({p}));
+        ui_sink_->EmitIpcEvent("update-controller-pose", json::array({canonical}));
       }
     }
     return;
@@ -2498,7 +2558,7 @@ void DesktopOrchestrator::OnReceiveJsonEvent(std::string_view event_type,
     }
     spdlog::info("DesktopOrchestrator: ToggleVirtualKeyboardEvent state={}", vk_state);
   } else if (event_type == "UsbFaultEvent" || event_type == "ServiceDiscoveryTrack") {
-    spdlog::debug("DesktopOrchestrator: received {} payload={}", event_type, req.dump());
+    spdlog::debug("DesktopOrchestrator: received {} payload={}", event_type, SafeJsonDump(req));
   }
 }
 
@@ -2551,7 +2611,7 @@ void DesktopOrchestrator::OnVirtualDisplayAdded(uint64_t internal_id, uint64_t d
       entry.position_y = static_cast<int32_t>(std::llround(matched_obj->coordY));
       (void)settings_store_->UpsertVirtualDisplay("0", entry);
     }
-    batch = virtual_display_queue_.OnAddCompleted(resp.dump(), ok, last_tick_ms_);
+    batch = virtual_display_queue_.OnAddCompleted(SafeJsonDump(resp), ok, last_tick_ms_);
   }
 
   if (batch.has_value()) {
@@ -2638,7 +2698,7 @@ void DesktopOrchestrator::OnPcUserActivityChanged(std::string_view /*s0*/, std::
 
 void DesktopOrchestrator::SendJsonEventThroughQueue(std::string_view event_type,
                                                     const json& payload) {
-  const std::string dumped = payload.dump();
+  const std::string dumped = SafeJsonDump(payload);
   std::optional<VirtualDisplayFlushBatch> flush_batch;
   bool intercepted = false;
   {
@@ -2686,7 +2746,7 @@ void DesktopOrchestrator::HandleConnectRequest(const json& req) {
 
   PendingConnectRequest pending{};
   pending.request_id = JsonStringField(req, "request_id", "");
-  pending.raw_request_json = req.dump();
+  pending.raw_request_json = SafeJsonDump(req);
   pending.connection_type = ParseConnectionType(
       req, "connection_type", ParseConnectionType(hmd_info, "connection_type", 2));
   pending.device_id =
@@ -2708,31 +2768,51 @@ void DesktopOrchestrator::HandleConnectRequest(const json& req) {
   pending.peer_addr =
       JsonStringField(req, "peer_address", JsonStringField(req, "peer_addr", ""));
 
-  if (!pending.app_version_name.empty() &&
-      !IsAppVersionCompatible(config_.app_version, pending.app_version_name)) {
+  bool reject_busy = false;
+  bool version_mismatch = false;
+  bool needs_confirm = false;
+  bool auto_approved_trusted = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (hmd_connected_ || pending_wireless_confirm_.has_value()) {
+      reject_busy = true;
+    } else if (!pending.app_version_name.empty() &&
+               !IsAppVersionCompatible(config_.app_version, pending.app_version_name)) {
+      version_mismatch = true;
+    } else {
+      const bool confirm_setting =
+          JsonBoolField(settings_["general"], "confirmWirelessConnect", true);
+      const bool is_wired = (pending.connection_type == 3 || pending.connection_type == 4);
+      if (guest_mode_ && confirm_setting && !is_wired) {
+        if (IsTrustedDeviceLocked(pending.device_id)) {
+          auto_approved_trusted = true;
+        } else {
+          pending.confirm_token =
+              !pending.request_id.empty()
+                  ? pending.request_id
+                  : ("confirm-" + std::to_string(++next_confirm_request_seq_));
+          needs_confirm = true;
+          pending.deadline_ms = last_tick_ms_ + kWirelessConfirmTimeoutMs;
+          pending_wireless_confirm_ = pending;
+        }
+      }
+    }
+  }
+
+  if (reject_busy) {
+    spdlog::warn("DesktopOrchestrator: rejecting ConnectToExternalDeviceRequest from '{}' "
+                 "while session or confirmation prompt is active",
+                 pending.device_id);
+    ReplyConnectToExternalDevice(pending, false);
+    return;
+  }
+
+  if (version_mismatch) {
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("app-version-mismatch", json::array());
     }
     ReplyConnectToExternalDevice(pending, false);
     return;
-  }
-
-  bool needs_confirm = false;
-  bool auto_approved_trusted = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const bool confirm_setting =
-        JsonBoolField(settings_["general"], "confirmWirelessConnect", true);
-    const bool is_wired = (pending.connection_type == 3 || pending.connection_type == 4);
-    if (guest_mode_ && confirm_setting && !is_wired) {
-      if (IsTrustedDeviceLocked(pending.device_id)) {
-        auto_approved_trusted = true;
-      } else {
-        needs_confirm = true;
-        pending.deadline_ms = last_tick_ms_ + kWirelessConfirmTimeoutMs;
-        pending_wireless_confirm_ = pending;
-      }
-    }
   }
 
   if (needs_confirm) {
@@ -2918,7 +2998,7 @@ void DesktopOrchestrator::HandleCloseDisplayRequest(const json& req) {
 
 void DesktopOrchestrator::HandleStartDisplayStreamingRequest(const json& req) {
   spdlog::info("DesktopOrchestrator: StartDisplayStreamingRequest raw={}",
-               TruncateForLog(req.dump()));
+               TruncateForLog(SafeJsonDump(req)));
   const std::string request_id = JsonStringField(req, "request_id", "");
   json params_in = json::array();
   if (req.contains("streaming_params") && req["streaming_params"].is_array()) {
@@ -3105,7 +3185,7 @@ void DesktopOrchestrator::HandleAddVirtualDisplayRequest(const json& req) {
 
 void DesktopOrchestrator::HandleChangeDisplayStreamingParamRequest(const json& req) {
   spdlog::info("DesktopOrchestrator: ChangeDisplayStreamingParamRequest raw={}",
-               TruncateForLog(req.dump()));
+               TruncateForLog(SafeJsonDump(req)));
   const std::string request_id = JsonStringField(req, "request_id", "");
   json params_in = json::array();
   if (req.contains("streaming_params") && req["streaming_params"].is_array()) {
@@ -3417,6 +3497,8 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
   bool changed = false;
   bool clipboard_changed = false;
   bool new_clipboard = false;
+  bool privacy_changed = false;
+  bool new_privacy = false;
   bool perf_panel_changed = false;
   bool new_perf_panel = false;
   {
@@ -3431,8 +3513,10 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
         changed = true;
       }
       if (d.contains("privacyMode") && d["privacyMode"].is_boolean()) {
+        new_privacy = d["privacyMode"].get<bool>();
+        privacy_changed = true;
         settings_ =
-            SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, d["privacyMode"]);
+            SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, new_privacy);
         changed = true;
       }
     }
@@ -3467,6 +3551,22 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
   }
   if (clipboard_changed && core_adapter_) {
     core_adapter_->SetClipboardSyncEnabled(new_clipboard);
+  }
+  if (privacy_changed) {
+    const bool applied = ApplyPrivacyToPhysicalDisplays(new_privacy);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (new_privacy) {
+      if (applied) {
+        privacy_mode_active_ = true;
+      } else {
+        privacy_mode_active_ = false;
+        settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, false);
+        (void)settings_store_->SaveSettings(settings_);
+        settings_copy = settings_;
+      }
+    } else {
+      privacy_mode_active_ = false;
+    }
   }
   if (perf_panel_changed && ui_sink_) {
     ui_sink_->EmitIpcEvent("set-perf-panel-state", json::array({new_perf_panel}));
@@ -3536,7 +3636,7 @@ void DesktopOrchestrator::HandleUpdateExternalDeviceListEvent(const json& req) {
         discovered_devices_.erase(dev_id);
         continue;
       }
-      auto& entry = discovered_devices_[dev_id];
+      auto& entry = UpsertDiscoveredDeviceLocked(dev_id);
       entry.id = dev_id;
       const std::string dev_name = JsonStringField(dev, "device_name", "");
       if (!dev_name.empty()) {
@@ -3601,7 +3701,7 @@ void DesktopOrchestrator::HandleUpdateDeviceStateEvent(const json& req) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!dev_id.empty()) {
-      auto& entry = discovered_devices_[dev_id];
+      auto& entry = UpsertDiscoveredDeviceLocked(dev_id);
       entry.id = dev_id;
       if (!dev_name.empty()) {
         entry.name = dev_name;
@@ -3730,7 +3830,7 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req,
     hmd_state_.raw_hmd_device_info_json = req.raw_request_json;
 
     if (!req.device_id.empty()) {
-      auto& entry = discovered_devices_[req.device_id];
+      auto& entry = UpsertDiscoveredDeviceLocked(req.device_id);
       entry.id = req.device_id;
       entry.name = req.device_name.empty() ? "PICO Headset" : req.device_name;
       entry.model = req.device_platform.empty() ? "SPARROW" : req.device_platform;
@@ -3916,7 +4016,47 @@ void DesktopOrchestrator::PushChangeConfig(const json& partial_config) {
   if (!partial_config.is_object() || partial_config.empty()) {
     return;
   }
-  SendJsonEventThroughQueue("ChangeConfigEvent", {{"contents", partial_config.dump()}});
+  SendJsonEventThroughQueue("ChangeConfigEvent", {{"contents", SafeJsonDump(partial_config)}});
+}
+
+DesktopOrchestrator::DiscoveredDeviceEntry& DesktopOrchestrator::UpsertDiscoveredDeviceLocked(
+    const std::string& dev_id) {
+  if (auto it = discovered_devices_.find(dev_id); it != discovered_devices_.end()) {
+    it->second.last_seen_seq = ++next_discovered_seq_;
+    return it->second;
+  }
+  while (discovered_devices_.size() >= kMaxDiscoveredDevices) {
+    auto victim = discovered_devices_.end();
+    int best_tier = 4;
+    uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+    for (auto it = discovered_devices_.begin(); it != discovered_devices_.end(); ++it) {
+      const bool is_active_hmd = hmd_connected_ && (it->first == hmd_state_.device_id);
+      const bool is_protected =
+          is_active_hmd || it->second.state_type == 3 || it->second.paired ||
+          IsTrustedDeviceLocked(it->first);
+      int tier = 0;
+      if (!is_protected) {
+        tier = 0;
+      } else if (!is_active_hmd) {
+        tier = 1;
+      } else {
+        tier = 2;
+      }
+      if (tier < best_tier || (tier == best_tier && it->second.last_seen_seq < best_seq)) {
+        best_tier = tier;
+        best_seq = it->second.last_seen_seq;
+        victim = it;
+      }
+    }
+    if (victim == discovered_devices_.end()) {
+      break;
+    }
+    discovered_devices_.erase(victim);
+  }
+  auto& entry = discovered_devices_[dev_id];
+  entry.id = dev_id;
+  entry.last_seen_seq = ++next_discovered_seq_;
+  return entry;
 }
 
 void DesktopOrchestrator::PushConnectVerificationConfig() {

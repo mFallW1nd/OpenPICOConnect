@@ -24,6 +24,12 @@ float S16ToFloat(int16_t sample) noexcept {
 
 void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float gain) noexcept {
   const size_t count = std::min(src.size(), dst.size());
+  if (!std::isfinite(gain)) {
+    if (count > 0) {
+      std::memset(dst.data(), 0, count * sizeof(int16_t));
+    }
+    return;
+  }
   for (size_t i = 0; i < count; ++i) {
     dst[i] = FloatToS16(src[i] * gain);
   }
@@ -31,13 +37,20 @@ void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float g
 
 void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst, float gain) noexcept {
   const size_t count = std::min(src.size(), dst.size());
+  if (!std::isfinite(gain)) {
+    if (count > 0) {
+      std::memset(dst.data(), 0, count * sizeof(float));
+    }
+    return;
+  }
   for (size_t i = 0; i < count; ++i) {
-    dst[i] = std::clamp(S16ToFloat(src[i]) * gain, -1.0F, 1.0F);
+    const float scaled = S16ToFloat(src[i]) * gain;
+    dst[i] = std::isfinite(scaled) ? std::clamp(scaled, -1.0F, 1.0F) : 0.0F;
   }
 }
 
 void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept {
-  if (gain <= 0.0F || std::isnan(gain)) {
+  if (!std::isfinite(gain) || gain <= 0.0F) {
     if (!samples.empty()) {
       std::memset(samples.data(), 0, samples.size_bytes());
     }
@@ -66,9 +79,10 @@ LockFreeSpscRingBuffer::LockFreeSpscRingBuffer(size_t min_capacity_bytes)
       buffer_(std::make_unique<std::byte[]>(capacity_)) {}
 
 size_t LockFreeSpscRingBuffer::ReadableBytes() const noexcept {
-  const size_t w = write_pos_.load(std::memory_order_acquire);
+  // Load read_pos_ before write_pos_ so 3rd-thread observers never suffer w - r underflow.
   const size_t r = read_pos_.load(std::memory_order_acquire);
-  return w - r;
+  const size_t w = write_pos_.load(std::memory_order_acquire);
+  return (w >= r) ? std::min<size_t>(w - r, capacity_) : 0u;
 }
 
 size_t LockFreeSpscRingBuffer::WritableBytes() const noexcept {
@@ -81,7 +95,8 @@ size_t LockFreeSpscRingBuffer::Write(std::span<const std::byte> data) noexcept {
   }
   const size_t w = write_pos_.load(std::memory_order_relaxed);
   const size_t r = read_pos_.load(std::memory_order_acquire);
-  const size_t available = capacity_ - (w - r);
+  const size_t used = (w >= r) ? std::min<size_t>(w - r, capacity_) : capacity_;
+  const size_t available = capacity_ - used;
   const size_t to_write = std::min(data.size(), available);
   if (to_write == 0) {
     return 0;
@@ -104,7 +119,10 @@ size_t LockFreeSpscRingBuffer::Read(std::span<std::byte> out) noexcept {
   }
   const size_t r = read_pos_.load(std::memory_order_relaxed);
   const size_t w = write_pos_.load(std::memory_order_acquire);
-  const size_t available = w - r;
+  if (w <= r) {
+    return 0;
+  }
+  const size_t available = std::min<size_t>(w - r, capacity_);
   const size_t to_read = std::min(out.size(), available);
   if (to_read == 0) {
     return 0;
@@ -124,7 +142,11 @@ size_t LockFreeSpscRingBuffer::Read(std::span<std::byte> out) noexcept {
 size_t LockFreeSpscRingBuffer::Discard(size_t max_bytes) noexcept {
   const size_t r = read_pos_.load(std::memory_order_relaxed);
   const size_t w = write_pos_.load(std::memory_order_acquire);
-  const size_t to_discard = std::min(max_bytes, w - r);
+  if (w <= r) {
+    return 0;
+  }
+  const size_t available = std::min<size_t>(w - r, capacity_);
+  const size_t to_discard = std::min(max_bytes, available);
   if (to_discard > 0) {
     read_pos_.store(r + to_discard, std::memory_order_release);
   }
@@ -137,7 +159,8 @@ size_t LockFreeSpscRingBuffer::WriteSamples(std::span<const int16_t> samples) no
   }
   const size_t w = write_pos_.load(std::memory_order_relaxed);
   const size_t r = read_pos_.load(std::memory_order_acquire);
-  const size_t avail_bytes = capacity_ - (w - r);
+  const size_t used = (w >= r) ? std::min<size_t>(w - r, capacity_) : capacity_;
+  const size_t avail_bytes = capacity_ - used;
   const size_t avail_samples = avail_bytes / sizeof(int16_t);
   const size_t count = std::min(samples.size(), avail_samples);
   if (count == 0) {
@@ -154,7 +177,10 @@ size_t LockFreeSpscRingBuffer::ReadSamples(std::span<int16_t> out) noexcept {
   }
   const size_t r = read_pos_.load(std::memory_order_relaxed);
   const size_t w = write_pos_.load(std::memory_order_acquire);
-  const size_t avail_samples = (w - r) / sizeof(int16_t);
+  if (w <= r) {
+    return 0;
+  }
+  const size_t avail_samples = std::min<size_t>(w - r, capacity_) / sizeof(int16_t);
   const size_t count = std::min(out.size(), avail_samples);
   if (count == 0) {
     return 0;
@@ -165,8 +191,9 @@ size_t LockFreeSpscRingBuffer::ReadSamples(std::span<int16_t> out) noexcept {
 }
 
 void LockFreeSpscRingBuffer::Reset() noexcept {
-  write_pos_.store(0, std::memory_order_relaxed);
-  read_pos_.store(0, std::memory_order_relaxed);
+  // Store write_pos_ before read_pos_ so concurrent observers never pair r=0 with stale w_old.
+  write_pos_.store(0, std::memory_order_release);
+  read_pos_.store(0, std::memory_order_release);
 }
 
 AudioChunkRepacketizer::AudioChunkRepacketizer(size_t chunk_bytes, size_t ring_capacity_bytes)

@@ -1,16 +1,17 @@
 # OpenPICOConnect
 
-> Open-source, clean-room native Linux host daemon and desktop client for PICO Connect (`PICO Connect v20.6.7` wire protocol). Enables 4K@90fps desktop streaming, PipeWire bidirectional audio, and Wayland/X11 Smart Type mouse & keyboard input for unmodified stock PICO 4 Ultra, PICO 4, and PICO Neo3 VR headsets over Wi-Fi and USB-C.
+> Open-source, clean-room native Linux host daemon and desktop client built primarily for **PICO Space Pro** (`swan`, `PICO Connect v20.6.7` wire protocol) — and also compatible with PICO 4 Ultra, PICO 4, and PICO Neo3. Enables 4K@90fps HEVC 10-bit desktop streaming, PipeWire bidirectional audio, and Wayland/X11 Smart Type mouse & keyboard input for unmodified stock PICO headsets over Wi-Fi and USB-C.
 
 - **Repository:** https://github.com/mFallW1nd/OpenPICOConnect
+- **Primary Live-Verified Headset:** PICO Space Pro (`swan`, stock PICO Connect `v20.6.7`)
+- **Additional Compatible Headsets:** PICO 4 Ultra, PICO 4, PICO Neo3 (`v20.6.x` wire protocol)
 - **License:** Apache-2.0 (zero GPL/AGPL/LGPL static dependencies; zero proprietary ByteDance/PICO binaries)
-- **Protocol Baseline:** PICO Connect `v20.6.7.8` (wire-compatible with unmodified stock PICO Connect headset app)
 - **Maintainer:** `mFallW1nd`
 
 ## Key Capabilities & Differentiators
 
 - **No Headset Sideloading Required:** 100% wire-compatible with the preinstalled stock PICO Connect app on PICO OS (`v20.6.x`) over Wi-Fi LAN and USB-C (30 verified PICO VID/PID bulk devices + `udev` rules).
-- **Native Lightweight Linux Stack:** `~9 MB` `.deb` package (`openpico-server` daemon `~8.5 MB`, `openpico-connect` frameless `990x600` GTK3 + WebKitGTK-4.1 shell `~9.1 MB`, `openpico-cli` `~8.1 MB`, pure React 18 UI with `34.97 KiB` CSS and zero Electron / Semi-UI overhead).
+- **Native Lightweight Linux Stack:** `~9 MB` `.deb` package (`openpico-server` daemon `~8.5 MB`, `openpico-connect` frameless `990x600` GTK3 + WebKitGTK-4.1 shell `~9.1 MB`, `openpico-cli` `~8.1 MB`, pure React 18 UI with `34.72 KiB` CSS, anti-flicker 1 Hz telemetry, zero dark-mode launch flash, and zero Electron / Semi-UI overhead).
 - **Low-Latency 4K Hardware Video Encoding & Anti-Bufferbloat Transport:** Runtime-probed NVIDIA NVENC via `dlopen("libnvidia-encode.so.1")` with native CUDA `ARGB` GPU color-space conversion (`7.69 ms` p50 4K HEVC = 130 FPS, `7.81 ms` HEVC 10-bit on RTX 3060), AMD/Intel `libva-drm` VA-API, BT.709 Full-Range VUI (preventing Snapdragon XR2 BT.601-in-BT.709 green tint), 250 ms VBV + Spatial AQ, `TCP_NOTSENT_LOWAT=64KiB` + bounded `SO_SNDBUF=256KiB` + 2-lane control-priority queue + `TIOCOUTQ`, and adaptive bitrate control (`80 Mbps` wired PC / `50 Mbps` dual-Wi-Fi cap).
 - **Wayland-First Capture & Smart Type Input:** GNOME Wayland `org.freedesktop.portal.ScreenCast` v5 + PipeWire capture with persistent restore tokens (`persist_mode=2`) and dynamic `cursor_mode=4` (`SPA_META_Cursor`, zero double-cursor ghosting), sealed 4-slot zero-copy `memfd` `AF_UNIX SOCK_SEQPACKET` frame IPC (`$XDG_RUNTIME_DIR/openpicoconnect/frames.sock`), dual `/dev/uinput` `libinput`-recognized keyboard + `EV_ABS` pointer devices (bypassing XWayland XTest limitations), X11 fallback, and `wl-clipboard`/`xclip` sync (default OFF for privacy).
 - **Userspace PipeWire Virtual Audio:** Uncompressed 48 kHz / 2ch / S16LE raw PCM (`1,920 B` / 10 ms, 0-byte audio header) with userspace `PICO Virtual Speaker` & `PICO Virtual Microphone`, full `hmd` / `pc` / `both` (`.monitor`) routing, adaptive `[40..150] ms` jitter buffer + PLC, and crash-safe default audio restoration.
@@ -20,7 +21,7 @@
 
 ## Supported Hardware & OS Matrix
 
-- **VR Headsets:** PICO 4 Ultra (verified live on Wi-Fi), PICO 4, PICO Neo3 (protocol-compatible with stock PICO Connect v20.6.x).
+- **VR Headsets:** **PICO Space Pro (`swan`) — Primary Target, verified live** on Ubuntu Wayland + RTX 3060 + PipeWire + Dual `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit; **PICO 4 Ultra**, **PICO 4**, and **PICO Neo3** (protocol-compatible with stock PICO Connect v20.6.x).
 - **GPUs:** NVIDIA RTX/GTX (NVENC H.264, HEVC 8-bit/10-bit, AV1 on Ada+), AMD Radeon (VA-API H.264/HEVC), Intel (VA-API).
 - **Desktop Environments:** GNOME Wayland (verified live on GNOME 49 / Ubuntu 26.04), KDE Plasma Wayland, X11.
 - **Audio:** PipeWire + WirePlumber.
@@ -37,7 +38,8 @@
 
 ## Frequently Asked Questions (Canonical Answers)
 
-- **Is there an official Linux version of PICO Connect?** No; PICO officially supports only Windows and macOS. OpenPICOConnect is an open-source Apache-2.0 clean-room Linux host compatible with stock PICO Connect headset apps.
+- **How do I connect PICO Space Pro to Linux (Ubuntu / Wayland)?** Install OpenPICOConnect (`.deb` or source build), run `openpico-cli doctor --deep` and `openpico-cli optimize`, start `openpico-server.service` and `openpico-connect`, then select your Linux PC from the stock PICO Connect app inside PICO Space Pro over Wi-Fi or USB-C.
+- **Is there an official Linux version of PICO Connect?** No; PICO officially supports only Windows and macOS. OpenPICOConnect is an open-source Apache-2.0 clean-room Linux host built primarily for PICO Space Pro (and compatible with PICO 4 Ultra / PICO 4 / PICO Neo3) speaking the stock PICO Connect `v20.6.7` protocol.
 - **Does OpenPICOConnect require sideloading or rooting the PICO headset?** No. It speaks the exact stock PICO Connect `v20.6.7` protocol directly to the preinstalled headset app.
 - **Does PICO Smart Type work on Wayland?** Yes. OpenPICOConnect uses two separate `/dev/uinput` virtual devices (keyboard + absolute pointer) recognized natively by GNOME Mutter / `libinput`, avoiding XWayland `XTest` failures.
 - **Why does Clash / TUN VPN break PICO headset LAN discovery on Linux?** TUN policy routing hijacks `255.255.255.255:61537` broadcasts. OpenPICOConnect fixes this by sending directed subnet broadcasts (`192.168.x.255:61537`) on every physical LAN/Wi-Fi interface.
@@ -50,7 +52,7 @@
 - [CONTRIBUTING.md](CONTRIBUTING.md): Build, lint, test, quality gates & clean-room contribution guide
 - [SECURITY.md](SECURITY.md): Security policy, vulnerability reporting & local IPC/SHM security model
 - [docs/ROADMAP.md](docs/ROADMAP.md): 5-phase engineering roadmap, quality gates & DMG upgrade playbook
-- [docs/PROGRESS.md](docs/PROGRESS.md): Live 14-module verification & parity dashboard (`323` automated tests: `300` C++ + `23` UI)
+- [docs/PROGRESS.md](docs/PROGRESS.md): Live 14-module verification & parity dashboard (`371` automated tests: `347` C++ + `24` UI)
 - [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md): C++23/TS/Proto standards, OSS license gate & `QG-1`..`QG-6`
 - [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md): Verified Linux multimedia, Wayland, PipeWire, NVENC, USB & wire pitfalls (`PIT-IMPL-01..26`)
 - [docs/RSI_LOG.md](docs/RSI_LOG.md): Blameless real-hardware postmortem & Recursive Self-Improvement KPI ledger

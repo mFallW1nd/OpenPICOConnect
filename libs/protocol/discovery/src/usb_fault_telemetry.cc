@@ -82,7 +82,7 @@ std::string UsbFaultTelemetry::SerializeEventJson(const UsbFaultEventRecord& eve
       {"session_last_success_age_ms", event.session_last_success_age_ms},
       {"media_last_success_age_ms", event.media_last_success_age_ms},
   };
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void UsbFaultTelemetry::RecordLayerSuccess(UsbFaultLayer layer, int64_t now_ms) {

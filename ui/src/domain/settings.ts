@@ -515,6 +515,69 @@ export function getAudioOutputOptions(platform: PlatformType): readonly AudioOut
 }
 
 /**
+ * Defensively normalizes `vstChromaKey` so malformed disk JSON (`keyColor` / `historyColors`)
+ * can never crash React rendering or `applySettingsMutation`.
+ */
+export function sanitizeVstChromaKey(raw: unknown): VstChromaKeyConfig {
+  const def = createDefaultVstChromaKey();
+  if (!raw || typeof raw !== 'object') {
+    return def;
+  }
+  const obj = raw as Partial<VstChromaKeyConfig>;
+  const toRgb = (v: unknown): RgbNormalized | null => {
+    if (!Array.isArray(v) || v.length < 3) {
+      return null;
+    }
+    const r = Number(v[0]);
+    const g = Number(v[1]);
+    const b = Number(v[2]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      return null;
+    }
+    const scale = r > 1 || g > 1 || b > 1 ? 255 : 1;
+    const clamp01 = (n: number): number => Math.min(1, Math.max(0, n / scale));
+    return [clamp01(r), clamp01(g), clamp01(b)];
+  };
+  const keyColor = toRgb(obj.keyColor) ?? def.keyColor;
+  const historyColors: RgbNormalized[] = [];
+  if (Array.isArray(obj.historyColors)) {
+    for (const item of obj.historyColors) {
+      const rgb = toRgb(item);
+      if (rgb && historyColors.length < 10) {
+        historyColors.push(rgb);
+      }
+    }
+  }
+  const numOr = (v: unknown, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled,
+    algorithm: numOr(obj.algorithm, def.algorithm),
+    applyStage: numOr(obj.applyStage, def.applyStage),
+    keyColor,
+    similarity: numOr(obj.similarity, def.similarity),
+    smoothness: numOr(obj.smoothness, def.smoothness),
+    spill: numOr(obj.spill, def.spill),
+    saturationGuard: numOr(obj.saturationGuard, def.saturationGuard),
+    svWeight: numOr(obj.svWeight, def.svWeight),
+    transparency: Math.min(1, Math.max(0, numOr(obj.transparency, def.transparency))),
+    debugView: numOr(obj.debugView, def.debugView),
+    historyColors,
+    edgeSmoothing: typeof obj.edgeSmoothing === 'boolean' ? obj.edgeSmoothing : def.edgeSmoothing,
+  };
+}
+
+export function sanitizeIncomingSettings(incoming: Settings): Settings {
+  return {
+    ...incoming,
+    lab: {
+      ...incoming.lab,
+      vstChromaKey: sanitizeVstChromaKey(incoming.lab.vstChromaKey),
+    },
+  };
+}
+
+/**
  * Immutable settings reducer applying single-key or paired-key mutations
  * matching `window.apis.updateSettings(fullSettings, section, keyPath, value)`.
  */
@@ -524,6 +587,7 @@ export function applySettingsMutation(
   keyPath: readonly string[],
   value: SettingMutationValue,
 ): Settings {
+  const safeVst = sanitizeVstChromaKey(prev.lab.vstChromaKey);
   const next: Settings = {
     ...prev,
     game: { ...prev.game, bitrate: { ...prev.game.bitrate } },
@@ -537,9 +601,9 @@ export function applySettingsMutation(
     lab: {
       ...prev.lab,
       vstChromaKey: {
-        ...prev.lab.vstChromaKey,
-        keyColor: [...prev.lab.vstChromaKey.keyColor] as RgbNormalized,
-        historyColors: prev.lab.vstChromaKey.historyColors.map((c) => [...c] as RgbNormalized),
+        ...safeVst,
+        keyColor: [...safeVst.keyColor] as RgbNormalized,
+        historyColors: safeVst.historyColors.map((c) => [...c] as RgbNormalized),
       },
     },
   };
@@ -1216,18 +1280,84 @@ export function extractDesktopTelemetrySummary(
   };
 }
 
+/**
+ * Anti-flicker merge for incoming `UpdateDesktopStreamingStatisticsEvent` snapshots:
+ * carries forward last valid GPU, desktop content_type, stream list, and numeric metrics
+ * when partial updates omit fields so the Performance Panel never flashes `—` or disappears.
+ */
+export function mergeDesktopStreamingStats(
+  prev: DesktopStreamingStats | null,
+  next: DesktopStreamingStats,
+): DesktopStreamingStats {
+  if (!prev) {
+    return next;
+  }
+  const pickField = (
+    nextVal: ProtoInt64 | undefined,
+    prevVal: ProtoInt64 | undefined,
+  ): ProtoInt64 | undefined => (parseProtoInt64(nextVal) !== null ? nextVal : prevVal);
+  const nextContent =
+    next.content_type !== undefined && next.content_type !== '' && next.content_type !== 0
+      ? next.content_type
+      : isDesktopStreamingContentType(prev.content_type)
+        ? prev.content_type
+        : next.content_type;
+  const nextGpu = next.gpu_device_type?.trim() ? next.gpu_device_type : prev.gpu_device_type;
+  const nextStreams =
+    Array.isArray(next.video_stream_stats) && next.video_stream_stats.length > 0
+      ? next.video_stream_stats
+      : prev.video_stream_stats;
+  const merged: DesktopStreamingStats = {};
+  const setNum = (
+    key:
+      | 'bitrate_kbps'
+      | 'frame_rate'
+      | 'total_delay'
+      | 'game_render_time_cost'
+      | 'encode_time_cost'
+      | 'decode_time_cost'
+      | 'transport_delay',
+  ): void => {
+    const val = pickField(next[key], prev[key]);
+    if (val !== undefined) {
+      merged[key] = val;
+    }
+  };
+  setNum('bitrate_kbps');
+  setNum('frame_rate');
+  setNum('total_delay');
+  setNum('game_render_time_cost');
+  setNum('encode_time_cost');
+  setNum('decode_time_cost');
+  setNum('transport_delay');
+  if (nextStreams !== undefined) {
+    merged.video_stream_stats = nextStreams;
+  }
+  if (nextContent !== undefined) {
+    merged.content_type = nextContent;
+  }
+  if (nextGpu !== undefined) {
+    merged.gpu_device_type = nextGpu;
+  }
+  return merged;
+}
+
 export function isUltraSilhouetteDevice(deviceName: string): boolean {
   const upper = deviceName.toUpperCase();
   return upper.includes('4 ULTRA') || upper.includes('SPARROW');
 }
 
-export function isControllerPoseZero(pose: ControllerPose): boolean {
+export function areControllerPosesEqual(a: ControllerPose, b: ControllerPose, eps = 1e-4): boolean {
   return (
-    Math.abs(pose.x) < 1e-4 &&
-    Math.abs(pose.y) < 1e-4 &&
-    Math.abs(pose.z) < 1e-4 &&
-    Math.abs(pose.pitch) < 1e-4 &&
-    Math.abs(pose.yaw) < 1e-4 &&
-    Math.abs(pose.roll) < 1e-4
+    Math.abs(a.x - b.x) < eps &&
+    Math.abs(a.y - b.y) < eps &&
+    Math.abs(a.z - b.z) < eps &&
+    Math.abs(a.pitch - b.pitch) < eps &&
+    Math.abs(a.yaw - b.yaw) < eps &&
+    Math.abs(a.roll - b.roll) < eps
   );
+}
+
+export function isControllerPoseZero(pose: ControllerPose): boolean {
+  return areControllerPosesEqual(pose, ZERO_CONTROLLER_POSE);
 }

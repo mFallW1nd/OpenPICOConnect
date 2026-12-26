@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -74,10 +75,14 @@ struct VideoEncoderParams {
   bool allow_software_fallback = false;
 
   [[nodiscard]] uint32_t EffectiveMinKbps() const noexcept {
-    return min_kbps > 0U ? min_kbps : (target_kbps * 95U) / 100U;
+    if (min_kbps > 0U) return min_kbps;
+    const uint64_t v = (static_cast<uint64_t>(target_kbps) * 95ULL) / 100ULL;
+    return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX));
   }
   [[nodiscard]] uint32_t EffectiveMaxKbps() const noexcept {
-    return max_kbps > 0U ? max_kbps : (target_kbps * 120U) / 100U;
+    if (max_kbps > 0U) return max_kbps;
+    const uint64_t v = (static_cast<uint64_t>(target_kbps) * 120ULL) / 100ULL;
+    return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX));
   }
 };
 

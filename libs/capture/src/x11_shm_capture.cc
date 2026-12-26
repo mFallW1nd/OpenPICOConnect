@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -120,8 +121,19 @@ class X11ShmCapture final : public ICaptureBackend {
   bool StartCapture(uint64_t object_id, double width, double height, int32_t fps,
                     FrameCallback on_frame, ErrorStoppedCallback on_error_stopped,
                     SizeChangeCallback /*on_size_change*/) override {
-    if (width <= 0.0 || height <= 0.0 || fps <= 0) return false;
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0 ||
+        width > 16384.0 || height > 16384.0 || fps <= 0) {
+      return false;
+    }
     StopCapture(object_id);
+
+    uint64_t start_stop_all_epoch = 0;
+    uint64_t start_id_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      start_stop_all_epoch = stop_all_epoch_;
+      start_id_epoch = per_id_stop_epoch_[object_id];
+    }
 
     Display* dpy = XOpenDisplay(nullptr);
     if (dpy == nullptr) return false;
@@ -210,6 +222,15 @@ class X11ShmCapture final : public ICaptureBackend {
       return false;
     }
 
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_all_epoch_ != start_stop_all_epoch ||
+          per_id_stop_epoch_[object_id] != start_id_epoch) {
+        DestroyWorker(std::move(worker));
+        return false;
+      }
+    }
+
     Worker* raw_worker = worker.get();
     worker->thread = std::jthread([raw_worker](std::stop_token st) {
       uint32_t slot = 0;
@@ -249,8 +270,28 @@ class X11ShmCapture final : public ICaptureBackend {
       }
     });
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    workers_[object_id] = std::move(worker);
+    std::unique_ptr<Worker> replaced;
+    bool aborted = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_all_epoch_ != start_stop_all_epoch ||
+          per_id_stop_epoch_[object_id] != start_id_epoch) {
+        aborted = true;
+      } else {
+        if (auto it = workers_.find(object_id); it != workers_.end()) {
+          replaced = std::move(it->second);
+          workers_.erase(it);
+        }
+        workers_[object_id] = std::move(worker);
+      }
+    }
+    if (replaced != nullptr) {
+      DestroyWorker(std::move(replaced));
+    }
+    if (aborted) {
+      DestroyWorker(std::move(worker));
+      return false;
+    }
     return true;
   }
 
@@ -258,6 +299,7 @@ class X11ShmCapture final : public ICaptureBackend {
     std::unique_ptr<Worker> worker;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      ++per_id_stop_epoch_[object_id];
       auto it = workers_.find(object_id);
       if (it == workers_.end()) return;
       worker = std::move(it->second);
@@ -270,6 +312,7 @@ class X11ShmCapture final : public ICaptureBackend {
     std::unordered_map<uint64_t, std::unique_ptr<Worker>> all;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      ++stop_all_epoch_;
       all.swap(workers_);
     }
     for (auto& [id, w] : all) {
@@ -299,22 +342,59 @@ class X11ShmCapture final : public ICaptureBackend {
     FrameCallback on_frame;
     ErrorStoppedCallback on_error_stopped;
     std::jthread thread;
+
+    void CleanupX11Resources() noexcept {
+      if (dpy != nullptr) {
+        if (shm_attached) {
+          XShmDetach(dpy, &shm_info);
+          shm_attached = false;
+        }
+        if (shm_info.shmaddr != nullptr) {
+          shmdt(shm_info.shmaddr);
+          shm_info.shmaddr = nullptr;
+        }
+        if (shm_img != nullptr) {
+          XDestroyImage(shm_img);
+          shm_img = nullptr;
+        }
+        XCloseDisplay(dpy);
+        dpy = nullptr;
+      }
+    }
+
+    ~Worker() {
+      thread.request_stop();
+      if (thread.joinable()) {
+        if (thread.get_id() == std::this_thread::get_id()) {
+          thread.detach();
+        } else {
+          thread.join();
+        }
+      }
+      CleanupX11Resources();
+    }
   };
 
   static void DestroyWorker(std::unique_ptr<Worker> w) {
     if (w == nullptr) return;
     w->thread.request_stop();
-    if (w->thread.joinable()) w->thread.join();
-    if (w->dpy != nullptr) {
-      if (w->shm_attached) XShmDetach(w->dpy, &w->shm_info);
-      if (w->shm_info.shmaddr != nullptr) shmdt(w->shm_info.shmaddr);
-      if (w->shm_img != nullptr) XDestroyImage(w->shm_img);
-      XCloseDisplay(w->dpy);
+    if (w->thread.joinable()) {
+      if (w->thread.get_id() == std::this_thread::get_id()) {
+        // Guard against self-join EDEADLK -> std::terminate if a callback synchronously invokes
+        // StopCapture() from inside the X11 capture thread: hand off teardown to a short reaper.
+        auto holder = std::make_shared<std::unique_ptr<Worker>>(std::move(w));
+        std::thread([holder]() { DestroyWorker(std::move(*holder)); }).detach();
+        return;
+      }
+      w->thread.join();
     }
+    w->CleanupX11Resources();
   }
 
   mutable std::mutex mutex_;
   std::atomic<bool> show_cursor_{false};
+  uint64_t stop_all_epoch_ = 0;
+  std::unordered_map<uint64_t, uint64_t> per_id_stop_epoch_;
   std::unordered_map<uint64_t, std::unique_ptr<Worker>> workers_;
 };
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applySettingsMutation,
+  areControllerPosesEqual,
   BONE_TOGGLE_DEFS,
   buildConnectPayload,
   CONTROLLER_POSE_PRESETS,
@@ -18,6 +19,7 @@ import {
   isDesktopStreamingContentType,
   isSettingsDirty,
   matchVideoStreamStatForDisplay,
+  mergeDesktopStreamingStats,
   normalizeControllerSensitivityForWire,
   normalizeDeviceName,
   normalizeGammaForWire,
@@ -26,6 +28,7 @@ import {
   prependVstHistoryColor,
   RESOLUTION_PRESETS,
   rgbNormalizedToHsv,
+  sanitizeVstChromaKey,
   SUPPORTED_LOCALES,
   VST_COLOR_PRESETS,
   vstSimilarityToTolerance,
@@ -296,5 +299,49 @@ describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
     expect(idleSummary.bitrateKbps).toBe(0);
     expect(idleSummary.bitrateLimitKbps).toBe(61440);
     expect(idleSummary.totalDelayMs).toBeNull();
+
+    // Anti-flicker stats merge carries forward GPU, desktop content_type, streams & missing metrics
+    const prevStats = {
+      bitrate_kbps: '51200',
+      frame_rate: '90',
+      encode_time_cost: '4',
+      transport_delay: '5',
+      decode_time_cost: '6',
+      total_delay: '15',
+      content_type: 'kStreamingContentDesktop',
+      gpu_device_type: 'NVIDIA GeForce RTX 3060',
+      video_stream_stats: streamStats,
+    };
+    const mergedPartial = mergeDesktopStreamingStats(prevStats, {
+      bitrate_kbps: '48000',
+      video_stream_stats: [],
+      gpu_device_type: '',
+    });
+    expect(mergedPartial.bitrate_kbps).toBe('48000');
+    expect(mergedPartial.frame_rate).toBe('90');
+    expect(mergedPartial.decode_time_cost).toBe('6');
+    expect(mergedPartial.gpu_device_type).toBe('NVIDIA GeForce RTX 3060');
+    expect(mergedPartial.content_type).toBe('kStreamingContentDesktop');
+    expect(mergedPartial.video_stream_stats).toEqual(streamStats);
+
+    // Malformed vstChromaKey never throws and normalizes cleanly
+    const safeVst = sanitizeVstChromaKey({
+      enabled: true,
+      keyColor: 'broken',
+      historyColors: null,
+      transparency: Number.NaN,
+    });
+    expect(safeVst.enabled).toBe(true);
+    expect(safeVst.keyColor).toHaveLength(3);
+    expect(safeVst.historyColors).toEqual([]);
+    expect(safeVst.transparency).toBe(1);
+
+    // Key-order-independent 6-axis pose compare
+    expect(
+      areControllerPosesEqual(
+        { x: 3.9, y: 0, z: -6.8, pitch: 13, yaw: 0, roll: 0 },
+        { pitch: 13, roll: 0, x: 3.9, y: 0, yaw: 0, z: -6.8 },
+      ),
+    ).toBe(true);
   });
 });

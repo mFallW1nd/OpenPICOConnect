@@ -1,26 +1,61 @@
 #include "openpico/common/remote_config_store.h"
 
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
 
+#include "openpico/base/log.h"
+
 namespace openpico::common {
 namespace {
 
+constexpr size_t kMaxJsonDepth = 32U;
+
+bool ExceedsMaxDepth(const nlohmann::json& node, size_t remaining_depth) {
+  if (!node.is_structured()) {
+    return false;
+  }
+  if (remaining_depth == 0U) {
+    return true;
+  }
+  for (const auto& child : node) {
+    if (ExceedsMaxDepth(child, remaining_depth - 1U)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void FlattenJsonObject(const nlohmann::json& node, const std::string& prefix,
-                       std::unordered_map<std::string, std::string>& out) {
+                       std::unordered_map<std::string, std::string>& out, size_t depth,
+                       bool* truncated_depth) {
   if (node.is_object()) {
+    if (depth >= kMaxJsonDepth) {
+      if (truncated_depth != nullptr) {
+        *truncated_depth = true;
+      }
+      return;
+    }
     for (auto it = node.begin(); it != node.end(); ++it) {
       std::string next_key =
           prefix.empty() ? it.key() : (prefix + RemoteConfigStore::kPathDelimiter + it.key());
-      FlattenJsonObject(it.value(), next_key, out);
+      FlattenJsonObject(it.value(), next_key, out, depth + 1U, truncated_depth);
     }
     return;
   }
   if (!prefix.empty()) {
-    out[prefix] = node.dump();
+    // Guard recursive nlohmann::json::dump() against deeply nested arrays as well.
+    if (ExceedsMaxDepth(node, kMaxJsonDepth - depth)) {
+      if (truncated_depth != nullptr) {
+        *truncated_depth = true;
+      }
+      return;
+    }
+    out[prefix] = node.dump(-1, ' ', /*ensure_ascii=*/false,
+                            nlohmann::json::error_handler_t::replace);
   }
 }
 
@@ -60,7 +95,12 @@ bool RemoteConfigStore::UpdateFromJsonString(std::string_view json_text) {
   std::unordered_map<std::string, std::string> next_flat;
   std::unordered_map<std::string, bool> next_switches;
 
-  FlattenJsonObject(*settings_it, "", next_flat);
+  bool truncated_depth = false;
+  FlattenJsonObject(*settings_it, "", next_flat, /*depth=*/0U, &truncated_depth);
+  if (truncated_depth) {
+    OPENPICO_LOG_WARN("RemoteConfigStore skipped JSON subtree exceeding max nesting depth ({})",
+                      kMaxJsonDepth);
+  }
 
   const auto sw_it = settings_it->find(std::string(kCodeSwitchPath));
   if (sw_it != settings_it->end() && sw_it->is_object()) {
@@ -126,6 +166,13 @@ int64_t RemoteConfigStore::GetInt(std::string_view pipe_path, int64_t default_va
     return default_val;
   }
   const nlohmann::json parsed = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
+  if (parsed.is_number_unsigned()) {
+    const uint64_t val = parsed.get<uint64_t>();
+    if (val <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return static_cast<int64_t>(val);
+    }
+    return default_val;
+  }
   if (parsed.is_number_integer()) {
     return parsed.get<int64_t>();
   }

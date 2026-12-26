@@ -811,5 +811,88 @@ TEST(UdpProbeSessionTest, Udp2LoopbackInitiatorResponder) {
   tq->Stop();
 }
 
+TEST(BroadcastServerTest, EnforcesPeerCapWithStaleEviction) {
+  BroadcastServerConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.port = 0U;
+  cfg.enable_broadcast = false;
+  cfg.target_host = "127.0.0.1";
+  cfg.peer_expiry_ms = 1500;
+  cfg.max_peers = kMaxBroadcastPeers;
+  auto server = std::make_shared<BroadcastServer>(cfg);
+
+  size_t added_count = 0U;
+  size_t removed_count = 0U;
+  ASSERT_TRUE(server->Start("xre_cap00001", 40000U,
+                            [&](const DiscoveredPeer& /*peer*/, bool added) {
+                              if (added) {
+                                ++added_count;
+                              } else {
+                                ++removed_count;
+                              }
+                            }));
+
+  // Fill table to exact cap (128) with fresh peers at t=1000.
+  for (size_t i = 0; i < kMaxBroadcastPeers; ++i) {
+    const std::string id = "hmd_" + std::to_string(10000000U + i);
+    const auto wire = EncodeBroadcastMessage(id, static_cast<uint16_t>(41000U + i));
+    server->ProcessDatagramAt(wire, "192.168.1.50", 1000);
+  }
+  EXPECT_EQ(server->SnapshotPeers().size(), kMaxBroadcastPeers);
+  EXPECT_EQ(added_count, kMaxBroadcastPeers);
+
+  // 129th fresh peer while all 128 are fresh must be rejected (table stays capped at 128).
+  const auto extra_wire = EncodeBroadcastMessage("hmd_99999999", 49999U);
+  server->ProcessDatagramAt(extra_wire, "192.168.1.99", 1000);
+  EXPECT_EQ(server->SnapshotPeers().size(), kMaxBroadcastPeers);
+  EXPECT_EQ(added_count, kMaxBroadcastPeers);
+
+  // Existing peer endpoint update still succeeds while at cap.
+  const auto update_wire = EncodeBroadcastMessage("hmd_10000000", 42222U);
+  server->ProcessDatagramAt(update_wire, "192.168.1.51", 1200);
+  EXPECT_EQ(server->SnapshotPeers().size(), kMaxBroadcastPeers);
+  EXPECT_EQ(added_count, kMaxBroadcastPeers + 1U);
+
+  // At t=3000 (> 1500 ms after t=1200), all 128 are stale -> stale eviction purges them and
+  // admits the new peer cleanly.
+  server->ProcessDatagramAt(extra_wire, "192.168.1.99", 3000);
+  EXPECT_EQ(removed_count, kMaxBroadcastPeers);
+  const auto snap = server->SnapshotPeers();
+  ASSERT_EQ(snap.size(), 1U);
+  EXPECT_EQ(snap[0].remote_id, "hmd_99999999");
+
+  server->Stop();
+}
+
+TEST(ManualServerTest, EnforcesPendingPeersCapAndBoundedStop) {
+  auto tq = std::make_shared<base::TaskQueue>("manual-cap-test");
+  tq->Start();
+
+  ManualServerConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.bind_port = 0U;
+  cfg.max_pending_peers = kMaxManualPendingPeers;
+  auto server = std::make_shared<ManualServer>(cfg, tq);
+  ASSERT_TRUE(server->Start("xre_manual01", 40000U, nullptr));
+
+  // Record 80 distinct manual peers; oldest 16 must be evicted so pending_peers_ stays <= 64.
+  for (size_t i = 0; i < kMaxManualPendingPeers + 16U; ++i) {
+    ManualDetectLine line{
+        .service_id = "hmd_m" + std::to_string(1000U + i),
+        .tcp_port = static_cast<uint16_t>(45000U + i),
+    };
+    server->RecordManualPeerForTest(line, "192.168.2.10", 1000 + static_cast<int64_t>(i));
+  }
+  const auto snap = server->SnapshotPeers();
+  ASSERT_EQ(snap.size(), kMaxManualPendingPeers);
+  for (const auto& p : snap) {
+    EXPECT_GE(p.last_seen_ms, 1016);
+  }
+
+  // Stop after TaskQueue stops must never deadlock or throw.
+  tq->Stop();
+  EXPECT_NO_THROW(server->Stop());
+}
+
 }  // namespace
 }  // namespace openpico::protocol

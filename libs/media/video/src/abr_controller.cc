@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,22 +12,50 @@ namespace openpico::media::video {
 
 namespace {
 
+constexpr int32_t kMaxAbrBitrateKbps = 2000000;   // 2 Gbps hard upper bound
+constexpr int64_t kMaxAbrWindowMs = 600000;       // 10 min hard upper bound
+constexpr int32_t kMaxAbrLatencyMs = 60000;       // 60 s RTT/jitter ceiling
+
 template <typename T>
 void ReadJsonField(const nlohmann::json& j, const char* key, T* out) {
   const auto it = j.find(key);
   if (it == j.end() || it->is_null()) return;
   if constexpr (std::is_same_v<T, bool>) {
     if (it->is_boolean()) *out = it->get<bool>();
-  } else if constexpr (std::is_integral_v<T>) {
-    if (it->is_number_integer() || it->is_number_unsigned()) {
-      *out = it->get<T>();
+  } else if constexpr (std::is_unsigned_v<T>) {
+    if (it->is_number_unsigned()) {
+      *out = static_cast<T>(std::min<uint64_t>(
+          it->get<uint64_t>(), static_cast<uint64_t>(std::numeric_limits<T>::max())));
+    } else if (it->is_number_integer()) {
+      const int64_t v = it->get<int64_t>();
+      *out = (v <= 0) ? T{0}
+                      : static_cast<T>(std::min<uint64_t>(
+                            static_cast<uint64_t>(v),
+                            static_cast<uint64_t>(std::numeric_limits<T>::max())));
+    }
+  } else if constexpr (std::is_signed_v<T>) {
+    if (it->is_number_integer()) {
+      const int64_t v = it->get<int64_t>();
+      *out = static_cast<T>(std::clamp<int64_t>(
+          v, static_cast<int64_t>(std::numeric_limits<T>::min()),
+          static_cast<int64_t>(std::numeric_limits<T>::max())));
+    } else if (it->is_number_unsigned()) {
+      const uint64_t v = it->get<uint64_t>();
+      *out = static_cast<T>(std::min<uint64_t>(
+          v, static_cast<uint64_t>(std::numeric_limits<T>::max())));
     }
   }
 }
 
 int32_t RoundScaledInt(int32_t value, int32_t pct) noexcept {
   const double scaled = static_cast<double>(value) * static_cast<double>(pct) / 100.0;
-  return static_cast<int32_t>(std::llround(scaled));
+  if (!std::isfinite(scaled)) {
+    return (value >= 0 && pct >= 0) ? std::numeric_limits<int32_t>::max() : 0;
+  }
+  const double clamped = std::clamp(
+      scaled, static_cast<double>(std::numeric_limits<int32_t>::min()),
+      static_cast<double>(std::numeric_limits<int32_t>::max()));
+  return static_cast<int32_t>(std::llround(clamped));
 }
 
 uint32_t MinNonZeroU32(uint32_t a, uint32_t b) noexcept {
@@ -148,6 +177,83 @@ void AbrConfig::MergeFromJson(const nlohmann::json& j) {
                 &tcp_info_initial_backoff_ratio_percent);
   ReadJsonField(j, "abrTcpInfoBackoffRatioPercent", &tcp_info_backoff_ratio_percent);
   ReadJsonField(j, "abrTcpInfoRepeatBackoffWindowMs", &tcp_info_repeat_backoff_window_ms);
+  Sanitize();
+}
+
+void AbrConfig::Sanitize() noexcept {
+  floor_ratio_percent = std::clamp(floor_ratio_percent, 1, 100);
+  floor_min_kbps = std::clamp(floor_min_kbps, 0, kMaxAbrBitrateKbps);
+  floor_max_kbps = std::clamp(floor_max_kbps, floor_min_kbps, kMaxAbrBitrateKbps);
+  floor_high_bitrate_threshold_kbps =
+      std::clamp(floor_high_bitrate_threshold_kbps, 0, kMaxAbrBitrateKbps);
+  floor_high_bitrate_multiplier_percent =
+      std::clamp(floor_high_bitrate_multiplier_percent, 100, 500);
+  backoff_ratio_percent = std::clamp(backoff_ratio_percent, 1, 100);
+
+  sample_ms = std::clamp<int64_t>(sample_ms, 1, kMaxAbrWindowMs);
+  backoff_merge_ms = std::clamp<int64_t>(backoff_merge_ms, 0, kMaxAbrWindowMs);
+  hold_ms = std::clamp<int64_t>(hold_ms, 0, kMaxAbrWindowMs);
+  healthy_stable_ms = std::clamp<int64_t>(healthy_stable_ms, 0, kMaxAbrWindowMs);
+  probe_interval_ms = std::clamp<int64_t>(probe_interval_ms, 0, kMaxAbrWindowMs);
+  validate_ms = std::clamp<int64_t>(validate_ms, 0, kMaxAbrWindowMs);
+
+  recovery_growth_percent = std::clamp(recovery_growth_percent, 1, 500);
+  recovery_min_step_kbps = std::clamp(recovery_min_step_kbps, 1, kMaxAbrBitrateKbps);
+  recovery_mid_gap_kbps = std::clamp(recovery_mid_gap_kbps, 0, kMaxAbrBitrateKbps);
+  recovery_mid_step_kbps = std::clamp(recovery_mid_step_kbps, 1, kMaxAbrBitrateKbps);
+  recovery_near_gap_kbps = std::clamp(recovery_near_gap_kbps, 0, kMaxAbrBitrateKbps);
+  recovery_near_step_kbps = std::clamp(recovery_near_step_kbps, 1, kMaxAbrBitrateKbps);
+  recovery_fine_gap_kbps = std::clamp(recovery_fine_gap_kbps, 0, kMaxAbrBitrateKbps);
+  recovery_fine_step_kbps = std::clamp(recovery_fine_step_kbps, 1, kMaxAbrBitrateKbps);
+  recovery_failure_max_backoff_kbps =
+      std::clamp(recovery_failure_max_backoff_kbps, 0, kMaxAbrBitrateKbps);
+  recovery_failure_initial_hold_ms =
+      std::clamp<int64_t>(recovery_failure_initial_hold_ms, 0, kMaxAbrWindowMs);
+  recovery_failure_max_hold_ms = std::clamp<int64_t>(
+      recovery_failure_max_hold_ms, recovery_failure_initial_hold_ms, kMaxAbrWindowMs);
+
+  hot_update_fail_disable = std::clamp(hot_update_fail_disable, 0, 1000);
+
+  queue_congested_ms = std::clamp<int64_t>(queue_congested_ms, 0, kMaxAbrWindowMs);
+  queue_healthy_ms = std::clamp<int64_t>(queue_healthy_ms, 0, kMaxAbrWindowMs);
+
+  qos_down_ratio_percent = std::clamp(qos_down_ratio_percent, 1, 200);
+  qos_recover_ratio_percent = std::clamp(qos_recover_ratio_percent, 1, 500);
+  qos_stale_ms = std::clamp<int64_t>(qos_stale_ms, 0, kMaxAbrWindowMs);
+  qos_startup_grace_ms = std::clamp<int64_t>(qos_startup_grace_ms, 0, kMaxAbrWindowMs);
+
+  rtt_trigger_min_ms = std::clamp(rtt_trigger_min_ms, 0, kMaxAbrLatencyMs);
+  rtt_trigger_ratio_percent = std::clamp(rtt_trigger_ratio_percent, 100, 1000);
+  rtt_trigger_delta_ms = std::clamp(rtt_trigger_delta_ms, 0, kMaxAbrLatencyMs);
+  rtt_recover_ratio_percent = std::clamp(rtt_recover_ratio_percent, 1, 200);
+
+  udp_probe_stale_ms = std::clamp<int64_t>(udp_probe_stale_ms, 0, kMaxAbrWindowMs);
+  udp_loss_congested_percent = std::clamp(udp_loss_congested_percent, 0, 100);
+  udp_loss_recover_percent = std::clamp(udp_loss_recover_percent, 0, 100);
+  udp_jitter_congested_ms = std::clamp(udp_jitter_congested_ms, 0, kMaxAbrLatencyMs);
+  udp_jitter_recover_ms = std::clamp(udp_jitter_recover_ms, 0, kMaxAbrLatencyMs);
+  udp_delivery_recover_ratio_percent = std::clamp(udp_delivery_recover_ratio_percent, 0, 200);
+  udp_latency_congested_samples = std::clamp(udp_latency_congested_samples, 1, 1000);
+  udp_backoff_ratio_percent = std::clamp(udp_backoff_ratio_percent, 1, 100);
+  udp_backoff_cooldown_ms = std::clamp<int64_t>(udp_backoff_cooldown_ms, 0, kMaxAbrWindowMs);
+
+  skip_encode_on_ms = std::clamp<int64_t>(skip_encode_on_ms, 0, kMaxAbrWindowMs);
+  skip_encode_off_ms = std::clamp<int64_t>(skip_encode_off_ms, 0, kMaxAbrWindowMs);
+  hard_limit_ms = std::clamp<int64_t>(hard_limit_ms, 0, kMaxAbrWindowMs);
+  hard_backoff_ratio_percent = std::clamp(hard_backoff_ratio_percent, 1, 100);
+  hard_backoff_cooldown_ms = std::clamp<int64_t>(hard_backoff_cooldown_ms, 0, kMaxAbrWindowMs);
+  purge_cooldown_ms = std::clamp<int64_t>(purge_cooldown_ms, 0, kMaxAbrWindowMs);
+
+  tcp_info_stale_ms = std::clamp<int64_t>(tcp_info_stale_ms, 0, kMaxAbrWindowMs);
+  tcp_info_flight_utilization_percent = std::clamp(tcp_info_flight_utilization_percent, 1, 200);
+  tcp_info_retransmit_min_bytes =
+      std::min<uint64_t>(tcp_info_retransmit_min_bytes, 1ULL << 30U);
+  tcp_info_retransmit_ratio_percent = std::clamp(tcp_info_retransmit_ratio_percent, 1, 100);
+  tcp_info_initial_backoff_ratio_percent =
+      std::clamp(tcp_info_initial_backoff_ratio_percent, 1, 100);
+  tcp_info_backoff_ratio_percent = std::clamp(tcp_info_backoff_ratio_percent, 1, 100);
+  tcp_info_repeat_backoff_window_ms =
+      std::clamp<int64_t>(tcp_info_repeat_backoff_window_ms, 0, kMaxAbrWindowMs);
 }
 
 void TcpInfoDeltaTracker::Reset() noexcept {
@@ -214,6 +320,7 @@ void TcpInfoDeltaTracker::ConsumeDeltas() noexcept {
 
 void AbrController::SetConfig(const AbrConfig& config) noexcept {
   config_ = config;
+  config_.Sanitize();
   if (ceiling_kbps_ > 0) {
     floor_kbps_ = ComputeFloorKbps(ceiling_kbps_);
     target_kbps_ = std::clamp(target_kbps_, floor_kbps_, ceiling_kbps_);
@@ -221,7 +328,7 @@ void AbrController::SetConfig(const AbrConfig& config) noexcept {
 }
 
 void AbrController::SetEnabled(bool enabled, int32_t ceiling_kbps, bool is_tcp, int64_t now_ms) {
-  ceiling_kbps_ = std::max(0, ceiling_kbps);
+  ceiling_kbps_ = std::clamp(ceiling_kbps, 0, kMaxAbrBitrateKbps);
   floor_kbps_ = ComputeFloorKbps(ceiling_kbps_);
   // Upstream gate: ABR activates ONLY on TCP3 connections with ceiling > 0.
   enabled_ = enabled && is_tcp && (ceiling_kbps_ > 0);
@@ -232,7 +339,7 @@ void AbrController::SetEnabled(bool enabled, int32_t ceiling_kbps, bool is_tcp, 
 }
 
 void AbrController::SetCeilingKbps(int32_t ceiling_kbps, int64_t now_ms) {
-  ceiling_kbps_ = std::max(0, ceiling_kbps);
+  ceiling_kbps_ = std::clamp(ceiling_kbps, 0, kMaxAbrBitrateKbps);
   floor_kbps_ = ComputeFloorKbps(ceiling_kbps_);
   if (ceiling_kbps_ == 0) {
     enabled_ = false;
@@ -256,18 +363,24 @@ void AbrController::SetCeilingKbps(int32_t ceiling_kbps, int64_t now_ms) {
 int32_t AbrController::ComputeFloorKbps(int32_t ceiling_kbps) const noexcept {
   if (ceiling_kbps <= 0) return 0;
   const int32_t ratio_base = RoundScaledInt(ceiling_kbps, config_.floor_ratio_percent);
-  const int32_t clamped_base =
-      std::clamp(ratio_base, config_.floor_min_kbps, config_.floor_max_kbps);
+  const int32_t lo = std::max(0, config_.floor_min_kbps);
+  const int32_t hi = std::max(lo, config_.floor_max_kbps);
+  const int32_t clamped_base = std::clamp(ratio_base, lo, hi);
   const int32_t mult = (ceiling_kbps >= config_.floor_high_bitrate_threshold_kbps)
                            ? config_.floor_high_bitrate_multiplier_percent
                            : 100;
   const int32_t scaled = RoundScaledInt(clamped_base, mult);
-  return std::min(ceiling_kbps, scaled);
+  return std::clamp(scaled, 0, ceiling_kbps);
 }
 
 int64_t AbrController::HardLimitBytes() const noexcept {
   if (target_kbps_ <= 0 || config_.hard_limit_ms <= 0) return 0;
-  return (static_cast<int64_t>(target_kbps_) * config_.hard_limit_ms) / 8LL;
+  const uint64_t kbps_u = static_cast<uint64_t>(target_kbps_);
+  const uint64_t ms_u =
+      static_cast<uint64_t>(std::min<int64_t>(config_.hard_limit_ms, kMaxAbrWindowMs));
+  const uint64_t limit_u = (kbps_u * ms_u) / 8ULL;
+  return static_cast<int64_t>(
+      std::min<uint64_t>(limit_u, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
 }
 
 bool AbrController::ShouldDropAtEnqueue(int64_t queued_send_bytes,
@@ -491,8 +604,13 @@ AbrTickResult AbrController::Tick(const AbrSampleInput& input) {
           std::clamp(std::max(last_validated_kbps_, drop_limit), floor_kbps_, ceiling_kbps_);
       const uint32_t shift = static_cast<uint32_t>(std::min(recovery_failure_count_, 10));
       ++recovery_failure_count_;
-      const int64_t backoff_hold = config_.recovery_failure_initial_hold_ms << shift;
-      current_hold_ms_ = std::min(config_.recovery_failure_max_hold_ms, backoff_hold);
+      const uint64_t base_hold =
+          static_cast<uint64_t>(std::max<int64_t>(0, config_.recovery_failure_initial_hold_ms));
+      const uint64_t max_hold =
+          static_cast<uint64_t>(std::max<int64_t>(0, config_.recovery_failure_max_hold_ms));
+      const uint64_t shifted_hold =
+          (base_hold > (max_hold >> shift)) ? max_hold : (base_hold << shift);
+      current_hold_ms_ = static_cast<int64_t>(std::min(max_hold, shifted_hold));
       hold_enter_ms_ = now_ms;
       state_ = AbrState::kHold;
       res.decision = (target_kbps_ < old_target) ? AbrDecision::kDown : AbrDecision::kHold;
@@ -676,11 +794,17 @@ std::vector<StreamBitrateAllocation> AbrController::AllocateStreamBitrates(
     prev_min = cur_min;
     prev_max = cur_max;
 
+    auto clamp_kbps_to_bps = [](int64_t kbps) noexcept -> uint32_t {
+      if (kbps <= 0) return 0U;
+      const uint64_t bps = static_cast<uint64_t>(kbps) * 1000ULL;
+      return static_cast<uint32_t>(std::min<uint64_t>(bps, UINT32_MAX));
+    };
+
     StreamBitrateAllocation alloc{};
     alloc.stream_id = stream_weights[i].first;
-    alloc.target_bps = static_cast<uint32_t>(share_target * 1000LL);
-    alloc.min_bps = static_cast<uint32_t>(share_min * 1000LL);
-    alloc.max_bps = static_cast<uint32_t>(share_max * 1000LL);
+    alloc.target_bps = clamp_kbps_to_bps(share_target);
+    alloc.min_bps = clamp_kbps_to_bps(share_min);
+    alloc.max_bps = clamp_kbps_to_bps(share_max);
     out.push_back(std::move(alloc));
   }
   return out;

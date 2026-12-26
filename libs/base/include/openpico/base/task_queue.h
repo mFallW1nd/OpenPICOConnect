@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +42,9 @@ class TaskQueue : public std::enable_shared_from_this<TaskQueue> {
 
   void Start();
   void Stop();
+  // Blocks (bounded) until any in-progress Stop() finishes joining worker threads.
+  // Safe to call from non-worker threads before direct fallback socket/acceptor close.
+  bool WaitUntilStopped(std::chrono::milliseconds max_wait = std::chrono::milliseconds(500)) const;
 
   [[nodiscard]] bool IsRunning() const noexcept {
     return running_.load(std::memory_order_acquire);
@@ -64,11 +69,21 @@ class TaskQueue : public std::enable_shared_from_this<TaskQueue> {
   std::string name_;
   size_t thread_count_ = 1;
   std::shared_ptr<State> state_;
+  std::mutex lifecycle_mutex_;
   std::unique_ptr<WorkGuard> work_guard_;
   mutable std::mutex workers_mutex_;
   std::vector<std::jthread> workers_;
   std::vector<std::thread::id> worker_ids_;
+  mutable std::mutex stopped_mutex_;
+  mutable std::condition_variable stopped_cv_;
+  std::atomic<bool> workers_active_{false};
   std::atomic<bool> running_{false};
 };
+
+// Waits for a promise posted to a TaskQueue strand with a bounded timeout and early exit if the
+// TaskQueue stops before running the handler (preventing Close()/Stop() circular deadlocks).
+[[nodiscard]] bool WaitForTaskQueueFuture(
+    const TaskQueue& queue, std::future<void>& fut,
+    std::chrono::milliseconds max_wait = std::chrono::milliseconds(500));
 
 }  // namespace openpico::base

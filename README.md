@@ -5,8 +5,8 @@
 <h1 align="center">OpenPICOConnect</h1>
 
 <p align="center">
-  <strong>Native Linux host daemon &amp; desktop client for PICO Connect</strong><br />
-  4K@90fps desktop streaming, PipeWire audio &amp; Smart Type input for PICO 4 Ultra / PICO 4 over Wi-Fi &amp; USB — 100% wire-compatible with the stock PICO headset app.
+  <strong>Native Linux client &amp; daemon for PICO Space Pro</strong><br />
+  4K@90fps desktop streaming, PipeWire audio &amp; Smart Type input over Wi-Fi &amp; USB — 100% wire-compatible with stock PICO Connect (also compatible with PICO 4 Ultra / PICO 4 / PICO Neo3).
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
   <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
-  <img src="https://img.shields.io/badge/Tests-323%20Passing-08CB6D.svg" alt="Tests: 323 Passing" />
+  <img src="https://img.shields.io/badge/Tests-371%20Passing-08CB6D.svg" alt="Tests: 371 Passing" />
 </p>
 
 ---
@@ -60,13 +60,13 @@
 
 ## Why OpenPICOConnect?
 
-PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is a clean-room, open-source Linux host built from byte-verified protocol analysis of `PICO Connect v20.6.7.8` — designed to work out of the box with the **unmodified stock PICO Connect app** preinstalled on PICO headsets.
+PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is a clean-room, open-source Linux host built primarily for **PICO Space Pro** (`swan`, `PICO Connect v20.6.7.8`) — and also wire-compatible with **PICO 4 Ultra**, **PICO 4**, and **PICO Neo3** — working out of the box with the **unmodified stock PICO Connect app** preinstalled on PICO headsets.
 
 | Feature | Official PICO Connect (macOS / Windows) | OpenPICOConnect (Linux) |
 |---|---|---|
 | **Headset Compatibility** | Stock PICO Connect headset app | **Stock PICO Connect headset app** (zero sideloading, zero root, zero ADB hacks) |
 | **Linux Support** | None | **Native Linux** (Wayland-first + X11 fallback, `systemd --user`, `udev`) |
-| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb`** (GTK3 + WebKitGTK-4.1, pure React 18, **`34.97 KiB` CSS**, zero Electron) |
+| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb`** (GTK3 + WebKitGTK-4.1, pure React 18, **`34.72 KiB` CSS**, zero Electron) |
 | **4K Hardware Encoding** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC** (`7.69 ms` 4K HEVC = **130 FPS**, `7.81 ms` HEVC 10-bit on RTX 3060) + **AMD/Intel VA-API** + BT.709 Full-Range VUI + 250 ms VBV &amp; Spatial AQ |
 | **Wayland Capture &amp; Input** | N/A | **GNOME ScreenCast v5 + PipeWire** + zero-copy `memfd` IPC + **dual `/dev/uinput` Smart Type** + `wl-clipboard` |
 | **Virtual Audio** | CoreAudio HAL / Windows driver | **Userspace PipeWire** 48 kHz virtual speaker &amp; mic (`hmd`/`pc`/`both` `.monitor`) + crash-safe default restore |
@@ -80,7 +80,8 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 
 | Category | Status | Details |
 |---|---|---|
-| **Headsets** | Live Verified / Protocol-Compatible | **PICO 4 Ultra** (`swan`, verified live over Wi-Fi), **PICO 4**, **PICO Neo3** (stock PICO Connect v20.6.x protocol) |
+| **PICO Space Pro (`swan`)** | **Primary Target — Live Verified** | Verified live on Ubuntu Wayland + RTX 3060 + PipeWire + Dual `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit (stock PICO Connect `v20.6.7`) |
+| **Other PICO Headsets** | Protocol-Compatible | **PICO 4 Ultra**, **PICO 4**, **PICO Neo3** (stock PICO Connect `v20.6.x` wire protocol) |
 | **GPUs &amp; Encoders** | Live Verified | **NVIDIA** (NVENC H.264 / HEVC 8-bit &amp; 10-bit / AV1 on Ada+ via runtime `dlopen`, verified on RTX 3060), **AMD** (VA-API H.264 / HEVC, verified on RDNA/VCN), **Intel** (VA-API) |
 | **Desktops** | Live Verified / Supported | **GNOME Wayland** (live-verified on GNOME 49 / Ubuntu 26.04), **KDE Plasma Wayland**, **X11** (`XShm` / `XRandR` / `XTest`) |
 | **Audio** | Live Verified | **PipeWire + WirePlumber** (48 kHz stereo S16LE virtual speaker &amp; microphone, zero kernel modules) |
@@ -155,13 +156,13 @@ cmake --build build/pkg
 (cd build/pkg && cpack -G "TGZ;DEB")
 ```
 
-#### 5. Test Suites, Sanitizers &amp; Lint Gates (`323` Automated Tests)
+#### 5. Test Suites, Sanitizers &amp; Lint Gates (`371` Automated Tests)
 ```bash
 # Unified CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + smoke + CPack)
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# Or run individual gates (300 C++ GTests incl. 2-process ffmpeg E2E + 23 UI Vitest):
+# Or run individual gates (347 C++ GTests incl. 2-process ffmpeg E2E + 24 UI Vitest):
 for preset in debug release asan-ubsan tsan; do
   cmake --preset "$preset"
   cmake --build --preset "$preset"
@@ -176,11 +177,11 @@ done
 
 ## Frequently Asked Questions (FAQ)
 
-### Is there an official Linux version of PICO Connect?
-No. PICO officially ships PICO Connect host software only for Windows and macOS. **OpenPICOConnect** is an independent, Apache-2.0 clean-room Linux host implementation that speaks the exact `PICO Connect v20.6.7` wire protocol so Linux desktop users can stream to PICO VR headsets natively.
+### Is there an official Linux version of PICO Connect for PICO Space Pro?
+No. PICO officially ships PICO Connect host software only for Windows and macOS. **OpenPICOConnect** is an independent, Apache-2.0 clean-room Linux host implementation built primarily for **PICO Space Pro** (`swan`) — and wire-compatible with PICO 4 Ultra / PICO 4 / PICO Neo3 — speaking the exact `PICO Connect v20.6.7` protocol natively on Linux.
 
-### How do I connect PICO 4 Ultra to Linux (Ubuntu / Wayland)?
-Install OpenPICOConnect (`.deb` or source build), start `openpico-server.service` and `openpico-connect`, ensure your Linux PC and PICO 4 Ultra are on the same LAN (or connected over USB-C), and open the stock PICO Connect app inside the headset. Approve the one-time wireless pairing prompt (remembered automatically in `general.trustedDevices`), grant the GNOME ScreenCast portal share dialog once (saved via `persist_mode=2`), and your desktop streams at up to 4K@90fps with audio and input.
+### How do I connect PICO Space Pro to Linux (Ubuntu / Wayland)?
+Install OpenPICOConnect (`.deb` or source build), start `openpico-server.service` and `openpico-connect`, ensure your Linux PC and **PICO Space Pro** (or PICO 4 Ultra / PICO 4) are on the same LAN (or connected over USB-C), and open the stock PICO Connect app inside the headset. Approve the one-time wireless pairing prompt (remembered automatically in `general.trustedDevices`), grant the GNOME ScreenCast portal share dialog once (saved via `persist_mode=2`), and your desktop streams at up to 4K@90fps HEVC 10-bit with PipeWire audio and Wayland Smart Type input.
 
 ### Do I need to install or sideload anything on my PICO headset?
 No. OpenPICOConnect is 100% wire-compatible with the **unmodified, preinstalled PICO Connect app** on PICO OS (`v20.6.x`). No APK sideloading, developer mode, ADB forwarding, or headset root is required.
@@ -245,7 +246,7 @@ flowchart TB
 | Document | Purpose |
 |---|---|
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 5-phase engineering roadmap, dependency DAG, risk register, 6 permanent quality gates, and reusable `v20.7.x+` upgrade playbook |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package &amp; 14-module tracker, feature parity matrix, and verified test ledger (`323` tests) |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package &amp; 14-module tracker, feature parity matrix, and verified test ledger (`371` tests) |
 | [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | C++23 / TypeScript / Protobuf standards, sanitizers, OSS license gate (§9), and 6 Permanent Structural Quality Gates (`QG-1`..`QG-6`) |
 | [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Battle-tested troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-WIRE-01..11`, `PIT-IMPL-01..26`) |
 | [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem, before/after KPI benchmarks, and Recursive Self-Improvement ledger |

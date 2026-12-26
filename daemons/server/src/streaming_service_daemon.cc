@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -298,6 +299,14 @@ std::string FormatDisplayParamsForLog(
   return oss.str();
 }
 
+uint32_t SafeFloatDimensionToU32(float v) noexcept {
+  if (!std::isfinite(v) || v < 64.0F) {
+    return 0U;
+  }
+  const float clamped = std::min(v, 65536.0F);
+  return static_cast<uint32_t>(std::lround(clamped));
+}
+
 std::vector<VideoDisplayRequest> BuildDisplayRequests(
     const google::protobuf::RepeatedPtrField<ps_rpc::pico_connect::DisplayStreamingParam>& params,
     std::string_view config_json, bool allow_default_if_empty) {
@@ -320,17 +329,23 @@ std::vector<VideoDisplayRequest> BuildDisplayRequests(
 
     uint32_t res_w = 0U;
     uint32_t res_h = 0U;
-    if (p.has_resolution() && p.resolution().width() >= 64.0F &&
-        p.resolution().height() >= 64.0F) {
-      res_w = static_cast<uint32_t>(p.resolution().width());
-      res_h = static_cast<uint32_t>(p.resolution().height());
+    if (p.has_resolution()) {
+      const uint32_t w = SafeFloatDimensionToU32(p.resolution().width());
+      const uint32_t h = SafeFloatDimensionToU32(p.resolution().height());
+      if (w >= 64U && h >= 64U) {
+        res_w = w;
+        res_h = h;
+      }
     }
     uint32_t cap_w = 0U;
     uint32_t cap_h = 0U;
-    if (p.has_capture_resolution() && p.capture_resolution().width() >= 64.0F &&
-        p.capture_resolution().height() >= 64.0F) {
-      cap_w = static_cast<uint32_t>(p.capture_resolution().width());
-      cap_h = static_cast<uint32_t>(p.capture_resolution().height());
+    if (p.has_capture_resolution()) {
+      const uint32_t w = SafeFloatDimensionToU32(p.capture_resolution().width());
+      const uint32_t h = SafeFloatDimensionToU32(p.capture_resolution().height());
+      if (w >= 64U && h >= 64U) {
+        cap_w = w;
+        cap_h = h;
+      }
     }
 
     // Prefer capture_resolution when resolution is absent or larger than capture_resolution
@@ -398,16 +413,20 @@ bool TryExtractDynamicCommand(const ps_rpc::EventMessage& event, std::string* ou
   return true;
 }
 
-void MergeJsonObjects(nlohmann::json& dst, const nlohmann::json& patch) {
-  if (!patch.is_object()) {
+constexpr int kMaxJsonMergeDepth = 32;
+
+void MergeJsonObjects(nlohmann::json& dst, const nlohmann::json& patch, int depth = 0) {
+  if (!patch.is_object() || depth >= kMaxJsonMergeDepth) {
     return;
   }
   if (!dst.is_object()) {
     dst = nlohmann::json::object();
   }
   for (auto it = patch.begin(); it != patch.end(); ++it) {
-    if (it.value().is_object() && dst.contains(it.key()) && dst[it.key()].is_object()) {
-      MergeJsonObjects(dst[it.key()], it.value());
+    if (it.value().is_object()) {
+      if (depth + 1 < kMaxJsonMergeDepth) {
+        MergeJsonObjects(dst[it.key()], it.value(), depth + 1);
+      }
     } else {
       dst[it.key()] = it.value();
     }
@@ -421,7 +440,9 @@ std::string MergeConfigJsonString(std::string_view base_json, std::string_view p
   }
   const nlohmann::json patch = nlohmann::json::parse(patch_json, nullptr, false);
   if (patch.is_discarded() || !patch.is_object()) {
-    return base.empty() ? std::string(patch_json) : base.dump();
+    return base.empty()
+               ? std::string(patch_json)
+               : base.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   }
   // When a desktop patch updates bitrate via one unit key, clear stale alias keys so the
   // newly patched unit takes effect immediately (e.g. bitrateMbps overrides prior bitrateKbps).
@@ -437,7 +458,7 @@ std::string MergeConfigJsonString(std::string_view base_json, std::string_view p
     }
   }
   MergeJsonObjects(base, patch);
-  return base.dump();
+  return base.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 class LocalSessionObserverBridge final : public base::ITransportSessionObserver {
@@ -949,11 +970,8 @@ void StreamingServiceDaemon::StopLocked() {
     remote_config_manager_->SetUpdatedCallback(nullptr);
   }
 
-  if (session_runtime_) {
-    session_runtime_->SetEventStreamNotifyCallback(nullptr);
-    session_runtime_->Shutdown();
-  }
-
+  // Stop peer_manager_ (USB2/TCP3 threads) and task_queue_ BEFORE session_runtime_->Shutdown()
+  // so no in-flight HMD or local IPC callbacks can resurrect a session after Shutdown().
   if (peer_manager_) {
     peer_manager_->SetObserver({});
     peer_manager_->PicoConnectSwitch()->SetPeerEventCallback(nullptr);
@@ -967,6 +985,11 @@ void StreamingServiceDaemon::StopLocked() {
 
   if (task_queue_ && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
+  }
+
+  if (session_runtime_) {
+    session_runtime_->SetEventStreamNotifyCallback(nullptr);
+    session_runtime_->Shutdown();
   }
 
   if (!pipe_to_unlink.empty()) {
@@ -1064,7 +1087,7 @@ std::string StreamingServiceDaemon::StatusJson() const {
   }
   j["connected_peers"] = peers_arr.size();
   j["peers"] = std::move(peers_arr);
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 bool StreamingServiceDaemon::HasPrimaryLocalClient() const {
@@ -1239,7 +1262,10 @@ bool StreamingServiceDaemon::HandleLocalDynamicCommandAction(const ps_rpc::Event
   const std::string action = action_it->get<std::string>();
 
   if (action == "connect_device") {
-    const std::string device_id = j.value("device_id", std::string{});
+    std::string device_id;
+    if (auto it = j.find("device_id"); it != j.end() && it->is_string()) {
+      device_id = it->get<std::string>();
+    }
     if (device_id.empty() || !peer_manager_) {
       return true;
     }
@@ -1280,8 +1306,15 @@ bool StreamingServiceDaemon::HandleLocalDynamicCommandAction(const ps_rpc::Event
   }
 
   if (action == "connect_manual_ip") {
-    const std::string raw_ip = j.value("ip", std::string{});
-    const uint16_t json_port = static_cast<uint16_t>(std::clamp(j.value("port", 0), 0, 65535));
+    std::string raw_ip;
+    if (auto it = j.find("ip"); it != j.end() && it->is_string()) {
+      raw_ip = it->get<std::string>();
+    }
+    int64_t raw_port = 0;
+    if (auto it = j.find("port"); it != j.end() && it->is_number_integer()) {
+      raw_port = it->get<int64_t>();
+    }
+    const uint16_t json_port = static_cast<uint16_t>(std::clamp<int64_t>(raw_port, 0, 65535));
     if (raw_ip.empty() || !peer_manager_) {
       return true;
     }
@@ -1738,8 +1771,9 @@ void StreamingServiceDaemon::HandleLocalClientConnect(
         SendEventToLocalSession(client, protocol::switch_types::kPicoConnect, *ev);
       }
     }
+    std::error_code fs_ec;
     if (remote_config_manager_ && !remote_config_manager_->CacheFilePath().empty() &&
-        std::filesystem::exists(remote_config_manager_->CacheFilePath())) {
+        std::filesystem::exists(remote_config_manager_->CacheFilePath(), fs_ec) && !fs_ec) {
       ps_rpc::pico_connect::RemoteConfigChangedEvent rc_ev;
       rc_ev.set_file_path(remote_config_manager_->CacheFilePath().string());
       if (auto ev = protocol::MakeEventMessage(rc_ev)) {
@@ -2261,6 +2295,12 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
             event);
     if (parsed.has_value() && session_runtime_) {
       session_runtime_->RecordHmdDesktopStreamingStats(*parsed);
+      if (session_runtime_->IsActive() && config_.desktop_stats_interval_ms > 0U) {
+        // Active desktop session: let the single steady 1 Hz BuildDesktopStreamingStatsProto()
+        // timer emit ONE authoritative, merged, flicker-free UpdateDesktopStreamingStatisticsEvent
+        // instead of racing competing raw HMD and PC snapshots.
+        return;
+      }
       session_runtime_->EnrichHmdDesktopStreamingStats(&(*parsed));
       SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *parsed);
       return;
@@ -2764,7 +2804,8 @@ void StreamingServiceDaemon::HandleEventStreamNotifyFromHmd(const ps_rpc::EventM
   nlohmann::json dyn_json;
   if (TryExtractDynamicCommand(event, &cmd_name, &dyn_json)) {
     if (cmd_name == protocol::dynamic_commands::kStreamingQosSample && session_runtime_) {
-      session_runtime_->ProcessStreamingQosSample(dyn_json.dump());
+      session_runtime_->ProcessStreamingQosSample(
+          dyn_json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
       return;
     }
     if (cmd_name == protocol::dynamic_commands::kHmdScreenState && session_runtime_) {

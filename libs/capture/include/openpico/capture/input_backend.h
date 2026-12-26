@@ -59,6 +59,15 @@ class IInputBackend {
                                                                     bool has_libei_socket);
 [[nodiscard]] std::unique_ptr<IInputBackend> CreateBestInputBackend();
 
+namespace detail {
+
+// Guards against NaN/Inf poisoning and clamps integer scroll step emission to [-max_steps,
+// max_steps], returning 0 and resetting non-finite accumulators safely.
+[[nodiscard]] int ConsumeClampedScrollSteps(double* accumulator, double delta,
+                                            int max_steps) noexcept;
+
+}  // namespace detail
+
 // Logical display rectangle in desktop compositor coordinates for absolute pointer mapping.
 struct DisplayGeometry {
   uint64_t display_id = 0;

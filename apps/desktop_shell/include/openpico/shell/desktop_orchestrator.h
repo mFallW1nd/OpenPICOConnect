@@ -78,6 +78,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   static constexpr int64_t kWirelessConfirmTimeoutMs = 30000;
   static constexpr int64_t kServiceReconnectIntervalMs = 15000;
   static constexpr int64_t kNetworkPollIntervalMs = 1000;
+  static constexpr size_t kMaxDiscoveredDevices = 64U;
 
   DesktopOrchestrator(std::unique_ptr<SettingsStore> settings_store,
                       std::unique_ptr<IConnectCoreAdapter> core_adapter,
@@ -143,6 +144,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
  private:
   struct PendingConnectRequest {
     std::string request_id;
+    std::string confirm_token;
     std::string raw_request_json;
     int32_t connection_type = 0;
     std::string device_id;
@@ -179,6 +181,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
     bool paired = false;
     int32_t state_type = 0;
     std::optional<int32_t> battery_pct;
+    uint64_t last_seen_seq = 0;
   };
 
   // Outgoing JSON event sender honoring VirtualDisplayQueue buffering (`ac` SFI#84649).
@@ -226,6 +229,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   void EmitNetworkInterfaceUpdate();
   void EmitVirtualDisplaysUpdate();
   void EmitDiscoveredDevicesUpdate();
+  [[nodiscard]] DiscoveredDeviceEntry& UpsertDiscoveredDeviceLocked(const std::string& dev_id);
   [[nodiscard]] nlohmann::json BuildDiscoveredDevicesJsonLocked() const;
   void RefreshCachedCodecSupport(bool force_refresh);
   void ApplyAutostartDesktopEntry(bool enabled) const;
@@ -270,6 +274,8 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   int32_t virtual_keyboard_state_ = 0;
   int32_t manual_detect_port_ = 0;
   uint64_t next_virtual_internal_id_ = 1;
+  uint64_t next_discovered_seq_ = 0;
+  uint64_t next_confirm_request_seq_ = 0;
   int64_t last_tick_ms_ = 0;
   int64_t next_reconnect_ms_ = 0;
   int64_t next_network_poll_ms_ = 0;

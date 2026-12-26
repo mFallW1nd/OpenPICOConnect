@@ -30,24 +30,40 @@ describe('Offscreen VR Overlay (880x600 Dark VR Theme)', () => {
     expect(resetBtn).toBeDisabled();
     expect(document.querySelectorAll('input[type="range"]')).toHaveLength(0);
 
-    // Apply Beat Saber / Rhythm preset (nr)
-    fireEvent.click(screen.getByTestId('pose-preset-nr'));
+    // Apply Beat Saber / Rhythm preset (nr) -> marks chip active
+    const nrPreset = screen.getByTestId('pose-preset-nr');
+    fireEvent.click(nrPreset);
+    expect(nrPreset).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByTestId('pose-val-x')).toHaveTextContent('3.9 cm');
     expect(screen.getByTestId('pose-val-z')).toHaveTextContent('-6.8 cm');
     expect(screen.getByTestId('pose-val-pitch')).toHaveTextContent('13 °');
     expect(resetBtn).not.toBeDisabled();
 
-    // Sync protocol: main sends stale pose -> renderer pushes back current localPose
-    const beforeCount = bridge
+    // Re-ordered C++ nlohmann::json alphabetical keys with equal values MUST NOT re-send (zero fsync loop!)
+    const beforeEchoCount = bridge
       .getSentLog()
       .filter((entry) => entry.channel === 'update-device-pose').length;
     act(() => {
+      bridge.emit('update-controller-pose', {
+        pitch: 13,
+        roll: 0,
+        x: 3.9,
+        y: 0,
+        yaw: 0,
+        z: -6.8,
+      });
+    });
+    expect(
+      bridge.getSentLog().filter((entry) => entry.channel === 'update-device-pose').length,
+    ).toBe(beforeEchoCount);
+
+    // Sync protocol: main sends genuinely stale pose -> renderer pushes back current localPose
+    act(() => {
       bridge.emit('update-controller-pose', { x: 0, y: 0, z: 0, pitch: 0, yaw: 0, roll: 0 });
     });
-    const afterCount = bridge
-      .getSentLog()
-      .filter((entry) => entry.channel === 'update-device-pose').length;
-    expect(afterCount).toBe(beforeCount + 1);
+    expect(
+      bridge.getSentLog().filter((entry) => entry.channel === 'update-device-pose').length,
+    ).toBe(beforeEchoCount + 1);
 
     // Reset returns pose to zero and disables Reset CTA
     fireEvent.click(resetBtn);

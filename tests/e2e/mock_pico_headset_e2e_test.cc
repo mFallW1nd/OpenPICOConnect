@@ -2396,16 +2396,21 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
     return json_events.size();
   }();
   {
-    ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent hmd_stats;
-    hmd_stats.set_decode_time_cost(7);
-    ASSERT_TRUE(hmd.SendSwitchProto(hmd_stats).ok());
+    // Send a burst of 4 raw HMD stats events (empty gpu_device_type & empty video_stream_stats):
+    // during an active desktop session, daemon MUST cache decode_time_cost and emit ONLY unified
+    // steady timer snapshots (ZERO competing partial raw HMD events that cause UI flicker!).
+    for (int i = 0; i < 4; ++i) {
+      ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent hmd_stats;
+      hmd_stats.set_decode_time_cost(7);
+      ASSERT_TRUE(hmd.SendSwitchProto(hmd_stats).ok());
+    }
   }
   const int32_t expected_wifi_cap =
       server::IsPcWiredLan() ? static_cast<int32_t>(server::kMaxWifiDesktopBitrateKbps)
                              : static_cast<int32_t>(server::kMaxDualWifiDesktopBitrateKbps);
   const std::string expected_cap_str = std::to_string(expected_wifi_cap);
-  // Expect at least 2 UpdateDesktopStreamingStatisticsEvents (enriched HMD event + subsequent
-  // periodic PC timer tick), BOTH preserving decode_time_cost == 7 & ceiling == expected_wifi_cap!
+  // Expect at least 2 steady unified PC timer ticks, BOTH preserving decode_time_cost == 7 &
+  // ceiling == expected_wifi_cap, and ZERO partial/unmerged snapshots!
   ASSERT_TRUE(WaitUntil([&]() {
     std::lock_guard<std::mutex> lock(cb_mutex);
     int matched = 0;
@@ -2422,6 +2427,24 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
     }
     return matched >= 2;
   }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    int total_stats_events = 0;
+    for (size_t i = ev_before_hmd_stats; i < json_events.size(); ++i) {
+      if (json_events[i].first == "UpdateDesktopStreamingStatisticsEvent") {
+        ++total_stats_events;
+        const auto j = nlohmann::json::parse(json_events[i].second, nullptr, false);
+        ASSERT_FALSE(j.is_discarded());
+        EXPECT_FALSE(j.value("gpu_device_type", "").empty());
+        ASSERT_TRUE(j.contains("video_stream_stats") && j["video_stream_stats"].is_array() &&
+                    !j["video_stream_stats"].empty());
+        EXPECT_EQ(j["video_stream_stats"][0].value("bitrate_kbps", ""), expected_cap_str);
+      }
+    }
+    // 4 raw HMD stats events were absorbed (NOT immediately re-emitted), so only steady timer
+    // ticks appear (well under 4 raw + 2 timer = 6).
+    EXPECT_LT(total_stats_events, 5);
+  }
   // Stale decode_time_cost expires cleanly past kHmdDecodeStatsStaleMs.
   {
     const auto stale_proto = daemon.SessionRuntime()->BuildDesktopStreamingStatsProto(

@@ -148,8 +148,12 @@ class UinputInputBackend final : public IInputBackend {
   bool InjectPointerAbsolute(double x, double y, double display_w, double display_h,
                              bool /*is_drag*/, double /*rel_dx*/, double /*rel_dy*/,
                              uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(display_w) ||
+        !std::isfinite(display_h) || display_w <= 0.0 || display_h <= 0.0) {
+      return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (ptr_uinput_ == nullptr || display_w <= 0.0 || display_h <= 0.0) return false;
+    if (ptr_uinput_ == nullptr) return false;
     const double nx = std::clamp(x / display_w, 0.0, 1.0);
     const double ny = std::clamp(y / display_h, 0.0, 1.0);
     const auto ax = static_cast<int>(std::lround(nx * static_cast<double>(kUinputAbsMax)));
@@ -171,6 +175,7 @@ class UinputInputBackend final : public IInputBackend {
 
   bool InjectScroll(double dx, double dy, bool is_precise, int32_t phase,
                     uint32_t /*echo_tag*/) override {
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (ptr_uinput_ == nullptr) return false;
     if (phase == 4) {
@@ -181,14 +186,12 @@ class UinputInputBackend final : public IInputBackend {
       return true;
     }
 
+    constexpr int kMaxHiResPerEvent = 64 * kHiResUnitsPerDetent;
     const double scale = is_precise ? kPreciseToHiResScale : kDiscreteToHiResScale;
-    scroll_hi_acc_v_ += dy * scale;
-    scroll_hi_acc_h_ += dx * scale;
-
-    const int hi_v = static_cast<int>(std::trunc(scroll_hi_acc_v_));
-    const int hi_h = static_cast<int>(std::trunc(scroll_hi_acc_h_));
-    scroll_hi_acc_v_ -= static_cast<double>(hi_v);
-    scroll_hi_acc_h_ -= static_cast<double>(hi_h);
+    const int hi_v =
+        detail::ConsumeClampedScrollSteps(&scroll_hi_acc_v_, dy * scale, kMaxHiResPerEvent);
+    const int hi_h =
+        detail::ConsumeClampedScrollSteps(&scroll_hi_acc_h_, dx * scale, kMaxHiResPerEvent);
 
     bool wrote = false;
     if (hi_v != 0) {

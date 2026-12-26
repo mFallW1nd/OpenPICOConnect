@@ -5,8 +5,8 @@
 <h1 align="center">OpenPICOConnect</h1>
 
 <p align="center">
-  <strong>原生 Linux 端 PICO 互联（PICO Connect）守护进程与桌面客户端</strong><br />
-  面向 PICO 4 Ultra / PICO 4 的 4K@90fps 桌面串流、PipeWire 双向音频与 Smart Type 键鼠反控 —— Wi-Fi 与 USB 直连，100% 协议兼容头显原装 PICO 互联。
+  <strong>专为 PICO Space Pro 打造的原生 Linux 客户端与串流守护进程</strong><br />
+  4K@90fps 桌面串流、PipeWire 双向音频与 Smart Type 键鼠反控 —— Wi-Fi 与 USB 直连，100% 协议兼容头显原装 PICO 互联（同时兼容 PICO 4 Ultra / PICO 4 / PICO Neo3）。
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
   <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
-  <img src="https://img.shields.io/badge/Tests-323%20Passing-08CB6D.svg" alt="Tests: 323 Passing" />
+  <img src="https://img.shields.io/badge/Tests-371%20Passing-08CB6D.svg" alt="Tests: 371 Passing" />
 </p>
 
 ---
@@ -60,13 +60,13 @@
 
 ## 为什么选择 OpenPICOConnect？
 
-官方 PICO 互联（PICO Connect）目前仅支持 Windows 与 macOS。**OpenPICOConnect** 基于对 `PICO Connect v20.6.7.8` 的字节级协议验证，采用净室开源方式从零构建了完整的原生 Linux 宿主栈 —— **头显端无需安装任何第三方 APK、无需 Root 或 ADB 转发**，直接与出厂自带的 PICO 互联应用无缝互通。
+官方 PICO 互联（PICO Connect）目前仅支持 Windows 与 macOS。**OpenPICOConnect** 是以 **PICO Space Pro**（`swan`，`PICO Connect v20.6.7.8`）为核心真机目标、并同时兼容 **PICO 4 Ultra / PICO 4 / PICO Neo3** 的净室开源原生 Linux 宿主栈 —— **头显端无需安装任何第三方 APK、无需 Root 或 ADB 转发**，直接与出厂自带的 PICO 互联应用无缝互通。
 
 | 能力维度 | 官方 PICO 互联（macOS / Windows） | OpenPICOConnect（Linux） |
 |---|---|---|
 | **头显端兼容性** | 头显原装 PICO 互联 | **100% 兼容头显原装 PICO 互联**（零侧载、零 Root、开箱即连） |
 | **Linux 平台支持** | 无官方支持 | **原生 Linux**（Wayland 优先 + X11 回退、`systemd --user`、`udev`） |
-| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `34.97 KiB`**，零 Electron） |
+| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `34.72 KiB`**，零 Electron） |
 | **4K 硬件编码** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC**（RTX 3060 实测 4K HEVC **`7.69 ms` / 130 FPS**、HEVC 10-bit `7.81 ms`）+ **AMD/Intel VA-API** + BT.709 全范围 VUI + 250 ms VBV 与 Spatial AQ |
 | **Wayland 采屏与反控** | 不适用 | **GNOME ScreenCast v5 + PipeWire** + 零拷贝 `memfd` 跨进程通道 + **双 `/dev/uinput` Smart Type 键鼠反控** + `wl-clipboard` |
 | **虚拟音频** | CoreAudio HAL / Windows 驱动 | **纯用户态 PipeWire** 48 kHz 虚拟扬声器与麦克风（完整支持 `头显`/`电脑`/`同时输出`）+ 崩溃自动恢复默认设备 |
@@ -80,7 +80,8 @@
 
 | 类别 | 状态 | 说明 |
 |---|---|---|
-| **VR 头显** | 真机实测 / 协议兼容 | **PICO 4 Ultra**（`swan`，Wi-Fi 真机实测通过）、**PICO 4**、**PICO Neo3**（原装 PICO 互联 v20.6.x 协议） |
+| **PICO Space Pro（`swan`）** | **核心目标 — 真机实测通过** | 已在 Ubuntu Wayland + RTX 3060 + PipeWire + 双 `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit 完整真机验证（原装 PICO 互联 `v20.6.7`） |
+| **其他 PICO 头显** | 协议兼容 | **PICO 4 Ultra**、**PICO 4**、**PICO Neo3**（兼容原装 PICO 互联 `v20.6.x` 协议） |
 | **显卡与硬件编码** | 实测通过 | **NVIDIA**（NVENC H.264 / HEVC 8-bit &amp; 10-bit / Ada+ AV1，运行时 `dlopen` 加载，RTX 3060 实测通过）、**AMD**（VA-API H.264 / HEVC，RDNA/VCN 实测通过）、**Intel**（VA-API） |
 | **桌面环境** | 实测通过 / 支持 | **GNOME Wayland**（Ubuntu 26.04 / GNOME 49 真机实测通过）、**KDE Plasma Wayland**、**X11**（`XShm` / `XRandR` / `XTest`） |
 | **音频栈** | 实测通过 | **PipeWire + WirePlumber**（48 kHz 立体声 S16LE 虚拟扬声器与麦克风，零内核驱动） |
@@ -155,13 +156,13 @@ cmake --build build/pkg
 (cd build/pkg && cpack -G "TGZ;DEB")
 ```
 
-#### 5. 全套测试、Sanitizer 与静态检查（`323` 项自动化测试）
+#### 5. 全套测试、Sanitizer 与静态检查（`371` 项自动化测试）
 ```bash
 # 统一本地 CI 门禁（--quick: lint + debug + UI；--full: lint + 4 套 C++ 预设 + UI + 烟测 + CPack）
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# 单项验证（300 项 C++ GTest 含双进程 ffmpeg 解码端到端 + 23 项 UI Vitest）
+# 单项验证（347 项 C++ GTest 含双进程 ffmpeg 解码端到端 + 24 项 UI Vitest）
 ./scripts/lint.sh
 ```
 </details>
@@ -170,11 +171,11 @@ cmake --build build/pkg
 
 ## 常见问题（FAQ）
 
-### PICO 互联（PICO Connect）有官方 Linux 版吗？
-没有。PICO 官方目前仅发布 Windows 和 macOS 版客户端。**OpenPICOConnect** 是一个基于 Apache-2.0 协议的独立净室开源 Linux 实现，字节级兼容 `PICO Connect v20.6.7` 通信协议，让 Linux（Ubuntu / Debian / Fedora / Arch，Wayland 与 X11）用户能够原生连接 PICO 头显。
+### PICO Space Pro / PICO 互联（PICO Connect）有官方 Linux 版吗？
+没有。PICO 官方目前仅发布 Windows 和 macOS 版客户端。**OpenPICOConnect** 是基于 Apache-2.0 协议的独立净室开源 Linux 实现，以 **PICO Space Pro**（`swan`）为首要真机目标并兼容 PICO 4 Ultra / PICO 4 / PICO Neo3，字节级兼容 `PICO Connect v20.6.7` 通信协议，让 Linux（Ubuntu / Debian / Fedora / Arch，Wayland 与 X11）用户原生连接头显。
 
-### 如何在 Ubuntu / Wayland 下连接 PICO 4 Ultra？
-安装 OpenPICOConnect 后，启动 `openpico-server.service` 与 `openpico-connect`，保持 Linux 电脑与 PICO 4 Ultra 处于同一局域网（或通过 USB-C 直连），在头显端打开原装 PICO 互联点击本机即可。首次无线连接会弹窗确认并自动记入已信任设备（后续重连免确认）；首次 Wayland 投屏只需点击一次 GNOME 共享确认（持久化 `persist_mode=2`），即可实现 4K@90fps 桌面串流、双向音频与键鼠控制。
+### PICO Space Pro 怎么连接 Linux / Ubuntu（Wayland）？
+安装 OpenPICOConnect 后，启动 `openpico-server.service` 与 `openpico-connect`，保持 Linux 电脑与 **PICO Space Pro**（或 PICO 4 Ultra / PICO 4）处于同一局域网（或通过 USB-C 直连），在头显端打开原装 PICO 互联点击本机即可。首次无线连接会弹窗确认并自动记入已信任设备（后续重连免确认）；首次 Wayland 投屏只需点击一次 GNOME 共享确认（持久化 `persist_mode=2`），即可实现 4K@90fps HEVC 10-bit 桌面串流、PipeWire 双向音频与 Smart Type 键鼠控制。
 
 ### 头显端需要侧载或安装第三方软件吗？
 不需要。OpenPICOConnect 与头显系统自带的 **原装 PICO 互联**（`v20.6.x`）完全协议兼容，无需开启开发者模式、无需侧载 APK、无需 ADB 转发或 Root。
@@ -238,10 +239,10 @@ flowchart TB
 | 文档 | 内容说明 |
 |---|---|
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 5 阶段工程路线图、风险台账、6 大永久质量门禁与新版 DMG（`v20.7.x+`）可复用升级手册 |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | 实时进度总览、14 模块测试矩阵与 macOS -> Linux 功能对齐表（`323` 项自动化测试） |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 实时进度总览、14 模块测试矩阵与 macOS -> Linux 功能对齐表（`371` 项自动化测试） |
 | [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | 编码规范、Sanitizer、开源许可证门禁（§9）与 6 大永久结构质量门禁（`QG-1`..`QG-6`） |
 | [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | 实战踩坑与根因排障库（`PIT-RE-*`、`PIT-BUILD-01..10`、`PIT-WIRE-01..11`、`PIT-IMPL-01..26`） |
-| [docs/RSI_LOG.md](docs/RSI_LOG.md) | 真机故障无指责复盘、RSI-1/2 优化前后基准 KPI 与持续自我改进记录 |
+| [docs/RSI_LOG.md](docs/RSI_LOG.md) | 真机故障无指责复盘、RSI-1/2/3 优化前后基准 KPI 与持续自我改进记录 |
 | [docs/design/0001-openpicoconnect-architecture.md](docs/design/0001-openpicoconnect-architecture.md) | C++23 模块化系统架构设计文档 |
 | [docs/adr/0001-tech-stack-and-oss-reuse.md](docs/adr/0001-tech-stack-and-oss-reuse.md) · [0002](docs/adr/0002-process-ipc-and-wire-compatibility.md) · [0003](docs/adr/0003-linux-video-audio-capture-input-backends.md) · [0004](docs/adr/0004-desktop-ui-shell-and-ipc-contract.md) · [0005](docs/adr/0005-testing-conformance-lint-and-packaging.md) | 5 份核心架构决策记录（`ADR-0001` .. `ADR-0005`） |
 | [docs/kb/README.md](docs/kb/README.md) | 11 篇经二进制/协议交叉验证的深度协议工程知识库（`docs/kb/00` .. `10`） |

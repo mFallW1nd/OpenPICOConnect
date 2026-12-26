@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
 
@@ -32,6 +33,11 @@ struct EvalTask {
 struct BgColorTask {
   std::shared_ptr<WebKitBridge::SharedState> state;
   bool dark = false;
+};
+
+struct UriSchemeContext {
+  std::shared_ptr<WebKitBridge::SharedState> state;
+  AssetResolver resolver;
 };
 
 namespace {
@@ -86,6 +92,48 @@ void DestroyEvalTask(gpointer user_data) {
   std::unique_ptr<EvalTask> owned(static_cast<EvalTask*>(user_data));
 }
 
+void DestroyUriSchemeContext(gpointer user_data) {
+  std::unique_ptr<UriSchemeContext> owned(static_cast<UriSchemeContext*>(user_data));
+}
+
+void HandleUriSchemeRequestWithContext(const UriSchemeContext& ctx,
+                                       WebKitURISchemeRequest* request) {
+  if (request == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(ctx.state->mutex);
+    if (!ctx.state->alive) {
+      GError* err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "Bridge disposed");
+      webkit_uri_scheme_request_finish_error(request, err);
+      g_error_free(err);
+      return;
+    }
+  }
+  const gchar* uri_cstr = webkit_uri_scheme_request_get_uri(request);
+  const std::string_view uri = (uri_cstr != nullptr) ? std::string_view(uri_cstr) : "";
+
+  const auto asset = ctx.resolver.LoadUri(uri);
+  if (!asset.has_value()) {
+    GError* err = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Asset not found: %s",
+                              uri_cstr != nullptr ? uri_cstr : "");
+    webkit_uri_scheme_request_finish_error(request, err);
+    g_error_free(err);
+    return;
+  }
+
+  const gsize size = static_cast<gsize>(asset->bytes.size());
+  gpointer copy = g_malloc(size > 0 ? size : 1);
+  if (size > 0) {
+    std::memcpy(copy, asset->bytes.data(), size);
+  }
+  GInputStream* stream =
+      g_memory_input_stream_new_from_data(copy, static_cast<gssize>(size), &g_free);
+  webkit_uri_scheme_request_finish(request, stream, static_cast<gint64>(size),
+                                   asset->mime_type.c_str());
+  g_object_unref(stream);
+}
+
 }  // namespace
 
 WebKitBridge::WebKitBridge(AssetResolver resolver,
@@ -114,8 +162,10 @@ GtkWidget* WebKitBridge::CreateWidget() {
     webkit_security_manager_register_uri_scheme_as_secure(sec, "openpico");
     webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "openpico");
   }
+  auto uri_ctx = std::make_unique<UriSchemeContext>(UriSchemeContext{state_, resolver_});
   webkit_web_context_register_uri_scheme(web_context_, "openpico",
-                                         &WebKitBridge::OnUriSchemeRequestStatic, this, nullptr);
+                                         &WebKitBridge::OnUriSchemeRequestStatic,
+                                         uri_ctx.release(), &DestroyUriSchemeContext);
 
   content_manager_ = webkit_user_content_manager_new();
   const std::string preload = BuildPreloadScript(config_.preload);
@@ -194,30 +244,15 @@ void WebKitBridge::SetBackgroundDark(bool dark) {
 }
 
 void WebKitBridge::ResolveInvoke(int64_t request_id, bool ok, std::string json_payload) {
-  std::string js = "window.__openpicoResolve && window.__openpicoResolve(";
-  js += std::to_string(request_id);
-  js += ok ? ", true, " : ", false, ";
-  js += json(json_payload).dump();
-  js += ");";
-  EvaluateJsOnMainThread(std::move(js));
+  EvaluateJsOnMainThread(FormatResolveInvokeJs(request_id, ok, json_payload));
 }
 
 void WebKitBridge::EmitIpcEvent(std::string_view channel, const json& args_array) {
-  std::string js = "window.__openpicoEmit && window.__openpicoEmit(";
-  js += json(std::string(channel)).dump();
-  js += ", ";
-  js += json(args_array.dump()).dump();
-  js += ");";
-  EvaluateJsOnMainThread(std::move(js));
+  EvaluateJsOnMainThread(FormatEmitIpcEventJs(channel, args_array));
 }
 
 void WebKitBridge::EmitLinuxEvent(std::string_view event_name, const json& payload) {
-  std::string js = "window.__openpicoLinuxEmit && window.__openpicoLinuxEmit(";
-  js += json(std::string(event_name)).dump();
-  js += ", ";
-  js += json(payload.dump()).dump();
-  js += ");";
-  EvaluateJsOnMainThread(std::move(js));
+  EvaluateJsOnMainThread(FormatEmitLinuxEventJs(event_name, payload));
 }
 
 void WebKitBridge::Dispose() {
@@ -277,92 +312,57 @@ void WebKitBridge::HandleScriptMessage(WebKitJavascriptResult* js_result) {
   std::string raw(json_cstr);
   g_free(json_cstr);
 
-  json msg;
+  const auto envelope = ParseScriptMessageJson(raw);
+  if (!envelope.has_value()) {
+    spdlog::warn("WebKitBridge: ignoring malformed or mistyped IPC message");
+    return;
+  }
+
   try {
-    msg = json::parse(raw);
-  } catch (const std::exception& ex) {
-    spdlog::warn("WebKitBridge: failed to parse IPC message JSON: {}", ex.what());
-    return;
-  }
-  if (!msg.is_object()) {
-    return;
-  }
+    const std::string& kind = envelope->kind;
+    const std::string& channel = envelope->channel;
+    const int64_t req_id = envelope->id;
+    const json& args = envelope->args;
 
-  const std::string kind = msg.value("kind", "");
-  const std::string channel = msg.value("channel", "");
-  const int64_t req_id = msg.value("id", int64_t{0});
-  const json args = msg.contains("args") && msg["args"].is_array() ? msg["args"] : json::array();
-
-  if (kind == "invoke" || kind == "linuxInvoke") {
-    const InvokeResult res = orchestrator_->HandleInvoke(channel, args);
-    if (res.ok) {
-      const std::string payload = res.value.is_null() ? "undefined" : res.value.dump();
-      ResolveInvoke(req_id, true, payload);
-    } else {
-      ResolveInvoke(req_id, false, json(res.error).dump());
-    }
-    return;
-  }
-
-  if (kind == "send") {
-    if (channel == "window-start-drag" && config_.on_start_window_drag) {
-      config_.on_start_window_drag();
+    if (kind == "invoke" || kind == "linuxInvoke") {
+      const InvokeResult res = orchestrator_->HandleInvoke(channel, args);
+      if (res.ok) {
+        const std::string payload =
+            res.value.is_null() ? "undefined" : SafeJsonDumpAscii(res.value, "null");
+        ResolveInvoke(req_id, true, payload);
+      } else {
+        ResolveInvoke(req_id, false, SafeJsonStringLiteralAscii(res.error));
+      }
       return;
     }
-    if (channel == "set-theme-background") {
-      bool dark = false;
-      if (args.is_array() && !args.empty()) {
-        if (args[0].is_string()) {
-          dark = (args[0].get<std::string>() == "dark");
-        } else if (args[0].is_boolean()) {
-          dark = args[0].get<bool>();
+
+    if (kind == "send") {
+      if (channel == "window-start-drag" && config_.on_start_window_drag) {
+        config_.on_start_window_drag();
+        return;
+      }
+      if (channel == "set-theme-background") {
+        bool dark = false;
+        if (args.is_array() && !args.empty()) {
+          if (args[0].is_string()) {
+            dark = (args[0].get<std::string>() == "dark");
+          } else if (args[0].is_boolean()) {
+            dark = args[0].get<bool>();
+          }
         }
+        ApplyBackgroundDarkOnMainThread(dark);
+        if (config_.on_theme_background_changed) {
+          config_.on_theme_background_changed(dark);
+        }
+        return;
       }
-      ApplyBackgroundDarkOnMainThread(dark);
-      if (config_.on_theme_background_changed) {
-        config_.on_theme_background_changed(dark);
-      }
-      return;
+      orchestrator_->HandleSend(channel, args);
     }
-    orchestrator_->HandleSend(channel, args);
+  } catch (const std::exception& ex) {
+    spdlog::warn("WebKitBridge: exception dispatching IPC message: {}", ex.what());
+  } catch (...) {
+    spdlog::warn("WebKitBridge: unknown exception dispatching IPC message");
   }
-}
-
-void WebKitBridge::HandleUriSchemeRequest(WebKitURISchemeRequest* request) {
-  if (request == nullptr) {
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->alive) {
-      GError* err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "Bridge disposed");
-      webkit_uri_scheme_request_finish_error(request, err);
-      g_error_free(err);
-      return;
-    }
-  }
-  const gchar* uri_cstr = webkit_uri_scheme_request_get_uri(request);
-  const std::string_view uri = (uri_cstr != nullptr) ? std::string_view(uri_cstr) : "";
-
-  const auto asset = resolver_.LoadUri(uri);
-  if (!asset.has_value()) {
-    GError* err = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Asset not found: %s",
-                              uri_cstr != nullptr ? uri_cstr : "");
-    webkit_uri_scheme_request_finish_error(request, err);
-    g_error_free(err);
-    return;
-  }
-
-  const gsize size = static_cast<gsize>(asset->bytes.size());
-  gpointer copy = g_malloc(size > 0 ? size : 1);
-  if (size > 0) {
-    std::memcpy(copy, asset->bytes.data(), size);
-  }
-  GInputStream* stream =
-      g_memory_input_stream_new_from_data(copy, static_cast<gssize>(size), &g_free);
-  webkit_uri_scheme_request_finish(request, stream, static_cast<gint64>(size),
-                                   asset->mime_type.c_str());
-  g_object_unref(stream);
 }
 
 bool WebKitBridge::HandlePolicyDecision(WebKitPolicyDecision* decision, int decision_type) {
@@ -394,9 +394,9 @@ bool WebKitBridge::HandlePolicyDecision(WebKitPolicyDecision* decision, int deci
 }
 
 void WebKitBridge::OnUriSchemeRequestStatic(WebKitURISchemeRequest* request, void* user_data) {
-  auto* self = static_cast<WebKitBridge*>(user_data);
-  if (self != nullptr) {
-    self->HandleUriSchemeRequest(request);
+  const auto* ctx = static_cast<const UriSchemeContext*>(user_data);
+  if (ctx != nullptr && ctx->state) {
+    HandleUriSchemeRequestWithContext(*ctx, request);
   }
 }
 

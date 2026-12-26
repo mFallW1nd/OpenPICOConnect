@@ -22,6 +22,7 @@
   --surface-nav-active: rgba(0, 0, 0, 0.05);
   --surface-nav-hover: rgba(255, 255, 255, 0.45);
   --surface-tab-active: rgba(255, 255, 255, 0.88);
+  --surface-tab-hover: rgba(255, 255, 255, 0.36);
   --surface-ghost-danger: rgba(0, 0, 0, 0.03);
   --surface-ghost-danger-hover: rgba(0, 0, 0, 0.07);
   --switch-off-bg: rgba(0, 0, 0, 0.08);
@@ -89,7 +90,8 @@
   --surface-track-hover: rgba(255, 255, 255, 0.12);
   --surface-nav-active: rgba(255, 255, 255, 0.09);
   --surface-nav-hover: rgba(255, 255, 255, 0.05);
-  --surface-tab-active: rgba(255, 255, 255, 0.14);
+  --surface-tab-active: rgba(255, 255, 255, 0.16);
+  --surface-tab-hover: rgba(255, 255, 255, 0.06);
   --surface-ghost-danger: rgba(255, 255, 255, 0.05);
   --surface-ghost-danger-hover: rgba(255, 77, 77, 0.16);
   --switch-off-bg: rgba(255, 255, 255, 0.16);
@@ -104,9 +106,9 @@
   --ink-primary: rgba(255, 255, 255, 0.94);
   --ink-heading: rgba(255, 255, 255, 0.9);
   --ink-body: rgba(255, 255, 255, 0.68);
-  --ink-secondary: rgba(255, 255, 255, 0.54);
-  --ink-muted: rgba(255, 255, 255, 0.38);
-  --ink-faint: rgba(255, 255, 255, 0.34);
+  --ink-secondary: rgba(255, 255, 255, 0.58);
+  --ink-muted: rgba(255, 255, 255, 0.5);
+  --ink-faint: rgba(255, 255, 255, 0.36);
 
   --cta-bg: #f0f2f5;
   --cta-bg-hover: #ffffff;
@@ -145,4 +147,9 @@ textarea {
 
 button {
   font-family: var(--font-sans);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent-switch);
+  outline-offset: 2px;
 }

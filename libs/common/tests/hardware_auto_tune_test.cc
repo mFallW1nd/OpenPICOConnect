@@ -124,7 +124,11 @@ TEST(HardwareAutoTuneTest, Pico4NonUltraSkipsAv1AndFallsBackToHevc10Bit) {
   EXPECT_TRUE(HasReason(rec.reason_codes, "codec_hevc_10bit"));
   EXPECT_TRUE(HasReason(rec.reason_codes, "wifi_pc_wired_ethernet"));
 
-  // Swan / 4U / empty HMD model allow AV1 when GPU supports it.
+  // Swan / Space Pro / 4U / empty HMD model allow AV1 when GPU supports it.
+  profile.hmd_model = "PICO Space Pro";
+  EXPECT_EQ(ComputeOptimalStreamingConfig(profile).codec_id, "av1");
+  profile.hmd_model = "space";
+  EXPECT_EQ(ComputeOptimalStreamingConfig(profile).codec_id, "av1");
   profile.hmd_model = "swan";
   EXPECT_EQ(ComputeOptimalStreamingConfig(profile).codec_id, "av1");
   profile.hmd_model = "PICO 4U";

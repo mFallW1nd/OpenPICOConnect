@@ -41,6 +41,7 @@ inline constexpr uint32_t kKeepAliveIntervalMs = 1000U;
 inline constexpr uint32_t kKeepAliveRpcTimeoutMs = 5000U;
 inline constexpr uint32_t kInactivityWatchdogIntervalMs = 1000U;
 inline constexpr int64_t kTransportInactivityTimeoutMs = 5000;
+inline constexpr int64_t kHandshakeTimeoutMs = 10000;
 inline constexpr uint32_t kConnectPeerRpcTimeoutMs = 100U;
 inline constexpr uint16_t kKeepAliveRttWarnThresholdMs = 150U;
 inline constexpr size_t kKeepAliveRttRingSize = 16U;
@@ -59,6 +60,7 @@ struct PeerServiceConnectionConfig {
   uint32_t keepalive_rpc_timeout_ms = kKeepAliveRpcTimeoutMs;
   uint32_t inactivity_watchdog_interval_ms = kInactivityWatchdogIntervalMs;
   int64_t inactivity_timeout_ms = kTransportInactivityTimeoutMs;
+  int64_t handshake_timeout_ms = kHandshakeTimeoutMs;
   uint32_t connect_rpc_timeout_ms = kConnectPeerRpcTimeoutMs;
   uint32_t clock_sync_initial_delay_ms = kClockSyncInitialDelayMs;
   uint32_t clock_sync_interval_ms = kClockSyncIntervalMs;
@@ -227,6 +229,7 @@ class PeerServiceConnection : public std::enable_shared_from_this<PeerServiceCon
   common::DeviceInfo remote_device_info_{};
   common::ServiceInfo remote_service_info_{};
 
+  int64_t started_ts_ms_ = 0;
   int64_t connected_ts_ms_ = 0;
   int64_t last_rx_ts_ms_ = 0;
   int64_t last_keepalive_ts_ms_ = 0;

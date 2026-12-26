@@ -78,6 +78,10 @@ class FakeTransportSession : public base::ITransportSession,
     closed_.store(true, std::memory_order_release);
   }
 
+  [[nodiscard]] bool IsClosed() const noexcept {
+    return closed_.load(std::memory_order_acquire);
+  }
+
   bool SendData(uint8_t channel_id, std::vector<std::byte> payload,
                 const base::TransportMediaMetadata& /*meta*/ = {}) override {
     if (closed_.load(std::memory_order_acquire)) {
@@ -1764,6 +1768,243 @@ TEST(PeerServiceManagerTest, DiscoveryModeParsingAndPrivateWifiEnforcementWithUs
   hmd_usb_conn->Stop();
   pc_mgr->Stop();
   tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, StartedHandshakeTimeoutEvictsIdlePendingConnection) {
+  auto tq = std::make_shared<base::TaskQueue>("handshake-to");
+  tq->Start();
+
+  PeerServiceManagerConfig cfg{};
+  cfg.local_device_info.device_id = "PC-LINUX-HS-TO";
+  cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  cfg.local_service_info.service_id = "xre_hsto0001";
+  cfg.detector_config.enable_tcp_server = false;
+  cfg.detector_config.enable_usb_server = false;
+  cfg.detector_config.enable_mdns = false;
+  cfg.detector_config.enable_broadcast = false;
+  cfg.detector_config.enable_manual = false;
+  cfg.inactivity_watchdog_interval_ms = 25U;
+  cfg.handshake_timeout_ms = 100;
+  cfg.inactivity_timeout_ms = 5000;
+  cfg.keepalive_interval_ms = 5000U;
+  cfg.auto_start_clock_sync = false;
+
+  auto mgr = std::make_shared<PeerServiceManager>(cfg, tq);
+  ASSERT_TRUE(mgr->Start());
+
+  auto [pc_tcp, hmd_tcp] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  auto conn = mgr->AttachTransportSession(pc_tcp, false, "hmd_idle0001");
+  ASSERT_NE(conn, nullptr);
+  EXPECT_EQ(conn->State(), PeerConnectionState::kStarted);
+  EXPECT_EQ(mgr->PendingConnectionCount(), 1U);
+
+  // Never send ConnectPeerServiceReq -> handshake deadline must evict & close the idle session.
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (conn->State() == PeerConnectionState::kStopped && mgr->PendingConnectionCount() == 0U &&
+        pc_tcp->IsClosed()) {
+      break;
+    }
+    std::this_thread::sleep_for(15ms);
+  }
+
+  EXPECT_EQ(conn->State(), PeerConnectionState::kStopped);
+  EXPECT_TRUE(pc_tcp->IsClosed());
+  EXPECT_EQ(mgr->PendingConnectionCount(), 0U);
+  EXPECT_TRUE(mgr->ConnectedPeers().empty());
+
+  hmd_tcp->Close();
+  mgr->Stop();
+  tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, PendingConnectionsCapRejectsExcessTcpAndPrioritizesUsb) {
+  auto tq = std::make_shared<base::TaskQueue>("pending-cap");
+  tq->Start();
+
+  PeerServiceManagerConfig cfg{};
+  cfg.local_device_info.device_id = "PC-LINUX-CAP";
+  cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  cfg.local_service_info.service_id = "xre_cap00001";
+  cfg.detector_config.enable_tcp_server = false;
+  cfg.detector_config.enable_usb_server = false;
+  cfg.detector_config.enable_mdns = false;
+  cfg.detector_config.enable_broadcast = false;
+  cfg.detector_config.enable_manual = false;
+  cfg.keepalive_interval_ms = 5000U;
+  cfg.handshake_timeout_ms = 10000;
+  cfg.auto_start_clock_sync = false;
+  cfg.max_pending_connections = kMaxPendingConnections;
+
+  auto mgr = std::make_shared<PeerServiceManager>(cfg, tq);
+  ASSERT_TRUE(mgr->Start());
+
+  std::vector<std::shared_ptr<FakeTransportSession>> tcp_sessions;
+  tcp_sessions.reserve(kMaxPendingConnections);
+  for (size_t i = 0; i < kMaxPendingConnections; ++i) {
+    auto [pc_s, hmd_s] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+    (void)hmd_s;
+    auto conn = mgr->AttachTransportSession(pc_s, false, "hmd_p" + std::to_string(i));
+    ASSERT_NE(conn, nullptr);
+    tcp_sessions.push_back(std::move(pc_s));
+  }
+  EXPECT_EQ(mgr->PendingConnectionCount(), kMaxPendingConnections);
+
+  // 65th TCP session must be rejected and immediately closed.
+  auto [extra_tcp, extra_peer] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  (void)extra_peer;
+  EXPECT_EQ(mgr->AttachTransportSession(extra_tcp, false, "hmd_overflow"), nullptr);
+  EXPECT_TRUE(extra_tcp->IsClosed());
+  EXPECT_EQ(mgr->PendingConnectionCount(), kMaxPendingConnections);
+
+  // Physical USB session arriving at cap must evict the oldest pending TCP session and succeed.
+  auto [usb_pc, usb_hmd] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+  (void)usb_hmd;
+  auto usb_conn = mgr->AttachTransportSession(usb_pc, false, "hmd_usb_vip");
+  ASSERT_NE(usb_conn, nullptr);
+  EXPECT_FALSE(usb_pc->IsClosed());
+  EXPECT_TRUE(tcp_sessions[0]->IsClosed());
+  EXPECT_EQ(mgr->PendingConnectionCount(), kMaxPendingConnections);
+
+  mgr->Stop();
+  tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, UsbGraceTimeoutRaceNoZombieOrLeakedSessionAndZeroDropRebind) {
+  auto tq = std::make_shared<base::TaskQueue>("usb-grace-race", 2U);
+  tq->Start();
+
+  // Part 1: Tight race between USB grace timeout and automatic replug handshake — whether grace
+  // recovery wins or timeout wins, zero stopped zombie connections may enter active_connections_
+  // and zero live USB sessions may leak unclosed.
+  for (int iter = 0; iter < 6; ++iter) {
+    PeerServiceManagerConfig pc_cfg{};
+    pc_cfg.local_device_info.device_id = "PC-LINUX-RACE";
+    pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+    pc_cfg.local_service_info.service_id = "xre_race0001";
+    pc_cfg.local_service_info.service_version = "2.5.6.7";
+    pc_cfg.detector_config.enable_tcp_server = false;
+    pc_cfg.detector_config.enable_usb_server = false;
+    pc_cfg.detector_config.enable_mdns = false;
+    pc_cfg.detector_config.enable_broadcast = false;
+    pc_cfg.detector_config.enable_manual = false;
+    pc_cfg.keepalive_interval_ms = 25U;
+    pc_cfg.auto_start_clock_sync = false;
+    pc_cfg.usb_grace_budget_ms = (iter % 2 == 0) ? 15 : 80;
+    pc_cfg.usb_grace_ka_fresh_ms = 2000;
+
+    auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+    auto pc_obs = std::make_shared<RecordingManagerObserver>();
+    pc_mgr->SetObserver(pc_obs);
+    ASSERT_TRUE(pc_mgr->Start());
+
+    PeerServiceConnectionConfig hmd_cfg{};
+    hmd_cfg.local_device_info.device_id = "HMD-RACE-SN";
+    hmd_cfg.local_device_info.device_os_type = "Android";
+    hmd_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+    hmd_cfg.local_service_info.service_id = "hmd_race0001";
+    hmd_cfg.local_service_info.service_version = "10.2.0.1";
+    hmd_cfg.keepalive_interval_ms = 25U;
+    hmd_cfg.auto_start_clock_sync = false;
+
+    auto [pc_usb1, hmd_usb1] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+    auto hmd_obs1 = std::make_shared<RecordingPeerConnObserver>();
+    auto hmd_conn1 = std::make_shared<PeerServiceConnection>(hmd_usb1, hmd_cfg, tq);
+    auto orig_conn = pc_mgr->AttachTransportSession(pc_usb1, false, "hmd_race0001");
+    ASSERT_NE(orig_conn, nullptr);
+    ASSERT_TRUE(hmd_conn1->Start(hmd_obs1));
+    ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 2s));
+    ASSERT_TRUE(hmd_obs1->WaitConnected(2s));
+
+    pc_mgr->SetConnectionStreaming(orig_conn->ConnectionId(), true);
+    pc_usb1->SimulateClose(kUsbSessionOfflineSubcode, "USB Device Disconnected");
+    ASSERT_TRUE(pc_obs->WaitFallbackStage("fallback_occur", 2s));
+
+    // Sleep near the grace boundary to exercise both timeout-first and replug-first orderings.
+    std::this_thread::sleep_for(std::chrono::milliseconds(iter * 4));
+
+    auto [pc_usb2, hmd_usb2] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+    auto hmd_obs2 = std::make_shared<RecordingPeerConnObserver>();
+    auto hmd_conn2 = std::make_shared<PeerServiceConnection>(hmd_usb2, hmd_cfg, tq);
+    ASSERT_NE(pc_mgr->AttachTransportSession(pc_usb2, false, "hmd_race0001"), nullptr);
+    ASSERT_TRUE(hmd_conn2->Start(hmd_obs2));
+    ASSERT_TRUE(hmd_obs2->WaitConnected(2s));
+
+    // Wait for either grace recovery or fresh connection registration to settle.
+    const auto settle_deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < settle_deadline) {
+      if (!pc_mgr->HasPendingUsbGraceRecovery("HMD-RACE-SN") &&
+          pc_mgr->PendingConnectionCount() == 0U && !pc_mgr->ConnectedPeers().empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+
+    const auto peers = pc_mgr->ConnectedPeers();
+    ASSERT_EQ(peers.size(), 1U);
+    EXPECT_EQ(peers[0]->State(), PeerConnectionState::kConnected);
+    EXPECT_EQ(pc_mgr->PendingConnectionCount(), 0U);
+    EXPECT_FALSE(pc_usb2->IsClosed());
+
+    // Stop manager -> live pc_usb2 must close cleanly (zero leaked transport handle).
+    hmd_conn1->Stop();
+    hmd_conn2->Stop();
+    pc_mgr->Stop();
+    EXPECT_TRUE(pc_usb2->IsClosed());
+  }
+
+  // Part 2: Zero-drop post-rebind RX — packets injected immediately after RebindTransportSession
+  // on both dynamic channel 14 and control channel 0 must be delivered without loss.
+  auto [pc_s1, hmd_s1] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+  PeerServiceConnectionConfig conn_cfg{};
+  conn_cfg.local_device_info.device_id = "PC-REBIND";
+  conn_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  conn_cfg.local_service_info.service_id = "xre_rebind01";
+  conn_cfg.auto_start_clock_sync = false;
+  conn_cfg.keepalive_interval_ms = 5000U;
+  auto conn_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto conn = std::make_shared<PeerServiceConnection>(pc_s1, conn_cfg, tq);
+  ASSERT_TRUE(conn->Start(conn_obs));
+
+  std::atomic<uint32_t> rx_count{0U};
+  ASSERT_TRUE(conn->Multiplexer()
+                  ->AllocateSpecificChannel(
+                      14U, [&](uint8_t /*ch*/, std::vector<std::byte> /*data*/) {
+                        rx_count.fetch_add(1U, std::memory_order_acq_rel);
+                      })
+                  .ok());
+
+  auto [pc_s2, hmd_s2] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+  ASSERT_TRUE(conn->RebindTransportSession(pc_s2, "CONN42", "TRACE42"));
+  for (uint32_t i = 0; i < 8U; ++i) {
+    pc_s2->InjectIncoming(14U, {static_cast<std::byte>(i)});
+  }
+  EXPECT_EQ(rx_count.load(std::memory_order_acquire), 8U);
+
+  conn->Stop();
+  hmd_s1->Close();
+  hmd_s2->Close();
+  tq->Stop();
+}
+
+TEST(UsbFaultTelemetryTest, SerializeEventJsonHandlesNonUtf8Safely) {
+  UsbFaultEventRecord rec{};
+  rec.schema_version = kUsbFaultSchemaVersion;
+  rec.action = "fault_detected";
+  rec.report_side = "pc";
+  rec.trace_id = "TRACE123";
+  rec.fault_id = "FAULT123";
+  rec.fault_code = std::string("bad_\xFF\xFE_utf8", 11);
+  rec.kernel_evidence = std::string("\x80\xC0\xAFkern", 7);
+  rec.driver_evidence = std::string("drv\xED\xA0\x80", 6);
+
+  std::string dumped;
+  ASSERT_NO_THROW(dumped = UsbFaultTelemetry::SerializeEventJson(rec));
+  const nlohmann::json parsed = nlohmann::json::parse(dumped, nullptr, false);
+  ASSERT_FALSE(parsed.is_discarded());
+  ASSERT_TRUE(parsed.is_object());
+  EXPECT_EQ(parsed["action"], "fault_detected");
+  EXPECT_NE(parsed["fault_code"].get<std::string>().find("\xEF\xBF\xBD"), std::string::npos);
 }
 
 }  // namespace

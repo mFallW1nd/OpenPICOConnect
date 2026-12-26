@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -21,7 +22,65 @@ namespace openpico::capture {
 namespace {
 
 constexpr int kClipboardCmdTimeoutMs = 400;
+constexpr int kClipboardWriteTimeoutMs = 1500;
+constexpr int64_t kClipboardWriteExitGraceMs = 400;
 constexpr int64_t kClipboardWriteGraceMs = 300;
+constexpr int64_t kSubprocessSigtermGraceMs = 100;
+constexpr int64_t kSubprocessSigkillReapMs = 200;
+
+bool WaitAndReapChild(pid_t pid, int64_t grace_ms, bool force_kill_immediately, int* out_status) {
+  int status = 0;
+  auto try_reap = [&]() -> int {
+    while (true) {
+      const pid_t r = ::waitpid(pid, &status, WNOHANG);
+      if (r == pid) return 1;
+      if (r == 0) return 0;
+      if (errno == EINTR) continue;
+      return -1;
+    }
+  };
+
+  if (!force_kill_immediately) {
+    // Always probe waitpid(WNOHANG) first so already-exited children incur zero sleep latency.
+    const int64_t deadline_ms = base::TimestampMs() + std::max<int64_t>(0, grace_ms);
+    while (true) {
+      const int rc = try_reap();
+      if (rc == 1) {
+        if (out_status != nullptr) *out_status = status;
+        return true;
+      }
+      if (rc < 0) return false;
+      if (base::TimestampMs() >= deadline_ms) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    // Escalate cleanly: SIGTERM -> short grace -> SIGKILL + bounded reap.
+    (void)::kill(pid, SIGTERM);
+    const int64_t term_deadline_ms = base::TimestampMs() + kSubprocessSigtermGraceMs;
+    while (true) {
+      const int rc = try_reap();
+      if (rc != 0) {
+        if (rc == 1 && out_status != nullptr) *out_status = status;
+        return false;
+      }
+      if (base::TimestampMs() >= term_deadline_ms) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  (void)::kill(pid, SIGKILL);
+  const int64_t kill_deadline_ms = base::TimestampMs() + kSubprocessSigkillReapMs;
+  while (true) {
+    const int rc = try_reap();
+    if (rc != 0) {
+      if (rc == 1 && out_status != nullptr) *out_status = status;
+      return false;
+    }
+    if (base::TimestampMs() >= kill_deadline_ms) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return false;
+}
 
 uint64_t HashBytesFnv1a(std::span<const uint8_t> data) noexcept {
   uint64_t h = 14695981039346656037ULL;
@@ -108,19 +167,19 @@ bool RunSubprocessRead(const char* const argv[], int timeout_ms, size_t max_byte
   }
   ::close(pipe_fd[0]);
 
-  if (timed_out || overflow) {
-    (void)::kill(pid, SIGKILL);
-  }
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  if (timed_out || overflow) return false;
+  const int64_t exit_grace_ms = std::max<int64_t>(50, deadline_ms - base::TimestampMs());
+  const bool reaped_cleanly =
+      WaitAndReapChild(pid, exit_grace_ms, /*force_kill_immediately=*/timed_out || overflow,
+                       &status);
+  if (timed_out || overflow || !reaped_cleanly) return false;
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
   *out = std::move(buf);
   return true;
 }
 
-bool RunSubprocessWrite(const char* const argv[], std::span<const uint8_t> data, int timeout_ms) {
+bool RunSubprocessWrite(const char* const argv[], std::span<const uint8_t> data, int timeout_ms,
+                        int64_t exit_grace_ms) {
   if (argv == nullptr || argv[0] == nullptr) return false;
   // Use a Unix stream socketpair so parent writes with MSG_NOSIGNAL (zero SIGPIPE risk).
   int sv[2] = {-1, -1};
@@ -190,23 +249,11 @@ bool RunSubprocessWrite(const char* const argv[], std::span<const uint8_t> data,
   ::close(sv[0]);
 
   int status = 0;
-  bool reaped = false;
-  while (base::TimestampMs() < deadline_ms) {
-    const pid_t wr = ::waitpid(pid, &status, WNOHANG);
-    if (wr == pid) {
-      reaped = true;
-      break;
-    }
-    if (wr < 0 && errno != EINTR) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  if (!reaped) {
-    (void)::kill(pid, SIGKILL);
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return false;
-  }
-  return write_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  // Give the child a dedicated post-EOF exit grace window (never sharing the payload transfer
+  // deadline), probing waitpid(WNOHANG) first so large 1 MiB writes are never prematurely killed.
+  const bool reaped_cleanly =
+      WaitAndReapChild(pid, exit_grace_ms, /*force_kill_immediately=*/!write_ok, &status);
+  return write_ok && reaped_cleanly && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 class LinuxClipboardBackend final : public IClipboardBackend {
@@ -239,11 +286,11 @@ class LinuxClipboardBackend final : public IClipboardBackend {
     if (HasNonEmptyEnv("WAYLAND_DISPLAY")) {
       os_attempted = true;
       const char* const argv[] = {"wl-copy", "--type", mime_str.c_str(), nullptr};
-      os_ok = RunSubprocessWrite(argv, data, kClipboardCmdTimeoutMs);
+      os_ok = RunSubprocessWrite(argv, data, kClipboardWriteTimeoutMs, kClipboardWriteExitGraceMs);
     } else if (HasNonEmptyEnv("DISPLAY")) {
       os_attempted = true;
       const char* const argv[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
-      os_ok = RunSubprocessWrite(argv, data, kClipboardCmdTimeoutMs);
+      os_ok = RunSubprocessWrite(argv, data, kClipboardWriteTimeoutMs, kClipboardWriteExitGraceMs);
     }
     if (os_attempted && !os_ok && !logged_write_warn_) {
       logged_write_warn_ = true;
@@ -324,6 +371,20 @@ class LinuxClipboardBackend final : public IClipboardBackend {
 std::unique_ptr<IClipboardBackend> CreateLinuxClipboardBackend() {
   return std::make_unique<LinuxClipboardBackend>();
 }
+
+namespace detail {
+
+bool RunClipboardSubprocessRead(const char* const argv[], int timeout_ms, size_t max_bytes,
+                                std::vector<uint8_t>* out) {
+  return RunSubprocessRead(argv, timeout_ms, max_bytes, out);
+}
+
+bool RunClipboardSubprocessWrite(const char* const argv[], std::span<const uint8_t> data,
+                                 int timeout_ms, int64_t exit_grace_ms) {
+  return RunSubprocessWrite(argv, data, timeout_ms, exit_grace_ms);
+}
+
+}  // namespace detail
 
 int64_t MockClipboardBackend::GetChangeCount() {
   std::lock_guard<std::mutex> lock(mutex_);

@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -755,6 +756,298 @@ TEST_F(CoreCApiTest, ClipboardSyncPrivacyDefaultAndChangeConfigGating) {
     EXPECT_EQ(rec_->clipboard_mimes.size(), 1u);
   }
   EXPECT_EQ(::Finalize(), 0);
+}
+
+class ReentrantErrorStopBackend final : public ICaptureBackend {
+ public:
+  ~ReentrantErrorStopBackend() override { StopAll(); }
+
+  [[nodiscard]] std::string_view Name() const noexcept override { return "reentrant-err-test"; }
+
+  std::vector<DisplayInfo> EnumerateDisplays() override {
+    DisplayInfo d{};
+    d.type = DisplayType::kPhysical;
+    d.primary = true;
+    d.id = MakeCaptureObjectId(1u, DisplayType::kPhysical);
+    d.name = "Reentrant Test Display";
+    d.supported_resolutions.push_back(DisplayModeInfo{1920.0, 1080.0, true, 1.0});
+    d.refresh_rate = 60;
+    return {d};
+  }
+
+  bool StartCapture(uint64_t object_id, double, double, int32_t, FrameCallback,
+                    ErrorStoppedCallback on_error_stopped, SizeChangeCallback) override {
+    StopAll();
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_ = true;
+    worker_ = std::thread([this, object_id, cb = std::move(on_error_stopped)]() {
+      worker_tid_.store(std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                        std::memory_order_release);
+      if (cb) cb(object_id);
+      std::unique_lock<std::mutex> l(wait_mu_);
+      wait_cv_.wait(l, [this]() { return stop_requested_; });
+    });
+    return true;
+  }
+
+  void StopCapture(uint64_t) override { StopAll(); }
+
+  void StopAll() override {
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!active_) return;
+      active_ = false;
+      {
+        std::lock_guard<std::mutex> wl(wait_mu_);
+        stop_requested_ = true;
+      }
+      wait_cv_.notify_all();
+      to_join = std::move(worker_);
+    }
+    if (to_join.joinable()) {
+      // If called synchronously from worker_ itself, join() throws EDEADLK -> std::terminate!
+      to_join.join();
+    }
+  }
+
+  void SetShowCursor(bool) override {}
+  void RequestPermission(bool) override {}
+
+  [[nodiscard]] size_t WorkerTidHash() const noexcept {
+    return worker_tid_.load(std::memory_order_acquire);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::mutex wait_mu_;
+  std::condition_variable wait_cv_;
+  bool active_ = false;
+  bool stop_requested_ = false;
+  std::thread worker_;
+  std::atomic<size_t> worker_tid_{0};
+};
+
+struct ReentrantStopState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  uint64_t stopped_id = 0;
+  size_t cb_tid_hash = 0;
+};
+
+ReentrantStopState* g_reentrant_state = nullptr;
+
+void OnErrStoppedReentrant(uint64_t object_id) {
+  const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  // Reentrantly call StopCapture + StopCaptureAll from inside the error-stopped callback!
+  ::StopCapture(object_id);
+  ::StopCaptureAll();
+  if (g_reentrant_state != nullptr) {
+    {
+      std::lock_guard<std::mutex> l(g_reentrant_state->mu);
+      g_reentrant_state->stopped_id = object_id;
+      g_reentrant_state->cb_tid_hash = tid;
+      g_reentrant_state->done = true;
+    }
+    g_reentrant_state->cv.notify_all();
+  }
+}
+
+TEST_F(CoreCApiTest, AsyncCaptureErrorStoppedAllowsReentrantStopWithoutDeadlock) {
+  RegisterRequiredSevenCallbacks();
+  ::SetCaptureErrorStoppedCallback(&OnErrStoppedReentrant);
+
+  ReentrantStopState st{};
+  g_reentrant_state = &st;
+
+  auto cap = std::make_unique<ReentrantErrorStopBackend>();
+  ReentrantErrorStopBackend* raw_cap = cap.get();
+  CoreHandlerDependencies deps{};
+  deps.service_bridge = std::make_unique<LoopbackServiceBridge>("reent01");
+  deps.capture_backend = std::move(cap);
+  deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+  deps.input_backend = std::make_unique<MockInputBackend>();
+  deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+  deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{});
+  GlobalCoreHandler().ConfigureDependencies(std::move(deps));
+
+  ASSERT_EQ(::Initialize(), 0);
+  const uint64_t did = raw_cap->EnumerateDisplays()[0].id;
+  ASSERT_TRUE(::StartCapture(did, 1920.0, 1080.0, 60));
+
+  {
+    std::unique_lock<std::mutex> l(st.mu);
+    ASSERT_TRUE(st.cv.wait_for(l, std::chrono::seconds(2), [&]() { return st.done; }));
+  }
+  EXPECT_EQ(st.stopped_id, did);
+  EXPECT_NE(st.cb_tid_hash, 0u);
+  EXPECT_NE(st.cb_tid_hash, raw_cap->WorkerTidHash());
+
+  EXPECT_EQ(::Finalize(), 0);
+  g_reentrant_state = nullptr;
+}
+
+class BlockingStartCaptureBackend final : public ICaptureBackend {
+ public:
+  ~BlockingStartCaptureBackend() override { StopAll(); }
+
+  [[nodiscard]] std::string_view Name() const noexcept override { return "blocking-portal-sim"; }
+
+  std::vector<DisplayInfo> EnumerateDisplays() override {
+    DisplayInfo d{};
+    d.type = DisplayType::kPhysical;
+    d.primary = true;
+    d.id = MakeCaptureObjectId(1u, DisplayType::kPhysical);
+    d.name = "Portal Sim Display";
+    d.supported_resolutions.push_back(DisplayModeInfo{1920.0, 1080.0, true, 1.0});
+    d.refresh_rate = 60;
+    return {d};
+  }
+
+  bool StartCapture(uint64_t, double, double, int32_t, FrameCallback, ErrorStoppedCallback,
+                    SizeChangeCallback) override {
+    std::unique_lock<std::mutex> lock(mu_);
+    entered_start_ = true;
+    cv_.notify_all();
+    // Simulate a 10 s blocking GNOME portal consent wait interrupted immediately by StopAll().
+    (void)cv_.wait_for(lock, std::chrono::seconds(10), [this]() { return cancelled_; });
+    return !cancelled_;
+  }
+
+  void StopCapture(uint64_t) override { StopAll(); }
+
+  void StopAll() override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void SetShowCursor(bool) override {}
+  void RequestPermission(bool) override {}
+
+  bool WaitUntilEnteredStart() {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::seconds(2), [this]() { return entered_start_; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool entered_start_ = false;
+  bool cancelled_ = false;
+};
+
+TEST_F(CoreCApiTest, BlockingStartInterruptedImmediatelyByFinalizeWithoutHanging) {
+  RegisterRequiredSevenCallbacks();
+  auto cap = std::make_unique<BlockingStartCaptureBackend>();
+  BlockingStartCaptureBackend* raw_cap = cap.get();
+
+  CoreHandlerDependencies deps{};
+  deps.service_bridge = std::make_unique<LoopbackServiceBridge>("block01");
+  deps.capture_backend = std::move(cap);
+  deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+  deps.input_backend = std::make_unique<MockInputBackend>();
+  deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+  deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{});
+  deps.enable_maintenance_timer = true;
+  deps.maintenance_tick_interval_ms = 10;
+  GlobalCoreHandler().ConfigureDependencies(std::move(deps));
+
+  ASSERT_EQ(::Initialize(), 0);
+  const uint64_t did = raw_cap->EnumerateDisplays()[0].id;
+
+  std::atomic<bool> start_result{true};
+  std::thread start_thread([&]() {
+    start_result.store(::StartCapture(did, 1920.0, 1080.0, 60), std::memory_order_release);
+  });
+
+  ASSERT_TRUE(raw_cap->WaitUntilEnteredStart());
+  // Allow MaintenanceLoop to tick while StartCapture is blocked inside portal wait.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(::Finalize(), 0);
+  start_thread.join();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+
+  EXPECT_FALSE(start_result.load(std::memory_order_acquire));
+  EXPECT_LT(elapsed_ms, 1500) << "Finalize hung waiting on blocked StartCapture (" << elapsed_ms
+                              << " ms)";
+}
+
+TEST_F(CoreCApiTest, WaitForPendingTasksAfterStopAndMonitorLifecycleFinalizeRace) {
+  // 1. WaitForPendingTasks after Finalize must return immediately with zero hang.
+  RegisterRequiredSevenCallbacks();
+  InjectTestDeps();
+  ASSERT_EQ(::Initialize(), 0);
+  EXPECT_EQ(::Finalize(), 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  GlobalCoreHandler().WaitForPendingTasks();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_LT(elapsed_ms, 500);
+
+  // 2. Concurrent WaitForPendingTasks + StartGPUMonitor + SetClipboardSyncEnabled racing with
+  // Finalize() and CoreHandler destruction must never deadlock or UAF under ASan/TSan.
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    auto handler = std::make_unique<CoreHandler>();
+    handler->SetConnectToServiceCallback(&OnConnect);
+    handler->SetDisconnectFromServiceCallback(&OnDisconnect);
+    handler->SetReceiveJsonEventCallback(&OnJson);
+    handler->SetCaptureSourceSizeChangeCallback(&OnSizeChange);
+    handler->SetCaptureErrorStoppedCallback(&OnErrStopped);
+    handler->SetUpdateGPUUtilizationCallback(&OnGpuUtil);
+    handler->SetUpdateClipboardCallback(&OnClipboard);
+
+    CoreHandlerDependencies deps{};
+    deps.service_bridge = std::make_unique<LoopbackServiceBridge>("life01");
+    deps.capture_backend = std::make_unique<SyntheticTestCapture>();
+    deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+    deps.input_backend = std::make_unique<MockInputBackend>();
+    deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+    deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{
+        .valid = true,
+        .gpu_name = "Race GPU",
+        .driver_version = "580.00",
+        .percent_3d = 15.0,
+        .percent_encode = 5.0,
+        .percent_memory = 25.0,
+    });
+    deps.gpu_poll_interval_ms = 5;
+    handler->ConfigureDependencies(std::move(deps));
+    ASSERT_EQ(handler->Initialize(), 0);
+
+    std::atomic<bool> stop{false};
+    std::thread t_wait([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        handler->WaitForPendingTasks();
+      }
+    });
+    std::thread t_monitors([&]() {
+      GPUInfo info{};
+      bool clip_on = true;
+      while (!stop.load(std::memory_order_relaxed)) {
+        handler->StartGPUMonitor(&info);
+        handler->SetClipboardSyncEnabled(clip_on);
+        clip_on = !clip_on;
+        handler->StopGPUMonitor();
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_EQ(handler->Finalize(), 0);
+    stop.store(true, std::memory_order_relaxed);
+    t_wait.join();
+    t_monitors.join();
+    // Immediately destroy CoreHandler right after Finalize: zero zombie threads referencing `this`!
+    handler.reset();
+  }
 }
 
 }  // namespace

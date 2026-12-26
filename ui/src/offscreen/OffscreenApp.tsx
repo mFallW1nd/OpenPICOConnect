@@ -9,7 +9,11 @@ import {
   type OverlayTabId,
 } from '../bridge/apis';
 import { BrandLogoIcon } from '../components/Icons';
-import { createDefaultBoneSettings, ZERO_CONTROLLER_POSE } from '../domain/settings';
+import {
+  areControllerPosesEqual,
+  createDefaultBoneSettings,
+  ZERO_CONTROLLER_POSE,
+} from '../domain/settings';
 import { applyAppLanguage } from '../i18n';
 import { BoneSettingsView } from './BoneSettingsView';
 import { ControllerPoseView } from './ControllerPoseView';
@@ -35,12 +39,13 @@ export function OffscreenApp(): ReactElement {
     const boneTimers = boneDebounceTimersRef.current;
 
     bridge.ipcRendererOn('update-controller-pose', (mainPose) => {
-      // WP-9 §4.8 sync protocol: diff against localPose and reply updateDevicePose if changed
-      if (JSON.stringify(mainPose) !== JSON.stringify(poseRef.current)) {
+      // WP-9 §4.8 sync protocol: compare 6 numeric axes (key-order independent!)
+      if (!areControllerPosesEqual(mainPose, poseRef.current)) {
         bridge.updateDevicePose(poseRef.current);
       }
     });
     bridge.ipcRendererOn('set-controller-pose-state', (incomingPose) => {
+      poseRef.current = incomingPose;
       setPose(incomingPose);
     });
     bridge.ipcRendererOn('set-bone-settings-state', (incomingBones) => {
@@ -59,11 +64,14 @@ export function OffscreenApp(): ReactElement {
       void applyAppLanguage(locale);
     });
 
-    void bridge.getLanguage().then((locale) => {
-      if (mounted) {
-        void applyAppLanguage(locale);
-      }
-    });
+    void bridge
+      .getLanguage()
+      .then((locale) => {
+        if (mounted) {
+          void applyAppLanguage(locale);
+        }
+      })
+      .catch(() => undefined);
     bridge.getBoneSettingsState();
 
     return () => {
@@ -103,6 +111,7 @@ export function OffscreenApp(): ReactElement {
     source?: 'click_button' | 'position_bar',
   ): void => {
     const prev = poseRef.current;
+    poseRef.current = nextPose;
     setPose(nextPose);
     apis.updateDevicePose(nextPose);
     if (axis && source) {

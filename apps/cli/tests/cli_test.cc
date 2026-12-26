@@ -1251,5 +1251,288 @@ TEST(OptimizeCommandTest, DryRunAtomicPatchPreserveKeysAndIdempotentRerun) {
   std::filesystem::remove_all(base_tmp, ec);
 }
 
+TEST(LogsExportSecurityAndCapsTest, RejectsNestedOutRedactsKvCapsArchiveAndReapsStalledChild) {
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() /
+      ("openpico_cli_logs_sec_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+
+  const auto src_dir = base_tmp / "src";
+  ASSERT_TRUE(std::filesystem::create_directories(src_dir, ec));
+
+  // 1. Reject --out nested inside or equal to --source-dir (prevents infinite recursion).
+  {
+    const std::string src_str = src_dir.string();
+    const std::string nested_out = (src_dir / "exported").string();
+    for (const std::string& bad_out : {src_str, nested_out}) {
+      std::ostringstream out;
+      std::ostringstream err;
+      const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str,
+                                               "--out", bad_out, "--json"};
+      EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitError);
+      const auto doc = nlohmann::json::parse(out.str());
+      EXPECT_FALSE(doc["ok"].get<bool>());
+      EXPECT_NE(doc["error"].get<std::string>().find("must not be inside"), std::string::npos);
+    }
+    EXPECT_FALSE(std::filesystem::exists(src_dir / "exported"));
+  }
+
+  // 2. Refuse symlink --out target.
+  {
+    const auto real_target = base_tmp / "real_target";
+    const auto sym_out = base_tmp / "sym_out";
+    ASSERT_TRUE(std::filesystem::create_directories(real_target, ec));
+    std::filesystem::create_symlink(real_target, sym_out, ec);
+    ASSERT_FALSE(ec);
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string src_str = src_dir.string();
+    const std::string sym_str = sym_out.string();
+    const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str,
+                                             "--out", sym_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["ok"].get<bool>());
+    EXPECT_NE(doc["error"].get<std::string>().find("symlink"), std::string::npos);
+  }
+
+  // 3. Expanded secret redaction across .json, .ini, .conf, .log, and captured journal.
+  {
+    {
+      std::ofstream f(src_dir / "creds.json");
+      f << R"({"refresh_token":"rt-1","api_key":"ak-2","private_key":"pk-3",)"
+        << R"("credential":"cr-4","safe":"keep-json"})" << "\n";
+    }
+    {
+      std::ofstream f(src_dir / "client.ini");
+      f << "[auth]\n"
+        << "refresh_token = ini_rt_secret\n"
+        << "api_key=ini_ak_secret\n"
+        << "private_key: ini_pk_secret\n"
+        << "credential = ini_cred_secret\n"
+        << "host = 192.168.1.5\n";
+    }
+    {
+      std::ofstream f(src_dir / "runtime.log");
+      f << "[2026-12-26] [info] auth token=log_tok_1 api_key=log_ak_2 "
+        << "Authorization: Bearer eyJsecret peer=192.168.1.9\n";
+    }
+
+    const auto mock_j = base_tmp / "journal_secret.sh";
+    {
+      std::ofstream f(mock_j);
+      f << "#!/bin/sh\n"
+        << "echo \"[info] sync refresh_token=journal_secret_99 unit=$3\"\n";
+    }
+    std::filesystem::permissions(mock_j, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    ASSERT_FALSE(ec);
+
+    CliRuntimeConfig rt{};
+    rt.journalctl_override = mock_j.string();
+    const auto out_dir = base_tmp / "src_out";  // Sibling prefix must be allowed!
+    const std::string src_str = src_dir.string();
+    const std::string dst_str = out_dir.string();
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str,
+                                             "--out", dst_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+
+    // Verify JSON redaction
+    {
+      std::ifstream in(out_dir / "logs" / "creds.json");
+      const auto j = nlohmann::json::parse(in);
+      EXPECT_EQ(j["refresh_token"], "<REDACTED>");
+      EXPECT_EQ(j["api_key"], "<REDACTED>");
+      EXPECT_EQ(j["private_key"], "<REDACTED>");
+      EXPECT_EQ(j["credential"], "<REDACTED>");
+      EXPECT_EQ(j["safe"], "keep-json");
+    }
+    // Verify INI KV redaction
+    {
+      std::ifstream in(out_dir / "logs" / "client.ini");
+      const std::string ini((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+      EXPECT_EQ(ini.find("ini_rt_secret"), std::string::npos);
+      EXPECT_EQ(ini.find("ini_ak_secret"), std::string::npos);
+      EXPECT_EQ(ini.find("ini_pk_secret"), std::string::npos);
+      EXPECT_EQ(ini.find("ini_cred_secret"), std::string::npos);
+      EXPECT_NE(ini.find("host = 192.168.1.5"), std::string::npos);
+      EXPECT_NE(ini.find("refresh_token = <REDACTED>"), std::string::npos);
+    }
+    // Verify .log inline redaction
+    {
+      std::ifstream in(out_dir / "logs" / "runtime.log");
+      const std::string log((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+      EXPECT_EQ(log.find("log_tok_1"), std::string::npos);
+      EXPECT_EQ(log.find("log_ak_2"), std::string::npos);
+      EXPECT_EQ(log.find("eyJsecret"), std::string::npos);
+      EXPECT_NE(log.find("peer=192.168.1.9"), std::string::npos);
+      EXPECT_NE(log.find("token=<REDACTED>"), std::string::npos);
+    }
+    // Verify journal redaction
+    {
+      std::ifstream in(out_dir / "logs" / "openpico-server.journal.log");
+      const std::string jlog((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+      EXPECT_EQ(jlog.find("journal_secret_99"), std::string::npos);
+      EXPECT_NE(jlog.find("refresh_token=<REDACTED>"), std::string::npos);
+    }
+  }
+
+  // 4. Bounded archive caps (file count cap & total byte cap).
+  {
+    const auto cap_src = base_tmp / "cap_src";
+    ASSERT_TRUE(std::filesystem::create_directories(cap_src, ec));
+    for (int idx = 0; idx < 5; ++idx) {
+      std::ofstream f(cap_src / ("file_" + std::to_string(idx) + ".log"));
+      f << std::string(200U, 'A') << "\n";
+    }
+    CliRuntimeConfig rt_files{};
+    rt_files.journalctl_override = "/nonexistent/journalctl";
+    rt_files.logs_max_files_override = 2U;
+    const auto cap_out1 = base_tmp / "cap_out_files";
+    std::ostringstream out1;
+    std::ostringstream err1;
+    const std::string cap_src_str = cap_src.string();
+    const std::string cap_out1_str = cap_out1.string();
+    const std::vector<std::string_view> args1{"logs", "export", "--source-dir", cap_src_str,
+                                              "--out", cap_out1_str, "--json"};
+    EXPECT_EQ(RunCli(args1, CliIo{&out1, &err1}, rt_files), kExitOk);
+    const auto doc1 = nlohmann::json::parse(out1.str());
+    EXPECT_TRUE(doc1["truncated"].get<bool>());
+    // At most 2 source files + 1 manifest.json = 3 files.
+    EXPECT_LE(doc1["exported_files"].get<uint32_t>(), 3U);
+
+    CliRuntimeConfig rt_bytes{};
+    rt_bytes.journalctl_override = "/nonexistent/journalctl";
+    rt_bytes.logs_max_bytes_override = 350U;
+    const auto cap_out2 = base_tmp / "cap_out_bytes";
+    std::ostringstream out2;
+    std::ostringstream err2;
+    const std::string cap_out2_str = cap_out2.string();
+    const std::vector<std::string_view> args2{"logs", "export", "--source-dir", cap_src_str,
+                                              "--out", cap_out2_str, "--json"};
+    EXPECT_EQ(RunCli(args2, CliIo{&out2, &err2}, rt_bytes), kExitOk);
+    const auto doc2 = nlohmann::json::parse(out2.str());
+    EXPECT_TRUE(doc2["truncated"].get<bool>());
+    // Only 1 file (201 B) fits in 350 B budget + 1 manifest.json = 2 files.
+    EXPECT_LE(doc2["exported_files"].get<uint32_t>(), 2U);
+  }
+
+  // 5. Subprocess that closes stdout then stalls must be terminated & reaped within deadline.
+  {
+    const auto stall_script = base_tmp / "stall_journalctl.sh";
+    {
+      std::ofstream f(stall_script);
+      f << "#!/bin/sh\n"
+        << "echo \"partial\"\n"
+        << "exec >&-\n"
+        << "sleep 30\n";
+    }
+    std::filesystem::permissions(stall_script, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    ASSERT_FALSE(ec);
+
+    CliRuntimeConfig rt_stall{};
+    rt_stall.journalctl_override = stall_script.string();
+    rt_stall.subprocess_timeout_ms_override = 200U;
+    const auto empty_src = base_tmp / "empty_src";
+    ASSERT_TRUE(std::filesystem::create_directories(empty_src, ec));
+    const auto stall_out = base_tmp / "stall_out";
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string src_str = empty_src.string();
+    const std::string dst_str = stall_out.string();
+    const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str,
+                                             "--out", dst_str, "--json"};
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt_stall), kExitOk);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    EXPECT_LT(elapsed_ms, 3000) << "Stalled child was not bounded/reaped";
+    EXPECT_FALSE(std::filesystem::exists(stall_out / "logs" / "openpico-server.journal.log"));
+  }
+
+  std::filesystem::remove_all(base_tmp, ec);
+}
+
+TEST(OptimizeSecurityTest, RefusesSymlinkConfigAndDefendsPredictableTempSymlink) {
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() /
+      ("openpico_cli_opt_sec_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(base_tmp, ec));
+
+  CliRuntimeConfig rt{};
+  rt.hardware_profile_override = common::HardwareProfileInput{
+      .gpu_name = "NVIDIA GeForce RTX 3060",
+      .gpu_vram_mib = 12288U,
+      .cpu_cores = 16U,
+      .ram_mib = 32768U,
+      .has_nvenc = true,
+      .has_vaapi = false,
+      .has_hevc_10bit = true,
+      .has_av1 = false,
+      .pc_wired_ethernet = false,
+      .hmd_usb_connected = false,
+      .hmd_model = "PICO 4 Ultra",
+  };
+
+  // 1. Pre-placed symlink at target --config path must be rejected (O_NOFOLLOW / lstat).
+  const auto victim = base_tmp / "victim.txt";
+  {
+    std::ofstream f(victim);
+    f << "DO_NOT_TOUCH\n";
+  }
+  const auto sym_cfg = base_tmp / "settings_link.json";
+  std::filesystem::create_symlink(victim, sym_cfg, ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string sym_str = sym_cfg.string();
+    const std::vector<std::string_view> args{"optimize", "--json", "--config", sym_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["applied"].get<bool>());
+    EXPECT_NE(doc["error"].get<std::string>().find("symlink"), std::string::npos);
+
+    std::ifstream check(victim);
+    std::string line;
+    std::getline(check, line);
+    EXPECT_EQ(line, "DO_NOT_TOUCH");
+  }
+
+  // 2. Pre-placed symlink at predictable .tmp.<pid>.0 path must never be followed/truncated.
+  const auto real_cfg = base_tmp / "settings.json";
+  const auto predictable_tmp =
+      base_tmp / ("settings.json.tmp." + std::to_string(static_cast<long>(::getpid())) + ".0");
+  std::filesystem::create_symlink(victim, predictable_tmp, ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string real_str = real_cfg.string();
+    const std::vector<std::string_view> args{"optimize", "--json", "--config", real_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["applied"].get<bool>());
+
+    // Victim file must remain completely untouched.
+    std::ifstream check(victim);
+    std::string line;
+    std::getline(check, line);
+    EXPECT_EQ(line, "DO_NOT_TOUCH");
+  }
+
+  std::filesystem::remove_all(base_tmp, ec);
+}
+
 }  // namespace
 }  // namespace openpico::cli

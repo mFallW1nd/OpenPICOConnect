@@ -27,7 +27,7 @@ namespace openpico::server {
 namespace {
 
 constexpr size_t kMaxControlLineBytes = 512U;
-constexpr auto kControlReadTimeout = std::chrono::milliseconds(1000);
+constexpr auto kControlStopWaitTimeout = std::chrono::milliseconds(500);
 
 bool SafeUnlinkSocketIfStale(const std::string& path) {
   struct stat st {};
@@ -87,22 +87,26 @@ std::vector<std::string> SplitWhitespace(std::string_view line) {
 }  // namespace
 
 ControlShimServer::SharedState::SharedState(std::string path, std::shared_ptr<base::TaskQueue> tq,
-                                            bool owns_tq, StatusProviderFn provider)
+                                            bool owns_tq, StatusProviderFn provider,
+                                            std::chrono::milliseconds io_timeout)
     : socket_path(std::move(path)),
       owns_task_queue(owns_tq),
       task_queue(std::move(tq)),
       strand(boost::asio::make_strand(task_queue->Executor())),
       acceptor(task_queue->IoContext()),
-      status_provider(std::move(provider)) {}
+      accept_retry_timer(strand),
+      status_provider(std::move(provider)),
+      client_io_timeout(io_timeout.count() > 0 ? io_timeout : kDefaultControlShimIoTimeout) {}
 
 ControlShimServer::ControlShimServer(std::string socket_path,
                                      std::shared_ptr<base::TaskQueue> task_queue,
-                                     StatusProviderFn status_provider)
+                                     StatusProviderFn status_provider,
+                                     std::chrono::milliseconds client_io_timeout)
     : socket_path_(socket_path) {
   const bool owns_tq = (task_queue == nullptr);
   auto tq = owns_tq ? std::make_shared<base::TaskQueue>("ctrl-shim-io") : std::move(task_queue);
   state_ = std::make_shared<SharedState>(std::move(socket_path), std::move(tq), owns_tq,
-                                         std::move(status_provider));
+                                         std::move(status_provider), client_io_timeout);
 }
 
 ControlShimServer::~ControlShimServer() {
@@ -111,6 +115,14 @@ ControlShimServer::~ControlShimServer() {
 
 bool ControlShimServer::IsRunning() const noexcept {
   return state_ && state_->running.load(std::memory_order_acquire);
+}
+
+size_t ControlShimServer::ActiveClientCount() const noexcept {
+  if (!state_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lock(state_->io_mutex);
+  return state_->active_clients.size();
 }
 
 std::string ControlShimServer::EvaluateCommand(const StatusProviderFn& provider,
@@ -161,27 +173,60 @@ bool ControlShimServer::Start() {
   }
 
   boost::system::error_code ec;
-  const boost::asio::local::stream_protocol::endpoint ep(state_->socket_path);
-  state_->acceptor.open(ep.protocol(), ec);
-  if (!ec) {
-    (void)::fchmod(state_->acceptor.native_handle(), 0600);
-    state_->acceptor.bind(ep, ec);
-  }
-  if (!ec) {
-    (void)::chmod(state_->socket_path.c_str(), 0600);
-    state_->acceptor.listen(128, ec);
+  {
+    std::lock_guard<std::mutex> lock(state_->io_mutex);
+    const boost::asio::local::stream_protocol::endpoint ep(state_->socket_path);
+    state_->acceptor.open(ep.protocol(), ec);
+    if (!ec) {
+      (void)::fchmod(state_->acceptor.native_handle(), 0600);
+      state_->acceptor.bind(ep, ec);
+    }
+    if (!ec) {
+      (void)::chmod(state_->socket_path.c_str(), 0600);
+      state_->acceptor.listen(128, ec);
+    }
+    if (ec) {
+      boost::system::error_code close_ec;
+      state_->acceptor.close(close_ec);
+    }
   }
   if (ec) {
     OPENPICO_LOG_ERROR("ControlShimServer failed to bind {}: {}", state_->socket_path,
                        ec.message());
     state_->running.store(false, std::memory_order_release);
-    boost::system::error_code close_ec;
-    state_->acceptor.close(close_ec);
     return false;
   }
 
   StartAccept(state_);
   return true;
+}
+
+void ControlShimServer::CloseAll(const std::shared_ptr<SharedState>& state) {
+  if (!state) {
+    return;
+  }
+  std::vector<std::shared_ptr<UnixSocket>> clients;
+  {
+    std::lock_guard<std::mutex> lock(state->io_mutex);
+    boost::system::error_code ec;
+    state->accept_retry_timer.cancel();
+    if (state->acceptor.is_open()) {
+      state->acceptor.cancel(ec);
+      state->acceptor.close(ec);
+    }
+    clients.reserve(state->active_clients.size());
+    for (const auto& sock : state->active_clients) {
+      clients.push_back(sock);
+    }
+    state->active_clients.clear();
+  }
+  for (const auto& sock : clients) {
+    if (sock) {
+      boost::system::error_code close_ec;
+      sock->cancel(close_ec);
+      sock->close(close_ec);
+    }
+  }
 }
 
 void ControlShimServer::Stop() {
@@ -198,28 +243,19 @@ void ControlShimServer::Stop() {
   }
 
   auto self_state = state_;
-  auto* raw_state = self_state.get();
   if (self_state->task_queue->IsRunning() && !self_state->task_queue->IsCurrentThread()) {
     auto done = std::make_shared<std::promise<void>>();
     auto fut = done->get_future();
-    boost::asio::post(self_state->strand, [raw_state, done]() {
-      boost::system::error_code ec;
-      if (raw_state->acceptor.is_open()) {
-        raw_state->acceptor.cancel(ec);
-        raw_state->acceptor.close(ec);
-      }
+    boost::asio::post(self_state->strand, [self_state, done]() {
+      CloseAll(self_state);
       done->set_value();
     });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
+    if (fut.wait_for(kControlStopWaitTimeout) != std::future_status::ready) {
+      // Fallback close if TaskQueue stopped before the strand handler executed.
+      CloseAll(self_state);
     }
   } else {
-    boost::system::error_code ec;
-    if (state_->acceptor.is_open()) {
-      state_->acceptor.cancel(ec);
-      state_->acceptor.close(ec);
-    }
+    CloseAll(self_state);
   }
 
   if (!state_->socket_path.empty()) {
@@ -235,76 +271,134 @@ void ControlShimServer::StartAccept(const std::shared_ptr<SharedState>& state) {
   if (!state || !state->running.load(std::memory_order_acquire)) {
     return;
   }
-  auto socket = std::make_shared<boost::asio::local::stream_protocol::socket>(
-      state->task_queue->IoContext());
+  auto socket = std::make_shared<UnixSocket>(state->task_queue->IoContext());
   std::weak_ptr<SharedState> weak_state = state;
+  std::lock_guard<std::mutex> lock(state->io_mutex);
+  if (!state->running.load(std::memory_order_acquire) || !state->acceptor.is_open()) {
+    return;
+  }
   state->acceptor.async_accept(
       *socket,
       boost::asio::bind_executor(
           state->strand, [weak_state, socket](const boost::system::error_code& ec) {
             auto st = weak_state.lock();
             if (!st || !st->running.load(std::memory_order_acquire)) {
+              boost::system::error_code close_ec;
+              socket->close(close_ec);
               return;
             }
             if (!ec) {
-              HandleClientSocket(st, socket);
+              if (!VerifyPeerSameUid(socket->native_handle())) {
+                boost::system::error_code close_ec;
+                socket->close(close_ec);
+              } else {
+                bool accepted = false;
+                {
+                  std::lock_guard<std::mutex> io_lock(st->io_mutex);
+                  if (st->running.load(std::memory_order_acquire) &&
+                      st->active_clients.size() < kMaxControlShimClients) {
+                    st->active_clients.insert(socket);
+                    accepted = true;
+                  }
+                }
+                if (accepted) {
+                  HandleClientSocket(st, socket);
+                } else {
+                  const uint64_t n = st->cap_reject_count.fetch_add(1U, std::memory_order_relaxed);
+                  if (n < 5U || (n % 50U) == 0U) {
+                    OPENPICO_LOG_WARN(
+                        "ControlShimServer active client cap ({}) reached; rejecting client #{}",
+                        kMaxControlShimClients, n + 1U);
+                  }
+                  boost::system::error_code close_ec;
+                  socket->close(close_ec);
+                }
+              }
+              StartAccept(st);
+              return;
             }
             if (ec != boost::asio::error::operation_aborted) {
-              StartAccept(st);
+              OPENPICO_LOG_WARN("ControlShimServer accept error ({}); retrying after {} ms",
+                                ec.message(), kControlShimAcceptBackoff.count());
+              std::lock_guard<std::mutex> io_lock(st->io_mutex);
+              if (st->running.load(std::memory_order_acquire)) {
+                st->accept_retry_timer.expires_after(kControlShimAcceptBackoff);
+                st->accept_retry_timer.async_wait(
+                    [weak_state](const boost::system::error_code& tec) {
+                      if (tec) {
+                        return;
+                      }
+                      if (auto locked = weak_state.lock()) {
+                        StartAccept(locked);
+                      }
+                    });
+              }
             }
           }));
 }
 
-void ControlShimServer::HandleClientSocket(
-    const std::shared_ptr<SharedState>& state,
-    std::shared_ptr<boost::asio::local::stream_protocol::socket> socket) {
-  if (!VerifyPeerSameUid(socket->native_handle())) {
-    boost::system::error_code close_ec;
-    socket->close(close_ec);
-    return;
-  }
+void ControlShimServer::HandleClientSocket(const std::shared_ptr<SharedState>& state,
+                                           std::shared_ptr<UnixSocket> socket) {
   auto buf = std::make_shared<boost::asio::streambuf>(kMaxControlLineBytes);
-  auto timer = std::make_shared<boost::asio::steady_timer>(state->strand, kControlReadTimeout);
-  auto done = std::make_shared<std::atomic<bool>>(false);
+  auto timer = std::make_shared<boost::asio::steady_timer>(state->strand, state->client_io_timeout);
+  auto closed = std::make_shared<std::atomic<bool>>(false);
   std::weak_ptr<SharedState> weak_state = state;
 
-  timer->async_wait([socket, done](const boost::system::error_code& ec) {
-    if (ec || done->exchange(true, std::memory_order_acq_rel)) {
+  auto finish_client = [weak_state, socket, timer, closed](bool graceful_shutdown) {
+    if (closed->exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    boost::system::error_code close_ec;
-    socket->close(close_ec);
+    timer->cancel();
+    if (auto st = weak_state.lock()) {
+      std::lock_guard<std::mutex> lock(st->io_mutex);
+      st->active_clients.erase(socket);
+    }
+    boost::system::error_code ec;
+    if (graceful_shutdown && socket->is_open()) {
+      socket->shutdown(UnixSocket::shutdown_send, ec);
+    }
+    if (socket->is_open()) {
+      socket->close(ec);
+    }
+  };
+
+  timer->async_wait([finish_client](const boost::system::error_code& ec) {
+    if (!ec) {
+      finish_client(false);
+    }
   });
 
   boost::asio::async_read_until(
       *socket, *buf, '\n',
       boost::asio::bind_executor(
           state->strand,
-          [weak_state, socket, buf, timer, done](const boost::system::error_code& ec,
-                                                 size_t /*bytes_transferred*/) {
-            timer->cancel();
-            if (done->exchange(true, std::memory_order_acq_rel)) {
-              return;
-            }
+          [weak_state, socket, buf, timer, closed, finish_client](
+              const boost::system::error_code& ec, size_t /*bytes_transferred*/) {
             auto st = weak_state.lock();
-            if (!st || ec || !st->running.load(std::memory_order_acquire)) {
-              boost::system::error_code close_ec;
-              socket->close(close_ec);
+            if (!st || ec || closed->load(std::memory_order_acquire) ||
+                !st->running.load(std::memory_order_acquire)) {
+              finish_client(false);
               return;
             }
             std::istream is(buf.get());
             std::string line;
             std::getline(is, line);
             auto reply = std::make_shared<std::string>(EvaluateCommand(st->status_provider, line));
+
+            // Re-arm deadline timer across async_write to prevent slow-loris FD/buffer leaks.
+            timer->expires_after(st->client_io_timeout);
+            timer->async_wait([finish_client](const boost::system::error_code& tec) {
+              if (!tec) {
+                finish_client(false);
+              }
+            });
+
             boost::asio::async_write(
                 *socket, boost::asio::buffer(*reply),
                 boost::asio::bind_executor(
-                    st->strand, [socket, reply](const boost::system::error_code& /*wec*/,
-                                                size_t /*written*/) {
-                      boost::system::error_code shut_ec;
-                      socket->shutdown(boost::asio::local::stream_protocol::socket::shutdown_send,
-                                       shut_ec);
-                      socket->close(shut_ec);
+                    st->strand, [reply, finish_client](const boost::system::error_code& wec,
+                                                       size_t /*written*/) {
+                      finish_client(!wec);
                     }));
           }));
 }

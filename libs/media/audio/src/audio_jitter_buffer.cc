@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 #include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
@@ -120,8 +121,8 @@ AudioJitterBufferSimple::AudioJitterBufferSimple(AudioClockFn clock_fn)
       ring_(std::make_unique<std::byte[]>(kRingCapacityBytes)) {}
 
 bool AudioJitterBufferSimple::Init(const AudioJitterBufferConfig& config) {
-  if (config.max_buffer_size_ms == 0 || config.codec.sample_rate == 0 ||
-      config.codec.channels == 0 || config.codec.sample_depth == 0) {
+  if (!IsValidPcmCodecConfig(config.codec) || config.max_buffer_size_ms < kMinJitterBufferMs ||
+      config.max_buffer_size_ms > kMaxJitterBufferMs) {
     return false;
   }
 
@@ -154,8 +155,9 @@ bool AudioJitterBufferSimple::Init(const AudioJitterBufferConfig& config) {
 }
 
 void AudioJitterBufferSimple::Reset() {
-  write_pos_.store(0, std::memory_order_relaxed);
-  read_pos_.store(0, std::memory_order_relaxed);
+  // Store write_pos_ before read_pos_ so 3rd-thread observers never pair r=0 with stale w_old.
+  write_pos_.store(0, std::memory_order_release);
+  read_pos_.store(0, std::memory_order_release);
   if (net_jitter_) {
     net_jitter_->Reset();
     cached_net_jitter_ms_.store(net_jitter_->GetJitterMs(), std::memory_order_release);
@@ -209,7 +211,9 @@ bool AudioJitterBufferSimple::InsertPacketAt(std::span<const std::byte> data, in
 
   const uint64_t w = write_pos_.load(std::memory_order_relaxed);
   const uint64_t r = read_pos_.load(std::memory_order_acquire);
-  const size_t writable = kRingCapacityBytes - static_cast<size_t>(w - r);
+  const size_t used = (w >= r) ? std::min<size_t>(static_cast<size_t>(w - r), kRingCapacityBytes)
+                               : kRingCapacityBytes;
+  const size_t writable = kRingCapacityBytes - used;
   // Reject the whole packet on overflow rather than truncating and misaligning stereo S16 frames.
   if (writable < aligned_size) {
     ring_overflow_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -233,7 +237,10 @@ bool AudioJitterBufferSimple::InsertPacketAt(std::span<const std::byte> data, in
 size_t AudioJitterBufferSimple::ReadFromRing(std::span<std::byte> dst) noexcept {
   const uint64_t r = read_pos_.load(std::memory_order_relaxed);
   const uint64_t w = write_pos_.load(std::memory_order_acquire);
-  const size_t available = static_cast<size_t>(w - r);
+  if (w <= r) {
+    return 0;
+  }
+  const size_t available = std::min<size_t>(static_cast<size_t>(w - r), kRingCapacityBytes);
   const size_t to_read = std::min(dst.size(), available);
   if (to_read == 0) {
     return 0;
@@ -253,8 +260,9 @@ size_t AudioJitterBufferSimple::ReadFromRing(std::span<std::byte> dst) noexcept 
 bool AudioJitterBufferSimple::ApplyFadeOutSmoothMute(std::span<std::byte> out) noexcept {
   const size_t sample_count = out.size() / sizeof(int16_t);
   const uint32_t channels = codec_.channels;
-  if (channels == 0 || sample_count == 0 || last_frame_valid_bytes_ < out.size() ||
-      scratch_prev_samples_.size() < sample_count || fade_tmp_buf_.size() < sample_count) {
+  if (channels == 0 || sample_count == 0 || (sample_count % channels) != 0u ||
+      last_frame_valid_bytes_ < out.size() || scratch_prev_samples_.size() < sample_count ||
+      fade_tmp_buf_.size() < sample_count) {
     return false;
   }
   const auto frames = static_cast<int32_t>(sample_count / channels);
@@ -370,15 +378,31 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
                  kMinClampedTargetBaseMs + kTargetHeadroomMs, kMaxConfiguredTargetLatencyMs);
   last_target_ms_.store(target_ms, std::memory_order_relaxed);
 
-  const size_t max_bytes = MsToBufferSize(target_ms);
+  // Floor overrun ceiling to out.size() so large caller pulls never drop into false underrun.
+  const size_t max_bytes = std::max(MsToBufferSize(target_ms), out.size());
 
-  // Adaptive overrun drop loop: first dropped chunk saved in last_frame_buf_ for crossfade.
-  while (ReadableBytes() > max_bytes) {
+  // Bounded adaptive overrun drop loop using monotonic local (r, w) and w >= r check so an
+  // out-of-band reset or wraparound can NEVER underflow or spin on PipeWire's RT thread.
+  const size_t max_drop_iters = (kRingCapacityBytes / out.size()) + 1u;
+  while (result.drop_count < max_drop_iters) {
+    const uint64_t r = read_pos_.load(std::memory_order_relaxed);
+    const uint64_t w = write_pos_.load(std::memory_order_acquire);
+    if (w < r) {
+      break;
+    }
+    const size_t avail = std::min<size_t>(static_cast<size_t>(w - r), kRingCapacityBytes);
+    if (avail <= max_bytes) {
+      break;
+    }
+    size_t dropped = 0;
     if (result.drop_count == 0 && out.size() <= last_frame_buf_.size()) {
-      const size_t dropped = ReadFromRing(std::span<std::byte>(last_frame_buf_.data(), out.size()));
+      dropped = ReadFromRing(std::span<std::byte>(last_frame_buf_.data(), out.size()));
       last_frame_valid_bytes_ = dropped;
     } else {
-      (void)ReadFromRing(out);
+      dropped = ReadFromRing(out);
+    }
+    if (dropped == 0) {
+      break;
     }
     ++result.drop_count;
   }
@@ -387,7 +411,12 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
     overrun_drop_chunks_.fetch_add(result.drop_count, std::memory_order_relaxed);
   }
 
-  if (ReadableBytes() >= out.size()) {
+  const uint64_t r_cur = read_pos_.load(std::memory_order_relaxed);
+  const uint64_t w_cur = write_pos_.load(std::memory_order_acquire);
+  const size_t avail_cur =
+      (w_cur >= r_cur) ? std::min<size_t>(static_cast<size_t>(w_cur - r_cur), kRingCapacityBytes)
+                       : 0u;
+  if (avail_cur >= out.size()) {
     (void)ReadFromRing(out);
     result.fade_status = AudioFadeStatus::kNormal;
     normal_pulls_.fetch_add(1, std::memory_order_relaxed);
@@ -431,7 +460,8 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
 }
 
 bool AudioJitterBufferSimple::CanApplyFade(size_t size_bytes) const noexcept {
-  return codec_.sample_depth == 16u && (size_bytes % 2u) == 0u;
+  return codec_.sample_depth == 16u && bytes_per_frame_ > 0u &&
+         (size_bytes % bytes_per_frame_) == 0u;
 }
 
 size_t AudioJitterBufferSimple::MsToBufferSize(int32_t ms) const noexcept {
@@ -457,9 +487,10 @@ uint64_t AudioJitterBufferSimple::GetBufferReadableSizeMs() const noexcept {
 }
 
 size_t AudioJitterBufferSimple::ReadableBytes() const noexcept {
-  const uint64_t w = write_pos_.load(std::memory_order_acquire);
+  // Load read_pos_ before write_pos_ so 3rd-thread observers never suffer w - r underflow.
   const uint64_t r = read_pos_.load(std::memory_order_acquire);
-  return static_cast<size_t>(w - r);
+  const uint64_t w = write_pos_.load(std::memory_order_acquire);
+  return (w >= r) ? std::min<size_t>(static_cast<size_t>(w - r), kRingCapacityBytes) : 0u;
 }
 
 void AudioJitterBufferSimple::SetTargetLatencyMs(int32_t latency_ms) noexcept {
@@ -492,9 +523,22 @@ AudioJitterBufferStats AudioJitterBufferSimple::StatsSnapshot() const noexcept {
 // -----------------------------------------------------------------------------
 
 AudioSink::AudioSink(AudioClockFn clock_fn)
-    : clock_fn_(clock_fn), jitter_buffer_(std::move(clock_fn)) {}
+    : clock_fn_(clock_fn), jitter_buffer_(std::move(clock_fn)) {
+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
+}
+
+void AudioSink::StopAndQuiesceLocked() noexcept {
+  lifecycle_state_.fetch_and(~kRunningBit, std::memory_order_acq_rel);
+  begin_pull_.store(false, std::memory_order_release);
+  // Wait for any in-flight OnAudioData / PullRenderData to drain (strict release->acquire edge).
+  while ((lifecycle_state_.load(std::memory_order_acquire) & ~kRunningBit) != 0u) {
+    std::this_thread::yield();
+  }
+}
 
 bool AudioSink::Init(const common::AudioCodecConfig& codec, uint32_t max_delay_ms) {
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  StopAndQuiesceLocked();
   codec_ = codec;
   AudioJitterBufferConfig cfg{};
   cfg.max_buffer_size_ms = max_delay_ms;
@@ -503,19 +547,21 @@ bool AudioSink::Init(const common::AudioCodecConfig& codec, uint32_t max_delay_m
 }
 
 void AudioSink::Start() {
+  std::lock_guard<std::mutex> lock(control_mutex_);
   const int64_t now_ms = clock_fn_ ? clock_fn_() : base::TimestampMs();
   start_time_ms_.store(now_ms, std::memory_order_release);
   begin_pull_.store(false, std::memory_order_release);
-  started_.store(true, std::memory_order_release);
+  lifecycle_state_.fetch_or(kRunningBit, std::memory_order_release);
 }
 
 void AudioSink::Stop() {
-  started_.store(false, std::memory_order_release);
-  begin_pull_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  StopAndQuiesceLocked();
 }
 
 void AudioSink::Reset() {
-  Stop();
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  StopAndQuiesceLocked();
   jitter_buffer_.Reset();
   input_stats_.Reset();
   output_stats_.Reset();
@@ -547,9 +593,15 @@ void AudioSink::MaybeLogHealthOnNetworkThread(int64_t now_ms) noexcept {
 
   // Rate-limited warning on sustained underruns, heavy clock-skew overruns, or ring overflows
   // (runs strictly on network RX thread — never from PipeWire RT thread).
-  const uint64_t d_under = st.underrun_events - last_warn_underruns_;
-  const uint64_t d_over = st.overrun_drop_chunks - last_warn_overruns_;
-  const uint64_t d_ovf = st.ring_overflow_packets - last_warn_overflows_;
+  const uint64_t d_under =
+      (st.underrun_events >= last_warn_underruns_) ? (st.underrun_events - last_warn_underruns_)
+                                                   : 0u;
+  const uint64_t d_over = (st.overrun_drop_chunks >= last_warn_overruns_)
+                              ? (st.overrun_drop_chunks - last_warn_overruns_)
+                              : 0u;
+  const uint64_t d_ovf = (st.ring_overflow_packets >= last_warn_overflows_)
+                             ? (st.ring_overflow_packets - last_warn_overflows_)
+                             : 0u;
   const bool anomaly = (d_under >= 10u) || (d_over >= 25u) || (d_ovf >= 5u);
   if (anomaly && (last_health_warn_ms_ == 0 || (now_ms - last_health_warn_ms_) >=
                                                    kHealthWarnIntervalMs)) {
@@ -566,7 +618,11 @@ void AudioSink::MaybeLogHealthOnNetworkThread(int64_t now_ms) noexcept {
 }
 
 bool AudioSink::OnAudioData(std::span<const std::byte> pcm_data) {
-  if (!started_.load(std::memory_order_acquire) || pcm_data.empty()) {
+  if (pcm_data.empty()) {
+    return false;
+  }
+  ActiveOpGuard op_guard(lifecycle_state_);
+  if (!op_guard.Acquired()) {
     return false;
   }
   const int64_t now_ms = clock_fn_ ? clock_fn_() : base::TimestampMs();
@@ -586,7 +642,8 @@ size_t AudioSink::PullRenderData(std::span<std::byte> out, AudioPullResult* out_
   if (out.empty()) {
     return 0;
   }
-  if (!started_.load(std::memory_order_acquire)) {
+  ActiveOpGuard op_guard(lifecycle_state_);
+  if (!op_guard.Acquired()) {
     std::memset(out.data(), 0, out.size());
     return 0;
   }

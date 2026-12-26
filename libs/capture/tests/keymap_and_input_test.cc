@@ -1,6 +1,8 @@
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -689,6 +691,115 @@ TEST(InputProcessorTest, HmdMotionHidesOsCursorImmediatelyAndMouseLostPreservesH
   proc.ProcessMotionEvent(m, 2200);
   ASSERT_EQ(show_cursor_events.size(), 3u);
   EXPECT_FALSE(show_cursor_events[2]);
+}
+
+TEST(InputProcessorTest, NonFiniteAndExtremeFloatInputsGuardedWithoutUbOrPoisoning) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  const double kDNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kDInf = std::numeric_limits<double>::infinity();
+
+  // Display geometry guards non-finite dimensions safely.
+  proc.SetActiveDisplayGeometry(kDNaN, kDInf, kDNaN, -10.0);
+  proc.SetDisplayGeometries({
+      DisplayGeometry{1u, kDNaN, 0.0, 1920.0, 1080.0, true},
+      DisplayGeometry{2u, 0.0, 0.0, 1920.0, 1080.0, true},
+  });
+
+  // 1. Incoming MotionEvent with NaN / +Inf / -Inf must be dropped cleanly.
+  MotionInputEvent bad_pos{};
+  bad_pos.x_ratio = kNaN;
+  bad_pos.y_ratio = 0.5F;
+  proc.ProcessMotionEvent(bad_pos, 100);
+  bad_pos.x_ratio = kInf;
+  bad_pos.y_ratio = -kInf;
+  proc.ProcessMotionEvent(bad_pos, 110);
+  EXPECT_TRUE(backend.PointerMoves().empty());
+
+  MotionInputEvent bad_scroll{};
+  bad_scroll.subtype = 8u;
+  bad_scroll.scroll_v = kNaN;
+  proc.ProcessMotionEvent(bad_scroll, 120);
+  bad_scroll.scroll_v = kInf;
+  proc.ProcessMotionEvent(bad_scroll, 130);
+  EXPECT_TRUE(backend.Scrolls().empty());
+
+  // 2. Incoming InputDeviceEvent mouse scroll with NaN / Inf / 1e20f phase must not UB or inject.
+  common::InputDeviceEvent bad_mouse_scroll{};
+  bad_mouse_scroll.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
+  bad_mouse_scroll.keycode = 0;
+  bad_mouse_scroll.abs_x = kNaN;
+  bad_mouse_scroll.abs_y = 1.0F;
+  proc.ProcessInputDeviceEvent(bad_mouse_scroll, 140);
+  bad_mouse_scroll.abs_x = 1.0F;
+  bad_mouse_scroll.abs_y = -kInf;
+  bad_mouse_scroll.rel_z = kInf;
+  bad_mouse_scroll.abs_z = 1e20F;
+  proc.ProcessInputDeviceEvent(bad_mouse_scroll, 150);
+  EXPECT_TRUE(backend.Scrolls().empty());
+
+  // Extreme finite scroll (1e8) is clamped cleanly before reaching backends.
+  bad_mouse_scroll.abs_x = 1e8F;
+  bad_mouse_scroll.abs_y = -1e8F;
+  bad_mouse_scroll.rel_z = 0.0F;
+  bad_mouse_scroll.abs_z = 0.0F;
+  proc.ProcessInputDeviceEvent(bad_mouse_scroll, 160);
+  ASSERT_EQ(backend.Scrolls().size(), 1u);
+  EXPECT_LE(std::abs(backend.Scrolls()[0].dx), 10000.0);
+  EXPECT_LE(std::abs(backend.Scrolls()[0].dy), 10000.0);
+
+  // 3. Controller joystick NaN / Inf / 1e8 must not inject unbounded scrolls or arrow spam.
+  backend.Clear();
+  proc.SetInDisplayRegion(true);
+  common::ControllerButton bad_ctrl{};
+  bad_ctrl.active = true;
+  bad_ctrl.side_type = common::SideType::kRight;
+  bad_ctrl.joystick_x = kNaN;
+  bad_ctrl.joystick_y = kInf;
+  proc.ProcessControllerButtonEvent(bad_ctrl, 170);
+  EXPECT_TRUE(backend.Scrolls().empty());
+
+  bad_ctrl.joystick_x = 1e8F;
+  bad_ctrl.joystick_y = -1e8F;
+  proc.ProcessControllerButtonEvent(bad_ctrl, 180);
+  ASSERT_EQ(backend.Scrolls().size(), 1u);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dx, InputProcessor::kControllerScrollDetentScale);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dy, -InputProcessor::kControllerScrollDetentScale);
+
+  // 4. Outgoing host mouse/scroll with NaN / Inf must be rejected without poisoning accumulators.
+  std::vector<common::InputDeviceEvent> outgoing;
+  proc.SetCallbacks([&](const common::InputDeviceEvent& ev) { outgoing.push_back(ev); }, nullptr,
+                    nullptr, nullptr);
+  proc.ActivateHmdControl();
+  EXPECT_FALSE(proc.OnHostMouseDelta(kDNaN, 1.0, 10.0, 10.0, 200));
+  EXPECT_FALSE(proc.OnHostScroll(kDInf, 0.0, false, 0, false, 210));
+  EXPECT_TRUE(outgoing.empty());
+  // Valid subsequent events still work cleanly!
+  EXPECT_TRUE(proc.OnHostMouseDelta(5.0, 0.0, 15.0, 10.0, 220));
+  ASSERT_EQ(outgoing.size(), 1u);
+  EXPECT_FLOAT_EQ(outgoing[0].rel_x, 5.0F);
+
+  // 5. Scroll step clamping helper defends against NaN, Inf, 1e8, -1e12, INT_MIN, and poisoning.
+  double acc = kDNaN;
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, kDNaN, 64), 0);
+  EXPECT_DOUBLE_EQ(acc, 0.0);
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, kDInf, 64), 0);
+  EXPECT_DOUBLE_EQ(acc, 0.0);
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, 1e8, 64), 64);
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, -1e12, 64), -64);
+  EXPECT_EQ(
+      detail::ConsumeClampedScrollSteps(&acc, static_cast<double>(std::numeric_limits<int>::min()),
+                                        64),
+      -64);
+  // Subsequent normal fractional scroll works unpoisoned!
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, 1.5, 64), 1);
+  EXPECT_NEAR(acc, 0.5, 1e-9);
+  EXPECT_EQ(detail::ConsumeClampedScrollSteps(&acc, 0.5, 64), 1);
+  EXPECT_NEAR(acc, 0.0, 1e-9);
 }
 
 }  // namespace

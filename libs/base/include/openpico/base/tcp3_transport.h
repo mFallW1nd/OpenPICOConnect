@@ -41,6 +41,9 @@ inline constexpr uint32_t kTcp3NotSentLowatBytes = 65536U;
 inline constexpr uint32_t kTcp3DefaultSendBufferBytes = 262144U;
 inline constexpr uint32_t kTcp3MinSendBufferBytes = 65536U;
 inline constexpr uint32_t kTcp3MaxSendBufferBytes = 524288U;
+inline constexpr size_t kTcp3MaxPendingSockets = 64U;
+inline constexpr size_t kTcp3MaxControlQueueBytes = 4U * 1024U * 1024U;
+inline constexpr size_t kTcp3MaxVideoQueueBytes = 16U * 1024U * 1024U;
 
 // Applies TCP_NODELAY, TCP_NOTSENT_LOWAT, bounded SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, and DSCP.
 void ApplyTcp3SocketOptions(int fd, bool is_ipv6, uint32_t send_buffer_bytes,
@@ -96,6 +99,7 @@ class TransportSessionTcp3 : public ITransportSession,
   void FailAndClose(int32_t error_code, std::string_view reason);
   void UpdateQueuedStatsLocked();
   void CloseSocketQuietly();
+  void CloseSocketQuietlyLocked();
 
   std::shared_ptr<TaskQueue> task_queue_;
   boost::asio::strand<boost::asio::any_io_executor> strand_;
@@ -123,6 +127,9 @@ class TransportSessionTcp3 : public ITransportSession,
   mutable std::mutex queue_mutex_;
   std::deque<TcpPendingSend> control_send_queue_;
   std::deque<TcpPendingSend> video_send_queue_;
+  size_t control_queued_bytes_ = 0U;
+  size_t video_queued_bytes_ = 0U;
+  uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
   ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
@@ -132,12 +139,13 @@ class TransportSessionTcp3 : public ITransportSession,
   boost::asio::steady_timer recovery_deadline_timer_;
   boost::asio::steady_timer rebind_confirm_timer_;
 
+  mutable std::mutex fd_mutex_;
   std::atomic<bool> running_{false};
   std::atomic<bool> closed_{false};
   std::atomic<uint64_t> socket_generation_{1};
   std::atomic<int> native_fd_{-1};
   uint64_t total_recv_bytes_ = 0;
-  bool recovering_ = false;
+  std::atomic<bool> recovering_{false};
   int64_t recovery_started_ms_ = 0;
   int64_t last_recovery_confirm_ms_ = 0;
   uint32_t remaining_recovery_budget_ms_ = 0;
@@ -156,17 +164,21 @@ class TransportServerTcp3 : public ITransportServer,
   [[nodiscard]] NetworkEndpoint BoundEndpoint() const override;
 
  private:
+  struct PendingSocketGuard;
   void StartAccept();
-  void HandleAcceptedSocket(std::shared_ptr<boost::asio::ip::tcp::socket> socket);
+  void HandleAcceptedSocket(std::shared_ptr<boost::asio::ip::tcp::socket> socket,
+                            std::shared_ptr<PendingSocketGuard> pending_guard);
   void PeekReconnectHello(std::shared_ptr<boost::asio::ip::tcp::socket> socket,
                           std::shared_ptr<std::array<std::byte, 17>> peek_buf,
                           std::shared_ptr<boost::asio::steady_timer> deadline_timer,
                           std::shared_ptr<boost::asio::steady_timer> retry_timer,
-                          std::shared_ptr<std::atomic<bool>> finished);
-  void DrainReconnectHello(std::shared_ptr<boost::asio::ip::tcp::socket> socket,
-                           uint64_t token, size_t prefix_len);
+                          std::shared_ptr<std::atomic<bool>> finished,
+                          std::shared_ptr<PendingSocketGuard> pending_guard);
+  void DrainReconnectHello(std::shared_ptr<boost::asio::ip::tcp::socket> socket, uint64_t token,
+                           size_t prefix_len, std::shared_ptr<PendingSocketGuard> pending_guard);
   void DispatchAfterHello(std::shared_ptr<boost::asio::ip::tcp::socket> socket, uint64_t token);
   void CreateTransportSession(std::shared_ptr<boost::asio::ip::tcp::socket> socket, uint64_t token);
+  void PruneExpiredSessionsLocked();
 
   TransportServerConfig config_;
   Tcp3TimingConfig timing_;
@@ -174,6 +186,7 @@ class TransportServerTcp3 : public ITransportServer,
   std::shared_ptr<TaskQueue> task_queue_;
   boost::asio::strand<boost::asio::any_io_executor> strand_;
   boost::asio::ip::tcp::acceptor acceptor_;
+  boost::asio::steady_timer accept_backoff_timer_;
 
   mutable std::mutex observer_mutex_;
   std::weak_ptr<ITransportServerObserver> observer_;
@@ -183,6 +196,9 @@ class TransportServerTcp3 : public ITransportServer,
 
   std::mutex sessions_mutex_;
   std::map<uint64_t, std::weak_ptr<TransportSessionTcp3>> sessions_by_token_;
+  std::atomic<size_t> pending_sockets_{0};
+  uint64_t accept_error_count_ = 0U;
+  uint64_t pending_reject_count_ = 0U;
   std::atomic<bool> running_{false};
 };
 
@@ -231,6 +247,7 @@ class TransportClientTcp3 : public ITransportClient,
   void FailAndClose(int32_t error_code, std::string_view reason);
   void UpdateQueuedStatsLocked();
   void CloseSocketQuietly();
+  void CloseSocketQuietlyLocked();
 
   TransportClientConfig config_;
   Tcp3TimingConfig timing_;
@@ -259,6 +276,9 @@ class TransportClientTcp3 : public ITransportClient,
   mutable std::mutex queue_mutex_;
   std::deque<TcpPendingSend> control_send_queue_;
   std::deque<TcpPendingSend> video_send_queue_;
+  size_t control_queued_bytes_ = 0U;
+  size_t video_queued_bytes_ = 0U;
+  uint64_t send_drop_count_ = 0U;
   bool sending_ = false;
   ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
@@ -269,12 +289,13 @@ class TransportClientTcp3 : public ITransportClient,
   boost::asio::steady_timer reconnect_attempt_timer_;
   boost::asio::steady_timer reconnect_confirm_timer_;
 
+  mutable std::mutex fd_mutex_;
   uint64_t reconnect_token_ = 0;
   std::atomic<bool> running_{false};
   std::atomic<bool> closed_{false};
   std::atomic<bool> reconnecting_{false};
   bool connected_once_ = false;
-  bool socket_connected_ = false;
+  std::atomic<bool> socket_connected_{false};
   std::atomic<uint64_t> socket_generation_{0};
   std::atomic<int> native_fd_{-1};
   int64_t recovery_started_ms_ = 0;

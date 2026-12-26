@@ -3,8 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace openpico::media::video {
+
+namespace {
+
+constexpr int32_t kMaxMeshDimension = 4096;
+
+}  // namespace
 
 int32_t AADTProcessorHelper::CalculateAADTResolution(int32_t resolution,
                                                      bool use_aggressive_ratio) noexcept {
@@ -18,8 +25,13 @@ int32_t AADTProcessorHelper::CalculateAADTResolution(int32_t resolution,
 
 int32_t AADTProcessorHelper::AlignValue(int32_t value, int32_t alignment) noexcept {
   if (alignment <= 0) return value;
-  const float ratio = static_cast<float>(value) / static_cast<float>(alignment);
-  return static_cast<int32_t>(std::ceil(ratio) * static_cast<float>(alignment));
+  const int64_t v = value;
+  const int64_t a = alignment;
+  int64_t q = v / a;
+  if ((v % a) > 0) ++q;
+  const int64_t aligned = q * a;
+  return static_cast<int32_t>(std::clamp<int64_t>(
+      aligned, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
 }
 
 void MeshUtils::SetCurve2Preset(size_t preset_index) noexcept {
@@ -88,7 +100,10 @@ void MeshUtils::CalculateCompressionNDCCurve2(float in_x, float in_y, float* out
 bool MeshUtils::Init(const MeshSize& size, const NdcRange& ndc_range, const UvRange& uv_range,
                      MeshType mesh_type, BorderCutType border_cut, bool use_curve2,
                      bool ccw_winding) {
-  if (size.cols <= 0 || size.rows <= 0) return false;
+  if (size.cols <= 0 || size.rows <= 0 || size.cols > kMaxMeshDimension ||
+      size.rows > kMaxMeshDimension) {
+    return false;
+  }
   if (border_cut != BorderCutType::kNone && size.cols <= 1) return false;
 
   effective_cols_ = size.cols;

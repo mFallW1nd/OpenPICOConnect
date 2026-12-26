@@ -298,7 +298,7 @@ bool HmdSupportsAv1(std::string_view hmd_model) {
   }
   const std::string norm = NormalizeTokens(trimmed);
   return norm.find("ultra") != std::string::npos || norm.find("swan") != std::string::npos ||
-         HasTokenPhrase(norm, "4u");
+         norm.find("space") != std::string::npos || HasTokenPhrase(norm, "4u");
 }
 
 std::string FormatHardwareSummary(const HardwareProfileInput& profile) {

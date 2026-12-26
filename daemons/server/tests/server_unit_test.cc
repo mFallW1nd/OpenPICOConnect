@@ -1130,5 +1130,278 @@ TEST(StreamingSessionRuntimeTest, ReconfigureFlushesStaleQueueGraceWindowAndFull
   std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
 }
 
+TEST(StreamingServiceDaemonTest, WrongTypedDynamicCommandAndDeepConfigMergeDoNotThrow) {
+  const std::string pipe_path = UniqueTempPath("openpico_rsi3_dyn", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+  // Embed invalid UTF-8 bytes in region to verify StatusJson dump(error_handler_t::replace).
+  cfg.region = std::string("CN_\xFF\xFE");
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  const std::string status_str = daemon.StatusJson();
+  const auto status_json = nlohmann::json::parse(status_str, nullptr, false);
+  ASSERT_FALSE(status_json.is_discarded());
+  EXPECT_TRUE(status_json.value("running", false));
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  auto app = client::PICOConnectExternal::Create(ext_cfg);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  app_info.set_app_version_code(200607);
+  app_info.set_app_version_name("20.6.7.8");
+  ASSERT_TRUE(
+      app->InitializeAppInfo(app_info, R"({"connect":{"verification":false},"audio":{"mic":true}})")
+          .ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  // 1. Wrong-typed DynamicCommandEvent payloads MUST NOT throw nlohmann::json::type_error.
+  for (const char* bad_cmd : {
+           R"({"action":"connect_device","device_id":12345})",
+           R"({"action":"connect_manual_ip","ip":999,"port":"61537"})",
+           R"({"action":"connect_manual_ip","ip":"127.0.0.1","port":99999999999})",
+       }) {
+    ps_rpc::pico_connect::DynamicCommandEvent dyn;
+    dyn.set_command(bad_cmd);
+    ASSERT_TRUE(app->SendProtoEvent(dyn).ok());
+  }
+
+  // 2. Deeply nested (120-level) ChangeConfigEvent JSON is safely bounded at depth 32 (no stack
+  //    overflow) and subsequent valid patches continue to work cleanly.
+  std::string deep_json;
+  for (int i = 0; i < 120; ++i) {
+    deep_json += R"({"n":)";
+  }
+  deep_json += "1";
+  for (int i = 0; i < 120; ++i) {
+    deep_json += "}";
+  }
+  ASSERT_TRUE(app->SetConnectConfig(deep_json).ok());
+  ASSERT_TRUE(app->SetConnectConfig(deep_json).ok());
+
+  ASSERT_TRUE(app->SetConnectConfig(R"({"audio":{"mic":false}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return !daemon.SessionRuntime()->AudioDeviceMgr()->ConfigState().mic_enabled;
+  }));
+
+  // 3. Non-finite display resolution float (+Inf / 1e20) in StartDisplayStreamingResponse MUST
+  //    NOT trigger float-cast-overflow UB.
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse bad_res;
+    bad_res.set_request_id("req_bad_float");
+    common::cvt::ToProto(common::Result::Ok(), bad_res.mutable_result());
+    auto* d = bad_res.add_streaming_params();
+    d->set_display_id("disp_inf");
+    d->mutable_resolution()->set_width(std::numeric_limits<float>::infinity());
+    d->mutable_resolution()->set_height(1e20F);
+    d->mutable_capture_resolution()->set_width(1e20F);
+    d->mutable_capture_resolution()->set_height(std::numeric_limits<float>::quiet_NaN());
+    d->set_frame_rate(60);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(bad_res).ok());
+  }
+  std::this_thread::sleep_for(50ms);
+  EXPECT_TRUE(daemon.IsRunning());
+
+  app.reset();
+  daemon.Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(ControlShimServerTest, WriteTimeoutEvictsSlowLorisClientAndEnforcesClientCap) {
+  auto connect_unix = [](const std::string& path) -> int {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1U);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  };
+
+  // 1. Slow-loris writer timeout: 4 MiB status response stalls async_write when peer never reads;
+  //    server MUST evict the client cleanly after client_io_timeout.
+  {
+    const std::string sock_path = UniqueTempPath("openpico_shim_slow", ".sock");
+    const std::string huge_reply(4U * 1024U * 1024U, 'S');
+    ControlShimServer shim(
+        sock_path, nullptr, [huge_reply]() { return huge_reply; }, 120ms);
+    ASSERT_TRUE(shim.Start());
+
+    const int fd = connect_unix(sock_path);
+    ASSERT_GE(fd, 0);
+    const std::string cmd = "status\n";
+    ASSERT_EQ(::send(fd, cmd.data(), cmd.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(cmd.size()));
+    ASSERT_TRUE(WaitUntil([&]() { return shim.ActiveClientCount() == 0U; }, 1500ms));
+    ::close(fd);
+    shim.Stop();
+  }
+
+  // 2. Active-client cap (kMaxControlShimClients = 16) + Stop() closes active client sockets.
+  {
+    const std::string sock_path = UniqueTempPath("openpico_shim_cap", ".sock");
+    ControlShimServer shim(sock_path, nullptr, []() { return R"({"ok":true})"; }, 5000ms);
+    ASSERT_TRUE(shim.Start());
+
+    std::vector<int> fds;
+    fds.reserve(kMaxControlShimClients + 4U);
+    for (size_t i = 0U; i < kMaxControlShimClients + 4U; ++i) {
+      const int fd = connect_unix(sock_path);
+      ASSERT_GE(fd, 0);
+      fds.push_back(fd);
+    }
+    ASSERT_TRUE(WaitUntil([&]() { return shim.ActiveClientCount() == kMaxControlShimClients; }));
+    EXPECT_LE(shim.ActiveClientCount(), kMaxControlShimClients);
+
+    // Excess clients beyond cap should see immediate close (EOF) when reading.
+    size_t eof_count = 0U;
+    for (int fd : fds) {
+      char ch = 0;
+      const ssize_t n = ::recv(fd, &ch, 1U, MSG_DONTWAIT);
+      if (n == 0) {
+        ++eof_count;
+      }
+    }
+    EXPECT_GE(eof_count, 1U);
+
+    shim.Stop();
+    EXPECT_EQ(shim.ActiveClientCount(), 0U);
+    for (int fd : fds) {
+      ::close(fd);
+    }
+  }
+
+  // 3. Stop() after external TaskQueue already stopped MUST NOT deadlock on fut.get().
+  {
+    const std::string sock_path = UniqueTempPath("openpico_shim_tq", ".sock");
+    auto ext_tq = std::make_shared<base::TaskQueue>("shim-ext-tq");
+    ext_tq->Start();
+    ControlShimServer shim(sock_path, ext_tq, []() { return "{}"; });
+    ASSERT_TRUE(shim.Start());
+    ext_tq->Stop();
+    const auto t0 = std::chrono::steady_clock::now();
+    shim.Stop();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 1000);
+    EXPECT_FALSE(shim.IsRunning());
+  }
+}
+
+TEST(StreamingSessionRuntimeTest, ScreenStatePreservesUserBypassFloatClampAndShutdownGuard) {
+  // 1. Float-to-int overflow defense (zero UBSan UB on extreme JSON doubles).
+  EXPECT_EQ(ClampDesktopBitrateKbps(300000U, common::ConnectionType::kTcp,
+                                    R"({"desktop":{"bitrateKbps":1e30}})"),
+            kMaxUsbDesktopBitrateKbps);
+  EXPECT_EQ(ClampDesktopBitrateKbps(300000U, common::ConnectionType::kTcp,
+                                    R"({"desktop":{"bitrateMbps":1e30}})"),
+            kMaxUsbDesktopBitrateKbps);
+  EXPECT_EQ(ClampDesktopBitrateKbps(300000U, common::ConnectionType::kTcp,
+                                    R"({"desktopMaxBitrateKbps":1e300})"),
+            kMaxUsbDesktopBitrateKbps);
+
+  auto tq = std::make_shared<base::TaskQueue>("rsi3-rt-tq");
+  tq->Start();
+
+  class MinimalSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 10001}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 10002}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver> /*observer*/) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t /*channel_id*/, std::vector<std::byte> /*payload*/,
+                  const base::TransportMediaMetadata& /*meta*/) override {
+      return true;
+    }
+  };
+  auto sess = std::make_shared<MinimalSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(sess, pcfg, tq);
+
+  SessionRuntimeConfig rt_cfg{};
+  rt_cfg.enable_pipewire = false;
+  rt_cfg.enable_udp_probe = false;
+  rt_cfg.allow_software_fallback = true;
+  rt_cfg.custom_encoder_factory = [](const media::video::VideoEncoderParams&) {
+    return media::video::CreateSoftwareFallbackEncoder();
+  };
+  rt_cfg.audio_device_options.restore_state_path =
+      UniqueTempPath("openpico_rsi3_restore", ".json");
+  StreamingSessionRuntime runtime(rt_cfg, tq);
+  ASSERT_TRUE(runtime.Init().ok());
+
+  runtime.ProcessStreamingQosSample(R"({"final_rx_kbps":1e30})");
+  runtime.ProcessStreamingQosSample(R"({"final_rx_kbps":-1e30})");
+
+  SessionStartOptions opts{};
+  opts.description = "desktop";
+  opts.enable_audio_send = true;
+  opts.enable_audio_recv = true;
+  opts.enable_event_stream = false;
+  opts.enable_udp_probe = false;
+  opts.displays.push_back(VideoDisplayRequest{.display_id = "d0", .width = 640U, .height = 360U});
+  ASSERT_TRUE(runtime.StartSession(conn, opts).has_value());
+  ASSERT_NE(runtime.AudioSender(), nullptr);
+  ASSERT_NE(runtime.AudioReceiver(), nullptr);
+
+  // 2. Explicit user bypass=true MUST survive HMD screen OFF -> ON transitions (P2-12).
+  ASSERT_TRUE(runtime.ApplyAudioConfigJson(R"({"audio":{"bypass":true}})").ok());
+  EXPECT_TRUE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_TRUE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_TRUE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  runtime.HandleHmdScreenState(false);
+  EXPECT_TRUE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_TRUE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_TRUE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  runtime.HandleHmdScreenState(true);
+  EXPECT_TRUE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_TRUE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_TRUE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  // When user bypass=false, screen OFF pauses audio streams without mutating user config,
+  // and screen ON resumes them cleanly.
+  ASSERT_TRUE(runtime.ApplyAudioConfigJson(R"({"audio":{"bypass":false}})").ok());
+  EXPECT_FALSE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_FALSE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_FALSE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  runtime.HandleHmdScreenState(false);
+  EXPECT_FALSE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_TRUE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_TRUE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  runtime.HandleHmdScreenState(true);
+  EXPECT_FALSE(runtime.AudioDeviceMgr()->ConfigState().bypass);
+  EXPECT_FALSE(runtime.AudioSender()->IsBypassEnabled());
+  EXPECT_FALSE(runtime.AudioReceiver()->IsBypassEnabled());
+
+  // 3. Post-Shutdown StartSession MUST be rejected (cannot resurrect dead runtime, P1-4).
+  runtime.Shutdown();
+  const auto post_shutdown = runtime.StartSession(conn, opts);
+  EXPECT_FALSE(post_shutdown.has_value());
+  EXPECT_FALSE(runtime.IsActive());
+
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
+}
+
 }  // namespace
 }  // namespace openpico::server

@@ -30,6 +30,11 @@ namespace {
 constexpr size_t kTcpRecvChunkBytes = 64U * 1024U;
 constexpr size_t kReconnectNoChannelMaxPayloadBytes = 256U;
 constexpr int kTcpListenBacklog = 128;
+constexpr int kTcpAcceptBackoffMs = 50;
+
+bool ShouldLogRateLimited(uint64_t count) noexcept {
+  return count <= 5U || (count % 64U) == 0U;
+}
 
 uint32_t ClampTcp3SendBufferBytes(uint32_t requested) noexcept {
   if (requested == 0U) {
@@ -231,37 +236,49 @@ void TransportSessionTcp3::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
   if (!task_queue_->IsRunning()) {
+    (void)task_queue_->WaitUntilStopped();
+    first_byte_timer_.cancel();
+    recovery_deadline_timer_.cancel();
+    rebind_confirm_timer_.cancel();
     CloseSocketQuietly();
     return;
   }
   if (!task_queue_->IsCurrentThread()) {
     auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      first_byte_timer_.cancel();
-      recovery_deadline_timer_.cancel();
-      rebind_confirm_timer_.cancel();
-      CloseSocketQuietly();
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        control_send_queue_.clear();
-        video_send_queue_.clear();
-        sending_ = false;
-        active_send_lane_ = ActiveSendLane::kNone;
-        UpdateQueuedStatsLocked();
-      }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      first_byte_timer_.cancel();
-      recovery_deadline_timer_.cancel();
-      rebind_confirm_timer_.cancel();
-      CloseSocketQuietly();
+    bool closed_on_strand = false;
+    if (self != nullptr) {
+      auto weak_self = weak_from_this();
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(strand_, [weak_self, done]() {
+        if (auto locked = weak_self.lock()) {
+          locked->first_byte_timer_.cancel();
+          locked->recovery_deadline_timer_.cancel();
+          locked->rebind_confirm_timer_.cancel();
+          locked->CloseSocketQuietly();
+          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
+          locked->control_send_queue_.clear();
+          locked->video_send_queue_.clear();
+          locked->sending_ = false;
+          locked->active_send_lane_ = ActiveSendLane::kNone;
+          locked->UpdateQueuedStatsLocked();
+        }
+        done->set_value();
+      });
+      closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
     }
-    (void)self;
+    if (!closed_on_strand) {
+      first_byte_timer_.cancel();
+      recovery_deadline_timer_.cancel();
+      rebind_confirm_timer_.cancel();
+      CloseSocketQuietly();
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      control_send_queue_.clear();
+      video_send_queue_.clear();
+      sending_ = false;
+      active_send_lane_ = ActiveSendLane::kNone;
+      UpdateQueuedStatsLocked();
+    }
     return;
   }
   auto weak_self = weak_from_this();
@@ -289,10 +306,17 @@ bool TransportSessionTcp3::SendData(uint8_t channel_id, std::vector<std::byte> p
     return false;
   }
 
+  // Drop droppable video while waiting for PRC1 socket recovery so rebind never blasts stale video.
+  if (recovering_.load(std::memory_order_acquire) && meta.media_type == 2U && meta.droppable &&
+      !meta.is_closed_rap) {
+    return false;
+  }
+
   std::vector<std::byte> framed;
   if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
     return false;
   }
+  const size_t framed_len = framed.size();
 
   TcpPendingSend pending{
       .wire_bytes = std::make_shared<std::vector<std::byte>>(std::move(framed)),
@@ -305,8 +329,28 @@ bool TransportSessionTcp3::SendData(uint8_t channel_id, std::vector<std::byte> p
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (meta.media_type == 2U) {
+      if (framed_len > kTcp3MaxVideoQueueBytes ||
+          video_queued_bytes_ > kTcp3MaxVideoQueueBytes - framed_len) {
+        const uint64_t drop_n = ++send_drop_count_;
+        if (ShouldLogRateLimited(drop_n)) {
+          OPENPICO_LOG_WARN(
+              "TCP3 session video queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+              video_queued_bytes_, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
+        }
+        return false;
+      }
       video_send_queue_.push_back(std::move(pending));
     } else {
+      if (framed_len > kTcp3MaxControlQueueBytes ||
+          control_queued_bytes_ > kTcp3MaxControlQueueBytes - framed_len) {
+        const uint64_t drop_n = ++send_drop_count_;
+        if (ShouldLogRateLimited(drop_n)) {
+          OPENPICO_LOG_WARN(
+              "TCP3 session control queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+              control_queued_bytes_, framed_len, kTcp3MaxControlQueueBytes, drop_n);
+        }
+        return false;
+      }
       control_send_queue_.push_back(std::move(pending));
     }
     UpdateQueuedStatsLocked();
@@ -315,7 +359,8 @@ bool TransportSessionTcp3::SendData(uint8_t channel_id, std::vector<std::byte> p
   auto weak_self = weak_from_this();
   boost::asio::post(strand_, [weak_self]() {
     auto self = weak_self.lock();
-    if (!self || !self->running_.load(std::memory_order_acquire) || self->recovering_) {
+    if (!self || !self->running_.load(std::memory_order_acquire) ||
+        self->recovering_.load(std::memory_order_acquire)) {
       return;
     }
     self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
@@ -328,6 +373,7 @@ size_t TransportSessionTcp3::QueuedBytes() const {
   if (closed_.load(std::memory_order_acquire)) {
     return userspace_bytes;
   }
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   const int fd = native_fd_.load(std::memory_order_acquire);
   return userspace_bytes + QueryLinuxTcpOutQueueBytes(fd);
 }
@@ -354,6 +400,7 @@ size_t TransportSessionTcp3::DropQueuedMedia(bool skip_front) {
 }
 
 bool TransportSessionTcp3::PollTcpInfo(TcpInfoSnapshot* out_snapshot) const {
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   return PollLinuxTcpInfo(native_fd_.load(std::memory_order_acquire), out_snapshot);
 }
 
@@ -369,6 +416,7 @@ void TransportSessionTcp3::SetTcpSendBufferSize(uint32_t bytes) {
       return;
     }
     self->config_.send_buffer_bytes = clamped;
+    std::lock_guard<std::mutex> fd_lock(self->fd_mutex_);
     const int fd = self->native_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
       const int val = static_cast<int>(clamped);
@@ -394,10 +442,13 @@ void TransportSessionTcp3::RebindSocket(boost::asio::ip::tcp::socket new_socket)
     }
 
     const uint64_t new_gen = self->socket_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
-    self->CloseSocketQuietly();
-    self->socket_ = std::move(*sock_holder);
-    self->native_fd_.store(self->socket_.is_open() ? self->socket_.native_handle() : -1,
-                           std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> fd_lock(self->fd_mutex_);
+      self->CloseSocketQuietlyLocked();
+      self->socket_ = std::move(*sock_holder);
+      self->native_fd_.store(self->socket_.is_open() ? self->socket_.native_handle() : -1,
+                             std::memory_order_release);
+    }
 
     boost::system::error_code ec;
     const auto loc = self->socket_.local_endpoint(ec);
@@ -430,8 +481,7 @@ void TransportSessionTcp3::RebindSocket(boost::asio::ip::tcp::socket new_socket)
       self->UpdateQueuedStatsLocked();
     }
 
-    const bool was_recovering = self->recovering_;
-    self->recovering_ = false;
+    const bool was_recovering = self->recovering_.exchange(false, std::memory_order_acq_rel);
     self->recovery_deadline_timer_.cancel();
     self->rebind_confirm_timer_.cancel();
 
@@ -460,6 +510,7 @@ void TransportSessionTcp3::RebindSocket(boost::asio::ip::tcp::socket new_socket)
 }
 
 void TransportSessionTcp3::ApplySocketOptionsLocked() {
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   if (!socket_.is_open()) {
     return;
   }
@@ -545,7 +596,7 @@ void TransportSessionTcp3::StartAsyncRecv(uint64_t gen) {
 
 void TransportSessionTcp3::StartAsyncSend(uint64_t gen) {
   if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
-      recovering_ || !socket_.is_open() ||
+      recovering_.load(std::memory_order_acquire) || !socket_.is_open() ||
       gen != socket_generation_.load(std::memory_order_acquire)) {
     return;
   }
@@ -638,7 +689,7 @@ void TransportSessionTcp3::TryRecoverFromNetworkError(const boost::system::error
     FailAndClose(ec.value(), ec.message());
     return;
   }
-  if (recovering_) {
+  if (recovering_.load(std::memory_order_acquire)) {
     return;
   }
 
@@ -652,7 +703,7 @@ void TransportSessionTcp3::TryRecoverFromNetworkError(const boost::system::error
     return;
   }
 
-  recovering_ = true;
+  recovering_.store(true, std::memory_order_release);
   recovery_started_ms_ = now_ms;
   CloseSocketQuietly();
 
@@ -667,7 +718,8 @@ void TransportSessionTcp3::TryRecoverFromNetworkError(const boost::system::error
   auto weak_self = weak_from_this();
   recovery_deadline_timer_.async_wait([weak_self](const boost::system::error_code& timer_ec) {
     auto self = weak_self.lock();
-    if (!self || timer_ec || !self->recovering_ || self->closed_.load(std::memory_order_acquire)) {
+    if (!self || timer_ec || !self->recovering_.load(std::memory_order_acquire) ||
+        self->closed_.load(std::memory_order_acquire)) {
       return;
     }
     self->FailAndClose(ETIMEDOUT, "TCP3 server recovery window expired");
@@ -696,24 +748,27 @@ void TransportSessionTcp3::FailAndClose(int32_t error_code, std::string_view rea
 }
 
 void TransportSessionTcp3::UpdateQueuedStatsLocked() {
-  size_t total = 0;
+  size_t control_total = 0;
   for (const auto& entry : control_send_queue_) {
     if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      total += (entry.wire_bytes->size() - entry.sent_offset);
+      control_total += (entry.wire_bytes->size() - entry.sent_offset);
     }
   }
+  size_t video_total = 0;
   for (const auto& entry : video_send_queue_) {
     if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      total += (entry.wire_bytes->size() - entry.sent_offset);
+      video_total += (entry.wire_bytes->size() - entry.sent_offset);
     }
   }
-  queued_bytes_.store(total, std::memory_order_release);
+  control_queued_bytes_ = control_total;
+  video_queued_bytes_ = video_total;
+  queued_bytes_.store(control_total + video_total, std::memory_order_release);
   const int64_t oldest_video_ts =
       video_send_queue_.empty() ? 0 : video_send_queue_.front().enqueue_ts_ms;
   oldest_queued_ts_ms_.store(oldest_video_ts, std::memory_order_release);
 }
 
-void TransportSessionTcp3::CloseSocketQuietly() {
+void TransportSessionTcp3::CloseSocketQuietlyLocked() {
   native_fd_.store(-1, std::memory_order_release);
   if (socket_.is_open()) {
     boost::system::error_code ec;
@@ -722,9 +777,32 @@ void TransportSessionTcp3::CloseSocketQuietly() {
   }
 }
 
+void TransportSessionTcp3::CloseSocketQuietly() {
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
+  CloseSocketQuietlyLocked();
+}
+
 // -----------------------------------------------------------------------------
 // TransportServerTcp3
 // -----------------------------------------------------------------------------
+
+struct TransportServerTcp3::PendingSocketGuard {
+  explicit PendingSocketGuard(std::atomic<size_t>* counter) noexcept : counter_(counter) {
+    if (counter_ != nullptr) {
+      counter_->fetch_add(1U, std::memory_order_acq_rel);
+    }
+  }
+  ~PendingSocketGuard() {
+    if (counter_ != nullptr) {
+      counter_->fetch_sub(1U, std::memory_order_acq_rel);
+    }
+  }
+  PendingSocketGuard(const PendingSocketGuard&) = delete;
+  PendingSocketGuard& operator=(const PendingSocketGuard&) = delete;
+
+ private:
+  std::atomic<size_t>* counter_ = nullptr;
+};
 
 TransportServerTcp3::TransportServerTcp3(const TransportServerConfig& config,
                                          std::shared_ptr<TaskQueue> task_queue,
@@ -734,7 +812,8 @@ TransportServerTcp3::TransportServerTcp3(const TransportServerConfig& config,
       owns_task_queue_(task_queue == nullptr),
       task_queue_(task_queue ? std::move(task_queue) : std::make_shared<TaskQueue>("tcp3-srv")),
       strand_(boost::asio::make_strand(task_queue_->Executor())),
-      acceptor_(strand_) {
+      acceptor_(strand_),
+      accept_backoff_timer_(strand_) {
   config_.session_framing.enable_packet = true;
   if (owns_task_queue_) {
     task_queue_->Start();
@@ -746,6 +825,7 @@ TransportServerTcp3::~TransportServerTcp3() {
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
   }
+  accept_backoff_timer_.cancel();
   boost::system::error_code ec;
   acceptor_.close(ec);
 }
@@ -826,30 +906,39 @@ void TransportServerTcp3::Stop() {
   const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
   if (was_running) {
     if (!task_queue_->IsRunning()) {
+      (void)task_queue_->WaitUntilStopped();
+      accept_backoff_timer_.cancel();
       boost::system::error_code ec;
       acceptor_.close(ec);
     } else if (!task_queue_->IsCurrentThread()) {
       auto self = weak_from_this().lock();
-      std::promise<void> done;
-      auto fut = done.get_future();
-      boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-        boost::system::error_code ec;
-        acceptor_.cancel(ec);
-        acceptor_.close(ec);
-        done.set_value();
-      });
-      try {
-        fut.get();
-      } catch (const std::future_error&) {
+      bool closed_on_strand = false;
+      if (self != nullptr) {
+        auto weak_self = weak_from_this();
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        boost::asio::post(strand_, [weak_self, done]() {
+          if (auto locked = weak_self.lock()) {
+            locked->accept_backoff_timer_.cancel();
+            boost::system::error_code ec;
+            locked->acceptor_.cancel(ec);
+            locked->acceptor_.close(ec);
+          }
+          done->set_value();
+        });
+        closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
+      }
+      if (!closed_on_strand) {
+        accept_backoff_timer_.cancel();
         boost::system::error_code ec;
         acceptor_.cancel(ec);
         acceptor_.close(ec);
       }
-      (void)self;
     } else {
       auto weak_self = weak_from_this();
       boost::asio::post(strand_, [weak_self]() {
         if (auto self = weak_self.lock()) {
+          self->accept_backoff_timer_.cancel();
           boost::system::error_code ec;
           self->acceptor_.cancel(ec);
           self->acceptor_.close(ec);
@@ -880,16 +969,51 @@ void TransportServerTcp3::StartAccept() {
                              return;
                            }
                            if (!ec) {
-                             self->HandleAcceptedSocket(client_sock);
-                           } else if (ec != boost::asio::error::operation_aborted) {
-                             OPENPICO_LOG_WARN("TCP3 accept error: {}", ec.message());
+                             if (self->pending_sockets_.load(std::memory_order_acquire) >=
+                                 kTcp3MaxPendingSockets) {
+                               const uint64_t rej_n = ++self->pending_reject_count_;
+                               if (ShouldLogRateLimited(rej_n)) {
+                                 OPENPICO_LOG_WARN(
+                                     "TCP3 pending socket cap ({}) reached; rejecting client "
+                                     "(count={})",
+                                     kTcp3MaxPendingSockets, rej_n);
+                               }
+                               boost::system::error_code close_ec;
+                               client_sock->close(close_ec);
+                               self->StartAccept();
+                               return;
+                             }
+                             auto guard =
+                                 std::make_shared<PendingSocketGuard>(&self->pending_sockets_);
+                             self->HandleAcceptedSocket(client_sock, std::move(guard));
+                             self->StartAccept();
+                             return;
                            }
-                           self->StartAccept();
+                           if (ec == boost::asio::error::operation_aborted) {
+                             return;
+                           }
+                           const uint64_t err_n = ++self->accept_error_count_;
+                           if (ShouldLogRateLimited(err_n)) {
+                             OPENPICO_LOG_WARN(
+                                 "TCP3 accept error (backing off {} ms, count={}): {}",
+                                 kTcpAcceptBackoffMs, err_n, ec.message());
+                           }
+                           self->accept_backoff_timer_.expires_after(
+                               std::chrono::milliseconds(kTcpAcceptBackoffMs));
+                           self->accept_backoff_timer_.async_wait(
+                               [weak_self](const boost::system::error_code& timer_ec) {
+                                 auto locked = weak_self.lock();
+                                 if (locked && !timer_ec &&
+                                     locked->running_.load(std::memory_order_acquire)) {
+                                   locked->StartAccept();
+                                 }
+                               });
                          });
 }
 
 void TransportServerTcp3::HandleAcceptedSocket(
-    std::shared_ptr<boost::asio::ip::tcp::socket> socket) {
+    std::shared_ptr<boost::asio::ip::tcp::socket> socket,
+    std::shared_ptr<PendingSocketGuard> pending_guard) {
   auto peek_buf = std::make_shared<std::array<std::byte, 17>>();
   auto deadline_timer = std::make_shared<boost::asio::steady_timer>(strand_);
   auto retry_timer = std::make_shared<boost::asio::steady_timer>(strand_);
@@ -898,7 +1022,8 @@ void TransportServerTcp3::HandleAcceptedSocket(
   deadline_timer->expires_after(std::chrono::milliseconds(timing_.hello_peek_timeout_ms));
   auto weak_self = weak_from_this();
   deadline_timer->async_wait(
-      [weak_self, socket, retry_timer, finished](const boost::system::error_code& ec) {
+      [weak_self, socket, retry_timer, finished,
+       pending_guard](const boost::system::error_code& ec) mutable {
         auto self = weak_self.lock();
         if (!self || ec || !self->running_.load(std::memory_order_acquire)) {
           return;
@@ -908,12 +1033,13 @@ void TransportServerTcp3::HandleAcceptedSocket(
           retry_timer->cancel();
           boost::system::error_code cancel_ec;
           socket->cancel(cancel_ec);
+          pending_guard.reset();
           self->CreateTransportSession(socket, 0U);
         }
       });
 
   PeekReconnectHello(std::move(socket), std::move(peek_buf), std::move(deadline_timer),
-                     std::move(retry_timer), std::move(finished));
+                     std::move(retry_timer), std::move(finished), std::move(pending_guard));
 }
 
 void TransportServerTcp3::PeekReconnectHello(
@@ -921,7 +1047,8 @@ void TransportServerTcp3::PeekReconnectHello(
     std::shared_ptr<std::array<std::byte, 17>> peek_buf,
     std::shared_ptr<boost::asio::steady_timer> deadline_timer,
     std::shared_ptr<boost::asio::steady_timer> retry_timer,
-    std::shared_ptr<std::atomic<bool>> finished) {
+    std::shared_ptr<std::atomic<bool>> finished,
+    std::shared_ptr<PendingSocketGuard> pending_guard) {
   if (!running_.load(std::memory_order_acquire) || finished->load(std::memory_order_acquire)) {
     return;
   }
@@ -930,8 +1057,8 @@ void TransportServerTcp3::PeekReconnectHello(
       boost::asio::buffer(*peek_buf), boost::asio::socket_base::message_peek,
       boost::asio::bind_executor(
           strand_,
-          [weak_self, socket, peek_buf, deadline_timer, retry_timer, finished](
-              const boost::system::error_code& ec, size_t n) {
+          [weak_self, socket, peek_buf, deadline_timer, retry_timer, finished,
+           pending_guard](const boost::system::error_code& ec, size_t n) mutable {
             auto self = weak_self.lock();
             if (!self || !self->running_.load(std::memory_order_acquire) ||
                 finished->load(std::memory_order_acquire)) {
@@ -956,12 +1083,12 @@ void TransportServerTcp3::PeekReconnectHello(
               const auto retry_delay = std::chrono::milliseconds(self->timing_.hello_peek_retry_ms);
               retry_timer->expires_after(retry_delay);
               retry_timer->async_wait(
-                  [weak_self, socket, peek_buf, deadline_timer, retry_timer, finished](
-                      const boost::system::error_code& wait_ec) {
+                  [weak_self, socket, peek_buf, deadline_timer, retry_timer, finished,
+                   pending_guard](const boost::system::error_code& wait_ec) mutable {
                     auto locked = weak_self.lock();
                     if (locked && !wait_ec && !finished->load(std::memory_order_acquire)) {
                       locked->PeekReconnectHello(socket, peek_buf, deadline_timer, retry_timer,
-                                                 finished);
+                                                 finished, std::move(pending_guard));
                     }
                   });
               return;
@@ -975,33 +1102,48 @@ void TransportServerTcp3::PeekReconnectHello(
             retry_timer->cancel();
 
             if (cls == HelloClassification::kMatched) {
-              self->DrainReconnectHello(socket, token, prefix_len);
+              self->DrainReconnectHello(socket, token, prefix_len, std::move(pending_guard));
             } else {
+              pending_guard.reset();
               self->CreateTransportSession(socket, 0U);
             }
           }));
 }
 
 void TransportServerTcp3::DrainReconnectHello(
-    std::shared_ptr<boost::asio::ip::tcp::socket> socket, uint64_t token, size_t prefix_len) {
+    std::shared_ptr<boost::asio::ip::tcp::socket> socket, uint64_t token, size_t prefix_len,
+    std::shared_ptr<PendingSocketGuard> pending_guard) {
   auto drain_buf = std::make_shared<std::vector<std::byte>>(prefix_len);
   auto weak_self = weak_from_this();
   boost::asio::async_read(
       *socket, boost::asio::buffer(*drain_buf), boost::asio::transfer_all(),
       boost::asio::bind_executor(
-          strand_,
-          [weak_self, socket, drain_buf, token](const boost::system::error_code& ec, size_t) {
+          strand_, [weak_self, socket, drain_buf, token,
+                    pending_guard](const boost::system::error_code& ec, size_t) mutable {
             auto self = weak_self.lock();
             if (!self || !self->running_.load(std::memory_order_acquire)) {
               return;
             }
             if (ec) {
-              OPENPICO_LOG_WARN("TCP3 drain reconnect hello failed: {}", ec.message());
-              self->CreateTransportSession(socket, 0U);
+              OPENPICO_LOG_WARN("TCP3 drain reconnect hello failed (closing socket): {}",
+                                ec.message());
+              boost::system::error_code close_ec;
+              socket->close(close_ec);
               return;
             }
+            pending_guard.reset();
             self->DispatchAfterHello(socket, token);
           }));
+}
+
+void TransportServerTcp3::PruneExpiredSessionsLocked() {
+  for (auto it = sessions_by_token_.begin(); it != sessions_by_token_.end();) {
+    if (it->second.expired()) {
+      it = sessions_by_token_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void TransportServerTcp3::DispatchAfterHello(
@@ -1009,6 +1151,7 @@ void TransportServerTcp3::DispatchAfterHello(
   std::shared_ptr<TransportSessionTcp3> existing;
   if (token != 0U) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
+    PruneExpiredSessionsLocked();
     auto it = sessions_by_token_.find(token);
     if (it != sessions_by_token_.end()) {
       auto locked = it->second.lock();
@@ -1041,6 +1184,7 @@ void TransportServerTcp3::CreateTransportSession(
                                                         token, timing_);
   if (token != 0U) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
+    PruneExpiredSessionsLocked();
     sessions_by_token_[token] = session;
   }
 
@@ -1193,39 +1337,55 @@ void TransportClientTcp3::Close() {
   closed_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
   if (!task_queue_->IsRunning()) {
+    (void)task_queue_->WaitUntilStopped();
+    connect_timer_.cancel();
+    recovery_deadline_timer_.cancel();
+    reconnect_attempt_timer_.cancel();
+    reconnect_confirm_timer_.cancel();
     CloseSocketQuietly();
+    if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
+      task_queue_->Stop();
+    }
     return;
   }
   if (!task_queue_->IsCurrentThread()) {
     auto self = weak_from_this().lock();
-    std::promise<void> done;
-    auto fut = done.get_future();
-    boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-      connect_timer_.cancel();
-      recovery_deadline_timer_.cancel();
-      reconnect_attempt_timer_.cancel();
-      reconnect_confirm_timer_.cancel();
-      CloseSocketQuietly();
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        control_send_queue_.clear();
-        video_send_queue_.clear();
-        sending_ = false;
-        active_send_lane_ = ActiveSendLane::kNone;
-        UpdateQueuedStatsLocked();
-      }
-      done.set_value();
-    });
-    try {
-      fut.get();
-    } catch (const std::future_error&) {
-      connect_timer_.cancel();
-      recovery_deadline_timer_.cancel();
-      reconnect_attempt_timer_.cancel();
-      reconnect_confirm_timer_.cancel();
-      CloseSocketQuietly();
+    bool closed_on_strand = false;
+    if (self != nullptr) {
+      auto weak_self = weak_from_this();
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(strand_, [weak_self, done]() {
+        if (auto locked = weak_self.lock()) {
+          locked->connect_timer_.cancel();
+          locked->recovery_deadline_timer_.cancel();
+          locked->reconnect_attempt_timer_.cancel();
+          locked->reconnect_confirm_timer_.cancel();
+          locked->CloseSocketQuietly();
+          std::lock_guard<std::mutex> lock(locked->queue_mutex_);
+          locked->control_send_queue_.clear();
+          locked->video_send_queue_.clear();
+          locked->sending_ = false;
+          locked->active_send_lane_ = ActiveSendLane::kNone;
+          locked->UpdateQueuedStatsLocked();
+        }
+        done->set_value();
+      });
+      closed_on_strand = WaitForTaskQueueFuture(*task_queue_, fut);
     }
-    (void)self;
+    if (!closed_on_strand) {
+      connect_timer_.cancel();
+      recovery_deadline_timer_.cancel();
+      reconnect_attempt_timer_.cancel();
+      reconnect_confirm_timer_.cancel();
+      CloseSocketQuietly();
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      control_send_queue_.clear();
+      video_send_queue_.clear();
+      sending_ = false;
+      active_send_lane_ = ActiveSendLane::kNone;
+      UpdateQueuedStatsLocked();
+    }
     if (owns_task_queue_ && task_queue_ != nullptr) {
       task_queue_->Stop();
     }
@@ -1272,6 +1432,7 @@ bool TransportClientTcp3::SendData(uint8_t channel_id, std::vector<std::byte> pa
   if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
     return false;
   }
+  const size_t framed_len = framed.size();
 
   TcpPendingSend pending{
       .wire_bytes = std::make_shared<std::vector<std::byte>>(std::move(framed)),
@@ -1284,8 +1445,28 @@ bool TransportClientTcp3::SendData(uint8_t channel_id, std::vector<std::byte> pa
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (meta.media_type == 2U) {
+      if (framed_len > kTcp3MaxVideoQueueBytes ||
+          video_queued_bytes_ > kTcp3MaxVideoQueueBytes - framed_len) {
+        const uint64_t drop_n = ++send_drop_count_;
+        if (ShouldLogRateLimited(drop_n)) {
+          OPENPICO_LOG_WARN(
+              "TCP3 client video queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+              video_queued_bytes_, framed_len, kTcp3MaxVideoQueueBytes, drop_n);
+        }
+        return false;
+      }
       video_send_queue_.push_back(std::move(pending));
     } else {
+      if (framed_len > kTcp3MaxControlQueueBytes ||
+          control_queued_bytes_ > kTcp3MaxControlQueueBytes - framed_len) {
+        const uint64_t drop_n = ++send_drop_count_;
+        if (ShouldLogRateLimited(drop_n)) {
+          OPENPICO_LOG_WARN(
+              "TCP3 client control queue cap reached (queued={}B, frame={}B, cap={}B, drops={})",
+              control_queued_bytes_, framed_len, kTcp3MaxControlQueueBytes, drop_n);
+        }
+        return false;
+      }
       control_send_queue_.push_back(std::move(pending));
     }
     UpdateQueuedStatsLocked();
@@ -1294,7 +1475,8 @@ bool TransportClientTcp3::SendData(uint8_t channel_id, std::vector<std::byte> pa
   auto weak_self = weak_from_this();
   boost::asio::post(strand_, [weak_self]() {
     auto self = weak_self.lock();
-    if (!self || !self->running_.load(std::memory_order_acquire) || !self->socket_connected_) {
+    if (!self || !self->running_.load(std::memory_order_acquire) ||
+        !self->socket_connected_.load(std::memory_order_acquire)) {
       return;
     }
     self->StartAsyncSend(self->socket_generation_.load(std::memory_order_acquire));
@@ -1307,6 +1489,7 @@ size_t TransportClientTcp3::QueuedBytes() const {
   if (closed_.load(std::memory_order_acquire)) {
     return userspace_bytes;
   }
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   const int fd = native_fd_.load(std::memory_order_acquire);
   return userspace_bytes + QueryLinuxTcpOutQueueBytes(fd);
 }
@@ -1333,6 +1516,7 @@ size_t TransportClientTcp3::DropQueuedMedia(bool skip_front) {
 }
 
 bool TransportClientTcp3::PollTcpInfo(TcpInfoSnapshot* out_snapshot) const {
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   return PollLinuxTcpInfo(native_fd_.load(std::memory_order_acquire), out_snapshot);
 }
 
@@ -1348,6 +1532,7 @@ void TransportClientTcp3::SetTcpSendBufferSize(uint32_t bytes) {
       return;
     }
     self->config_.send_buffer_bytes = clamped;
+    std::lock_guard<std::mutex> fd_lock(self->fd_mutex_);
     const int fd = self->native_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
       const int val = static_cast<int>(clamped);
@@ -1376,6 +1561,11 @@ void TransportClientTcp3::SimulateSocketDropForTest() {
 }
 
 void TransportClientTcp3::EnqueueReconnectHelloLocked() {
+  // Strip any unsent leading PRC1 hello from a prior retry so we never emit duplicate PRC1 frames.
+  while (!control_send_queue_.empty() &&
+         control_send_queue_.front().channel == kChannelPrc1Hello) {
+    control_send_queue_.pop_front();
+  }
   TcpPendingSend hello{
       .wire_bytes = std::make_shared<std::vector<std::byte>>(
           BuildPrc1Hello(config_.framing.enable_channel, reconnect_token_)),
@@ -1389,13 +1579,18 @@ void TransportClientTcp3::EnqueueReconnectHelloLocked() {
 }
 
 void TransportClientTcp3::ApplySocketOptionsLocked() {
-  if (!socket_.is_open()) {
-    return;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> fd_lock(fd_mutex_);
+    if (!socket_.is_open()) {
+      return;
+    }
+    fd = socket_.native_handle();
+    native_fd_.store(fd, std::memory_order_release);
+    const bool is_ipv6 = remote_asio_endpoint_.address().is_v6();
+    ApplyTcp3SocketOptions(fd, is_ipv6, config_.send_buffer_bytes, config_.recv_buffer_bytes,
+                           config_.dscp_tos, timing_);
   }
-  native_fd_.store(socket_.native_handle(), std::memory_order_release);
-  const bool is_ipv6 = remote_asio_endpoint_.address().is_v6();
-  ApplyTcp3SocketOptions(socket_.native_handle(), is_ipv6, config_.send_buffer_bytes,
-                         config_.recv_buffer_bytes, config_.dscp_tos, timing_);
   boost::system::error_code ec;
   const auto loc = socket_.local_endpoint(ec);
   if (!ec) {
@@ -1421,7 +1616,7 @@ void TransportClientTcp3::HandleInitialConnect(const boost::system::error_code& 
     std::lock_guard<std::mutex> lock(queue_mutex_);
     EnqueueReconnectHelloLocked();
   }
-  socket_connected_ = true;
+  socket_connected_.store(true, std::memory_order_release);
   StartAsyncRecv(gen);
   StartAsyncSend(gen);
 }
@@ -1495,7 +1690,7 @@ void TransportClientTcp3::StartAsyncRecv(uint64_t gen) {
 
 void TransportClientTcp3::StartAsyncSend(uint64_t gen) {
   if (!running_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire) ||
-      !socket_connected_ || !socket_.is_open() ||
+      !socket_connected_.load(std::memory_order_acquire) || !socket_.is_open() ||
       gen != socket_generation_.load(std::memory_order_acquire)) {
     return;
   }
@@ -1711,7 +1906,7 @@ void TransportClientTcp3::HandleReconnectConnect(const boost::system::error_code
     active_send_lane_ = ActiveSendLane::kNone;
     EnqueueReconnectHelloLocked();
   }
-  socket_connected_ = true;
+  socket_connected_.store(true, std::memory_order_release);
 
   // Arm 2,000 ms post-reconnect data-confirmation timer (WP-2 §2.4).
   auto weak_self = weak_from_this();
@@ -1754,25 +1949,29 @@ void TransportClientTcp3::FailAndClose(int32_t error_code, std::string_view reas
 }
 
 void TransportClientTcp3::UpdateQueuedStatsLocked() {
-  size_t total = 0;
+  size_t control_total = 0;
   for (const auto& entry : control_send_queue_) {
     if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      total += (entry.wire_bytes->size() - entry.sent_offset);
+      control_total += (entry.wire_bytes->size() - entry.sent_offset);
     }
   }
+  size_t video_total = 0;
   for (const auto& entry : video_send_queue_) {
     if (entry.wire_bytes != nullptr && entry.wire_bytes->size() > entry.sent_offset) {
-      total += (entry.wire_bytes->size() - entry.sent_offset);
+      video_total += (entry.wire_bytes->size() - entry.sent_offset);
     }
   }
-  queued_bytes_.store(total, std::memory_order_release);
+  control_queued_bytes_ = control_total;
+  video_queued_bytes_ = video_total;
+  queued_bytes_.store(control_total + video_total, std::memory_order_release);
   const int64_t oldest_video_ts =
       video_send_queue_.empty() ? 0 : video_send_queue_.front().enqueue_ts_ms;
   oldest_queued_ts_ms_.store(oldest_video_ts, std::memory_order_release);
 }
 
 void TransportClientTcp3::CloseSocketQuietly() {
-  socket_connected_ = false;
+  socket_connected_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> fd_lock(fd_mutex_);
   native_fd_.store(-1, std::memory_order_release);
   if (socket_.is_open()) {
     boost::system::error_code ec;

@@ -73,7 +73,8 @@ ManualServer::ManualServer(ManualServerConfig config, std::shared_ptr<base::Task
       task_queue_(task_queue ? std::move(task_queue)
                              : std::make_shared<base::TaskQueue>("manual-io")),
       strand_(boost::asio::make_strand(task_queue_->Executor())),
-      acceptor_(strand_) {}
+      acceptor_(strand_),
+      accept_backoff_timer_(strand_) {}
 
 ManualServer::~ManualServer() {
   Stop();
@@ -179,30 +180,44 @@ void ManualServer::Stop() {
     pending_peers_.clear();
   }
 
+  auto close_acceptor_direct = [this]() {
+    accept_backoff_timer_.cancel();
+    boost::system::error_code ec;
+    acceptor_.cancel(ec);
+    acceptor_.close(ec);
+  };
+
   if (task_queue_ != nullptr && task_queue_->IsRunning()) {
     if (!task_queue_->IsCurrentThread()) {
-      std::promise<void> done;
-      auto fut = done.get_future();
-      boost::asio::post(strand_, [this, done = std::move(done)]() mutable {
-        boost::system::error_code ec;
-        acceptor_.cancel(ec);
-        acceptor_.close(ec);
-        done.set_value();
-      });
-      try {
-        fut.get();
-      } catch (const std::future_error&) {
-        boost::system::error_code ec;
-        acceptor_.close(ec);
+      auto self_pin = weak_from_this().lock();
+      if (self_pin != nullptr) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        auto weak_self = weak_from_this();
+        boost::asio::post(strand_, [weak_self, done]() {
+          if (auto self = weak_self.lock()) {
+            self->accept_backoff_timer_.cancel();
+            boost::system::error_code ec;
+            self->acceptor_.cancel(ec);
+            self->acceptor_.close(ec);
+          }
+          try {
+            done->set_value();
+          } catch (const std::future_error&) {
+          }
+        });
+        constexpr auto kStopWaitTimeout = std::chrono::milliseconds(500);
+        if (fut.wait_for(kStopWaitTimeout) != std::future_status::ready) {
+          close_acceptor_direct();
+        }
+      } else {
+        close_acceptor_direct();
       }
     } else {
-      boost::system::error_code ec;
-      acceptor_.cancel(ec);
-      acceptor_.close(ec);
+      close_acceptor_direct();
     }
   } else {
-    boost::system::error_code ec;
-    acceptor_.close(ec);
+    close_acceptor_direct();
   }
 
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
@@ -237,6 +252,11 @@ uint16_t ManualServer::GetManualDetectPort() const noexcept {
   return bound_port_.load(std::memory_order_acquire);
 }
 
+void ManualServer::RecordManualPeerForTest(const ManualDetectLine& parsed,
+                                           const std::string& remote_ip, int64_t now_ms) {
+  RecordManualPeer(parsed, remote_ip, now_ms);
+}
+
 void ManualServer::StartAccept() {
   if (!running_.load(std::memory_order_acquire) || !acceptor_.is_open()) {
     return;
@@ -251,21 +271,50 @@ void ManualServer::StartAccept() {
     }
     if (!ec) {
       self->HandleAcceptedSocket(socket);
-    } else if (ec != boost::asio::error::operation_aborted) {
-      OPENPICO_LOG_DEBUG("ManualServer accept error: {}", ec.message());
+      self->StartAccept();
+      return;
     }
-    self->StartAccept();
+    if (ec == boost::asio::error::operation_aborted) {
+      return;
+    }
+    OPENPICO_LOG_WARN("ManualServer accept error (backing off {} ms): {}",
+                      kManualAcceptErrorBackoffMs, ec.message());
+    self->accept_backoff_timer_.expires_after(
+        std::chrono::milliseconds(kManualAcceptErrorBackoffMs));
+    self->accept_backoff_timer_.async_wait([weak_self](const boost::system::error_code& tec) {
+      auto locked = weak_self.lock();
+      if (locked && !tec && locked->running_.load(std::memory_order_acquire)) {
+        locked->StartAccept();
+      }
+    });
   });
 }
 
 void ManualServer::HandleAcceptedSocket(std::shared_ptr<boost::asio::ip::tcp::socket> socket) {
+  const size_t max_inflight = (config_.max_inflight_sockets > 0U)
+                                  ? config_.max_inflight_sockets
+                                  : kMaxManualInflightSockets;
+  const size_t prev_inflight = inflight_sockets_.fetch_add(1U, std::memory_order_acq_rel);
+  if (prev_inflight >= max_inflight) {
+    inflight_sockets_.fetch_sub(1U, std::memory_order_acq_rel);
+    boost::system::error_code close_ec;
+    socket->close(close_ec);
+    return;
+  }
+
+  auto weak_self = weak_from_this();
+  std::shared_ptr<void> inflight_guard(nullptr, [weak_self](void*) {
+    if (auto self = weak_self.lock()) {
+      self->inflight_sockets_.fetch_sub(1U, std::memory_order_acq_rel);
+    }
+  });
+
   auto buf = std::make_shared<boost::asio::streambuf>(kMaxManualLineBytes);
   auto timer = std::make_shared<boost::asio::steady_timer>(strand_);
   auto finished = std::make_shared<std::atomic<bool>>(false);
-  auto weak_self = weak_from_this();
 
   timer->expires_after(std::chrono::milliseconds(config_.read_timeout_ms));
-  timer->async_wait([socket, finished](const boost::system::error_code& ec) {
+  timer->async_wait([socket, finished, inflight_guard](const boost::system::error_code& ec) {
     if (ec == boost::asio::error::operation_aborted) {
       return;
     }
@@ -278,8 +327,8 @@ void ManualServer::HandleAcceptedSocket(std::shared_ptr<boost::asio::ip::tcp::so
 
   boost::asio::async_read_until(
       *socket, *buf, '\n',
-      [weak_self, socket, buf, timer, finished](const boost::system::error_code& ec,
-                                                size_t /*bytes_transferred*/) {
+      [weak_self, socket, buf, timer, finished, inflight_guard](
+          const boost::system::error_code& ec, size_t /*bytes_transferred*/) {
         if (finished->exchange(true, std::memory_order_acq_rel)) {
           return;
         }
@@ -309,13 +358,14 @@ void ManualServer::HandleAcceptedSocket(std::shared_ptr<boost::asio::ip::tcp::so
 
         if (auto self = weak_self.lock()) {
           if (self->running_.load(std::memory_order_acquire)) {
-            self->RecordManualPeer(*parsed, remote_ip);
+            self->RecordManualPeer(*parsed, remote_ip, base::TimestampMs());
           }
         }
       });
 }
 
-void ManualServer::RecordManualPeer(const ManualDetectLine& parsed, const std::string& remote_ip) {
+void ManualServer::RecordManualPeer(const ManualDetectLine& parsed, const std::string& remote_ip,
+                                    int64_t now_ms) {
   if (!IsValidIpv4Address(remote_ip)) {
     return;
   }
@@ -325,7 +375,7 @@ void ManualServer::RecordManualPeer(const ManualDetectLine& parsed, const std::s
       .remote_id = parsed.service_id,
       .ipv4 = remote_ip,
       .tcp_port = parsed.tcp_port,
-      .last_seen_ms = base::TimestampMs(),
+      .last_seen_ms = now_ms,
   };
 
   PeerCallback cb;
@@ -333,6 +383,19 @@ void ManualServer::RecordManualPeer(const ManualDetectLine& parsed, const std::s
     std::lock_guard<std::mutex> lock(mutex_);
     if (!local_service_id_.empty() && parsed.service_id == local_service_id_) {
       return;
+    }
+    const size_t max_peers =
+        (config_.max_pending_peers > 0U) ? config_.max_pending_peers : kMaxManualPendingPeers;
+    if (!pending_peers_.contains(peer.remote_id) && pending_peers_.size() >= max_peers) {
+      auto oldest_it = pending_peers_.begin();
+      for (auto it = pending_peers_.begin(); it != pending_peers_.end(); ++it) {
+        if (it->second.last_seen_ms < oldest_it->second.last_seen_ms) {
+          oldest_it = it;
+        }
+      }
+      if (oldest_it != pending_peers_.end()) {
+        pending_peers_.erase(oldest_it);
+      }
     }
     pending_peers_[peer.remote_id] = peer;
     cb = peer_callback_;

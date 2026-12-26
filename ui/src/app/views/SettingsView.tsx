@@ -333,8 +333,12 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
   };
 
   const handleRuntimeSelect = async (runtime: XrRuntimeType): Promise<void> => {
-    const ok = await props.onUpdateXrRuntime(runtime);
-    if (!ok) {
+    try {
+      const ok = await props.onUpdateXrRuntime(runtime);
+      if (!ok) {
+        setXrFailVisible(true);
+      }
+    } catch {
       setXrFailVisible(true);
     }
   };

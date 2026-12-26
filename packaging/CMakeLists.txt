@@ -107,13 +107,16 @@ set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
 set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
 set(CPACK_PACKAGE_CONTACT "OpenPICOConnect Maintainers <maintainers@openpicoconnect.org>")
-set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/OpenPICOConnect/OpenPICOConnect")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/mFallW1nd/OpenPICOConnect")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+  "Native Linux host for PICO Space Pro (PICO 4 Ultra / PICO 4 wire-compatible)"
+)
 string(CONCAT CPACK_PACKAGE_DESCRIPTION
   "OpenPICOConnect is an open-source (Apache-2.0), wire-compatible Linux host\n"
-  "implementation of PICO Connect v20.6.7.8 supporting Wayland/PipeWire/X11\n"
-  "desktop streaming, hardware video encoding (NVENC, VA-API, Vulkan Video),\n"
-  "virtual PipeWire audio, libei/uinput input injection, and Wi-Fi/USB headsets."
+  "for PICO Space Pro (and PICO 4 Ultra / PICO 4 / PICO Neo3, PICO Connect\n"
+  "v20.6.7) supporting Wayland/PipeWire/X11 desktop streaming, hardware video\n"
+  "encoding (NVENC, VA-API), virtual PipeWire audio, uinput Smart Type input,\n"
+  "and Wi-Fi/USB headsets."
 )
 if(EXISTS "${PROJECT_SOURCE_DIR}/LICENSE")
   set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")

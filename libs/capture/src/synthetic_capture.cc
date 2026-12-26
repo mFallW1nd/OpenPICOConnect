@@ -47,7 +47,10 @@ bool SyntheticTestCapture::StartCapture(uint64_t object_id, double width, double
                                         int32_t fps, FrameCallback on_frame,
                                         ErrorStoppedCallback on_error_stopped,
                                         SizeChangeCallback on_size_change) {
-  if (width <= 0.0 || height <= 0.0 || fps <= 0) return false;
+  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0 ||
+      width > 16384.0 || height > 16384.0 || fps <= 0) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   ActiveStream stream{};
   stream.object_id = object_id;
@@ -208,7 +211,7 @@ CaptureSessionController::CaptureSessionController(std::shared_ptr<ICaptureBacke
     : owned_backend_(std::move(backend)), backend_(owned_backend_.get()) {}
 
 CaptureSessionController::~CaptureSessionController() {
-  StopAll();
+  Shutdown();
 }
 
 void CaptureSessionController::SetCallbacks(ICaptureBackend::FrameCallback on_frame,
@@ -237,10 +240,13 @@ void CaptureSessionController::NotifyResizeCooldown(uint64_t object_id, int64_t 
 
 bool CaptureSessionController::Start(uint64_t object_id, double width, double height, int32_t fps,
                                      int64_t now_ms) {
-  if (width <= 0.0 || height <= 0.0 || fps <= 0) return false;
-  std::lock_guard<std::mutex> op_lock(backend_op_mutex_);
+  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0 ||
+      width > 16384.0 || height > 16384.0 || fps <= 0) {
+    return false;
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (destroying_) return false;
 
     // 1. If in 500 ms resize cooldown, merge into pending_restarts with 220 ms delay (WP-7 §4.5).
     if (const auto cd = resize_cooldown_until_ms_.find(object_id);
@@ -270,11 +276,10 @@ bool CaptureSessionController::Start(uint64_t object_id, double width, double he
     pending_restarts_.erase(object_id);
     pending_starts_.erase(object_id);
   }
-  return StartImmediateUnderBackendOpLock(object_id, width, height, fps);
+  return StartImmediate(object_id, width, height, fps);
 }
 
 void CaptureSessionController::Stop(uint64_t object_id, int64_t now_ms) {
-  std::lock_guard<std::mutex> op_lock(backend_op_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (const auto cd = resize_cooldown_until_ms_.find(object_id);
@@ -285,6 +290,7 @@ void CaptureSessionController::Stop(uint64_t object_id, int64_t now_ms) {
       };
       return;
     }
+    ++per_id_stop_epoch_[object_id];
     pending_restarts_.erase(object_id);
     pending_starts_.erase(object_id);
     active_configs_.erase(object_id);
@@ -295,9 +301,9 @@ void CaptureSessionController::Stop(uint64_t object_id, int64_t now_ms) {
 }
 
 void CaptureSessionController::StopAll() {
-  std::lock_guard<std::mutex> op_lock(backend_op_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    ++stop_all_epoch_;
     pending_restarts_.clear();
     pending_starts_.clear();
     active_configs_.clear();
@@ -307,12 +313,35 @@ void CaptureSessionController::StopAll() {
   }
 }
 
+void CaptureSessionController::Shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    destroying_ = true;
+    ++stop_all_epoch_;
+    pending_restarts_.clear();
+    pending_starts_.clear();
+    active_configs_.clear();
+  }
+  if (backend_ != nullptr) {
+    // Cancel any blocking StartCapture (e.g. 60 s portal consent wait) immediately without
+    // holding any controller lock!
+    backend_->StopAll();
+  }
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    in_flight_cv_.wait(lock, [this]() { return in_flight_starts_ == 0u; });
+  }
+  if (backend_ != nullptr) {
+    backend_->StopAll();
+  }
+}
+
 void CaptureSessionController::FlushPendingRestarts(int64_t now_ms) {
-  std::lock_guard<std::mutex> op_lock(backend_op_mutex_);
   std::vector<uint64_t> stop_ids;
   std::vector<std::pair<uint64_t, StreamRequest>> start_reqs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (destroying_ || pending_restarts_.empty()) return;
     std::vector<uint64_t> ready_ids;
     for (const auto& [id, req] : pending_restarts_) {
       if (now_ms >= req.ready_at_ms) {
@@ -323,6 +352,7 @@ void CaptureSessionController::FlushPendingRestarts(int64_t now_ms) {
       const auto req = pending_restarts_[id];
       pending_restarts_.erase(id);
       if (req.is_stop) {
+        ++per_id_stop_epoch_[id];
         active_configs_.erase(id);
         stop_ids.push_back(id);
       } else if (available_display_scale_.contains(id)) {
@@ -336,15 +366,15 @@ void CaptureSessionController::FlushPendingRestarts(int64_t now_ms) {
     if (backend_ != nullptr) backend_->StopCapture(id);
   }
   for (const auto& [id, req] : start_reqs) {
-    (void)StartImmediateUnderBackendOpLock(id, req.width, req.height, req.fps);
+    (void)StartImmediate(id, req.width, req.height, req.fps);
   }
 }
 
 void CaptureSessionController::OnSystemWake(int64_t /*now_ms*/) {
-  std::lock_guard<std::mutex> op_lock(backend_op_mutex_);
   std::vector<std::pair<uint64_t, StreamRequest>> wake_reqs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (destroying_ || pending_starts_.empty()) return;
     std::vector<uint64_t> wake_ids;
     for (const auto& [id, req] : pending_starts_) {
       if (available_display_scale_.contains(id)) {
@@ -357,7 +387,7 @@ void CaptureSessionController::OnSystemWake(int64_t /*now_ms*/) {
     }
   }
   for (const auto& [id, req] : wake_reqs) {
-    (void)StartImmediateUnderBackendOpLock(id, req.width, req.height, req.fps);
+    (void)StartImmediate(id, req.width, req.height, req.fps);
   }
 }
 
@@ -399,19 +429,36 @@ size_t CaptureSessionController::ActiveWorkerCount() const {
   return active_configs_.size();
 }
 
-bool CaptureSessionController::StartImmediateUnderBackendOpLock(uint64_t object_id, double width,
-                                                                double height, int32_t fps) {
+bool CaptureSessionController::StartImmediate(uint64_t object_id, double width, double height,
+                                              int32_t fps) {
   if (backend_ == nullptr) return false;
   ICaptureBackend::FrameCallback frame_cb;
   ICaptureBackend::ErrorStoppedCallback err_cb;
   uint64_t generation = 0;
+  uint64_t my_stop_all_epoch = 0;
+  uint64_t my_id_epoch = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (destroying_) return false;
+    my_stop_all_epoch = stop_all_epoch_;
+    my_id_epoch = per_id_stop_epoch_[object_id];
     generation = ++next_stream_generation_;
     active_configs_[object_id] = ConfiguredStream{width, height, fps, generation};
     frame_cb = on_frame_;
     err_cb = on_error_stopped_;
+    ++in_flight_starts_;
   }
+
+  struct InFlightGuard {
+    CaptureSessionController* self = nullptr;
+    ~InFlightGuard() {
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      if (--self->in_flight_starts_ == 0u) {
+        self->in_flight_cv_.notify_all();
+      }
+    }
+  } guard{this};
+
   const bool ok = backend_->StartCapture(
       object_id, width, height, fps, std::move(frame_cb),
       [this, generation, err_cb = std::move(err_cb)](uint64_t stopped_id) {
@@ -425,14 +472,30 @@ bool CaptureSessionController::StartImmediateUnderBackendOpLock(uint64_t object_
         if (err_cb) err_cb(stopped_id);
       },
       [this](double w, double h, uint64_t id) { HandleReportedSizeChange(id, w, h); });
-  if (!ok) {
+
+  bool stop_stale_stream = false;
+  bool return_ok = ok;
+  {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (const auto it = active_configs_.find(object_id);
-        it != active_configs_.end() && it->second.generation == generation) {
-      active_configs_.erase(it);
+    const auto it = active_configs_.find(object_id);
+    const bool still_mine = (it != active_configs_.end() && it->second.generation == generation);
+    const bool superseded_by_newer =
+        (it != active_configs_.end() && it->second.generation != generation);
+    const bool stopped_while_starting = destroying_ || (stop_all_epoch_ != my_stop_all_epoch) ||
+                                        (per_id_stop_epoch_[object_id] != my_id_epoch);
+    if (!ok) {
+      if (still_mine) active_configs_.erase(it);
+    } else if (stopped_while_starting || superseded_by_newer) {
+      if (still_mine) active_configs_.erase(it);
+      // Only stop backend stream if no newer Start has taken ownership of object_id.
+      stop_stale_stream = !superseded_by_newer;
+      return_ok = false;
     }
   }
-  return ok;
+  if (stop_stale_stream) {
+    backend_->StopCapture(object_id);
+  }
+  return return_ok;
 }
 
 }  // namespace openpico::capture

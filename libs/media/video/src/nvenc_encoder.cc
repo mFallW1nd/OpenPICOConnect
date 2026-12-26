@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,8 +52,6 @@ constexpr NvencGuid kCodecH264{
     0x6bc82762U, 0x4e63U, 0x4ca4U, {0xaaU, 0x85U, 0x1eU, 0x50U, 0xf3U, 0x21U, 0xf6U, 0xbfU}};
 constexpr NvencGuid kCodecHevc{
     0x790cdc88U, 0x4522U, 0x4d7bU, {0x94U, 0x25U, 0xbdU, 0xa9U, 0x97U, 0x5fU, 0x76U, 0x03U}};
-constexpr NvencGuid kCodecAv1{
-    0x0a352289U, 0x0a7cU, 0x46a2U, {0x99U, 0xe0U, 0xf7U, 0xd4U, 0x0aU, 0x07U, 0x00U, 0xa6U}};
 constexpr NvencGuid kPresetP1{
     0xfc0a8d3eU, 0x45f8U, 0x4cf8U, {0x80U, 0xc7U, 0x29U, 0x88U, 0x71U, 0x59U, 0x0eU, 0xbfU}};
 constexpr NvencGuid kPresetP4{
@@ -78,6 +77,20 @@ constexpr uint32_t kRcFlagEnableAq = 1U << 3U;       // NV_ENC_RC_PARAMS::enable
 constexpr uint32_t kRcAqStrengthMask = 0xFU << 12U;  // NV_ENC_RC_PARAMS::aqStrength [12..15]
 constexpr uint32_t kRcAqStrengthDefault = 8U;        // Balanced desktop text sharpness @ <10ms 4K
 constexpr uint32_t kMinVbvBits = 2000000U;           // >= 250 KB VBV floor for crisp 4K IDRs
+
+constexpr uint32_t kMaxEncodeDim = 16384U;
+
+std::string ResolvePciBusIdFromRenderNode(const std::string& render_node) {
+  if (render_node.empty()) return {};
+  const std::string node_name = std::filesystem::path(render_node).filename().string();
+  if (node_name.rfind("renderD", 0U) != 0U) return {};
+  std::error_code ec;
+  const auto target =
+      std::filesystem::read_symlink(std::filesystem::path("/sys/class/drm") / node_name / "device",
+                                    ec);
+  if (ec || target.empty()) return {};
+  return target.filename().string();
+}
 
 struct NvencRateSettings {
   uint32_t target_bps = 0U;
@@ -295,7 +308,9 @@ class NvencEncoder final : public IVideoEncoder {
     if (kSanitizerBuild) {
       return common::errors::engine::kNotSupported.ToResult();
     }
-    if (params.width < 16U || params.height < 16U || params.fps == 0U) {
+    if (params.width < 16U || params.height < 16U || params.width > kMaxEncodeDim ||
+        params.height > kMaxEncodeDim || (params.width % 2U) != 0U ||
+        (params.height % 2U) != 0U || params.fps == 0U) {
       return common::errors::service::kInvalidParam.ToResult();
     }
 
@@ -311,10 +326,9 @@ class NvencEncoder final : public IVideoEncoder {
         codec_guid = kCodecHevc;
         break;
       case common::VideoCodecType::kAv1:
-        codec_guid = kCodecAv1;
-        break;
       case common::VideoCodecType::kUndefined:
       default:
+        // AV1 requires verified NV_ENC_CONFIG_AV1 VUI/IDR/10-bit ABI offsets; reject cleanly.
         return common::errors::engine::kNotSupported.ToResult();
     }
 
@@ -330,6 +344,8 @@ class NvencEncoder final : public IVideoEncoder {
 
     auto cu_init = reinterpret_cast<int (*)(unsigned)>(dlsym(cu_lib_, "cuInit"));
     auto cu_dev_get = reinterpret_cast<int (*)(int*, int)>(dlsym(cu_lib_, "cuDeviceGet"));
+    auto cu_dev_by_pci =
+        reinterpret_cast<int (*)(int*, const char*)>(dlsym(cu_lib_, "cuDeviceGetByPCIBusId"));
     auto cu_dev_name =
         reinterpret_cast<int (*)(char*, int, int)>(dlsym(cu_lib_, "cuDeviceGetName"));
     auto cu_ctx_create =
@@ -352,9 +368,27 @@ class NvencEncoder final : public IVideoEncoder {
       return common::errors::engine::kNotSupported.ToResult();
     }
 
+    if (cu_init(0U) != 0) {
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
+    }
     int cu_dev = 0;
-    if (cu_init(0U) != 0 || cu_dev_get(&cu_dev, 0) != 0 ||
-        cu_ctx_create(&cu_ctx_, 0U, cu_dev) != 0 || cu_ctx_ == nullptr) {
+    bool dev_resolved = false;
+    if (!params.render_node.empty() && cu_dev_by_pci != nullptr) {
+      const std::string pci_bus_id = ResolvePciBusIdFromRenderNode(params.render_node);
+      if (!pci_bus_id.empty()) {
+        if (cu_dev_by_pci(&cu_dev, pci_bus_id.c_str()) != 0) {
+          ShutdownLocked();
+          return common::errors::engine::kNotSupported.ToResult();
+        }
+        dev_resolved = true;
+      }
+    }
+    if (!dev_resolved && cu_dev_get(&cu_dev, 0) != 0) {
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+    if (cu_ctx_create(&cu_ctx_, 0U, cu_dev) != 0 || cu_ctx_ == nullptr) {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
     }
@@ -410,7 +444,8 @@ class NvencEncoder final : public IVideoEncoder {
       std::vector<NvencGuid> guids(guid_cnt);
       uint32_t out_cnt = 0U;
       if (get_guids(encoder_, guids.data(), guid_cnt, &out_cnt) == 0) {
-        for (uint32_t i = 0U; i < out_cnt; ++i) {
+        const uint32_t safe_cnt = std::min(out_cnt, guid_cnt);
+        for (uint32_t i = 0U; i < safe_cnt; ++i) {
           if (GuidEq(guids[i], codec_guid)) codec_ok = true;
         }
       }
@@ -549,7 +584,8 @@ class NvencEncoder final : public IVideoEncoder {
     frame_counter_ = 0U;
     last_argb_src_w_ = 0U;
     last_argb_src_h_ = 0U;
-    keyframe_requested_.store(true, std::memory_order_release);
+    served_keyframe_req_seq_ = 0U;
+    keyframe_req_seq_.store(1U, std::memory_order_release);
     initialized_ = true;
     return common::Result::Ok();
   }
@@ -567,23 +603,28 @@ class NvencEncoder final : public IVideoEncoder {
     const uint32_t w = params_.width;
     const uint32_t h = params_.height;
     const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
-    const uint32_t src_w = (input.plane_data[0] != nullptr) ? input.width : w;
-    const uint32_t src_h = (input.plane_data[0] != nullptr) ? input.height : h;
-    if (input.plane_data[0] != nullptr) {
-      if (src_w == 0U || src_h == 0U || src_w > w || src_h > h) {
-        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
-      }
-      const uint32_t min_stride0 =
-          (input.storage == RawVideoSurface::Storage::kCpuBgra)
-              ? (src_w * 4U)
-              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
-      if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
-        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
-      }
-      if (input.plane_data[1] != nullptr && input.stride[1] != 0U &&
-          input.stride[1] < min_stride0) {
-        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
-      }
+    if (input.plane_data[0] == nullptr) {
+      return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+    }
+    if ((input.storage == RawVideoSurface::Storage::kCpuNv12 && ten_bit) ||
+        (input.storage == RawVideoSurface::Storage::kCpuP010 && !ten_bit)) {
+      return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+    }
+    const uint32_t src_w = input.width;
+    const uint32_t src_h = input.height;
+    if (src_w == 0U || src_h == 0U || src_w > w || src_h > h) {
+      return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+    }
+    const uint32_t min_stride0 =
+        (input.storage == RawVideoSurface::Storage::kCpuBgra)
+            ? (src_w * 4U)
+            : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
+    if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
+      return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+    }
+    if (input.plane_data[1] != nullptr && input.stride[1] != 0U &&
+        input.stride[1] < min_stride0) {
+      return std::unexpected(common::errors::service::kInvalidParam.ToResult());
     }
 
     auto enc_pic = reinterpret_cast<int (*)(void*, NvencPicParams*)>(fns_[17]);
@@ -639,7 +680,8 @@ class NvencEncoder final : public IVideoEncoder {
       }
     };
 
-    const bool req_kf = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
+    const uint64_t req_seq = keyframe_req_seq_.load(std::memory_order_acquire);
+    const bool req_kf = (req_seq != served_keyframe_req_seq_);
     const bool gop_due =
         (params_.gop_frames > 0U) && ((frame_counter_ % params_.gop_frames) == 0U);
     const bool emit_idr = force_idr || (frame_counter_ == 0U) || gop_due || req_kf;
@@ -686,6 +728,9 @@ class NvencEncoder final : public IVideoEncoder {
 
     const int64_t finish_us = base::TimestampUs();
     const int64_t finish_ms = finish_us / 1000LL;
+    if (emit_idr) {
+      served_keyframe_req_seq_ = req_seq;
+    }
     ++frame_counter_;
 
     EncodedVideoFrame out{};
@@ -700,7 +745,9 @@ class NvencEncoder final : public IVideoEncoder {
     return out;
   }
 
-  void RequestKeyframe() override { keyframe_requested_.store(true, std::memory_order_release); }
+  void RequestKeyframe() override {
+    keyframe_req_seq_.fetch_add(1U, std::memory_order_release);
+  }
 
   common::Result UpdateBitrate(uint32_t target_kbps, uint32_t max_kbps) override {
     if (target_kbps == 0U) {
@@ -716,6 +763,12 @@ class NvencEncoder final : public IVideoEncoder {
     }
 
     const NvencRateSettings rates = ComputeNvencRates(target_kbps, max_kbps);
+    const std::array<uint32_t, 4> saved_rc{
+        preset_cfg_.cfg[0x03cU / 4U],
+        preset_cfg_.cfg[0x040U / 4U],
+        preset_cfg_.cfg[0x044U / 4U],
+        preset_cfg_.cfg[0x048U / 4U],
+    };
 
     preset_cfg_.cfg[0x03cU / 4U] = rates.target_bps;
     preset_cfg_.cfg[0x040U / 4U] = rates.max_bps;
@@ -728,6 +781,10 @@ class NvencEncoder final : public IVideoEncoder {
     rp.flags = 0U;  // Hot update without forcing IDR or tearing down session.
     const int rc = reconfig(encoder_, &rp);
     if (rc != 0) {
+      preset_cfg_.cfg[0x03cU / 4U] = saved_rc[0];
+      preset_cfg_.cfg[0x040U / 4U] = saved_rc[1];
+      preset_cfg_.cfg[0x044U / 4U] = saved_rc[2];
+      preset_cfg_.cfg[0x048U / 4U] = saved_rc[3];
       LogLastErrorLocked("nvEncReconfigureEncoder", rc);
       return common::errors::engine::kInvalidEncoder.ToResult();
     }
@@ -884,6 +941,11 @@ class NvencEncoder final : public IVideoEncoder {
 
     const uint32_t w = params_.width;
     const uint32_t h = params_.height;
+    const uint32_t min_pitch = ten_bit ? (w * 2U) : w;
+    if (lib.pitch < min_pitch) {
+      (void)unlock_in(encoder_, input_buf_);
+      return false;
+    }
     auto* dst_y = static_cast<uint8_t*>(lib.buffer_data_ptr);
     uint8_t* dst_uv = dst_y + static_cast<size_t>(lib.pitch) * h;
 
@@ -943,8 +1005,8 @@ class NvencEncoder final : public IVideoEncoder {
       detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
                               params_.full_range);
     } else {
-      // Neutral gray fallback if caller supplied empty surface pointers.
-      std::memset(dst_y, 128, static_cast<size_t>(lib.pitch) * h * 3U / 2U);
+      (void)unlock_in(encoder_, input_buf_);
+      return false;
     }
 
     *out_pitch = lib.pitch;
@@ -1035,7 +1097,8 @@ class NvencEncoder final : public IVideoEncoder {
   NvencInitParams init_params_{};
   uint32_t buf_fmt_ = kBufFmtNv12;
   uint32_t frame_counter_ = 0U;
-  std::atomic<bool> keyframe_requested_{false};
+  uint64_t served_keyframe_req_seq_ = 0U;
+  std::atomic<uint64_t> keyframe_req_seq_{0U};
   bool initialized_ = false;
 };
 

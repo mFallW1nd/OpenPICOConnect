@@ -2055,5 +2055,192 @@ TEST_F(OrchestratorTest, WirelessConfirmTrustsDeviceAfterFirstApprovalAndRespect
   orch2->Shutdown();
 }
 
+TEST_F(OrchestratorTest, WirelessPairingRejectsHijackDuringConfirmAndActiveSession) {
+  auto make_wifi_req = [](const std::string& req_id, const std::string& dev_id,
+                          const std::string& dev_name) {
+    return json{
+        {"request_id", req_id},
+        {"connection_type", "kConnectionTcp"},
+        {"local_address", "192.168.1.50"},
+        {"peer_address", "192.168.1.9"},
+        {"hmd_device_info",
+         {{"device_id", dev_id},
+          {"device_name", dev_name},
+          {"device_os_type", "SPARROW"},
+          {"device_version", "5.12"}}},
+        {"app_info", {{"app_version_name", "20.6.7"}}},
+    };
+  };
+
+  // 1) Victim initiates wireless pairing -> confirmation modal opens.
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest",
+                            make_wifi_req("req-1", "hmd-victim", "Victim PICO").dump());
+  EXPECT_TRUE(orch_->IsWirelessConfirmPending());
+  EXPECT_FALSE(orch_->IsHmdConnected());
+  const auto confirm_args = sink_.LastEventArgs("wireless-connect-confirm");
+  ASSERT_EQ(confirm_args.size(), 2U);
+  EXPECT_EQ(confirm_args[1], "Victim PICO");
+
+  // 2) Attacker sends concurrent request while confirm modal is open -> must be rejected
+  // immediately and MUST NOT overwrite pending_wireless_confirm_.
+  const size_t events_before = core_->sent_events_.size();
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest",
+                            make_wifi_req("req-2", "hmd-attacker", "Attacker PICO").dump());
+  ASSERT_GT(core_->sent_events_.size(), events_before);
+  EXPECT_EQ(core_->sent_events_.back().first, "ConnectToExternalDeviceResponse");
+  const json reject_resp = json::parse(core_->sent_events_.back().second);
+  EXPECT_EQ(reject_resp["hmd_device_info"]["device_id"], "hmd-attacker");
+  EXPECT_EQ(reject_resp["state_type"], "kPICOConnectStateIdle");
+  EXPECT_NE(reject_resp["result"]["result_code"], 0);
+  EXPECT_TRUE(orch_->IsWirelessConfirmPending());
+
+  // 3) Mismatched confirmation token must be ignored without clearing pending confirm.
+  orch_->HandleSend("wireless-connect-confirm-result", json::array({true, "req-2"}));
+  EXPECT_TRUE(orch_->IsWirelessConfirmPending());
+  EXPECT_FALSE(orch_->IsHmdConnected());
+
+  // 4) User approves victim -> victim connects & is trusted (attacker is NOT trusted).
+  orch_->HandleSend("wireless-connect-confirm-result", json::array({true, "req-1"}));
+  EXPECT_FALSE(orch_->IsWirelessConfirmPending());
+  EXPECT_TRUE(orch_->IsHmdConnected());
+  ASSERT_EQ(orch_->CurrentSettings()["general"]["trustedDevices"].size(), 1U);
+  EXPECT_EQ(orch_->CurrentSettings()["general"]["trustedDevices"][0], "hmd-victim");
+
+  // 5) Another device attempting to connect while HMD is active must be rejected.
+  const size_t before_hijack = core_->sent_events_.size();
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest",
+                            make_wifi_req("req-3", "hmd-attacker-2", "Attacker 2").dump());
+  ASSERT_GT(core_->sent_events_.size(), before_hijack);
+  EXPECT_EQ(core_->sent_events_.back().first, "ConnectToExternalDeviceResponse");
+  const json active_reject = json::parse(core_->sent_events_.back().second);
+  EXPECT_EQ(active_reject["hmd_device_info"]["device_id"], "hmd-attacker-2");
+  EXPECT_EQ(active_reject["state_type"], "kPICOConnectStateIdle");
+  EXPECT_NE(active_reject["result"]["result_code"], 0);
+  EXPECT_TRUE(orch_->IsHmdConnected());
+
+  // 6) Stale wireless-connect-confirm-result when no confirm is pending is a safe no-op.
+  const size_t before_stale = core_->sent_events_.size();
+  orch_->HandleSend("wireless-connect-confirm-result", json::array({true}));
+  EXPECT_EQ(core_->sent_events_.size(), before_stale);
+}
+
+TEST_F(OrchestratorTest, UpdateDevicePoseIsIdempotentAndSuppressesEchoLoop) {
+  auto count_ipc = [&](std::string_view ch) {
+    size_t n = 0;
+    for (const auto& [channel, _] : sink_.ipc_events_) {
+      if (channel == ch) ++n;
+    }
+    return n;
+  };
+  auto count_sent = [&](std::string_view type) {
+    size_t n = 0;
+    for (const auto& [evt, _] : core_->sent_events_) {
+      if (evt == type) ++n;
+    }
+    return n;
+  };
+
+  const json pose_a = {
+      {"x", 1.5}, {"y", -0.5}, {"z", 2.0}, {"pitch", 10.0}, {"yaw", 20.0}, {"roll", 30.0},
+  };
+  orch_->HandleSend("update-device-pose", json::array({pose_a}));
+  const size_t ipc_after_first = count_ipc("update-controller-pose");
+  const size_t cfg_after_first = count_sent("ChangeConfigEvent");
+  EXPECT_EQ(ipc_after_first, 1U);
+  EXPECT_GE(cfg_after_first, 1U);
+
+  // Re-sending the same pose (or sub-epsilon noise) must NOT emit echo or ChangeConfigEvent.
+  const json pose_same = {
+      {"roll", 30.0}, {"yaw", 20.0}, {"pitch", 10.0},
+      {"z", 2.0},     {"y", -0.5},   {"x", 1.50001},
+  };
+  orch_->HandleSend("update-device-pose", json::array({pose_same}));
+  EXPECT_EQ(count_ipc("update-controller-pose"), ipc_after_first);
+  EXPECT_EQ(count_sent("ChangeConfigEvent"), cfg_after_first);
+
+  // Sending a genuinely different pose emits again.
+  const json pose_b = {
+      {"x", 2.5}, {"y", -0.5}, {"z", 2.0}, {"pitch", 10.0}, {"yaw", 20.0}, {"roll", 30.0},
+  };
+  orch_->HandleSend("update-device-pose", json::array({pose_b}));
+  EXPECT_EQ(count_ipc("update-controller-pose"), ipc_after_first + 1U);
+  EXPECT_EQ(count_sent("ChangeConfigEvent"), cfg_after_first + 1U);
+}
+
+TEST_F(OrchestratorTest, OverflowVersionsExtremeFpsAndDiscoveredDeviceCapAreSafe) {
+  EXPECT_FALSE(DesktopOrchestrator::IsAppVersionCompatible("20.6.7", "99999999999999999999.6.7"));
+  EXPECT_FALSE(DesktopOrchestrator::IsAppVersionCompatible("20.6.7", "20.99999999999999999999.7"));
+
+  // Extreme float FPS in linux:add-virtual-display must clamp to 120 without float-cast UB.
+  const auto res =
+      orch_->HandleInvoke("linux:add-virtual-display", json::array({1920, 1080, 1e30}));
+  EXPECT_TRUE(res.ok);
+  ASSERT_FALSE(core_->added_vds_.empty());
+  EXPECT_EQ(core_->added_vds_.back().first, 120U);
+
+  // Connect one active HMD, then flood 80 unique discovered devices -> capped at 64 and active
+  // HMD is never evicted.
+  const json usb_req = {
+      {"connection_type", "kConnectionUsb"},
+      {"hmd_device_info", {{"device_id", "active-hmd"}, {"device_name", "Active PICO"}}},
+      {"app_info", {{"app_version_name", "20.6.7"}}},
+  };
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", usb_req.dump());
+  ASSERT_TRUE(orch_->IsHmdConnected());
+
+  json flood = json::array();
+  for (int i = 0; i < 80; ++i) {
+    flood.push_back({
+        {"operation_type", 1},
+        {"connection_type", "kConnectionTcp"},
+        {"state_type", 1},
+        {"device_info",
+         {{"device_id", "flood-dev-" + std::to_string(i)}, {"device_name", "Flood HMD"}}},
+    });
+  }
+  orch_->OnReceiveJsonEvent("UpdateExternalDeviceListEvent", json{{"device_list", flood}}.dump());
+
+  const auto devices = orch_->HandleInvoke("linux:get-discovered-devices", json::array()).value;
+  ASSERT_TRUE(devices.is_array());
+  EXPECT_LE(devices.size(), DesktopOrchestrator::kMaxDiscoveredDevices);
+  bool found_active = false;
+  for (const auto& d : devices) {
+    if (d["id"] == "active-hmd") {
+      found_active = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_active);
+}
+
+TEST_F(OrchestratorTest, IncomingChangeConfigPrivacyModeAppliesAndRevertsHonestly) {
+  core_->set_privacy_result_ = true;
+  core_->privacy_calls_.clear();
+
+  // Incoming HMD ChangeConfigEvent enables privacy -> applies to physical display.
+  orch_->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"desktop", {{"privacyMode", true}}}}.dump()}}.dump());
+  ASSERT_FALSE(core_->privacy_calls_.empty());
+  EXPECT_EQ(core_->privacy_calls_.back().first, 10U);
+  EXPECT_EQ(core_->privacy_calls_.back().second, 1);
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], true);
+
+  // Incoming HMD ChangeConfigEvent disables privacy -> restores physical display.
+  orch_->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"desktop", {{"privacyMode", false}}}}.dump()}}.dump());
+  EXPECT_EQ(core_->privacy_calls_.back().second, 0);
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
+
+  // When hardware privacy declines (e.g. Wayland), incoming enable reverts honestly to false.
+  core_->set_privacy_result_ = false;
+  orch_->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"desktop", {{"privacyMode", true}}}}.dump()}}.dump());
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
+  EXPECT_EQ(sink_.LastEventArgs("set-settings-state")[0]["desktop"]["privacyMode"], false);
+}
+
 }  // namespace
 }  // namespace openpico::shell

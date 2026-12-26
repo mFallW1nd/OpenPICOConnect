@@ -24,9 +24,14 @@ void AverageCalculator::Reset() noexcept {
 }
 
 void AverageCalculator::EraseOld(int64_t now_ms) noexcept {
-  const int64_t cutoff = now_ms - window_ms_;
+  const int64_t cutoff =
+      (now_ms > std::numeric_limits<int64_t>::min() + window_ms_)
+          ? (now_ms - window_ms_)
+          : std::numeric_limits<int64_t>::min();
   while (!samples_.empty() && samples_.front().timestamp_ms < cutoff) {
-    sum_ -= samples_.front().value;
+    if (!overflow_) {
+      sum_ -= samples_.front().value;
+    }
     samples_.pop_front();
   }
   if (samples_.empty()) {

@@ -41,6 +41,7 @@
 #include "openpico/media/video/encoder_probe.h"
 #include "openpico/media/video/video_encoder.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
+#include "subprocess_utils.h"
 
 namespace openpico::cli {
 
@@ -389,17 +390,11 @@ FfmpegDecodeStatus DecodeH264FrameWithFfmpeg(std::span<const std::byte> annex_b,
   write_fd.Reset();
   read_fd.Reset();
 
-  if (timed_out) {
-    (void)::kill(pid, SIGKILL);
-  }
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return FfmpegDecodeStatus::kFailed;
-    }
+  if (!detail::WaitChildBounded(pid, deadline, timed_out, &status)) {
+    return FfmpegDecodeStatus::kFailed;
   }
-
-  if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     return FfmpegDecodeStatus::kFailed;
   }
   if (out_rgb->size() != expected_bytes) {

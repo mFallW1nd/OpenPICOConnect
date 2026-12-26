@@ -72,12 +72,12 @@ bool SharedSingleBuffer::Init(std::string_view name, size_t size) {
   sem_name_ = shm_name_ + "_mtx";
   name_ = std::string(name);
 
-  sem_t* sem = ::sem_open(sem_name_.c_str(), O_CREAT, 0644, 1U);
+  sem_t* sem = ::sem_open(sem_name_.c_str(), O_CREAT, 0600, 1U);
   if (sem == SEM_FAILED) {
     return false;
   }
 
-  UniqueFd fd(::shm_open(shm_name_.c_str(), O_CREAT | O_RDWR, 0644));
+  UniqueFd fd(::shm_open(shm_name_.c_str(), O_CREAT | O_RDWR, 0600));
   if (!fd.Valid()) {
     ::sem_close(sem);
     return false;

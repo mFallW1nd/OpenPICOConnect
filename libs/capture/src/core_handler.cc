@@ -195,6 +195,7 @@ void CoreHandler::RequestScreenCapturePermission(bool reset) {
 }
 
 int32_t CoreHandler::Initialize() {
+  std::lock_guard<std::mutex> mon_lock(monitor_lifecycle_mutex_);
   std::lock_guard<std::mutex> lock(state_mutex_);
   if (initialized_) {
     return -1;
@@ -324,13 +325,25 @@ int32_t CoreHandler::Initialize() {
         }
       },
       [this](uint64_t object_id) {
-        CaptureErrorStoppedCallbackFn cb = nullptr;
+        // Dispatch asynchronously onto center_queue_ so a callback that calls StopCapture() or
+        // StopCaptureAll() NEVER self-joins inside PipeWire or X11 capture worker threads.
+        std::shared_ptr<base::TaskQueue> center_q;
         {
           std::lock_guard<std::mutex> l(state_mutex_);
           if (!initialized_) return;
-          cb = callbacks_.capture_error_stopped;
+          center_q = center_queue_;
         }
-        if (cb != nullptr) cb(object_id);
+        if (center_q != nullptr) {
+          center_q->Post([this, object_id]() {
+            CaptureErrorStoppedCallbackFn cb = nullptr;
+            {
+              std::lock_guard<std::mutex> l(state_mutex_);
+              if (!initialized_) return;
+              cb = callbacks_.capture_error_stopped;
+            }
+            if (cb != nullptr) cb(object_id);
+          });
+        }
       },
       [this](double w, double h, uint64_t object_id) {
         CaptureSourceSizeChangeCallbackFn cb = nullptr;
@@ -531,11 +544,16 @@ int32_t CoreHandler::Finalize() {
   }
   if (cap_ctrl != nullptr) {
     cap_ctrl->SetCallbacks(nullptr, nullptr, nullptr);
-    cap_ctrl->StopAll();
+    cap_ctrl->Shutdown();
   }
   if (cap_backend != nullptr) cap_backend->StopAll();
-  if (gpu_mon != nullptr) gpu_mon->Stop();
-  if (clip_mon != nullptr) clip_mon->Stop();
+  {
+    // Serialize monitor Stop() against concurrent StartGPUMonitor() / SetClipboardSyncEnabled()
+    // so no newly spawned polling thread can outlive Finalize() and dereference freed `this`.
+    std::lock_guard<std::mutex> mon_lock(monitor_lifecycle_mutex_);
+    if (gpu_mon != nullptr) gpu_mon->Stop();
+    if (clip_mon != nullptr) clip_mon->Stop();
+  }
   // 2. Drain & stop task queues BEFORE tearing down input / virtual displays.
   if (center_q != nullptr) center_q->Stop();
   if (bg_q != nullptr) bg_q->Stop();
@@ -933,6 +951,7 @@ void CoreHandler::StopCaptureAll() {
 }
 
 void CoreHandler::StartGPUMonitor(GPUInfo* out_info) {
+  std::lock_guard<std::mutex> mon_lock(monitor_lifecycle_mutex_);
   std::shared_ptr<GpuMonitor> mon;
   int64_t interval_ms = kGpuMonitorPollIntervalMs;
   {
@@ -961,6 +980,7 @@ void CoreHandler::StartGPUMonitor(GPUInfo* out_info) {
 }
 
 void CoreHandler::StopGPUMonitor() {
+  std::lock_guard<std::mutex> mon_lock(monitor_lifecycle_mutex_);
   std::shared_ptr<GpuMonitor> mon;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1020,12 +1040,17 @@ void CoreHandler::SendClipboardUpdate(const char* mime, const char* tag, const u
 }
 
 void CoreHandler::SetClipboardSyncEnabled(bool enabled) {
-  const bool prev = clipboard_sync_enabled_.exchange(enabled, std::memory_order_acq_rel);
+  std::lock_guard<std::mutex> mon_lock(monitor_lifecycle_mutex_);
   std::shared_ptr<ClipboardMonitor> clip;
+  bool prev = false;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     enable_background_clipboard_poll_ = enabled;
-    if (!initialized_) return;
+    if (!initialized_) {
+      clipboard_sync_enabled_.store(false, std::memory_order_release);
+      return;
+    }
+    prev = clipboard_sync_enabled_.exchange(enabled, std::memory_order_acq_rel);
     clip = clipboard_monitor_;
   }
   if (clip == nullptr) return;
@@ -1147,18 +1172,26 @@ void CoreHandler::WaitForPendingTasks() {
     center_q = center_queue_;
     bg_q = background_worker_;
   }
-  if (center_q != nullptr && center_q->IsRunning() && !center_q->IsCurrentThread()) {
-    std::promise<void> p;
-    auto fut = p.get_future();
-    center_q->Post([&p]() { p.set_value(); });
-    fut.wait();
-  }
-  if (bg_q != nullptr && bg_q->IsRunning() && !bg_q->IsCurrentThread()) {
-    std::promise<void> p;
-    auto fut = p.get_future();
-    bg_q->Post([&p]() { p.set_value(); });
-    fut.wait();
-  }
+  auto drain_queue = [](std::shared_ptr<base::TaskQueue> q) {
+    if (q == nullptr || !q->IsRunning() || q->IsCurrentThread()) return;
+    auto promise = std::make_shared<std::promise<void>>();
+    auto fut = promise->get_future();
+    q->Post([p = std::move(promise)]() { p->set_value(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (fut.wait_for(std::chrono::milliseconds(5)) == std::future_status::ready) {
+        return;
+      }
+      if (!q->IsRunning()) {
+        // Queue stopped concurrently; give an already-running handler a short final grace slice
+        // before returning cleanly (shared_ptr<promise> avoids stack UAF if dropped unrun).
+        (void)fut.wait_for(std::chrono::milliseconds(20));
+        return;
+      }
+    }
+  };
+  drain_queue(std::move(center_q));
+  drain_queue(std::move(bg_q));
 }
 
 void CoreHandler::OnConnectToService(int32_t err, std::string_view client_id) {

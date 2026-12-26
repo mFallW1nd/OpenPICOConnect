@@ -246,11 +246,14 @@ class StreamingSessionRuntime {
   };
 
   struct SharedState {
+    mutable std::recursive_mutex lifecycle_mutex;
     mutable std::mutex mutex;
     bool initialized = false;
+    bool shutting_down = false;
     bool active = false;
     bool audio_started = false;
     bool media_ready = false;
+    uint64_t session_epoch = 0U;
 
     std::shared_ptr<protocol::PeerServiceConnection> connection;
     common::SessionParam local_param{};
@@ -275,6 +278,8 @@ class StreamingSessionRuntime {
     bool last_logged_skip_encode = false;
     bool abr_timer_running = false;
     bool hmd_screen_on = true;
+    bool user_audio_bypass = false;
+    bool screen_off_audio_paused = false;
     bool pc_is_wired_lan = true;
     int64_t abr_grace_until_ms = 0;
     int64_t last_consumed_ka_ts_ms = -1;
@@ -287,6 +292,8 @@ class StreamingSessionRuntime {
 
     EventStreamNotifyCallback event_stream_notify_cb;
   };
+
+  void ResetLocked();
 
   [[nodiscard]] std::expected<BuiltVideoStreams, common::Result> BuildVideoStreams(
       const std::shared_ptr<protocol::ChannelMultiplexer>& mux,

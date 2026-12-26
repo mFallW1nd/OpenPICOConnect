@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -342,6 +343,69 @@ TEST(VideoStatsTest, PacketJitterEstimatorWarmupAndResetThresholds) {
   EXPECT_EQ(est.PacketArrived(1510), 305);
   EXPECT_EQ(est.GetJitterMs(), 5);
   EXPECT_EQ(est.PacketCount(), 1);
+}
+
+TEST(AbrControllerTest, HostileJsonSanitizesAndPreventsUb) {
+  const nlohmann::json hostile = {
+      {"autoBitrate", true},
+      {"abrFloorRatioPercent", -50},
+      {"abrFloorMinKbps", 90000},
+      {"abrFloorMaxKbps", 10000},  // floor_min > floor_max!
+      {"abrFloorHighBitrateMultiplierPercent", 99999999},
+      {"abrHardLimitMs", std::numeric_limits<int64_t>::max()},
+      {"abrRecoveryFailureInitialHoldMs", -500},
+      {"abrRecoveryFailureMaxHoldMs", std::numeric_limits<int64_t>::max()},
+      {"abrHoldMs", -100},
+      {"abrHealthyStableMs", -100},
+      {"abrValidateMs", -1},
+      {"abrBackoffRatioPercent", -10},
+      {"abrRttTriggerRatioPercent", -5},
+  };
+
+  AbrConfig cfg{};
+  cfg.MergeFromJson(hostile);
+  EXPECT_GE(cfg.floor_ratio_percent, 1);
+  EXPECT_LE(cfg.floor_min_kbps, cfg.floor_max_kbps);
+  EXPECT_GE(cfg.recovery_failure_initial_hold_ms, 0);
+  EXPECT_GE(cfg.recovery_failure_max_hold_ms, cfg.recovery_failure_initial_hold_ms);
+
+  AbrController abr(cfg);
+  abr.SetEnabled(true, 100000, /*is_tcp=*/true, 0);
+  EXPECT_GE(abr.HardLimitBytes(), 0);
+  EXPECT_LE(abr.FloorKbps(), abr.CeilingKbps());
+
+  // Exercise recovery failure exponential backoff with sanitized extreme config (zero shift UB!).
+  AbrConfig high_hold{};
+  high_hold.auto_bitrate = true;
+  high_hold.recovery_failure_initial_hold_ms = std::numeric_limits<int64_t>::max();
+  high_hold.recovery_failure_max_hold_ms = std::numeric_limits<int64_t>::max();
+  high_hold.hold_ms = 0;
+  high_hold.healthy_stable_ms = 0;
+  abr.SetConfig(high_hold);
+  abr.SetEnabled(true, 100000, true, 0);
+  (void)abr.Tick(AbrSampleInput{.now_ms = 50, .queue_sojourn_ms = 30});
+  (void)abr.Tick(AbrSampleInput{.now_ms = 100, .queue_sojourn_ms = 0});
+  auto r_fail = abr.Tick(AbrSampleInput{.now_ms = 150, .queue_sojourn_ms = 30});
+  EXPECT_EQ(r_fail.state, AbrState::kHold);
+
+  const auto allocs = abr.AllocateStreamBitrates({{"s0", 1}, {"s1", 1}});
+  ASSERT_EQ(allocs.size(), 2U);
+  EXPECT_GT(allocs[0].target_bps, 0U);
+}
+
+TEST(VideoStatsTest, AverageCalculatorOverflowEraseOldIsUbFree) {
+  AverageCalculator avg(/*window_ms=*/1000);
+  const int64_t big = std::numeric_limits<int64_t>::max() - 10;
+  avg.Update(big, 100);
+  avg.Update(big, 200);  // Triggers overflow_ = true without modifying sum_.
+  EXPECT_EQ(avg.GetAverageValue(250), -1);
+
+  // Evicting one sample while still overflowed MUST NOT underflow sum_!
+  EXPECT_EQ(avg.GetAverageValue(1150), -1);
+  // Evicting all samples resets overflow_ cleanly.
+  EXPECT_EQ(avg.GetAverageValue(1500), 0);
+  avg.Update(42, 1600);
+  EXPECT_EQ(avg.GetAverageValue(1650), 42);
 }
 
 }  // namespace

@@ -302,11 +302,6 @@ body {
   cursor: not-allowed;
 }
 
-.pico-switch:focus-visible {
-  outline: 2px solid var(--accent-switch);
-  outline-offset: 2px;
-}
-
 .pico-switch-thumb {
   position: absolute;
   top: 3px;
@@ -369,11 +364,6 @@ body {
 .pico-dropdown-trigger:disabled {
   opacity: 0.4;
   cursor: not-allowed;
-}
-
-.pico-dropdown-trigger:focus-visible {
-  outline: 2px solid var(--accent-switch);
-  outline-offset: 2px;
 }
 
 .pico-dropdown-chevron {
@@ -498,11 +488,13 @@ body {
   touch-action: none;
 }
 
-.pico-slider-hit:focus-visible {
+.pico-slider-hit:focus-visible,
+.vst-strip-hit:focus-visible {
   outline: none;
 }
 
-.pico-slider-hit:focus-visible .pico-slider-thumb {
+.pico-slider-hit:focus-visible .pico-slider-thumb,
+.vst-strip-hit:focus-visible .vst-strip-thumb {
   box-shadow:
     0 0 0 5px rgba(61, 139, 255, 0.22),
     0 1px 4px rgba(0, 0, 0, 0.2);
@@ -550,6 +542,15 @@ body {
   margin-top: 2px;
 }
 
+.pico-slider-mark,
+.pico-slider-input,
+.battery-pct,
+.perf-kv-value,
+.auto-opt-values,
+.vst-rgba-input {
+  font-variant-numeric: tabular-nums;
+}
+
 .pico-slider-mark {
   position: absolute;
   top: 0;
@@ -557,7 +558,6 @@ body {
   line-height: 16px;
   color: var(--ink-muted);
   white-space: nowrap;
-  font-variant-numeric: tabular-nums;
 }
 
 .pico-slider-mark.start {
@@ -591,7 +591,6 @@ body {
   font-size: 14px;
   font-weight: 600;
   text-align: right;
-  font-variant-numeric: tabular-nums;
   outline: none;
   transition: background 0.14s ease;
 }
@@ -600,7 +599,8 @@ body {
   background: var(--surface-track);
 }
 
-.pico-slider-input:focus {
+.pico-slider-input:focus,
+.vst-rgba-input:focus {
   background: var(--surface-track-hover);
 }
 
@@ -632,6 +632,7 @@ body {
   box-shadow:
     var(--shadow-modal),
     inset 0 0 0 1px var(--window-edge);
+  outline: none;
 }
 
 .pico-modal-card.compact {
@@ -674,6 +675,7 @@ body {
 
 .pico-modal-footer > button {
   flex: 1 0 0;
+  white-space: nowrap;
 }
 
 /* Pill Buttons (Exact #282828 Matte Charcoal Primary + Subtle Tonal Secondary) */
@@ -717,7 +719,8 @@ body {
 }
 
 .btn-primary:disabled,
-.btn-secondary:disabled {
+.btn-secondary:disabled,
+.btn-reset-pill:disabled {
   opacity: 0.3;
   cursor: not-allowed;
 }
@@ -885,7 +888,9 @@ body {
   transition: background 0.14s ease;
 }
 
-.connect-device-row:hover {
+.connect-device-row:hover,
+.setting-row.clickable:hover,
+button.support-row:hover {
   background: var(--surface-row-hover);
 }
 
@@ -924,7 +929,6 @@ body {
 
 /* Bottom 3 Guide Cards (Exact 200 × 150 px borderless frosted cards) */
 .connect-guides-section {
-  width: 622px;
   margin: 0 auto;
   flex-shrink: 0;
 }
@@ -1039,8 +1043,9 @@ body {
  * ============================================================================ */
 .connected-canvas {
   width: 100%;
-  height: 100%;
-  padding: 40px 32px 16px;
+  margin-top: 36px;
+  height: calc(100% - 36px);
+  padding: 4px 32px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1126,7 +1131,6 @@ body {
   line-height: 22px;
   font-weight: 900;
   color: var(--ink-heading);
-  font-variant-numeric: tabular-nums;
 }
 
 .battery-label {
@@ -1176,7 +1180,7 @@ body {
 
 .perf-table-3col {
   display: grid;
-  grid-template-columns: 0.86fr 1.02fr 1.2fr;
+  grid-template-columns: minmax(0, 0.86fr) minmax(0, 1.02fr) minmax(0, 1.2fr);
 }
 
 .perf-table-col {
@@ -1216,7 +1220,6 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink-primary);
-  font-variant-numeric: tabular-nums;
   text-align: right;
   min-width: 0;
 }
@@ -1338,7 +1341,7 @@ body {
 }
 
 .settings-tab-btn:hover:not(.active) {
-  background: rgba(255, 255, 255, 0.32);
+  background: var(--surface-tab-hover);
   color: var(--ink-body);
 }
 
@@ -1355,8 +1358,19 @@ body {
   gap: 24px;
 }
 
-.settings-notice-row {
+.settings-notice-row,
+.settings-group,
+.settings-reset-wrap,
+.setting-row,
+.setting-aggregate,
+.support-row,
+.diag-encoder-strip,
+.diag-row,
+.connect-guides-section {
   width: 622px;
+}
+
+.settings-notice-row {
   padding: 12px 16px;
   border-radius: var(--radius-card);
   background: var(--surface-panel);
@@ -1369,7 +1383,6 @@ body {
 }
 
 .settings-group {
-  width: 622px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1385,28 +1398,23 @@ body {
   gap: 16px;
 }
 
-.setting-row {
-  width: 622px;
+.setting-row,
+.setting-aggregate,
+.diag-row {
   background: var(--surface-row);
 }
 
-.settings-group > .setting-row:first-child,
-.settings-group > .setting-aggregate:first-child,
-.settings-group > .diag-row:first-child {
+.settings-group > :first-child {
   border-top-left-radius: var(--radius-stack);
   border-top-right-radius: var(--radius-stack);
 }
 
-.settings-group > .setting-row:last-child,
-.settings-group > .setting-aggregate:last-child,
-.settings-group > .diag-row:last-child {
+.settings-group > :last-child {
   border-bottom-left-radius: var(--radius-stack);
   border-bottom-right-radius: var(--radius-stack);
 }
 
-.settings-group > .setting-row:only-child,
-.settings-group > .setting-aggregate:only-child,
-.settings-group > .diag-row:only-child {
+.settings-group > :only-child {
   border-radius: var(--radius-card);
 }
 
@@ -1415,10 +1423,6 @@ body {
   border: none;
   text-align: left;
   transition: background 0.14s ease;
-}
-
-.setting-row.clickable:hover {
-  background: var(--surface-row-hover);
 }
 
 .setting-row-column,
@@ -1432,12 +1436,6 @@ body {
 .settings-group.locked {
   opacity: 0.3;
   pointer-events: none;
-}
-
-/* Aggregated parent + sub-rows card separated by 1px inset hairline */
-.setting-aggregate {
-  width: 622px;
-  background: var(--surface-row);
 }
 
 .setting-inset-divider {
@@ -1469,7 +1467,6 @@ body {
 }
 
 .settings-reset-wrap {
-  width: 622px;
   display: flex;
   gap: 10px;
 }
@@ -1532,7 +1529,6 @@ body {
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  font-variant-numeric: tabular-nums;
 }
 
 .auto-opt-old {
@@ -1585,11 +1581,6 @@ body {
 
 .btn-reset-pill:hover:not(:disabled) {
   background: var(--surface-track-hover);
-}
-
-.btn-reset-pill:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
 }
 
 /* VST Color Swatches & Picker */
@@ -1750,12 +1741,7 @@ body {
   font-size: 13px;
   font-weight: 600;
   text-align: center;
-  font-variant-numeric: tabular-nums;
   outline: none;
-}
-
-.vst-rgba-input:focus {
-  background: var(--surface-track-hover);
 }
 
 /* ============================================================================
@@ -1772,7 +1758,6 @@ body {
 }
 
 .support-row {
-  width: 622px;
   min-height: 72px;
   padding: 0 20px;
   border: none;
@@ -1794,10 +1779,6 @@ body {
 
 button.support-row {
   cursor: pointer;
-}
-
-button.support-row:hover {
-  background: var(--surface-row-hover);
 }
 
 .support-row-title {
@@ -1892,7 +1873,6 @@ button.support-row:hover {
 }
 
 .diag-encoder-strip {
-  width: 622px;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 2px;
@@ -1928,10 +1908,8 @@ button.support-row:hover {
 }
 
 .diag-row {
-  width: 622px;
   min-height: 54px;
   padding: 12px 16px;
-  background: var(--surface-row);
   display: flex;
   align-items: center;
   justify-content: space-between;

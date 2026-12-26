@@ -108,19 +108,32 @@ uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps, common::ConnectionType
   if (!config_json.empty()) {
     const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
     if (!parsed.is_discarded() && parsed.is_object()) {
-      auto read_positive_kbps = [](const nlohmann::json& obj) -> uint32_t {
+      auto clamp_double_u32 = [](double val, double max_val) -> uint32_t {
+        if (!std::isfinite(val) || val <= 0.0) {
+          return 0U;
+        }
+        const double clamped = std::clamp(val, 0.0, max_val);
+        return static_cast<uint32_t>(std::llround(clamped));
+      };
+      constexpr double kMaxKbpsD = static_cast<double>(kMaxUsbDesktopBitrateKbps);
+      constexpr double kMaxMbpsD = kMaxKbpsD / 1000.0;
+      auto read_positive_kbps = [&](const nlohmann::json& obj) -> uint32_t {
         for (const char* key : {"maxBitrateKbps", "bitrateKbps"}) {
           if (auto it = obj.find(key); it != obj.end() && it->is_number()) {
-            const double val = it->get<double>();
-            if (val > 0.0) {
-              return static_cast<uint32_t>(std::lround(val));
+            const uint32_t kbps = clamp_double_u32(it->get<double>(), kMaxKbpsD);
+            if (kbps > 0U) {
+              return kbps;
             }
           }
         }
         if (auto it = obj.find("bitrateMbps"); it != obj.end() && it->is_number()) {
           const double val = it->get<double>();
-          if (val > 0.0) {
-            return static_cast<uint32_t>(std::lround(val * 1000.0));
+          if (std::isfinite(val) && val > 0.0) {
+            const double clamped_mbps = std::clamp(val, 0.0, kMaxMbpsD);
+            const uint32_t kbps = static_cast<uint32_t>(std::llround(clamped_mbps * 1000.0));
+            if (kbps > 0U) {
+              return kbps;
+            }
           }
         }
         return 0U;
@@ -133,10 +146,7 @@ uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps, common::ConnectionType
       if (override_kbps == 0U) {
         if (auto it = parsed.find("desktopMaxBitrateKbps");
             it != parsed.end() && it->is_number()) {
-          const double val = it->get<double>();
-          if (val > 0.0) {
-            override_kbps = static_cast<uint32_t>(std::lround(val));
-          }
+          override_kbps = clamp_double_u32(it->get<double>(), kMaxKbpsD);
         }
       }
       if (override_kbps > 0U) {
@@ -234,8 +244,10 @@ StreamingSessionRuntime::~StreamingSessionRuntime() {
 }
 
 common::Result StreamingSessionRuntime::Init() {
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->shutting_down = false;
     if (state_->initialized) {
       return common::Result::Ok();
     }
@@ -256,16 +268,19 @@ common::Result StreamingSessionRuntime::Init() {
     }
     std::shared_ptr<media::audio::AudioSendStream> sender;
     std::shared_ptr<media::audio::AudioReceiveStream> receiver;
+    bool effective_bypass = bypass;
     {
       std::lock_guard<std::mutex> lock(st->mutex);
+      st->user_audio_bypass = bypass;
+      effective_bypass = st->user_audio_bypass || st->screen_off_audio_paused;
       sender = st->audio_sender;
       receiver = st->audio_receiver;
     }
     if (sender) {
-      sender->EnableBypass(bypass);
+      sender->EnableBypass(effective_bypass);
     }
     if (receiver) {
-      receiver->EnableBypass(bypass);
+      receiver->EnableBypass(effective_bypass);
     }
   });
 
@@ -277,11 +292,13 @@ common::Result StreamingSessionRuntime::Init() {
         if (!st || !backend) {
           return;
         }
+        std::lock_guard<std::recursive_mutex> cb_life_lock(st->lifecycle_mutex);
         std::shared_ptr<media::audio::AudioSendStream> sender;
         bool active_and_started = false;
         {
           std::lock_guard<std::mutex> lock(st->mutex);
-          active_and_started = st->active && st->audio_started && (st->audio_sender != nullptr);
+          active_and_started = !st->shutting_down && st->active && st->audio_started &&
+                               (st->audio_sender != nullptr);
           sender = st->audio_sender;
         }
         if (!active_and_started || !sender) {
@@ -299,24 +316,32 @@ common::Result StreamingSessionRuntime::Init() {
       });
 
   std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->user_audio_bypass = audio_device_mgr_->ConfigState().bypass;
   state_->initialized = true;
   return common::Result::Ok();
 }
 
 void StreamingSessionRuntime::Shutdown() {
-  Reset();
-  bool was_init = false;
   {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    was_init = state_->initialized;
-    state_->initialized = false;
-  }
-  if (audio_device_mgr_) {
-    audio_device_mgr_->SetBypassChangedCallback(nullptr);
-    audio_device_mgr_->SetOutputRouteChangedCallback(nullptr);
-  }
-  if (was_init && audio_device_mgr_) {
-    audio_device_mgr_->Reset();
+    std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      state_->shutting_down = true;
+    }
+    ResetLocked();
+    bool was_init = false;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      was_init = state_->initialized;
+      state_->initialized = false;
+    }
+    if (audio_device_mgr_) {
+      audio_device_mgr_->SetBypassChangedCallback(nullptr);
+      audio_device_mgr_->SetOutputRouteChangedCallback(nullptr);
+    }
+    if (was_init && audio_device_mgr_) {
+      audio_device_mgr_->Reset();
+    }
   }
   if (owns_task_queue_ && task_queue_ && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
@@ -619,12 +644,19 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
   if (!conn || !conn->Multiplexer()) {
     return std::unexpected(common::errors::service::kStreamingSessionWithNoConnection.ToResult());
   }
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->shutting_down) {
+      return std::unexpected(common::errors::service::kInvalidStreamingSession.ToResult());
+    }
+  }
   if (!IsInitialized()) {
     if (const auto init_res = Init(); !init_res.ok()) {
       return std::unexpected(init_res);
     }
   }
-  Reset();
+  ResetLocked();
 
   auto mux = conn->Multiplexer();
   const common::ConnectionType conn_type = conn->ConnectionType();
@@ -845,6 +877,15 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
       options.config_json, options.description, conn_type, max_render_w, max_render_h,
       pc_is_wired_lan);
 
+  const bool user_bypass =
+      audio_device_mgr_ ? audio_device_mgr_->ConfigState().bypass : false;
+  if (audio_sender) {
+    audio_sender->EnableBypass(user_bypass);
+  }
+  if (audio_receiver) {
+    audio_receiver->EnableBypass(user_bypass);
+  }
+
   const int64_t pre_session_ka_ts = conn ? conn->LastKeepAliveMs() : -1;
   bool start_abr_timer = false;
   int32_t abr_target_kbps = 0;
@@ -852,6 +893,7 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
   {
     const int64_t now_ms = base::TimestampMs();
     std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->session_epoch;
     state_->active = true;
     state_->connection = std::move(conn);
     state_->local_param = local_param;
@@ -871,6 +913,8 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->last_logged_skip_encode = false;
     state_->abr_timer_running = false;
     state_->hmd_screen_on = true;
+    state_->user_audio_bypass = user_bypass;
+    state_->screen_off_audio_paused = false;
     state_->pc_is_wired_lan = pc_is_wired_lan;
     state_->abr_grace_until_ms = now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms);
     state_->last_consumed_ka_ts_ms = (pre_session_ka_ts > 0) ? pre_session_ka_ts : -1;
@@ -910,13 +954,15 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
   if (displays.empty()) {
     return std::unexpected(common::errors::service::kInvalidStreamingContentParam.ToResult());
   }
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
 
   std::shared_ptr<protocol::PeerServiceConnection> conn;
   common::ConnectionType conn_type = common::ConnectionType::kUndefined;
   std::string session_desc;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->active || !state_->connection || !state_->connection->Multiplexer()) {
+    if (state_->shutting_down || !state_->active || !state_->connection ||
+        !state_->connection->Multiplexer()) {
       return std::unexpected(common::errors::service::kInvalidStreamingSession.ToResult());
     }
     conn = state_->connection;
@@ -1046,6 +1092,7 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
 
 common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
     const common::SessionParam& remote_param) {
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
   std::shared_ptr<protocol::PeerServiceConnection> conn;
   std::shared_ptr<protocol::UdpProbeSession> udp_probe;
   std::shared_ptr<media::audio::AudioSendStream> audio_sender;
@@ -1054,7 +1101,7 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
 
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->active) {
+    if (state_->shutting_down || !state_->active) {
       return common::errors::service::kInvalidStreamingSession.ToResult();
     }
     state_->remote_param = remote_param;
@@ -1175,6 +1222,11 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
 }
 
 void StreamingSessionRuntime::Reset() {
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
+  ResetLocked();
+}
+
+void StreamingSessionRuntime::ResetLocked() {
   std::shared_ptr<protocol::PeerServiceConnection> conn;
   std::vector<VideoStreamEntry> videos;
   std::shared_ptr<protocol::BoundMediaChannel> audio_send_ch;
@@ -1189,6 +1241,7 @@ void StreamingSessionRuntime::Reset() {
 
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->session_epoch;
     state_->abr_timer.Cancel();
     state_->abr_timer_running = false;
     state_->active = false;
@@ -1210,6 +1263,7 @@ void StreamingSessionRuntime::Reset() {
     state_->encoder_device_name.clear();
     state_->encoder_backend_name.clear();
     state_->hmd_screen_on = true;
+    state_->screen_off_audio_paused = false;
     state_->abr_grace_until_ms = 0;
     state_->last_consumed_ka_ts_ms = -1;
     state_->latest_hmd_decode_ms = 0;
@@ -1268,6 +1322,7 @@ void StreamingSessionRuntime::Reset() {
 
 std::optional<common::SessionParam> StreamingSessionRuntime::StopDisplayStreams(
     bool stop_all, const std::vector<std::string>& display_ids) {
+  std::lock_guard<std::recursive_mutex> life_lock(state_->lifecycle_mutex);
   std::shared_ptr<protocol::PeerServiceConnection> conn;
   std::vector<VideoStreamEntry> removed_videos;
   common::SessionParam result_param{};
@@ -1322,7 +1377,7 @@ std::optional<common::SessionParam> StreamingSessionRuntime::StopDisplayStreams(
   }
 
   if (should_full_reset) {
-    Reset();
+    ResetLocked();
     return result_param;
   }
 
@@ -1446,7 +1501,7 @@ common::Result StreamingSessionRuntime::ApplyAudioConfigJson(std::string_view js
   const auto parsed = nlohmann::json::parse(json_text, nullptr, false);
   if (!parsed.is_discarded() && parsed.is_object()) {
     if (auto it = parsed.find("audio"); it != parsed.end() && it->is_object()) {
-      audio_json = it->dump();
+      audio_json = it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
   }
   const auto res = audio_device_mgr_->ApplyChangeAudioConfigJson(audio_json);
@@ -1454,16 +1509,19 @@ common::Result StreamingSessionRuntime::ApplyAudioConfigJson(std::string_view js
 
   std::shared_ptr<media::audio::AudioSendStream> sender;
   std::shared_ptr<media::audio::AudioReceiveStream> receiver;
+  bool effective_bypass = cfg.bypass;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->user_audio_bypass = cfg.bypass;
+    effective_bypass = state_->user_audio_bypass || state_->screen_off_audio_paused;
     sender = state_->audio_sender;
     receiver = state_->audio_receiver;
   }
   if (sender) {
-    sender->EnableBypass(cfg.bypass);
+    sender->EnableBypass(effective_bypass);
   }
   if (receiver) {
-    receiver->EnableBypass(cfg.bypass);
+    receiver->EnableBypass(effective_bypass);
     receiver->SetMicMute(!cfg.mic_enabled);
     // Keep AudioReceiveStream at unity gain; mic_volume is applied in a single stage via
     // AudioDeviceManager -> IAudioBackend::SetMicVolume (avoiding vol^2 double-attenuation).
@@ -1596,13 +1654,17 @@ void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_conf
 }
 
 void StreamingSessionRuntime::HandleHmdScreenState(bool screen_on) {
-  nlohmann::json j = {{"bypass", !screen_on}};
-  (void)ApplyAudioConfigJson(j.dump());
-
+  std::shared_ptr<media::audio::AudioSendStream> audio_sender;
+  std::shared_ptr<media::audio::AudioReceiveStream> audio_receiver;
   std::vector<std::shared_ptr<media::video::VideoSendStream>> senders;
+  bool effective_bypass = !screen_on;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->hmd_screen_on = screen_on;
+    state_->screen_off_audio_paused = !screen_on;
+    effective_bypass = state_->user_audio_bypass || state_->screen_off_audio_paused;
+    audio_sender = state_->audio_sender;
+    audio_receiver = state_->audio_receiver;
     if (state_->active) {
       senders.reserve(state_->video_streams.size());
       for (const auto& ve : state_->video_streams) {
@@ -1611,6 +1673,12 @@ void StreamingSessionRuntime::HandleHmdScreenState(bool screen_on) {
         }
       }
     }
+  }
+  if (audio_sender) {
+    audio_sender->EnableBypass(effective_bypass);
+  }
+  if (audio_receiver) {
+    audio_receiver->EnableBypass(effective_bypass);
   }
   if (senders.empty()) {
     return;
@@ -1714,10 +1782,14 @@ void StreamingSessionRuntime::ProcessStreamingQosSample(std::string_view raw_jso
   if (parsed.is_discarded() || !parsed.is_object()) {
     return;
   }
+  constexpr double kMaxQosKbps = 1000000.0;
   int32_t rx_kbps = 0;
   for (const char* key : {"final_rx_kbps", "rx_kbps", "bitrate_kbps"}) {
     if (auto it = parsed.find(key); it != parsed.end() && it->is_number()) {
-      rx_kbps = it->get<int32_t>();
+      const double val = it->get<double>();
+      if (std::isfinite(val) && val > 0.0) {
+        rx_kbps = static_cast<int32_t>(std::llround(std::clamp(val, 0.0, kMaxQosKbps)));
+      }
       break;
     }
   }

@@ -344,7 +344,7 @@ export const enUS = {
   autoOptimize: {
     action: 'Auto-Optimize',
     title: 'Auto-Optimize Settings',
-    applyBtn: 'Apply Optimal Settings',
+    applyBtn: 'Apply Optimal',
     closeBtn: 'Close',
     analyzing: 'Analyzing system hardware…',
     loadFailed: 'Unable to compute hardware recommendation right now.',

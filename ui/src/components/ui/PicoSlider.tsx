@@ -121,8 +121,12 @@ export function PicoSlider({
       return;
     }
     setDragging(false);
-    if (typeof event.currentTarget.releasePointerCapture === 'function') {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    const el = event.currentTarget;
+    if (
+      typeof el.releasePointerCapture === 'function' &&
+      (typeof el.hasPointerCapture !== 'function' || el.hasPointerCapture(event.pointerId))
+    ) {
+      el.releasePointerCapture(event.pointerId);
     }
   };
 
@@ -192,7 +196,10 @@ export function PicoSlider({
             <div className="pico-slider-rail">
               <div className="pico-slider-fill" style={{ width: `${pct}%` }} />
             </div>
-            <div className="pico-slider-thumb" style={{ left: `${pct}%` }} />
+            <div
+              className="pico-slider-thumb"
+              style={{ left: `calc(9px + (100% - 18px) * ${pct / 100})` }}
+            />
           </div>
 
           {marks && marks.length > 0 ? (

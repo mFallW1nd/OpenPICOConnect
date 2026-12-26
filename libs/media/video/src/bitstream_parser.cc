@@ -55,8 +55,17 @@ class BitReader {
 
   // Unsigned Exp-Golomb (H.264/HEVC ue(v)).
   uint32_t ReadUe() noexcept {
+    if (!ok_ || BitsRemaining() == 0U) {
+      ok_ = false;
+      return 0U;
+    }
     uint32_t zeros = 0U;
-    while (BitsRemaining() > 0U && ReadBit() == 0U) {
+    while (true) {
+      if (BitsRemaining() == 0U) {
+        ok_ = false;
+        return 0U;
+      }
+      if (ReadBit() != 0U) break;
       ++zeros;
       if (zeros > 31U) {
         ok_ = false;
@@ -74,22 +83,37 @@ class BitReader {
   int32_t ReadSe() noexcept {
     const uint32_t code = ReadUe();
     if (!ok_) return 0;
-    const int32_t mag = static_cast<int32_t>((code + 1U) >> 1U);
-    return (code & 1U) != 0U ? mag : -mag;
+    if (code == 0xFFFFFFFFU) {
+      ok_ = false;
+      return 0;
+    }
+    const uint32_t mag_u = (code >> 1U) + (code & 1U);
+    if ((code & 1U) != 0U) {
+      return static_cast<int32_t>(mag_u);
+    }
+    return static_cast<int32_t>(-static_cast<int64_t>(mag_u));
   }
 
   // AV1 uvlc() (Spec §4.10.3).
   uint32_t ReadUvlc() noexcept {
+    if (!ok_ || BitsRemaining() == 0U) {
+      ok_ = false;
+      return 0U;
+    }
     uint32_t leading_zeros = 0U;
-    while (BitsRemaining() > 0U) {
-      const uint32_t done = ReadBit();
-      if (done != 0U) break;
+    while (true) {
+      if (BitsRemaining() == 0U) {
+        ok_ = false;
+        return 0U;
+      }
+      if (ReadBit() != 0U) break;
       ++leading_zeros;
       if (leading_zeros >= 32U) return 0xFFFFFFFFU;
     }
     if (!ok_) return 0U;
-    if (leading_zeros >= 32U) return 0xFFFFFFFFU;
+    if (leading_zeros == 0U) return 0U;
     const uint32_t value = ReadBits(leading_zeros);
+    if (!ok_) return 0U;
     return value + ((1U << leading_zeros) - 1U);
   }
 
@@ -203,7 +227,9 @@ void SkipH264ScalingList(BitReader& br, uint32_t list_size) noexcept {
   for (uint32_t j = 0U; j < list_size && br.Ok(); ++j) {
     if (next_scale != 0) {
       const int32_t delta_scale = br.ReadSe();
-      next_scale = (last_scale + delta_scale + 256) % 256;
+      if (!br.Ok()) return;
+      const int64_t sum = static_cast<int64_t>(last_scale) + static_cast<int64_t>(delta_scale);
+      next_scale = static_cast<int32_t>(((sum % 256LL) + 256LL) % 256LL);
     }
     last_scale = (next_scale == 0) ? last_scale : next_scale;
   }

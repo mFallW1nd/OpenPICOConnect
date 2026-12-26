@@ -1,7 +1,13 @@
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -607,6 +613,97 @@ TEST(ClipboardTest, EchoSuppressionAnd1MiBCap) {
   EXPECT_EQ(linux_clip->Name(), "linux-clipboard");
   EXPECT_FALSE(linux_clip->WriteClipboard("", "tag", remote_data));
   EXPECT_FALSE(linux_clip->WriteClipboard("text/plain", "tag", too_big));
+}
+
+TEST(CapturePipelineTest, CompositeCursorBitmapExtremeCoordinatesNoOverflow) {
+  std::vector<uint8_t> cursor(4u * 4u * 4u, 0xFFu);
+  std::vector<uint8_t> dst(32u * 32u * 4u, 0x10u);
+  constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+  constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+
+  // Extreme int32 coordinates and hotspots must clip safely with zero signed overflow UB.
+  EXPECT_TRUE(CompositeCursorBitmapToBgra(cursor.data(), 4u, 4u, 16u, PixelFormat32::kBgra, kMin,
+                                          kMin, 1, 1, 64u, 64u, 32u, 32u, &dst));
+  EXPECT_TRUE(CompositeCursorBitmapToBgra(cursor.data(), 4u, 4u, 16u, PixelFormat32::kBgra, kMax,
+                                          kMax, -100, -100, 1u, 1u, 32u, 32u, &dst));
+  EXPECT_TRUE(CompositeCursorBitmapToBgra(cursor.data(), 4u, 4u, 16u, PixelFormat32::kBgra, kMin,
+                                          kMax, kMax, kMin, 1u, 1u, 32u, 32u, &dst));
+  // Oversized source/cursor dimensions (> 16384) rejected cleanly.
+  EXPECT_FALSE(CompositeCursorBitmapToBgra(cursor.data(), 20000u, 4u, 80000u, PixelFormat32::kBgra,
+                                           0, 0, 0, 0, 64u, 64u, 32u, 32u, &dst));
+  // Frame remains untouched when cursor was completely off-screen.
+  EXPECT_EQ(dst[0], 0x10u);
+}
+
+TEST(CapturePipelineTest, PortalRestoreTokensRejectSymlinkAndUsePrivate0700Fallback) {
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("openpico_symlink_test_" + std::to_string(static_cast<int64_t>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(root, ec));
+
+  // 1. Pre-placed symlink target must NEVER be read or overwritten (O_NOFOLLOW + lstat).
+  const auto victim = root / "victim.json";
+  const auto symlink_path = root / "portal_tokens.json";
+  {
+    std::ofstream out(victim);
+    out << R"({"monitor":"secret-victim"})";
+  }
+  std::filesystem::create_symlink(victim, symlink_path, ec);
+  ASSERT_FALSE(ec);
+
+  EXPECT_TRUE(LoadPortalRestoreToken(symlink_path, "monitor").empty());
+  EXPECT_FALSE(SavePortalRestoreToken(symlink_path, "monitor", "attacker-overwrite"));
+  {
+    std::ifstream in(victim);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(content, R"({"monitor":"secret-victim"})");
+  }
+
+  // 2. Fallback /tmp path creates a 0700 UID-owned subdir and fails closed if hijacked by symlink.
+  const uid_t uid = ::geteuid();
+  const auto fallback = ResolvePortalTokenFilePath("", "", uid, root);
+  ASSERT_FALSE(fallback.empty());
+  EXPECT_EQ(fallback.filename(), "portal_tokens.json");
+  struct stat dir_st{};
+  ASSERT_EQ(::lstat(fallback.parent_path().c_str(), &dir_st), 0);
+  EXPECT_TRUE(S_ISDIR(dir_st.st_mode));
+  EXPECT_EQ(dir_st.st_uid, uid);
+  EXPECT_EQ(dir_st.st_mode & 0777, 0700u);
+
+  // Replace private dir with a symlink -> ResolvePortalTokenFilePath must fail closed (empty path).
+  const auto hijack_root = root / "hijack";
+  ASSERT_TRUE(std::filesystem::create_directories(hijack_root, ec));
+  const auto hijack_dir = hijack_root / ("openpicoconnect_" + std::to_string(uid));
+  std::filesystem::create_symlink(root, hijack_dir, ec);
+  ASSERT_FALSE(ec);
+  EXPECT_TRUE(ResolvePortalTokenFilePath("", "", uid, hijack_root).empty());
+
+  std::filesystem::remove_all(root, ec);
+}
+
+TEST(ClipboardTest, SubprocessReapBoundsHungChildAndAllowsLarge1MiBWrite) {
+  // 1. Child closes stdout (EOF) then hangs 10 s -> bounded reap must terminate promptly (< 1 s).
+  const char* const hang_argv[] = {"/bin/sh", "-c", "printf hello; exec 1>&-; sleep 10", nullptr};
+  std::vector<uint8_t> out;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(detail::RunClipboardSubprocessRead(hang_argv, /*timeout_ms=*/120, 4096u, &out));
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_LT(elapsed_ms, 1000) << "RunClipboardSubprocessRead hung on post-EOF stalled child";
+
+  // 2. Large 1 MiB write gets a dedicated post-EOF exit grace window (zero premature SIGKILL).
+  const std::vector<uint8_t> large_payload(kMaxClipboardPayloadBytes, 0x5Au);
+  const char* const sink_argv[] = {"/bin/sh", "-c", "cat >/dev/null", nullptr};
+  EXPECT_TRUE(detail::RunClipboardSubprocessWrite(sink_argv, large_payload, /*timeout_ms=*/1500,
+                                                  /*exit_grace_ms=*/400));
+
+  // 3. Child exiting shortly after EOF succeeds cleanly within post-EOF grace window.
+  const char* const slow_exit_argv[] = {"/bin/sh", "-c", "cat >/dev/null; sleep 0.05", nullptr};
+  const std::vector<uint8_t> small_payload = {'o', 'k'};
+  EXPECT_TRUE(detail::RunClipboardSubprocessWrite(slow_exit_argv, small_payload,
+                                                  /*timeout_ms=*/100, /*exit_grace_ms=*/400));
 }
 
 TEST(LiveHostProbeTest, SystemInfoGpuMonitorAndHardwareCodecProbe) {

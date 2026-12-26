@@ -4,7 +4,7 @@
 
 ## 1. Project Identity & Clean-Room Boundary
 
-- **What this is:** Clean-room, Apache-2.0 Linux desktop streaming client, background daemon, and CLI wire-compatible with stock **PICO Connect (`v20.6.7`)** on PICO 4 Ultra / PICO 4 / PICO Neo3 headsets (no headset sideloading or root required).
+- **What this is:** Clean-room, Apache-2.0 Linux desktop streaming client, background daemon, and CLI wire-compatible with stock **PICO Connect (`v20.6.7`)** — built primarily and live-verified for **PICO Space Pro** (`swan`), and also compatible with PICO 4 Ultra / PICO 4 / PICO Neo3 headsets (no headset sideloading or root required).
 - **Stack:** `C++23` (CMake 4 + Ninja, GCC 14/15, Protobuf `29.3`, Boost.Asio, PipeWire, libusb-1.0, NVENC/VA-API, `/dev/uinput`, GTK3 + WebKitGTK-4.1) + `React 18` / TypeScript / Vite (`ui/`, zero Electron, zero Semi-UI, `< 35 KiB` CSS).
 - **Hard Clean-Room Rule:** NEVER commit proprietary binaries, ByteDance/PICO `.woff2` fonts, raster artwork, reverse-engineering dumps, or scratch artifacts into this repository. All code, shaders, icons, and docs must remain 100% clean-room Apache-2.0.
 
@@ -69,7 +69,7 @@ openpico-cli optimize --dry-run
 
 ## 4. Non-Negotiable Architecture, Wire & ABI Invariants
 
-Breaking any item below causes real-hardware regressions on PICO 4 Ultra / GNOME Wayland:
+Breaking any item below causes real-hardware regressions on **PICO Space Pro** (`swan`) / GNOME Wayland (and compatible PICO 4 Ultra / PICO 4 / Neo3 headsets):
 
 1. **Exact Proto & Enum Parity (`libs/common/src/proto_cvt.cc`):**
    - `ps_common` vs `ps_rpc` has a `+1` enum shift on `DeviceType`, `SideType`, `DeviceTrackingOrigin`, and `SessionStateType`. Always convert through `openpico::common::cvt::*`; never cast raw ints across proto namespaces.
@@ -126,7 +126,7 @@ Before finishing any PR or task, ensure all applicable gates pass (detailed in [
 - Pitfalls & Battle-Tested Lessons (`PIT-IMPL-01..26`): [`docs/PITFALLS_AND_GOTCHAS.md`](docs/PITFALLS_AND_GOTCHAS.md)
 - Coding Standards & Lint Policy: [`docs/CODING_STANDARDS_AND_LINT.md`](docs/CODING_STANDARDS_AND_LINT.md)
 - Recursive Self-Improvement Log & KPIs: [`docs/RSI_LOG.md`](docs/RSI_LOG.md)
-- Engineering Knowledge Base (Protocol, Video, Audio, Capture, SCA BOM): [`docs/kb/00-index.md`](docs/kb/00-index.md)
+- Engineering Knowledge Base (Protocol, Video, Audio, Capture, SCA BOM): [`docs/kb/README.md`](docs/kb/README.md)
 - AI Search / Crawler Map: [`llms.txt`](llms.txt)
 
 ## 7. Git Hygiene

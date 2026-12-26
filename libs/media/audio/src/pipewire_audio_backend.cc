@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
@@ -220,10 +221,11 @@ struct PipeWireAudioBackend::Impl {
 
   int sync_seq = 0;
   bool sync_done = false;
-  bool core_error = false;
+  std::atomic<bool> core_error{false};
 
   std::atomic<bool> initialized{false};
   std::atomic<bool> core_disconnected{false};
+  std::atomic<bool> reconnect_pending{false};
   std::atomic<bool> capturing{false};
   std::atomic<bool> rendering{false};
   std::atomic<bool> mic_muted{false};
@@ -239,7 +241,8 @@ struct PipeWireAudioBackend::Impl {
   std::thread capture_dispatch_thread;
   std::atomic<bool> capture_dispatch_stop{false};
   std::atomic<bool> capture_waiter_sleeping{false};
-  std::atomic<uint64_t> capture_wake_seq{0};
+  // 32-bit atomic uses direct Linux FUTEX_WAIT/WAKE without libstdc++ shared waiter proxy.
+  std::atomic<uint32_t> capture_wake_seq{0};
 
   // Lock-free atomic health telemetry counters.
   std::atomic<uint64_t> capture_rt_callbacks{0};
@@ -303,8 +306,9 @@ struct PipeWireAudioBackend::Impl {
     OPENPICO_LOG_WARN("PipeWire core error id={} seq={} res={} msg={}", id, seq, res,
                       message != nullptr ? message : "");
     if (id == PW_ID_CORE || res == -EPIPE) {
-      self->core_error = true;
+      self->core_error.store(true, std::memory_order_release);
       self->core_disconnected.store(true, std::memory_order_release);
+      self->reconnect_pending.store(true, std::memory_order_release);
       pw_thread_loop_signal(self->loop, false);
     }
   }
@@ -588,7 +592,7 @@ struct PipeWireAudioBackend::Impl {
       if (capture_dispatch_stop.load(std::memory_order_acquire)) {
         break;
       }
-      const uint64_t seq = capture_wake_seq.load(std::memory_order_acquire);
+      const uint32_t seq = capture_wake_seq.load(std::memory_order_acquire);
       if (capture_repacketizer.QueuedBytes() >= kChunkBytes10Ms ||
           capture_dispatch_stop.load(std::memory_order_acquire)) {
         continue;
@@ -657,15 +661,25 @@ struct PipeWireAudioBackend::Impl {
   }
 
   void SyncRoundTripLocked() {
-    if (core == nullptr || loop == nullptr) {
+    if (core == nullptr || loop == nullptr || core_error.load(std::memory_order_acquire)) {
       return;
     }
     sync_done = false;
     sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
-    const uint32_t timeout_u = std::max<uint32_t>(options.connect_timeout_ms / 1000u, 1u);
-    const int timeout_sec = static_cast<int>(timeout_u);
-    while (!sync_done && !core_error) {
-      if (pw_thread_loop_timed_wait(loop, timeout_sec) != 0) {
+    if (sync_seq < 0) {
+      core_error.store(true, std::memory_order_release);
+      core_disconnected.store(true, std::memory_order_release);
+      reconnect_pending.store(true, std::memory_order_release);
+      return;
+    }
+    const int64_t timeout_ns =
+        static_cast<int64_t>(std::max<uint32_t>(options.connect_timeout_ms, 100u)) * 1000000LL;
+    struct timespec abstime{};
+    if (pw_thread_loop_get_time(loop, &abstime, timeout_ns) != 0) {
+      return;
+    }
+    while (!sync_done && !core_error.load(std::memory_order_acquire)) {
+      if (pw_thread_loop_timed_wait_full(loop, &abstime) != 0) {
         break;
       }
     }
@@ -681,7 +695,7 @@ struct PipeWireAudioBackend::Impl {
       return common::Result::Ok();
     }
     EnsurePipeWireInit();
-    core_error = false;
+    core_error.store(false, std::memory_order_release);
     core_disconnected.store(false, std::memory_order_release);
 
     loop = pw_thread_loop_new("openpico-pw-audio", nullptr);
@@ -732,29 +746,36 @@ struct PipeWireAudioBackend::Impl {
 #pragma GCC diagnostic pop
         SyncRoundTripLocked();
         // Second round-trip captures metadata property events bound during first sync.
-        if (default_metadata != nullptr) {
+        if (default_metadata != nullptr && !core_error.load(std::memory_order_acquire)) {
           SyncRoundTripLocked();
         }
       }
     }
 
-    if (core == nullptr || registry == nullptr || core_error) {
-      ShutdownLocked();
+    if (core == nullptr || registry == nullptr || core_error.load(std::memory_order_acquire)) {
+      // Preserve reconnect_pending so transient daemon restarts are retried on subsequent calls.
+      ShutdownLocked(/*clear_reconnect_pending=*/false);
       return common::errors::engine::kPlatformAudioDeviceNotExisted;
     }
 
     initialized.store(true, std::memory_order_release);
+    core_disconnected.store(false, std::memory_order_release);
+    reconnect_pending.store(false, std::memory_order_release);
     return common::Result::Ok();
   }
 
   common::Result EnsureConnectedLocked() {
-    if (initialized.load(std::memory_order_acquire) &&
-        core_disconnected.load(std::memory_order_acquire)) {
+    const bool is_init = initialized.load(std::memory_order_acquire);
+    const bool needs_reconnect =
+        (is_init && core_disconnected.load(std::memory_order_acquire)) ||
+        reconnect_pending.load(std::memory_order_acquire);
+    if (needs_reconnect) {
       OPENPICO_LOG_WARN("PipeWireAudioBackend: daemon disconnected; attempting clean reconnect");
-      ShutdownLocked();
+      reconnect_pending.store(true, std::memory_order_release);
+      ShutdownLocked(/*clear_reconnect_pending=*/false);
       return InitializeLocked();
     }
-    if (!initialized.load(std::memory_order_acquire) || loop == nullptr || core == nullptr) {
+    if (!is_init || loop == nullptr || core == nullptr) {
       return common::errors::engine::kAudioDeviceNotInited;
     }
     return common::Result::Ok();
@@ -848,14 +869,18 @@ struct PipeWireAudioBackend::Impl {
 
   void Shutdown() {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
-    ShutdownLocked();
+    ShutdownLocked(/*clear_reconnect_pending=*/true);
   }
 
-  void ShutdownLocked() {
+  void ShutdownLocked(bool clear_reconnect_pending = true) {
     RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kMicrophone);
     RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kSpeaker);
     TeardownCaptureStreamOutsideLoopLock();
     initialized.store(false, std::memory_order_release);
+    if (clear_reconnect_pending) {
+      core_disconnected.store(false, std::memory_order_release);
+      reconnect_pending.store(false, std::memory_order_release);
+    }
     if (loop != nullptr) {
       {
         ThreadLoopLock guard(loop);
@@ -1081,7 +1106,6 @@ struct PipeWireAudioBackend::Impl {
     {
       ThreadLoopLock guard(loop);
       DestroyMicStreamLocked();
-      render_cb = std::move(cb);
       mic_repacketizer.Reset();
 
       pw_properties* props = pw_properties_new(
@@ -1100,13 +1124,16 @@ struct PipeWireAudioBackend::Impl {
           PW_KEY_PRIORITY_SESSION, "100",
           nullptr);
       if (props == nullptr) {
+        render_cb = nullptr;
         return common::errors::engine::kMemoryError;
       }
 
       mic_stream = pw_stream_new(core, options.mic_description.c_str(), props);
       if (mic_stream == nullptr) {
+        render_cb = nullptr;
         return common::errors::engine::kAudioDeviceInternalError;
       }
+      render_cb = std::move(cb);
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -1219,7 +1246,8 @@ struct PipeWireAudioBackend::Impl {
       pw_metadata_set_property(default_metadata, PW_ID_CORE, key, nullptr, nullptr);
     } else {
       const nlohmann::json payload = {{"name", std::string(node_name)}};
-      const std::string json_str = payload.dump();
+      const std::string json_str =
+          payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
       pw_metadata_set_property(default_metadata, PW_ID_CORE, key, "Spa:String:JSON",
                                json_str.c_str());
     }

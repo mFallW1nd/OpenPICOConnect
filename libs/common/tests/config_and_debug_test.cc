@@ -95,6 +95,51 @@ TEST(RemoteConfigStoreTest, ThreadSafeSnapshotAndClear) {
   EXPECT_EQ(store.GetInt("net|mtu", -1), -1);
 }
 
+TEST(RemoteConfigStoreTest, DeeplyNestedJsonRespectsDepthLimitWithoutStackOverflow) {
+  constexpr int kNestDepth = 200;
+  std::string json_str = R"({"data":{"settings":{"sibling":{"ok":true},"deep_obj":)";
+  for (int i = 0; i < kNestDepth; ++i) {
+    json_str += R"({"k":)";
+  }
+  json_str += "42";
+  for (int i = 0; i < kNestDepth; ++i) {
+    json_str += "}";
+  }
+  json_str += R"(,"deep_arr":)";
+  for (int i = 0; i < kNestDepth; ++i) {
+    json_str += "[";
+  }
+  json_str += "7";
+  for (int i = 0; i < kNestDepth; ++i) {
+    json_str += "]";
+  }
+  json_str += "}}}";
+
+  RemoteConfigStore store;
+  ASSERT_TRUE(store.UpdateFromJsonString(json_str));
+
+  // Valid shallow sibling values still load cleanly; 200-level deep leaves are safely skipped.
+  EXPECT_TRUE(store.GetBool("sibling|ok", false));
+  EXPECT_TRUE(store.GetJsonValue("deep_arr").empty());
+
+  std::string deep_path = "deep_obj";
+  for (int i = 0; i < kNestDepth; ++i) {
+    deep_path += "|k";
+  }
+  EXPECT_EQ(store.GetInt(deep_path, -99), -99);
+}
+
+TEST(RemoteConfigStoreTest, HandlesNonUtf8InputSafelyWithoutThrowing) {
+  std::string malformed = R"({"data":{"settings":{"label":")";
+  malformed.push_back(static_cast<char>(0xFF));
+  malformed.push_back(static_cast<char>(0xFE));
+  malformed += R"("}}})";
+
+  RemoteConfigStore store;
+  // Must never throw regardless of whether parser discards or accepts invalid UTF-8 bytes.
+  EXPECT_NO_THROW((void)store.UpdateFromJsonString(malformed));
+}
+
 TEST(StreamingDebugManagerTest, MasterGateBitAndAllBitmaskFlags) {
   StreamingDebugManager mgr;
 

@@ -532,13 +532,19 @@ std::expected<common::VideoFrame, common::Result> DeserializeVideoPacket(
           out_timing->valid = true;
           out_timing->frame_index = frame.frame_index;
           out_timing->bitstream_bytes = frame.data.size();
+          auto safe_pos_diff = [](int64_t a, int64_t b) noexcept -> int64_t {
+            if (a <= b) return 0;
+            const uint64_t diff = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+            return static_cast<int64_t>(std::min<uint64_t>(
+                diff, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+          };
+          const int64_t capture_ms = ts->capture_start_timestamp_ns / 1000000LL;
           out_timing->pre_encode_ms =
               (ts->capture_start_timestamp_ns > 0)
-                  ? std::max<int64_t>(
-                        0, ci->start_timestamp_ms - (ts->capture_start_timestamp_ns / 1000000LL))
+                  ? safe_pos_diff(ci->start_timestamp_ms, capture_ms)
                   : 0;
           out_timing->encode_duration_ms =
-              std::max<int64_t>(0, ci->finish_timestamp_ms - ci->start_timestamp_ms);
+              safe_pos_diff(ci->finish_timestamp_ms, ci->start_timestamp_ms);
           out_timing->gpu_render_ms = ts->gpu_render_time_ns / 1000000LL;
           out_timing->pose_generated_tm_ns = ts->pose_generated_timestamp_ns;
         }

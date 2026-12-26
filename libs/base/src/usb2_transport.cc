@@ -487,19 +487,23 @@ bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> p
       return false;
     }
 
-    const std::size_t max_inflight = config_.usb_max_inflight_out_bytes > 0U
-                                         ? config_.usb_max_inflight_out_bytes
-                                         : kMaxUsbInflightOutBytes;
+    const std::size_t max_video_inflight = config_.usb_max_inflight_out_bytes > 0U
+                                               ? config_.usb_max_inflight_out_bytes
+                                               : kMaxUsbInflightOutBytes;
+    const bool is_control_lane = (meta.media_type != 2U || channel_id == kChannelControlRpc);
+    const std::size_t max_inflight =
+        is_control_lane ? (max_video_inflight + kUsbControlReserveOutBytes) : max_video_inflight;
     const std::size_t current_queued = queued_out_bytes_.load(std::memory_order_acquire);
     if (wire_len > max_inflight || current_queued > max_inflight - wire_len) {
       const uint64_t drop_n =
           bulk_out_drop_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
       if (ShouldLogRateLimited(drop_n)) {
         OPENPICO_LOG_WARN(
-            "USB2 bulk OUT backpressure drop (port=0x{:04x}, ch={}, queued={}B, "
+            "USB2 bulk OUT backpressure drop (port=0x{:04x}, ch={}, lane={}, queued={}B, "
             "frame={}B, cap={}B, droppable={}, closed_rap={}, drops={})",
-            device_->port_key, static_cast<unsigned>(channel_id), current_queued, wire_len,
-            max_inflight, meta.droppable, meta.is_closed_rap, drop_n);
+            device_->port_key, static_cast<unsigned>(channel_id),
+            is_control_lane ? "control" : "video", current_queued, wire_len, max_inflight,
+            meta.droppable, meta.is_closed_rap, drop_n);
       }
       return false;
     }
@@ -894,19 +898,32 @@ void TransportServerUsb2::Stop() {
   }
 
   // Keep event_thread_ pumping libusb events so cancelled IN + OUT URBs complete cleanly.
-  const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  const auto drain_start = std::chrono::steady_clock::now();
+  const auto drain_deadline = drain_start + std::chrono::milliseconds(2000);
+  bool recancelled = false;
+  int remaining_inflight = 0;
   while (std::chrono::steady_clock::now() < drain_deadline) {
-    bool any_inflight = false;
+    remaining_inflight = 0;
     for (const auto& sess : sessions) {
-      if (sess->InflightTransfers() > 0) {
-        any_inflight = true;
-        break;
-      }
+      remaining_inflight += sess->InflightTransfers();
     }
-    if (!any_inflight) {
+    if (remaining_inflight <= 0) {
       break;
     }
+    if (!recancelled &&
+        (std::chrono::steady_clock::now() - drain_start) >= std::chrono::milliseconds(500)) {
+      recancelled = true;
+      for (auto& sess : sessions) {
+        if (sess->InflightTransfers() > 0) {
+          sess->Close();
+        }
+      }
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (remaining_inflight > 0) {
+    OPENPICO_LOG_WARN("USB2 Stop() timed out draining {} inflight transfer(s) after 2000 ms",
+                      remaining_inflight);
   }
 
   if (event_thread_.joinable()) {

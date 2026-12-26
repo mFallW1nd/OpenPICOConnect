@@ -72,7 +72,6 @@ class WebKitBridge {
   void ApplyBackgroundDarkOnMainThread(bool dark);
   void EvaluateJsOnMainThread(std::string script);
   void HandleScriptMessage(WebKitJavascriptResult* js_result);
-  void HandleUriSchemeRequest(WebKitURISchemeRequest* request);
   bool HandlePolicyDecision(WebKitPolicyDecision* decision, int decision_type);
 
   static void OnUriSchemeRequestStatic(WebKitURISchemeRequest* request, void* user_data);

@@ -105,8 +105,10 @@ struct AbrConfig {
   int32_t tcp_info_backoff_ratio_percent = 80;
   int64_t tcp_info_repeat_backoff_window_ms = 2000;
 
-  // Merges any present JSON keys (exact upstream camelCase names) into *this.
+  // Merges any present JSON keys (exact upstream camelCase names) into *this and sanitizes bounds.
   void MergeFromJson(const nlohmann::json& j);
+  // Clamps all fields to safe non-negative / non-overflowing ranges (floor_min <= floor_max).
+  void Sanitize() noexcept;
 };
 
 // Per-tick network telemetry fed into AbrController::Tick (50 ms cadence).
@@ -190,7 +192,7 @@ class TcpInfoDeltaTracker {
 class AbrController {
  public:
   AbrController() = default;
-  explicit AbrController(const AbrConfig& config) : config_(config) {}
+  explicit AbrController(const AbrConfig& config) : config_(config) { config_.Sanitize(); }
 
   void SetConfig(const AbrConfig& config) noexcept;
   [[nodiscard]] const AbrConfig& Config() const noexcept { return config_; }

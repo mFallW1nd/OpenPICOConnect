@@ -281,26 +281,49 @@ void BroadcastServer::ProcessDatagramAt(std::span<const std::byte> datagram,
   };
 
   PeerCallback cb;
+  std::vector<DiscoveredPeer> expired;
   bool should_notify = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = peers_.find(updated_peer.remote_id);
     if (it == peers_.end()) {
-      peers_.emplace(updated_peer.remote_id, updated_peer);
-      should_notify = true;
+      const size_t max_peers =
+          (config_.max_peers > 0U) ? config_.max_peers : kMaxBroadcastPeers;
+      if (peers_.size() >= max_peers) {
+        for (auto exp_it = peers_.begin(); exp_it != peers_.end();) {
+          if (now_ms - exp_it->second.last_seen_ms > config_.peer_expiry_ms) {
+            expired.push_back(exp_it->second);
+            exp_it = peers_.erase(exp_it);
+          } else {
+            ++exp_it;
+          }
+        }
+      }
+      if (peers_.size() < max_peers) {
+        peers_.emplace(updated_peer.remote_id, updated_peer);
+        should_notify = true;
+      } else {
+        OPENPICO_LOG_DEBUG("BroadcastServer peer table full ({}); ignoring new peer {}",
+                           max_peers, updated_peer.remote_id);
+      }
     } else {
       const bool endpoint_changed =
           (it->second.ipv4 != updated_peer.ipv4 || it->second.tcp_port != updated_peer.tcp_port);
       it->second = updated_peer;
       should_notify = endpoint_changed;
     }
-    if (should_notify) {
+    if (should_notify || !expired.empty()) {
       cb = peer_callback_;
     }
   }
 
-  if (should_notify && cb != nullptr) {
-    cb(updated_peer, true);
+  if (cb != nullptr) {
+    for (const DiscoveredPeer& peer : expired) {
+      cb(peer, false);
+    }
+    if (should_notify) {
+      cb(updated_peer, true);
+    }
   }
 }
 
