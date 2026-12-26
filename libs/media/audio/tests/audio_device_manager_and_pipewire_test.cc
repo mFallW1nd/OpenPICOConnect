@@ -22,15 +22,38 @@
 #include "openpico/media/audio/pipewire_audio_backend.h"
 
 #if defined(OPENPICO_HAS_PIPEWIRE)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#pragma GCC diagnostic ignored "-Wshadow"
+#if defined(__clang__)
+#define OPENPICO_PW_DIAG_PUSH                                          \
+  _Pragma("clang diagnostic push")                                     \
+  _Pragma("clang diagnostic ignored \"-Wpedantic\"")                   \
+  _Pragma("clang diagnostic ignored \"-Wconversion\"")                 \
+  _Pragma("clang diagnostic ignored \"-Wsign-conversion\"")            \
+  _Pragma("clang diagnostic ignored \"-Wmissing-field-initializers\"") \
+  _Pragma("clang diagnostic ignored \"-Wshadow\"")                     \
+  _Pragma("clang diagnostic ignored \"-Wgnu-statement-expression\"")   \
+  _Pragma("clang diagnostic ignored \"-Wc99-extensions\"")             \
+  _Pragma("clang diagnostic ignored \"-Wzero-length-array\"")          \
+  _Pragma("clang diagnostic ignored \"-Wnested-anon-types\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("clang diagnostic pop")
+#else
+#define OPENPICO_PW_DIAG_PUSH                                        \
+  _Pragma("GCC diagnostic push")                                     \
+  _Pragma("GCC diagnostic ignored \"-Wpedantic\"")                   \
+  _Pragma("GCC diagnostic ignored \"-Wconversion\"")                 \
+  _Pragma("GCC diagnostic ignored \"-Wsign-conversion\"")            \
+  _Pragma("GCC diagnostic ignored \"-Wmissing-field-initializers\"") \
+  _Pragma("GCC diagnostic ignored \"-Wshadow\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("GCC diagnostic pop")
+#endif
+
+OPENPICO_PW_DIAG_PUSH
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/raw-utils.h>
-#pragma GCC diagnostic pop
+OPENPICO_PW_DIAG_POP
+
+#ifndef PW_KEY_TARGET_OBJECT
+#define PW_KEY_TARGET_OBJECT "target.object"
+#endif
 #endif
 
 namespace openpico::media::audio {
@@ -664,9 +687,13 @@ TEST(AudioDeviceManagerAndPipeWireTest, PipeWireLiveBidirectionalLoopbackRealAud
     if (b == nullptr) return;
     spa_data* d = &b->buffer->datas[0];
     const uint32_t max_f = d->maxsize / 4u;
-    uint32_t frames = (b->requested > 0)
-                          ? static_cast<uint32_t>(std::min<uint64_t>(b->requested, max_f))
-                          : std::min<uint32_t>(480u, max_f);
+#if defined(PW_CHECK_VERSION) && PW_CHECK_VERSION(0, 3, 50)
+    const uint32_t frames = (b->requested > 0)
+                                ? static_cast<uint32_t>(std::min<uint64_t>(b->requested, max_f))
+                                : std::min<uint32_t>(480u, max_f);
+#else
+    const uint32_t frames = std::min<uint32_t>(480u, max_f);
+#endif
     auto* samples = static_cast<int16_t*>(d->data);
     uint64_t p = c->play_phase.fetch_add(frames, std::memory_order_relaxed);
     for (uint32_t f = 0; f < frames; ++f) {
@@ -723,11 +750,7 @@ TEST(AudioDeviceManagerAndPipeWireTest, PipeWireLiveBidirectionalLoopbackRealAud
     core = pw_context_connect(ctx, nullptr, 0);
     ASSERT_NE(core, nullptr);
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+    OPENPICO_PW_DIAG_PUSH
     uint8_t pod_buf[1024];
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     spa_audio_info_raw info{};
@@ -775,7 +798,7 @@ TEST(AudioDeviceManagerAndPipeWireTest, PipeWireLiveBidirectionalLoopbackRealAud
                                                PW_STREAM_FLAG_RT_PROCESS),
                   params, 1),
               0);
-#pragma GCC diagnostic pop
+    OPENPICO_PW_DIAG_POP
     pw_thread_loop_unlock(loop);
   }
 
@@ -1040,7 +1063,7 @@ TEST(AudioDeviceManagerAndPipeWireTest, DefaultPidCheckRejectsTruncationAndNonPi
 
   // Exercises real DefaultIsPidAlive (is_pid_alive_fn unset!):
   // 0x100000000 truncates to pid_t(0), 0xFFFFFFFF to pid_t(-1), and PID 1 is non-openpico init.
-  for (int64_t bogus_pid : {int64_t{0x100000000LL}, int64_t{0xFFFFFFFFLL}, int64_t{1}}) {
+  for (int64_t bogus_pid : {int64_t{0x100000000}, int64_t{0xFFFFFFFF}, int64_t{1}}) {
     const auto path = MakeTempRestorePath("pid_trunc_" + std::to_string(bogus_pid));
     write_stale_file(path, bogus_pid);
     auto backend = std::make_shared<NullTestAudioBackend>();
@@ -1076,6 +1099,41 @@ TEST(AudioDeviceManagerAndPipeWireTest, DefaultPidCheckRejectsTruncationAndNonPi
 
   std::error_code ec;
   std::filesystem::remove(live_path, ec);
+}
+
+TEST(AudioDeviceManagerAndPipeWireTest, ExtractNameFromMetadataValueWirePlumber04And05Matrix) {
+  // WirePlumber 0.4 & 0.5 standard JSON object format: {"name": "..."}.
+  EXPECT_EQ(PipeWireAudioBackend::ExtractNameFromMetadataValue(
+                R"({"name":"alsa_output.pci-0000_00_1f.3.analog-stereo"})"),
+            "alsa_output.pci-0000_00_1f.3.analog-stereo");
+  // Extra metadata keys + surrounding whitespace (WirePlumber 0.5+ / custom policy scripts).
+  EXPECT_EQ(PipeWireAudioBackend::ExtractNameFromMetadataValue(
+                "  { \"name\" : \"  bluez_output.AA_BB_CC.a2dp-sink  \", \"id\": 42 } \n"),
+            "bluez_output.AA_BB_CC.a2dp-sink");
+  // Quoted JSON string format.
+  EXPECT_EQ(PipeWireAudioBackend::ExtractNameFromMetadataValue(
+                "  \"alsa_input.usb-Rode_NT-USB-00.mono-fallback\"  "),
+            "alsa_input.usb-Rode_NT-USB-00.mono-fallback");
+  // Legacy / pipewire-media-session plain unquoted Spa:String format.
+  EXPECT_EQ(PipeWireAudioBackend::ExtractNameFromMetadataValue(
+                "  alsa_output.pci-builtin.analog-stereo \t"),
+            "alsa_output.pci-builtin.analog-stereo");
+
+  // Empty, whitespace-only, null, non-string JSON, missing name key, and malformed JSON -> empty.
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("   \t\r\n  ").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("null").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("true").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("12345").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("{}").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue(R"({"name":null})").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue(R"({"name":123})").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue(R"({"name":"   "})").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue(R"({"other":"sink"})").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue(R"(["sink"])").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("{broken").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("[unclosed").empty());
+  EXPECT_TRUE(PipeWireAudioBackend::ExtractNameFromMetadataValue("\"unterminated").empty());
 }
 
 }  // namespace

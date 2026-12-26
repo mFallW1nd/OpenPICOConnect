@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish or update (e.g. v0.1.0)'
+        description: 'Release tag to publish or update (e.g. v1.0.0)'
         required: true
         type: string
 
@@ -19,9 +19,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build, Verify & Publish Linux Release
+  build-deb:
+    name: Build & Verify Ubuntu (.deb, .tar.gz) & UI
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve release tag
@@ -114,14 +116,20 @@ jobs:
             echo "ERROR: Built CSS size ${total_css_bytes} bytes violates <= 35840 byte budget" >&2
             exit 1
           fi
+      - name: Upload built UI dist for RPM job
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpico-release-ui-dist
+          path: ui/dist
+          if-no-files-found: error
       - name: Restore Release ccache
         uses: actions/cache@v6
         with:
           path: ~/.ccache
-          key: ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-gcc-14-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
-            ccache-${{ runner.os }}-release-
+            ccache-${{ runner.os }}-gcc-14-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-gcc-14-release-
       - name: Configure, Build & Test Release (/usr prefix)
         run: |
           ccache --zero-stats --max-size=1G
@@ -136,9 +144,9 @@ jobs:
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
-      - name: Package DEB/TGZ, verify payload & generate SHA256SUMS.txt
+      - name: Package & Verify DEB/TGZ payloads
         run: |
-          mkdir -p release-assets
+          mkdir -p release-deb-tgz
           (
             cd build/release
             cpack -G "DEB;TGZ"
@@ -157,6 +165,7 @@ jobs:
             "bin/openpico-connect"
             "lib/systemd/user/openpico-server.service"
             "lib/udev/rules.d/99-pico-vr.rules"
+            "lib/modules-load.d/openpico-uinput.conf"
             "share/applications/openpico-connect.desktop"
             "share/icons/hicolor/scalable/apps/openpico-connect.svg"
             "share/openpicoconnect/ui/index.html"
@@ -178,35 +187,193 @@ jobs:
             grep -Eq "(^|/)${ctrl_file}$" <<<"${deb_ctrl}" || { echo "Missing control/${ctrl_file}" >&2; exit 1; }
           done
 
-          cp "${deb_file}" "${tgz_file}" release-assets/
-          (
-            cd release-assets
-            sha256sum openpicoconnect_*.deb openpicoconnect-*.tar.gz > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-          )
-      - name: Upload workflow artifacts
+          cp "${deb_file}" "${tgz_file}" release-deb-tgz/
+      - name: Upload DEB & TGZ staging artifact
         uses: actions/upload-artifact@v7
         with:
-          name: openpicoconnect-release-${{ steps.meta.outputs.tag }}
+          name: release-deb-tgz
+          path: |
+            release-deb-tgz/openpicoconnect_*.deb
+            release-deb-tgz/openpicoconnect-*.tar.gz
+          if-no-files-found: error
+
+  build-rpm:
+    name: Build & Verify Fedora 41 (.rpm)
+    runs-on: ubuntu-24.04
+    container: fedora:41
+    needs: [build-deb]
+    steps:
+      - name: Bootstrap checkout tools in Fedora 41 container
+        run: dnf install -y --setopt=install_weak_deps=False git-core tar gzip zstd
+      - uses: actions/checkout@v7
+      - name: Download built UI dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: openpico-release-ui-dist
+          path: ui/dist
+      - name: Install Fedora 41 build & RPM dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc-c++ \
+            cmake \
+            ninja-build \
+            pkgconf-pkg-config \
+            ccache \
+            rpm-build \
+            file \
+            findutils \
+            which \
+            desktop-file-utils \
+            zlib-devel \
+            boost-devel \
+            protobuf-devel \
+            protobuf-compiler \
+            abseil-cpp-devel \
+            pipewire-devel \
+            pulseaudio-libs-devel \
+            alsa-lib-devel \
+            vulkan-headers \
+            vulkan-loader-devel \
+            libva-devel \
+            libdrm-devel \
+            mesa-libgbm-devel \
+            wayland-devel \
+            libei-devel \
+            libevdev-devel \
+            libX11-devel \
+            libXtst-devel \
+            libXext-devel \
+            libXrandr-devel \
+            libXdamage-devel \
+            glib2-devel \
+            dbus-devel \
+            systemd-devel \
+            openssl-devel \
+            gtk3-devel \
+            webkit2gtk4.1-devel \
+            libayatana-appindicator-gtk3-devel \
+            libusb1-devel \
+            avahi-devel \
+            xorg-x11-server-Xvfb \
+            xorg-x11-xauth
+      - name: Restore Fedora 41 ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.ccache
+          key: ccache-fedora41-rpm-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-fedora41-rpm-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-fedora41-rpm-
+      - name: Configure, Build & Test Release (/usr prefix)
+        run: |
+          ccache --zero-stats --max-size=1G
+          cmake --preset release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ccache --show-stats
+          xvfb-run -a ctest --preset release --output-on-failure
+      - name: Run headless desktop smoke test
+        run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
+      - name: Package & Verify RPM payload
+        run: |
+          mkdir -p release-rpm
+          (
+            cd build/release
+            cpack -G RPM
+          )
+
+          rpm_file=$(find build/release -maxdepth 1 -name 'openpicoconnect-*.rpm' -type f | head -n 1)
+          if [[ -z "${rpm_file}" ]]; then
+            echo "ERROR: CPack failed to generate .rpm" >&2
+            exit 1
+          fi
+
+          required_entries=(
+            "/usr/bin/openpico-server"
+            "/usr/bin/openpico-cli"
+            "/usr/bin/openpico-connect"
+            "/usr/lib/systemd/user/openpico-server.service"
+            "/usr/lib/udev/rules.d/99-pico-vr.rules"
+            "/usr/lib/modules-load.d/openpico-uinput.conf"
+            "/usr/share/applications/openpico-connect.desktop"
+            "/usr/share/icons/hicolor/scalable/apps/openpico-connect.svg"
+            "/usr/share/openpicoconnect/ui/index.html"
+            "/usr/share/doc/openpicoconnect/LICENSE"
+          )
+          rpm_listing="$(rpm -qlp "${rpm_file}")"
+          for entry in "${required_entries[@]}"; do
+            grep -Fxq "${entry}" <<<"${rpm_listing}" || { echo "Missing ${entry} in RPM" >&2; exit 1; }
+          done
+
+          for fdir in "/usr" "/usr/bin" "/usr/lib" "/usr/lib64" "/usr/lib/udev/rules.d" "/usr/lib/systemd/user" "/usr/lib/modules-load.d" "/usr/share/applications"; do
+            if grep -Fxq "${fdir}" <<<"${rpm_listing}"; then
+              echo "ERROR: RPM claims ownership of shared system dir ${fdir}" >&2
+              exit 1
+            fi
+          done
+
+          rpm_scripts="$(rpm -qp --scripts "${rpm_file}")"
+          grep -Fq "modprobe uinput" <<<"${rpm_scripts}" || { echo "Missing modprobe uinput in RPM postinstall" >&2; exit 1; }
+
+          cp "${rpm_file}" release-rpm/
+      - name: Upload RPM staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-rpm
+          path: release-rpm/openpicoconnect-*.rpm
+          if-no-files-found: error
+
+  publish:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-deb, build-rpm]
+    steps:
+      - name: Download DEB/TGZ assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-deb-tgz
+          path: release-assets
+      - name: Download RPM assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-rpm
+          path: release-assets
+      - name: Compute unified SHA256SUMS.txt
+        run: |
+          (
+            cd release-assets
+            sha256sum openpicoconnect_*.deb openpicoconnect-*.rpm openpicoconnect-*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+      - name: Upload combined workflow release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpicoconnect-release-${{ needs.build-deb.outputs.tag }}
           path: |
             release-assets/openpicoconnect_*.deb
+            release-assets/openpicoconnect-*.rpm
             release-assets/openpicoconnect-*.tar.gz
             release-assets/SHA256SUMS.txt
           if-no-files-found: error
       - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-deb.outputs.tag }}
         run: |
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
               release-assets/openpicoconnect_*.deb \
+              release-assets/openpicoconnect-*.rpm \
               release-assets/openpicoconnect-*.tar.gz \
               release-assets/SHA256SUMS.txt \
               --clobber
           else
             gh release create "${RELEASE_TAG}" \
               release-assets/openpicoconnect_*.deb \
+              release-assets/openpicoconnect-*.rpm \
               release-assets/openpicoconnect-*.tar.gz \
               release-assets/SHA256SUMS.txt \
               --target "${GITHUB_SHA}" \

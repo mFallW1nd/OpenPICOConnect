@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "openpico/base/local_stream_transport.h"
@@ -50,6 +53,244 @@ namespace {
 std::string ReadEnvOrEmpty(const char* name) {
   const char* val = std::getenv(name);
   return val != nullptr ? std::string(val) : std::string{};
+}
+
+std::string_view TrimAscii(std::string_view s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1U);
+  }
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1U);
+  }
+  return s;
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  return out;
+}
+
+std::string UnquoteShellValue(std::string_view raw) {
+  const std::string_view trimmed = TrimAscii(raw);
+  if (trimmed.size() >= 2U && trimmed.front() == '\'' && trimmed.back() == '\'') {
+    return std::string(trimmed.substr(1U, trimmed.size() - 2U));
+  }
+  if (trimmed.size() >= 2U && trimmed.front() == '"' && trimmed.back() == '"') {
+    const std::string_view inner = trimmed.substr(1U, trimmed.size() - 2U);
+    std::string out;
+    out.reserve(inner.size());
+    for (size_t i = 0U; i < inner.size(); ++i) {
+      if (inner[i] == '\\' && i + 1U < inner.size()) {
+        const char next = inner[i + 1U];
+        if (next == '"' || next == '\\' || next == '$' || next == '`') {
+          out.push_back(next);
+          ++i;
+          continue;
+        }
+      }
+      out.push_back(inner[i]);
+    }
+    return out;
+  }
+  return std::string(trimmed);
+}
+
+LinuxDistroFamily ClassifyDistroToken(std::string_view tok) {
+  if (tok == "debian" || tok == "ubuntu" || tok == "pop" || tok == "linuxmint" ||
+      tok == "mint" || tok == "elementary" || tok == "zorin" || tok == "kali" ||
+      tok == "raspbian" || tok == "neon" || tok == "mx" || tok == "deepin") {
+    return LinuxDistroFamily::kDebianUbuntu;
+  }
+  if (tok == "fedora" || tok == "rhel" || tok == "centos" || tok == "rocky" ||
+      tok == "almalinux" || tok == "alma" || tok == "bazzite" || tok == "nobara" ||
+      tok == "silverblue" || tok == "kinoite" || tok == "ol" || tok == "amzn" ||
+      tok == "redhat") {
+    return LinuxDistroFamily::kFedoraRhel;
+  }
+  if (tok == "arch" || tok == "archlinux" || tok == "cachyos" || tok == "endeavouros" ||
+      tok == "manjaro" || tok == "steamos" || tok == "garuda" || tok == "artix" ||
+      tok == "arco" || tok == "arcolinux" || tok == "chimeraos") {
+    return LinuxDistroFamily::kArch;
+  }
+  if (tok == "suse" || tok == "opensuse" || tok.starts_with("opensuse") ||
+      tok.starts_with("sles") || tok.starts_with("sled")) {
+    return LinuxDistroFamily::kOpenSuse;
+  }
+  if (tok == "nixos") {
+    return LinuxDistroFamily::kNixOs;
+  }
+  if (tok == "alpine") {
+    return LinuxDistroFamily::kAlpine;
+  }
+  return LinuxDistroFamily::kUnknown;
+}
+
+std::string ReadSmallTextFile(const std::filesystem::path& path, size_t max_bytes = 65536U) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    return {};
+  }
+  base::UniqueFd guard(fd);
+  struct stat st {};
+  if (::fstat(guard.Get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    return {};
+  }
+  std::string out;
+  std::array<char, 4096> buf{};
+  while (out.size() < max_bytes) {
+    const size_t want = std::min(buf.size(), max_bytes - out.size());
+    const ssize_t n = ::read(guard.Get(), buf.data(), want);
+    if (n > 0) {
+      out.append(buf.data(), static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  return out;
+}
+
+bool RunSubprocessStdoutBounded(const std::string& bin_path,
+                                const std::vector<std::string>& args, uint32_t timeout_ms,
+                                std::string* out_stdout, int* out_exit_code) {
+  if (bin_path.empty() || out_stdout == nullptr) {
+    return false;
+  }
+  out_stdout->clear();
+  if (out_exit_code != nullptr) {
+    *out_exit_code = -1;
+  }
+
+  int out_pipe[2] = {-1, -1};
+  if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+    return false;
+  }
+
+  // Construct argv strings strictly BEFORE fork() (async-signal safety).
+  std::vector<std::string> arg_storage;
+  arg_storage.reserve(args.size() + 1U);
+  arg_storage.push_back(bin_path);
+  for (const auto& a : args) {
+    arg_storage.push_back(a);
+  }
+  std::vector<char*> argv;
+  argv.reserve(arg_storage.size() + 1U);
+  for (auto& s : arg_storage) {
+    argv.push_back(s.data());
+  }
+  argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    return false;
+  }
+
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      (void)::dup2(devnull, STDIN_FILENO);
+      (void)::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) {
+        ::close(devnull);
+      }
+    }
+    (void)::dup2(out_pipe[1], STDOUT_FILENO);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    ::execv(argv[0], argv.data());
+    ::_exit(127);
+  }
+
+  ::close(out_pipe[1]);
+  base::UniqueFd read_fd(out_pipe[0]);
+  const int fl = ::fcntl(read_fd.Get(), F_GETFL, 0);
+  if (fl >= 0) {
+    (void)::fcntl(read_fd.Get(), F_SETFL, fl | O_NONBLOCK);
+  }
+
+  constexpr size_t kMaxCaptureBytes = 65536U;
+  const auto bounded_ms = std::clamp<uint32_t>(timeout_ms, 50U, 1000U);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
+  bool timed_out = false;
+  std::array<char, 4096> rbuf{};
+
+  while (read_fd.Valid()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int rem_ms = static_cast<int>(std::clamp<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count(), 1, 1000));
+    pollfd pfd{};
+    pfd.fd = read_fd.Get();
+    pfd.events = POLLIN;
+    const int rc = ::poll(&pfd, 1, rem_ms);
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (rc == 0) {
+      timed_out = true;
+      break;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      const ssize_t n = ::read(read_fd.Get(), rbuf.data(), rbuf.size());
+      if (n > 0) {
+        if (out_stdout->size() < kMaxCaptureBytes) {
+          const size_t take =
+              std::min(static_cast<size_t>(n), kMaxCaptureBytes - out_stdout->size());
+          out_stdout->append(rbuf.data(), take);
+        }
+      } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        read_fd.Reset();
+      }
+    }
+  }
+  read_fd.Reset();
+
+  int status = 0;
+  if (!detail::WaitChildBounded(pid, deadline, timed_out, &status)) {
+    return false;
+  }
+  if (!WIFEXITED(status)) {
+    return false;
+  }
+  if (out_exit_code != nullptr) {
+    *out_exit_code = WEXITSTATUS(status);
+  }
+  return true;
+}
+
+bool ParsePortNumber(std::string_view text, uint32_t* out_port) {
+  if (text.empty() || out_port == nullptr) {
+    return false;
+  }
+  uint32_t val = 0U;
+  const char* begin = text.data();
+  const char* end = text.data() + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{} || ptr != end || val == 0U || val > 65535U) {
+    return false;
+  }
+  *out_port = val;
+  return true;
+}
+
+std::vector<std::filesystem::path> DefaultPortalSearchDirs() {
+  return {
+      std::filesystem::path("/usr/share/xdg-desktop-portal/portals"),
+      std::filesystem::path("/run/current-system/sw/share/xdg-desktop-portal/portals"),
+      std::filesystem::path("/usr/local/share/xdg-desktop-portal/portals"),
+  };
 }
 
 void RecordCheck(DoctorReport* report, DoctorCheck check) {
@@ -556,7 +797,9 @@ void RunDeepHardwareEncodeCheck(DoctorReport* report) {
                             .status = "warn",
                             .summary = "HW closed-RAP & forced-IDR OK (ffmpeg not installed)",
                             .detail = detail.str(),
-                            .remediation = "Install ffmpeg to enable pixel-accurate decode checks.",
+                            .remediation =
+                                "Install ffmpeg for pixel decode checks: " +
+                                FormatPackageInstallHint(report->distro.family, "ffmpeg"),
                         });
     return;
   }
@@ -619,15 +862,419 @@ void RunDeepHardwareEncodeCheck(DoctorReport* report) {
 
 }  // namespace
 
+std::string_view DistroFamilyToString(LinuxDistroFamily family) noexcept {
+  switch (family) {
+    case LinuxDistroFamily::kDebianUbuntu:
+      return "debian/ubuntu";
+    case LinuxDistroFamily::kFedoraRhel:
+      return "fedora/rhel";
+    case LinuxDistroFamily::kArch:
+      return "arch";
+    case LinuxDistroFamily::kOpenSuse:
+      return "opensuse";
+    case LinuxDistroFamily::kNixOs:
+      return "nixos";
+    case LinuxDistroFamily::kAlpine:
+      return "alpine";
+    case LinuxDistroFamily::kUnknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
+DistroInfo ParseOsReleaseContent(std::string_view content) {
+  DistroInfo info{};
+  std::string name_fallback;
+
+  size_t pos = 0U;
+  while (pos <= content.size()) {
+    const size_t nl = content.find('\n', pos);
+    const std::string_view raw_line =
+        (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+    const std::string_view line = TrimAscii(raw_line);
+    if (!line.empty() && line.front() != '#') {
+      const size_t eq = line.find('=');
+      if (eq != std::string_view::npos && eq > 0U) {
+        const std::string_view key = TrimAscii(line.substr(0U, eq));
+        const std::string val = UnquoteShellValue(line.substr(eq + 1U));
+        if (key == "ID") {
+          info.id = ToLowerAscii(val);
+        } else if (key == "ID_LIKE") {
+          info.id_like = ToLowerAscii(val);
+        } else if (key == "PRETTY_NAME") {
+          info.pretty_name = val;
+        } else if (key == "NAME") {
+          name_fallback = val;
+        } else if (key == "VERSION_ID") {
+          info.version_id = val;
+        }
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1U;
+  }
+
+  if (info.pretty_name.empty()) {
+    if (!name_fallback.empty()) {
+      info.pretty_name =
+          info.version_id.empty() ? name_fallback : (name_fallback + " " + info.version_id);
+    } else if (!info.id.empty()) {
+      info.pretty_name = info.id;
+    } else {
+      info.pretty_name = "Linux";
+    }
+  }
+
+  info.family = ClassifyDistroToken(info.id);
+  if (info.family == LinuxDistroFamily::kUnknown && !info.id_like.empty()) {
+    size_t tpos = 0U;
+    while (tpos < info.id_like.size()) {
+      while (tpos < info.id_like.size() &&
+             std::isspace(static_cast<unsigned char>(info.id_like[tpos])) != 0) {
+        ++tpos;
+      }
+      if (tpos >= info.id_like.size()) {
+        break;
+      }
+      size_t tend = tpos;
+      while (tend < info.id_like.size() &&
+             std::isspace(static_cast<unsigned char>(info.id_like[tend])) == 0) {
+        ++tend;
+      }
+      const std::string_view tok(info.id_like.data() + tpos, tend - tpos);
+      const LinuxDistroFamily matched = ClassifyDistroToken(tok);
+      if (matched != LinuxDistroFamily::kUnknown) {
+        info.family = matched;
+        break;
+      }
+      tpos = tend;
+    }
+  }
+
+  return info;
+}
+
+std::string FormatPackageInstallHint(LinuxDistroFamily family, std::string_view logical_pkg) {
+  auto format_cmd = [&](std::string_view apt_pkgs, std::string_view dnf_pkgs,
+                        std::string_view pacman_pkgs, std::string_view zypper_pkgs,
+                        std::string_view nix_hint, std::string_view apk_pkgs,
+                        std::string_view fallback) -> std::string {
+    switch (family) {
+      case LinuxDistroFamily::kDebianUbuntu:
+        return "sudo apt install " + std::string(apt_pkgs);
+      case LinuxDistroFamily::kFedoraRhel:
+        return "sudo dnf install " + std::string(dnf_pkgs);
+      case LinuxDistroFamily::kArch:
+        return "sudo pacman -S " + std::string(pacman_pkgs);
+      case LinuxDistroFamily::kOpenSuse:
+        return "sudo zypper install " + std::string(zypper_pkgs);
+      case LinuxDistroFamily::kNixOs:
+        return std::string(nix_hint);
+      case LinuxDistroFamily::kAlpine:
+        return "sudo apk add " + std::string(apk_pkgs);
+      case LinuxDistroFamily::kUnknown:
+        return std::string(fallback);
+    }
+    return std::string(fallback);
+  };
+
+  if (logical_pkg == "pipewire") {
+    return format_cmd("pipewire wireplumber", "pipewire wireplumber", "pipewire wireplumber",
+                      "pipewire wireplumber",
+                      "Enable services.pipewire = { enable = true; wireplumber.enable = true; }; "
+                      "in configuration.nix",
+                      "pipewire wireplumber",
+                      "Install pipewire and wireplumber via your distribution package manager");
+  }
+  if (logical_pkg == "xdg-portal-gnome") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-gnome",
+                      "xdg-desktop-portal xdg-desktop-portal-gnome",
+                      "xdg-desktop-portal xdg-desktop-portal-gnome",
+                      "xdg-desktop-portal xdg-desktop-portal-gnome",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.xdg-desktop-portal-gnome ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-gnome",
+                      "Install xdg-desktop-portal and xdg-desktop-portal-gnome");
+  }
+  if (logical_pkg == "xdg-portal-kde") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-kde",
+                      "xdg-desktop-portal xdg-desktop-portal-kde",
+                      "xdg-desktop-portal xdg-desktop-portal-kde",
+                      "xdg-desktop-portal xdg-desktop-portal-kde",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.kdePackages.xdg-desktop-portal-kde ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-kde",
+                      "Install xdg-desktop-portal and xdg-desktop-portal-kde");
+  }
+  if (logical_pkg == "xdg-portal-hyprland") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-hyprland",
+                      "xdg-desktop-portal xdg-desktop-portal-hyprland",
+                      "xdg-desktop-portal xdg-desktop-portal-hyprland",
+                      "xdg-desktop-portal xdg-desktop-portal-hyprland",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.xdg-desktop-portal-hyprland ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-hyprland",
+                      "Install xdg-desktop-portal and xdg-desktop-portal-hyprland");
+  }
+  if (logical_pkg == "xdg-portal-wlr") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-wlr",
+                      "xdg-desktop-portal xdg-desktop-portal-wlr",
+                      "xdg-desktop-portal xdg-desktop-portal-wlr",
+                      "xdg-desktop-portal xdg-desktop-portal-wlr",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.xdg-desktop-portal-wlr ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-wlr",
+                      "Install xdg-desktop-portal and xdg-desktop-portal-wlr");
+  }
+  if (logical_pkg == "xdg-portal-cosmic") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-cosmic",
+                      "xdg-desktop-portal xdg-desktop-portal-cosmic",
+                      "xdg-desktop-portal xdg-desktop-portal-cosmic",
+                      "xdg-desktop-portal xdg-desktop-portal-cosmic",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.xdg-desktop-portal-cosmic ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-cosmic",
+                      "Install xdg-desktop-portal and xdg-desktop-portal-cosmic");
+  }
+  if (logical_pkg == "xdg-portal-gtk") {
+    return format_cmd("xdg-desktop-portal xdg-desktop-portal-gtk",
+                      "xdg-desktop-portal xdg-desktop-portal-gtk",
+                      "xdg-desktop-portal xdg-desktop-portal-gtk",
+                      "xdg-desktop-portal xdg-desktop-portal-gtk",
+                      "Enable xdg.portal = { enable = true; extraPortals = [ "
+                      "pkgs.xdg-desktop-portal-gtk ]; }; in configuration.nix",
+                      "xdg-desktop-portal xdg-desktop-portal-gtk",
+                      "Install xdg-desktop-portal and a desktop portal backend");
+  }
+  if (logical_pkg == "wl-clipboard") {
+    return format_cmd("wl-clipboard", "wl-clipboard", "wl-clipboard", "wl-clipboard",
+                      "Add pkgs.wl-clipboard to environment.systemPackages in configuration.nix",
+                      "wl-clipboard",
+                      "Install wl-clipboard via your distribution package manager");
+  }
+  if (logical_pkg == "xclip") {
+    return format_cmd("xclip", "xclip", "xclip", "xclip",
+                      "Add pkgs.xclip to environment.systemPackages in configuration.nix",
+                      "xclip", "Install xclip via your distribution package manager");
+  }
+  if (logical_pkg == "libva") {
+    return format_cmd("mesa-va-drivers libva2", "mesa-va-drivers libva",
+                      "libva-mesa-driver libva", "Mesa-libva libva2",
+                      "Enable hardware.graphics.enable = true; (with VA-API drivers) in "
+                      "configuration.nix",
+                      "mesa-va-gallium libva",
+                      "Install Mesa VA-API / Intel media-driver and libva");
+  }
+  if (logical_pkg == "libusb") {
+    return format_cmd("libusb-1.0-0", "libusb1", "libusb", "libusb-1_0-0",
+                      "Add pkgs.libusb1 to environment.systemPackages in configuration.nix",
+                      "libusb", "Install libusb-1.0 via your distribution package manager");
+  }
+  if (logical_pkg == "avahi") {
+    return format_cmd("avahi-daemon", "avahi", "avahi", "avahi",
+                      "Enable services.avahi.enable = true; in configuration.nix", "avahi",
+                      "Install avahi-daemon via your distribution package manager");
+  }
+  if (logical_pkg == "ffmpeg") {
+    return format_cmd("ffmpeg", "ffmpeg-free", "ffmpeg", "ffmpeg",
+                      "Add pkgs.ffmpeg to environment.systemPackages in configuration.nix",
+                      "ffmpeg", "Install ffmpeg via your distribution package manager");
+  }
+
+  const std::string pkg(logical_pkg);
+  return format_cmd(pkg, pkg, pkg, pkg,
+                    "Add pkgs." + pkg + " to environment.systemPackages in configuration.nix",
+                    pkg, "Install " + pkg + " via your distribution package manager");
+}
+
+bool ParseUfwEnabledConfig(std::string_view ufw_conf_content) {
+  size_t pos = 0U;
+  while (pos <= ufw_conf_content.size()) {
+    const size_t nl = ufw_conf_content.find('\n', pos);
+    const std::string_view raw_line = (nl == std::string_view::npos)
+                                          ? ufw_conf_content.substr(pos)
+                                          : ufw_conf_content.substr(pos, nl - pos);
+    const std::string_view line = TrimAscii(raw_line);
+    if (!line.empty() && line.front() != '#') {
+      const size_t eq = line.find('=');
+      if (eq != std::string_view::npos && eq > 0U) {
+        const std::string key = ToLowerAscii(TrimAscii(line.substr(0U, eq)));
+        if (key == "enabled") {
+          const std::string val = ToLowerAscii(UnquoteShellValue(line.substr(eq + 1U)));
+          return val == "yes" || val == "true" || val == "1";
+        }
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1U;
+  }
+  return false;
+}
+
+bool ParseUfwRulesAllowDiscovery(std::string_view ufw_rules_content) {
+  size_t pos = 0U;
+  while (pos <= ufw_rules_content.size()) {
+    const size_t nl = ufw_rules_content.find('\n', pos);
+    const std::string_view raw_line = (nl == std::string_view::npos)
+                                          ? ufw_rules_content.substr(pos)
+                                          : ufw_rules_content.substr(pos, nl - pos);
+    const std::string lower = ToLowerAscii(TrimAscii(raw_line));
+    if (lower.find("61537") != std::string::npos) {
+      const bool has_udp_or_any =
+          lower.find("udp") != std::string::npos || lower.find("allow any") != std::string::npos;
+      const bool is_allow = lower.find("accept") != std::string::npos ||
+                            lower.find("allow ") != std::string::npos;
+      const bool is_deny = lower.find("drop") != std::string::npos ||
+                           lower.find("reject") != std::string::npos ||
+                           lower.find("deny ") != std::string::npos;
+      if (has_udp_or_any && is_allow && !is_deny) {
+        return true;
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1U;
+  }
+  return false;
+}
+
+bool FirewalldPortsAllowDiscovery(std::string_view firewalld_ports_output) {
+  constexpr uint32_t kDiscoveryPort = 61537U;
+  size_t pos = 0U;
+  while (pos < firewalld_ports_output.size()) {
+    while (pos < firewalld_ports_output.size() &&
+           std::isspace(static_cast<unsigned char>(firewalld_ports_output[pos])) != 0) {
+      ++pos;
+    }
+    if (pos >= firewalld_ports_output.size()) {
+      break;
+    }
+    size_t end = pos;
+    while (end < firewalld_ports_output.size() &&
+           std::isspace(static_cast<unsigned char>(firewalld_ports_output[end])) == 0) {
+      ++end;
+    }
+    const std::string tok = ToLowerAscii(firewalld_ports_output.substr(pos, end - pos));
+    pos = end;
+
+    const size_t slash = tok.find('/');
+    if (slash == std::string::npos || tok.substr(slash + 1U) != "udp") {
+      continue;
+    }
+    const std::string_view port_spec(tok.data(), slash);
+    const size_t dash = port_spec.find('-');
+    if (dash == std::string_view::npos) {
+      uint32_t port = 0U;
+      if (ParsePortNumber(port_spec, &port) && port == kDiscoveryPort) {
+        return true;
+      }
+    } else {
+      uint32_t lo = 0U;
+      uint32_t hi = 0U;
+      if (ParsePortNumber(port_spec.substr(0U, dash), &lo) &&
+          ParsePortNumber(port_spec.substr(dash + 1U), &hi) && lo <= kDiscoveryPort &&
+          kDiscoveryPort <= hi) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ExpectedPortalBackend SelectExpectedPortalBackend(std::string_view xdg_current_desktop) {
+  const std::string lower = ToLowerAscii(xdg_current_desktop);
+  size_t pos = 0U;
+  while (pos <= lower.size()) {
+    const size_t colon = lower.find(':', pos);
+    const std::string_view tok = TrimAscii(
+        (colon == std::string::npos) ? std::string_view(lower).substr(pos)
+                                     : std::string_view(lower).substr(pos, colon - pos));
+    if (tok == "cosmic") {
+      return ExpectedPortalBackend{
+          .backend_name = "cosmic",
+          .portal_file = "cosmic.portal",
+          .logical_pkg = "xdg-portal-cosmic",
+      };
+    }
+    if (tok == "hyprland") {
+      return ExpectedPortalBackend{
+          .backend_name = "hyprland",
+          .portal_file = "hyprland.portal",
+          .logical_pkg = "xdg-portal-hyprland",
+      };
+    }
+    if (tok == "kde" || tok == "plasma") {
+      return ExpectedPortalBackend{
+          .backend_name = "kde",
+          .portal_file = "kde.portal",
+          .logical_pkg = "xdg-portal-kde",
+      };
+    }
+    if (tok == "gnome" || tok == "ubuntu" || tok == "gnome-classic" || tok == "budgie" ||
+        tok == "pantheon") {
+      return ExpectedPortalBackend{
+          .backend_name = "gnome",
+          .portal_file = "gnome.portal",
+          .logical_pkg = "xdg-portal-gnome",
+      };
+    }
+    if (tok == "sway" || tok == "wlroots" || tok == "river" || tok == "wayfire" ||
+        tok == "labwc" || tok == "niri" || tok == "dwl") {
+      return ExpectedPortalBackend{
+          .backend_name = "wlr",
+          .portal_file = "wlr.portal",
+          .logical_pkg = "xdg-portal-wlr",
+      };
+    }
+    if (colon == std::string::npos) {
+      break;
+    }
+    pos = colon + 1U;
+  }
+  return ExpectedPortalBackend{
+      .backend_name = "gtk",
+      .portal_file = "gtk.portal",
+      .logical_pkg = "xdg-portal-gtk",
+  };
+}
+
+bool HasInstalledPortalBackend(std::string_view portal_filename,
+                               const std::vector<std::filesystem::path>& search_dirs) {
+  if (portal_filename.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  for (const auto& dir : search_dirs) {
+    const std::filesystem::path candidate = dir / std::string(portal_filename);
+    if (std::filesystem::is_regular_file(candidate, ec)) {
+      return true;
+    }
+    ec.clear();
+  }
+  return false;
+}
+
 DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) {
   DoctorReport report{};
   const BuildFeatures features = GetCompiledBuildFeatures();
   report.cli_version = features.version;
   report.protocol_target = std::string(kProtocolTarget);
 
-  // 1. OS, Kernel, and Desktop Session
+  // 1. OS, Distro, Kernel, and Desktop Session
   report.os_name = capture::SystemInfo::GetOsName();
   report.os_version = capture::SystemInfo::GetOsVersion();
+  {
+    std::string os_rel = ReadSmallTextFile("/etc/os-release");
+    if (os_rel.empty()) {
+      os_rel = ReadSmallTextFile("/usr/lib/os-release");
+    }
+    report.distro = ParseOsReleaseContent(os_rel);
+  }
   utsname uts{};
   if (::uname(&uts) == 0) {
     report.kernel_release = uts.release;
@@ -644,6 +1291,19 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
     }
   }
   report.desktop_env = ReadEnvOrEmpty("XDG_CURRENT_DESKTOP");
+
+  RecordCheck(
+      &report,
+      DoctorCheck{
+          .id = "linux_distro",
+          .category = "system",
+          .status = "ok",
+          .summary = report.distro.pretty_name + " [" +
+                     std::string(DistroFamilyToString(report.distro.family)) + "]",
+          .detail = "kernel=" + report.kernel_release + ", session=" + report.session_type +
+                    (report.desktop_env.empty() ? "" : ", desktop=" + report.desktop_env),
+          .remediation = "",
+      });
 
   RecordCheck(
       &report,
@@ -761,8 +1421,8 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
             .detail = std::to_string(report.encoders.size()) + " encoder backend entry(ies) probed",
             .remediation = (any_hw_h264 || any_hw_hevc || opts.skip_hw_probe)
                                ? ""
-                               : "Install NVIDIA driver (libnvidia-encode.so.1) or Mesa VA-API "
-                                 "drivers for hardware encoding.",
+                               : ("Install NVIDIA NVENC driver or Mesa VA-API (" +
+                                  FormatPackageInstallHint(report.distro.family, "libva") + ")."),
         });
   }
 
@@ -807,12 +1467,27 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                         : ("default_sink=" + report.default_speaker_id),
           .remediation = report.pipewire_available
                              ? ""
-                             : "Ensure PipeWire is running: systemctl --user start pipewire "
-                               "wireplumber",
+                             : ("Ensure PipeWire is installed (" +
+                                FormatPackageInstallHint(report.distro.family, "pipewire") +
+                                ") and running: systemctl --user start pipewire wireplumber"),
       });
 
   // 5. Device ACLs (/dev/uinput and /dev/dri/*)
-  report.uinput_rw = (::access("/dev/uinput", R_OK | W_OK) == 0);
+  int uinput_errno = 0;
+  if (::access("/dev/uinput", R_OK | W_OK) == 0) {
+    report.uinput_rw = true;
+    report.uinput_status = "ok";
+  } else {
+    uinput_errno = errno;
+    report.uinput_rw = false;
+    if (uinput_errno == ENOENT) {
+      report.uinput_status = "missing";
+    } else if (uinput_errno == EACCES || uinput_errno == EPERM) {
+      report.uinput_status = "permission_denied";
+    } else {
+      report.uinput_status = "error";
+    }
+  }
   {
     std::error_code ec;
     const std::filesystem::path dri_dir("/dev/dri");
@@ -833,19 +1508,42 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
       std::sort(report.dri_nodes_denied.begin(), report.dri_nodes_denied.end());
     }
   }
-  RecordCheck(&report,
-              DoctorCheck{
-                  .id = "uinput_acl",
-                  .category = "input",
-                  .status = report.uinput_rw ? "ok" : "warn",
-                  .summary = report.uinput_rw ? "/dev/uinput readable & writable"
-                                              : "/dev/uinput not writable by current user",
-                  .detail = "Required for Wayland/X11 uinput virtual keyboard & pointer injection",
-                  .remediation = report.uinput_rw
-                                     ? ""
-                                     : "Install 99-pico-vr.rules or add user to 'input' group for "
-                                       "/dev/uinput.",
-              });
+  {
+    std::string uinput_summary = "/dev/uinput readable & writable";
+    std::string uinput_detail =
+        "Required for Wayland/X11 uinput virtual keyboard & pointer injection";
+    std::string uinput_fix;
+    if (!report.uinput_rw) {
+      if (uinput_errno == ENOENT) {
+        uinput_summary = "/dev/uinput missing (uinput kernel module not loaded)";
+        uinput_detail =
+            "Kernel module 'uinput' is not loaded; required for virtual keyboard & pointer";
+        uinput_fix =
+            "Run 'sudo modprobe uinput' and install /usr/lib/modules-load.d/openpico-uinput.conf "
+            "to load automatically at boot.";
+      } else if (uinput_errno == EACCES || uinput_errno == EPERM) {
+        uinput_summary = "/dev/uinput permission denied for current user";
+        uinput_detail =
+            "Node exists without rw ACL; check udev uaccess session ACL or 'input' group";
+        uinput_fix =
+            "Install 99-pico-vr.rules and reload udev ('sudo udevadm control --reload-rules && "
+            "sudo udevadm trigger --subsystem-match=misc') or check uaccess/input group.";
+      } else {
+        uinput_summary = "/dev/uinput not writable (" + std::string(std::strerror(uinput_errno)) +
+                         ")";
+        uinput_fix =
+            "Load uinput ('sudo modprobe uinput') and install 99-pico-vr.rules for /dev/uinput.";
+      }
+    }
+    RecordCheck(&report, DoctorCheck{
+                             .id = "uinput_acl",
+                             .category = "input",
+                             .status = report.uinput_rw ? "ok" : "warn",
+                             .summary = std::move(uinput_summary),
+                             .detail = std::move(uinput_detail),
+                             .remediation = std::move(uinput_fix),
+                         });
+  }
   RecordCheck(&report,
               DoctorCheck{
                   .id = "dri_acl",
@@ -904,8 +1602,9 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
               (report.libusb_loaded && report.udev_rules_installed &&
                report.udev_rules_matched_count == base::kDefaultUsbDeviceDescriptorInfoList.size())
                   ? ""
-                  : "Install libusb-1.0-0 and run packaging/scripts/install-system-integration.sh "
-                    "to install 99-pico-vr.rules.",
+                  : ("Install libusb (" + FormatPackageInstallHint(report.distro.family, "libusb") +
+                     ") and run packaging/scripts/install-system-integration.sh for "
+                     "99-pico-vr.rules."),
       });
 
   // 7. Network Interfaces & VPN/TUN Broadcast-Hijack Check
@@ -998,29 +1697,160 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
     }
   }
 
-  // 8. Wayland XDG Desktop Portal hint
-  if (report.session_type == "wayland") {
-    const bool has_dbus = !ReadEnvOrEmpty("DBUS_SESSION_BUS_ADDRESS").empty();
-    RecordCheck(&report,
-                DoctorCheck{
-                    .id = "xdg_portal",
-                    .category = "capture",
-                    .status = has_dbus ? "ok" : "warn",
-                    .summary = has_dbus ? "Wayland D-Bus session active for XDG Desktop Portals"
-                                        : "DBUS_SESSION_BUS_ADDRESS unset in Wayland session",
-                    .detail = "ScreenCast + RemoteDesktop portals handle Wayland capture & input",
-                    .remediation = has_dbus
-                                       ? ""
-                                       : "Run inside a standard graphical user session with "
-                                         "xdg-desktop-portal running.",
-                });
+  // 7b. Host Firewall Diagnostics (firewalld / ufw, non-invasive, zero sudo, <= 1000 ms)
+  {
+    const uint32_t fw_timeout_ms =
+        (runtime.subprocess_timeout_ms_override > 0U)
+            ? std::min<uint32_t>(runtime.subprocess_timeout_ms_override, 1000U)
+            : 800U;
+    bool handled_fw = false;
+
+    const std::string fw_cmd = FindExecutableInPath("firewall-cmd");
+    if (!fw_cmd.empty()) {
+      std::string state_out;
+      int state_exit = -1;
+      if (RunSubprocessStdoutBounded(fw_cmd, {"--state"}, fw_timeout_ms, &state_out, &state_exit) &&
+          state_exit == 0 && ToLowerAscii(TrimAscii(state_out)) == "running") {
+        handled_fw = true;
+        report.firewall_backend = "firewalld";
+        report.firewall_active = true;
+        std::string ports_out;
+        int ports_exit = -1;
+        const bool ports_ok = RunSubprocessStdoutBounded(fw_cmd, {"--list-ports"}, fw_timeout_ms,
+                                                         &ports_out, &ports_exit) &&
+                              ports_exit == 0 && FirewalldPortsAllowDiscovery(ports_out);
+        report.firewall_discovery_allowed = ports_ok;
+        RecordCheck(
+            &report,
+            DoctorCheck{
+                .id = "firewall",
+                .category = "network",
+                .status = ports_ok ? "ok" : "warn",
+                .summary = ports_ok
+                               ? "firewalld running and allows UDP 61537 discovery"
+                               : "firewalld active without 61537/udp rule (may block Wi-Fi HMD)",
+                .detail = "PICO wireless discovery uses UDP 61537 plus ephemeral TCP/UDP ports",
+                .remediation =
+                    ports_ok
+                        ? ""
+                        : "sudo firewall-cmd --add-port=61537/udp --permanent && "
+                          "sudo firewall-cmd --reload",
+            });
+      }
+    }
+
+    if (!handled_fw) {
+      const std::string ufw_conf = ReadSmallTextFile("/etc/ufw/ufw.conf");
+      if (ParseUfwEnabledConfig(ufw_conf)) {
+        handled_fw = true;
+        report.firewall_backend = "ufw";
+        report.firewall_active = true;
+        const std::string ufw_rules = ReadSmallTextFile("/etc/ufw/user.rules");
+        const bool rules_allow = !ufw_rules.empty() && ParseUfwRulesAllowDiscovery(ufw_rules);
+        report.firewall_discovery_allowed = rules_allow;
+        RecordCheck(
+            &report,
+            DoctorCheck{
+                .id = "firewall",
+                .category = "network",
+                .status = rules_allow ? "ok" : "warn",
+                .summary = rules_allow
+                               ? "ufw enabled and allows UDP 61537 discovery"
+                               : "ufw enabled in /etc/ufw/ufw.conf (verify UDP 61537 + LAN ports)",
+                .detail = ufw_rules.empty()
+                              ? "/etc/ufw/user.rules requires root to inspect; verify rules allow "
+                                "UDP 61537 and LAN streaming"
+                              : "UDP 61537 allow rule not detected in /etc/ufw/user.rules",
+                .remediation = rules_allow
+                                   ? ""
+                                   : "sudo ufw allow 61537/udp (and allow your LAN subnet for "
+                                     "TCP/UDP streaming ports)",
+            });
+      }
+    }
+
+    if (!handled_fw) {
+      report.firewall_backend = "none";
+      report.firewall_active = false;
+      report.firewall_discovery_allowed = true;
+      RecordCheck(&report, DoctorCheck{
+                               .id = "firewall",
+                               .category = "network",
+                               .status = "ok",
+                               .summary = "No blocking ufw/firewalld detected",
+                               .detail = "LAN discovery uses UDP 61537 plus ephemeral streaming "
+                                         "ports",
+                               .remediation = "",
+                           });
+    }
   }
 
-  // 8b. Cross-Device Clipboard CLI Tools (wl-clipboard on Wayland, xclip on X11)
+  // 8. Wayland XDG Desktop Portal Backend Check
+  if (report.session_type == "wayland" || !ReadEnvOrEmpty("WAYLAND_DISPLAY").empty()) {
+    const bool has_dbus = !ReadEnvOrEmpty("DBUS_SESSION_BUS_ADDRESS").empty();
+    const ExpectedPortalBackend expected = SelectExpectedPortalBackend(report.desktop_env);
+    report.expected_portal_backend = expected.portal_file;
+    const auto portal_dirs = DefaultPortalSearchDirs();
+    bool portal_found = HasInstalledPortalBackend(expected.portal_file, portal_dirs);
+    std::string matched_portal = expected.portal_file;
+    if (!portal_found && expected.backend_name == "gtk") {
+      for (const std::string_view fallback_portal :
+           {"gnome.portal", "kde.portal", "hyprland.portal", "wlr.portal", "cosmic.portal"}) {
+        if (HasInstalledPortalBackend(fallback_portal, portal_dirs)) {
+          portal_found = true;
+          matched_portal = std::string(fallback_portal);
+          break;
+        }
+      }
+    }
+    report.portal_backend_installed = portal_found;
+
+    if (!has_dbus) {
+      RecordCheck(&report,
+                  DoctorCheck{
+                      .id = "xdg_portal",
+                      .category = "capture",
+                      .status = "warn",
+                      .summary = "DBUS_SESSION_BUS_ADDRESS unset in Wayland session",
+                      .detail = "Expected portal backend=" + expected.portal_file +
+                                " (installed=" + (portal_found ? "yes" : "no") + ")",
+                      .remediation = "Run inside a standard graphical user session with "
+                                     "xdg-desktop-portal running.",
+                  });
+    } else if (!portal_found) {
+      RecordCheck(&report,
+                  DoctorCheck{
+                      .id = "xdg_portal",
+                      .category = "capture",
+                      .status = "warn",
+                      .summary = "Missing Wayland XDG Desktop Portal backend (" +
+                                 expected.portal_file + ")",
+                      .detail = "ScreenCast + RemoteDesktop portals require a backend matching "
+                                "XDG_CURRENT_DESKTOP=" +
+                                (report.desktop_env.empty() ? "(unset)" : report.desktop_env),
+                      .remediation =
+                          FormatPackageInstallHint(report.distro.family, expected.logical_pkg),
+                  });
+    } else {
+      RecordCheck(&report,
+                  DoctorCheck{
+                      .id = "xdg_portal",
+                      .category = "capture",
+                      .status = "ok",
+                      .summary = "Wayland XDG Desktop Portal ready (" + matched_portal + ")",
+                      .detail = "D-Bus session active; ScreenCast + RemoteDesktop portals "
+                                "available",
+                      .remediation = "",
+                  });
+    }
+  }
+
+  // 8b. Cross-Device Clipboard CLI Tools (wl-clipboard on Wayland, xclip/xsel on X11)
   {
     const bool has_wl_copy = !FindExecutableInPath("wl-copy").empty();
     const bool has_wl_paste = !FindExecutableInPath("wl-paste").empty();
     const bool has_xclip = !FindExecutableInPath("xclip").empty();
+    const bool has_xsel = !FindExecutableInPath("xsel").empty();
     if (report.session_type == "wayland") {
       report.clipboard_backend = "wl-clipboard";
       if (!has_wl_copy) report.clipboard_missing_tools.emplace_back("wl-copy");
@@ -1039,24 +1869,27 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
               .detail = "Used by LinuxClipboardBackend when cross-device clipboard sync is enabled",
               .remediation = report.clipboard_ready
                                  ? ""
-                                 : "Install wl-clipboard: sudo apt install wl-clipboard",
+                                 : FormatPackageInstallHint(report.distro.family, "wl-clipboard"),
           });
     } else if (report.session_type == "x11") {
-      report.clipboard_backend = "xclip";
-      if (!has_xclip) report.clipboard_missing_tools.emplace_back("xclip");
-      report.clipboard_ready = has_xclip;
+      report.clipboard_ready = has_xclip || has_xsel;
+      report.clipboard_backend = has_xclip ? "xclip" : (has_xsel ? "xsel" : "xclip");
+      if (!report.clipboard_ready) {
+        report.clipboard_missing_tools = {"xclip", "xsel"};
+      }
       RecordCheck(
           &report,
           DoctorCheck{
               .id = "clipboard",
               .category = "clipboard",
               .status = report.clipboard_ready ? "ok" : "warn",
-              .summary = report.clipboard_ready ? "X11 clipboard tool ready (xclip)"
-                                                : "Missing X11 clipboard tool: xclip",
+              .summary = report.clipboard_ready
+                             ? ("X11 clipboard tool ready (" + report.clipboard_backend + ")")
+                             : "Missing X11 clipboard tool (xclip or xsel)",
               .detail = "Used by LinuxClipboardBackend when cross-device clipboard sync is enabled",
               .remediation = report.clipboard_ready
                                  ? ""
-                                 : "Install xclip: sudo apt install xclip",
+                                 : FormatPackageInstallHint(report.distro.family, "xclip"),
           });
     } else {
       if (has_wl_copy && has_wl_paste) {
@@ -1065,9 +1898,12 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
       } else if (has_xclip) {
         report.clipboard_backend = "xclip";
         report.clipboard_ready = true;
+      } else if (has_xsel) {
+        report.clipboard_backend = "xsel";
+        report.clipboard_ready = true;
       } else {
         report.clipboard_backend = "none";
-        report.clipboard_missing_tools = {"wl-copy", "wl-paste", "xclip"};
+        report.clipboard_missing_tools = {"wl-copy", "wl-paste", "xclip", "xsel"};
       }
       RecordCheck(
           &report,
@@ -1077,11 +1913,13 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
               .status = report.clipboard_ready ? "ok" : "warn",
               .summary = report.clipboard_ready
                              ? ("Clipboard tool available (" + report.clipboard_backend + ")")
-                             : "No Linux clipboard CLI tool found (wl-clipboard / xclip)",
-              .detail = "Headless session; install wl-clipboard (Wayland) or xclip (X11) for GUI",
-              .remediation = report.clipboard_ready
-                                 ? ""
-                                 : "Install wl-clipboard (Wayland) or xclip (X11).",
+                             : "No Linux clipboard CLI tool found (wl-clipboard / xclip / xsel)",
+              .detail = "Headless session; install wl-clipboard (Wayland) or xclip/xsel (X11)",
+              .remediation =
+                  report.clipboard_ready
+                      ? ""
+                      : (FormatPackageInstallHint(report.distro.family, "wl-clipboard") + " / " +
+                         FormatPackageInstallHint(report.distro.family, "xclip")),
           });
     }
   }
@@ -1249,6 +2087,9 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
        {
            {"os_name", report.os_name},
            {"os_version", report.os_version},
+           {"distro_id", report.distro.id},
+           {"distro_family", std::string(DistroFamilyToString(report.distro.family))},
+           {"distro_pretty_name", report.distro.pretty_name},
            {"kernel_release", report.kernel_release},
            {"architecture", report.architecture},
            {"session_type", report.session_type},
@@ -1285,6 +2126,7 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
       {"devices",
        {
            {"uinput_rw", report.uinput_rw},
+           {"uinput_status", report.uinput_status},
            {"dri_nodes_rw", report.dri_nodes_rw},
            {"dri_nodes_denied", report.dri_nodes_denied},
        }},
@@ -1308,6 +2150,17 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
        {
            {"socket_path", report.frame_socket_path},
            {"ready", report.frame_socket_ready},
+       }},
+      {"firewall",
+       {
+           {"backend", report.firewall_backend},
+           {"active", report.firewall_active},
+           {"discovery_allowed", report.firewall_discovery_allowed},
+       }},
+      {"xdg_portal",
+       {
+           {"expected_backend", report.expected_portal_backend},
+           {"installed", report.portal_backend_installed},
        }},
       {"clipboard",
        {

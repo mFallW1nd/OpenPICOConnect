@@ -21,18 +21,60 @@
 #include "openpico/media/audio/audio_ring_buffer.h"
 
 #if defined(OPENPICO_HAS_PIPEWIRE)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#pragma GCC diagnostic ignored "-Wshadow"
+#if defined(__clang__)
+#define OPENPICO_PW_DIAG_PUSH                                          \
+  _Pragma("clang diagnostic push")                                     \
+  _Pragma("clang diagnostic ignored \"-Wpedantic\"")                   \
+  _Pragma("clang diagnostic ignored \"-Wconversion\"")                 \
+  _Pragma("clang diagnostic ignored \"-Wsign-conversion\"")            \
+  _Pragma("clang diagnostic ignored \"-Wmissing-field-initializers\"") \
+  _Pragma("clang diagnostic ignored \"-Wshadow\"")                     \
+  _Pragma("clang diagnostic ignored \"-Wgnu-statement-expression\"")   \
+  _Pragma("clang diagnostic ignored \"-Wc99-extensions\"")             \
+  _Pragma("clang diagnostic ignored \"-Wzero-length-array\"")          \
+  _Pragma("clang diagnostic ignored \"-Wnested-anon-types\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("clang diagnostic pop")
+#else
+#define OPENPICO_PW_DIAG_PUSH                                        \
+  _Pragma("GCC diagnostic push")                                     \
+  _Pragma("GCC diagnostic ignored \"-Wpedantic\"")                   \
+  _Pragma("GCC diagnostic ignored \"-Wconversion\"")                 \
+  _Pragma("GCC diagnostic ignored \"-Wsign-conversion\"")            \
+  _Pragma("GCC diagnostic ignored \"-Wmissing-field-initializers\"") \
+  _Pragma("GCC diagnostic ignored \"-Wshadow\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("GCC diagnostic pop")
+#endif
+
+OPENPICO_PW_DIAG_PUSH
 #include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/raw-utils.h>
 #include <spa/param/props.h>
 #include <spa/pod/builder.h>
-#pragma GCC diagnostic pop
+OPENPICO_PW_DIAG_POP
+
+// Compatibility key fallbacks for older LTS PipeWire (e.g. Ubuntu 22.04 PipeWire 0.3.48).
+#ifndef PW_KEY_NODE_VIRTUAL
+#define PW_KEY_NODE_VIRTUAL "node.virtual"
+#endif
+#ifndef PW_KEY_NODE_ALWAYS_PROCESS
+#define PW_KEY_NODE_ALWAYS_PROCESS "node.always-process"
+#endif
+#ifndef PW_KEY_NODE_FORCE_QUANTUM
+#define PW_KEY_NODE_FORCE_QUANTUM "node.force-quantum"
+#endif
+#ifndef PW_KEY_NODE_FORCE_RATE
+#define PW_KEY_NODE_FORCE_RATE "node.force-rate"
+#endif
+#ifndef PW_KEY_STREAM_CAPTURE_SINK
+#define PW_KEY_STREAM_CAPTURE_SINK "stream.capture.sink"
+#endif
+#ifndef PW_KEY_TARGET_OBJECT
+#define PW_KEY_TARGET_OBJECT "target.object"
+#endif
+#ifndef SPA_KEY_AUDIO_POSITION
+#define SPA_KEY_AUDIO_POSITION "audio.position"
+#endif
 #endif
 
 namespace openpico::media::audio {
@@ -47,18 +89,14 @@ std::string ToLowerAscii(std::string_view text) {
   return out;
 }
 
-std::string ExtractNameFromMetadataJson(std::string_view value) {
-  if (value.empty()) {
-    return {};
+std::string_view TrimAsciiWhitespace(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1u);
   }
-  const auto parsed = nlohmann::json::parse(value.begin(), value.end(), nullptr, false);
-  if (parsed.is_discarded() || !parsed.is_object()) {
-    return std::string(value);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1u);
   }
-  if (const auto it = parsed.find("name"); it != parsed.end() && it->is_string()) {
-    return it->get<std::string>();
-  }
-  return {};
+  return sv;
 }
 
 bool HasNodeWithRole(const std::vector<AudioDeviceInfo>& nodes, std::string_view name,
@@ -72,6 +110,30 @@ bool HasNodeWithRole(const std::vector<AudioDeviceInfo>& nodes, std::string_view
 }
 
 }  // namespace
+
+std::string PipeWireAudioBackend::ExtractNameFromMetadataValue(std::string_view value) {
+  const std::string_view trimmed = TrimAsciiWhitespace(value);
+  if (trimmed.empty()) {
+    return {};
+  }
+  const auto parsed = nlohmann::json::parse(trimmed.begin(), trimmed.end(), nullptr, false);
+  if (!parsed.is_discarded()) {
+    if (parsed.is_object()) {
+      if (const auto it = parsed.find("name"); it != parsed.end() && it->is_string()) {
+        return std::string(TrimAsciiWhitespace(it->get_ref<const std::string&>()));
+      }
+      return {};
+    }
+    if (parsed.is_string()) {
+      return std::string(TrimAsciiWhitespace(parsed.get_ref<const std::string&>()));
+    }
+    return {};
+  }
+  if (trimmed.front() == '{' || trimmed.front() == '[' || trimmed.front() == '"') {
+    return {};
+  }
+  return std::string(trimmed);
+}
 
 AudioDeviceTransportType PipeWireAudioBackend::ClassifyPipeWireTransport(
     std::string_view bus, std::string_view api_name, std::string_view node_name,
@@ -322,7 +384,7 @@ struct PipeWireAudioBackend::Impl {
     }
     const std::string_view k(key);
     const std::string parsed_name =
-        (value != nullptr) ? ExtractNameFromMetadataJson(value) : std::string{};
+        (value != nullptr) ? ExtractNameFromMetadataValue(value) : std::string{};
 
     std::string retarget_sink;
     {
@@ -353,8 +415,14 @@ struct PipeWireAudioBackend::Impl {
         self->default_metadata != nullptr) {
       const uint32_t node_id = pw_stream_get_node_id(self->capture_stream);
       if (node_id != PW_ID_ANY) {
-        pw_metadata_set_property(self->default_metadata, node_id, "target.object", "Spa:String",
+        OPENPICO_PW_DIAG_PUSH
+        pw_metadata_set_property(self->default_metadata, node_id, PW_KEY_TARGET_OBJECT,
+                                 "Spa:String", retarget_sink.c_str());
+#if !(defined(PW_CHECK_VERSION) && PW_CHECK_VERSION(0, 3, 64))
+        pw_metadata_set_property(self->default_metadata, node_id, "node.target", "Spa:String",
                                  retarget_sink.c_str());
+#endif
+        OPENPICO_PW_DIAG_POP
         OPENPICO_LOG_INFO("PipeWireAudioBackend: retargeted both-mode monitor capture -> '{}'",
                           retarget_sink);
       }
@@ -445,9 +513,7 @@ struct PipeWireAudioBackend::Impl {
   }
 
   static void BindDefaultMetadata(Impl* self, uint32_t id) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+    OPENPICO_PW_DIAG_PUSH
     static const pw_metadata_events kMetaEvents = {
         PW_VERSION_METADATA_EVENTS,
         &Impl::OnMetadataProperty,
@@ -460,7 +526,7 @@ struct PipeWireAudioBackend::Impl {
     self->default_metadata = static_cast<pw_metadata*>(bound);
     self->default_metadata_id = id;
     pw_metadata_add_listener(self->default_metadata, &self->metadata_listener, &kMetaEvents, self);
-#pragma GCC diagnostic pop
+    OPENPICO_PW_DIAG_POP
   }
 
   static void OnCaptureStateChanged(void* data, enum pw_stream_state old_state,
@@ -626,12 +692,16 @@ struct PipeWireAudioBackend::Impl {
       const uint32_t stride = static_cast<uint32_t>(kBytesPerFrameStereoS16);
       const uint32_t max_frames = spa_buf->datas[0].maxsize / stride;
       uint32_t n_frames = kChunkFrames10Ms;
+#if defined(PW_CHECK_VERSION) && PW_CHECK_VERSION(0, 3, 50)
       if (pw_buf->requested > 0) {
         n_frames = static_cast<uint32_t>(
             std::min<uint64_t>(pw_buf->requested, static_cast<uint64_t>(max_frames)));
       } else {
         n_frames = std::min(n_frames, max_frames);
       }
+#else
+      n_frames = std::min(n_frames, max_frames);
+#endif
 
       auto* out_samples = static_cast<int16_t*>(spa_buf->datas[0].data);
       const size_t n_samples = static_cast<size_t>(n_frames) * kDefaultChannels;
@@ -665,7 +735,9 @@ struct PipeWireAudioBackend::Impl {
       return;
     }
     sync_done = false;
+    OPENPICO_PW_DIAG_PUSH
     sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
+    OPENPICO_PW_DIAG_POP
     if (sync_seq < 0) {
       core_error.store(true, std::memory_order_release);
       core_disconnected.store(true, std::memory_order_release);
@@ -673,7 +745,8 @@ struct PipeWireAudioBackend::Impl {
       return;
     }
     const int64_t timeout_ns =
-        static_cast<int64_t>(std::max<uint32_t>(options.connect_timeout_ms, 100u)) * 1000000LL;
+        static_cast<int64_t>(std::max<uint32_t>(options.connect_timeout_ms, 100u)) *
+        int64_t{1000000};
     struct timespec abstime{};
     if (pw_thread_loop_get_time(loop, &abstime, timeout_ns) != 0) {
       return;
@@ -721,11 +794,12 @@ struct PipeWireAudioBackend::Impl {
       ThreadLoopLock guard(loop);
       core = pw_context_connect(context, nullptr, 0);
       if (core == nullptr) {
-        OPENPICO_LOG_WARN("PipeWireAudioBackend: unable to connect to PipeWire daemon");
+        OPENPICO_LOG_WARN(
+            "PipeWireAudioBackend: unable to connect to PipeWire daemon; verify "
+            "'systemctl --user status pipewire wireplumber' is active (PulseAudio-only "
+            "systems without pipewire/pipewire-pulse are unsupported for virtual audio)");
       } else {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+        OPENPICO_PW_DIAG_PUSH
         static const pw_core_events kCoreEvents = {
             PW_VERSION_CORE_EVENTS,
             nullptr,
@@ -743,7 +817,7 @@ struct PipeWireAudioBackend::Impl {
         if (registry != nullptr) {
           pw_registry_add_listener(registry, &registry_listener, &kRegistryEvents, this);
         }
-#pragma GCC diagnostic pop
+        OPENPICO_PW_DIAG_POP
         SyncRoundTripLocked();
         // Second round-trip captures metadata property events bound during first sync.
         if (default_metadata != nullptr && !core_error.load(std::memory_order_acquire)) {
@@ -1014,6 +1088,9 @@ struct PipeWireAudioBackend::Impl {
             nullptr);
         if (props != nullptr && !target_physical_sink.empty()) {
           pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_physical_sink.c_str());
+#if !(defined(PW_CHECK_VERSION) && PW_CHECK_VERSION(0, 3, 64))
+          pw_properties_set(props, "node.target", target_physical_sink.c_str());
+#endif
         }
         stream_flags |= PW_STREAM_FLAG_AUTOCONNECT;
       }
@@ -1025,11 +1102,7 @@ struct PipeWireAudioBackend::Impl {
         if (capture_stream == nullptr) {
           connect_rc = -EIO;
         } else {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+          OPENPICO_PW_DIAG_PUSH
           static const pw_stream_events kCaptureEvents = {
               PW_VERSION_STREAM_EVENTS,
               nullptr,
@@ -1061,7 +1134,7 @@ struct PipeWireAudioBackend::Impl {
           capturing.store(true, std::memory_order_release);
           connect_rc = pw_stream_connect(capture_stream, PW_DIRECTION_INPUT, PW_ID_ANY,
                                          static_cast<pw_stream_flags>(stream_flags), params, 1);
-#pragma GCC diagnostic pop
+          OPENPICO_PW_DIAG_POP
           if (connect_rc >= 0) {
             SyncRoundTripLocked();
           }
@@ -1135,11 +1208,7 @@ struct PipeWireAudioBackend::Impl {
       }
       render_cb = std::move(cb);
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+      OPENPICO_PW_DIAG_PUSH
       static const pw_stream_events kMicEvents = {
           PW_VERSION_STREAM_EVENTS,
           nullptr,
@@ -1169,7 +1238,7 @@ struct PipeWireAudioBackend::Impl {
           mic_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
           static_cast<pw_stream_flags>(PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS),
           params, 1);
-#pragma GCC diagnostic pop
+      OPENPICO_PW_DIAG_POP
 
       if (rc < 0) {
         DestroyMicStreamLocked();
@@ -1242,6 +1311,7 @@ struct PipeWireAudioBackend::Impl {
     if (default_metadata == nullptr) {
       return common::errors::engine::kPlatformAudioDeviceNotExisted;
     }
+    OPENPICO_PW_DIAG_PUSH
     if (node_name.empty()) {
       pw_metadata_set_property(default_metadata, PW_ID_CORE, key, nullptr, nullptr);
     } else {
@@ -1251,6 +1321,7 @@ struct PipeWireAudioBackend::Impl {
       pw_metadata_set_property(default_metadata, PW_ID_CORE, key, "Spa:String:JSON",
                                json_str.c_str());
     }
+    OPENPICO_PW_DIAG_POP
     SyncRoundTripLocked();
     return common::Result::Ok();
   }

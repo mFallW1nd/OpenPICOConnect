@@ -147,6 +147,94 @@ TEST(EncoderProbeTest, DiscoversEncodersAndSoftwareFallback) {
       SupportsVideoCodec(common::VideoCodecType::kAv1, common::VideoBitDepth::k10Bit, true));
 }
 
+TEST(EncoderProbeTest, SharedLibraryCandidateOrderAndDeduplication) {
+  // 1. Default NVENC order includes NixOS /run/opengl-driver fallback.
+  const auto nv_default = BuildSharedLibraryCandidates("", kNvencLibraryCandidates);
+  ASSERT_EQ(nv_default.size(), 3U);
+  EXPECT_EQ(nv_default[0], "libnvidia-encode.so.1");
+  EXPECT_EQ(nv_default[1], "libnvidia-encode.so");
+  EXPECT_EQ(nv_default[2], "/run/opengl-driver/lib/libnvidia-encode.so.1");
+
+  // 2. Env override takes priority and trims ASCII whitespace; duplicates are collapsed.
+  const auto nv_override = BuildSharedLibraryCandidates("  /opt/nvidia/libnvidia-encode.so.1 \n",
+                                                        kNvencLibraryCandidates);
+  ASSERT_EQ(nv_override.size(), 4U);
+  EXPECT_EQ(nv_override[0], "/opt/nvidia/libnvidia-encode.so.1");
+  EXPECT_EQ(nv_override[1], "libnvidia-encode.so.1");
+
+  const auto nv_dup = BuildSharedLibraryCandidates("libnvidia-encode.so", kNvencLibraryCandidates);
+  ASSERT_EQ(nv_dup.size(), 3U);
+  EXPECT_EQ(nv_dup[0], "libnvidia-encode.so");
+  EXPECT_EQ(nv_dup[1], "libnvidia-encode.so.1");
+  EXPECT_EQ(nv_dup[2], "/run/opengl-driver/lib/libnvidia-encode.so.1");
+
+  // 3. Whitespace-only env override is ignored; CUDA defaults include NixOS path.
+  const auto cu_ws = BuildSharedLibraryCandidates(" \t ", kCudaLibraryCandidates);
+  ASSERT_EQ(cu_ws.size(), 3U);
+  EXPECT_EQ(cu_ws[0], "libcuda.so.1");
+  EXPECT_EQ(cu_ws[1], "libcuda.so");
+  EXPECT_EQ(cu_ws[2], "/run/opengl-driver/lib/libcuda.so.1");
+
+  // 4. OpenSharedLibraryWithFallbacks returns nullptr cleanly when all candidates are absent.
+  constexpr std::array<std::string_view, 2> kBogusLibs{
+      "libopenpico_nonexistent_1.so.99",
+      "/nonexistent/libopenpico_nonexistent_2.so",
+  };
+  EXPECT_EQ(OpenSharedLibraryWithFallbacks("OPENPICO_TEST_UNSET_LIB_VAR", kBogusLibs), nullptr);
+}
+
+TEST(EncoderProbeTest, SelectVaapiRenderNodePrefersMatchingCodecAndBitDepth) {
+  GpuEncoderCapability nv{};
+  nv.render_node = "/dev/dri/renderD128";
+  nv.driver_name = "nvidia";
+  nv.backend = EncoderBackendType::kNvenc;
+  nv.supports_h264 = true;
+  nv.supports_hevc_8bit = true;
+  nv.supports_hevc_10bit = true;
+
+  GpuEncoderCapability intel_h264_only{};
+  intel_h264_only.render_node = "/dev/dri/renderD129";
+  intel_h264_only.driver_name = "i915";
+  intel_h264_only.backend = EncoderBackendType::kVaapi;
+  intel_h264_only.supports_h264 = true;
+
+  GpuEncoderCapability amd_hevc10{};
+  amd_hevc10.render_node = "/dev/dri/renderD130";
+  amd_hevc10.driver_name = "amdgpu";
+  amd_hevc10.backend = EncoderBackendType::kVaapi;
+  amd_hevc10.supports_h264 = true;
+  amd_hevc10.supports_hevc_8bit = true;
+  amd_hevc10.supports_hevc_10bit = true;
+
+  const std::vector<GpuEncoderCapability> caps{nv, intel_h264_only, amd_hevc10};
+
+  // Explicit preferred node is always honored verbatim.
+  EXPECT_EQ(SelectVaapiRenderNode(caps, "/dev/dri/renderD129", common::VideoCodecType::kH265,
+                                  common::VideoBitDepth::k10Bit),
+            "/dev/dri/renderD129");
+
+  // H.264 8-bit selects first matching VA-API node (never NVENC renderD128).
+  EXPECT_EQ(SelectVaapiRenderNode(caps, "", common::VideoCodecType::kH264,
+                                  common::VideoBitDepth::k8Bit),
+            "/dev/dri/renderD129");
+
+  // HEVC 8-bit & 10-bit skip H.264-only Intel node and pick AMD renderD130!
+  EXPECT_EQ(SelectVaapiRenderNode(caps, "", common::VideoCodecType::kH265,
+                                  common::VideoBitDepth::k8Bit),
+            "/dev/dri/renderD130");
+  EXPECT_EQ(SelectVaapiRenderNode(caps, "", common::VideoCodecType::kH265,
+                                  common::VideoBitDepth::k10Bit),
+            "/dev/dri/renderD130");
+
+  // Unmatched codec falls back gracefully to first VA-API node, and empty caps -> "".
+  EXPECT_EQ(SelectVaapiRenderNode(caps, "", common::VideoCodecType::kAv1,
+                                  common::VideoBitDepth::k8Bit),
+            "/dev/dri/renderD129");
+  EXPECT_EQ(SelectVaapiRenderNode({nv}, "", common::VideoCodecType::kH264,
+                                  common::VideoBitDepth::k8Bit),
+            "");
+}
+
 TEST(SoftwareEncoderTest, EncodesAllCodecsAndBitDepthsWithHotBitrateUpdate) {
   const std::array<std::pair<common::VideoCodecType, common::VideoBitDepth>, 4> configs{{
       {common::VideoCodecType::kH264, common::VideoBitDepth::k8Bit},

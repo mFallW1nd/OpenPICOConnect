@@ -5,6 +5,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
+#if defined(__linux__) && !defined(TCP_NOTSENT_LOWAT)
+#define TCP_NOTSENT_LOWAT 25
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -13,6 +17,7 @@
 #include <future>
 #include <limits>
 #include <random>
+#include <type_traits>
 #include <utility>
 
 #include <boost/asio/bind_executor.hpp>
@@ -108,6 +113,8 @@ struct LinuxTcpInfoUapi {
   uint32_t tcpi_snd_wnd = 0;
 };
 
+static_assert(std::is_standard_layout_v<LinuxTcpInfoUapi>);
+static_assert(std::is_trivially_copyable_v<LinuxTcpInfoUapi>);
 static_assert(offsetof(LinuxTcpInfoUapi, tcpi_retransmits) == 2U);
 static_assert(offsetof(LinuxTcpInfoUapi, tcpi_retransmits) ==
               offsetof(struct tcp_info, tcpi_retransmits));

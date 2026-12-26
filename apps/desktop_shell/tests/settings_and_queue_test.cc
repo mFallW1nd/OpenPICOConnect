@@ -19,6 +19,7 @@
 #include "openpico/shell/asset_resolver.h"
 #include "openpico/shell/cli_args.h"
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/platform_env.h"
 #include "openpico/shell/preload_script.h"
 #include "openpico/shell/service_supervisor.h"
 #include "openpico/shell/settings_store.h"
@@ -1065,6 +1066,131 @@ TEST(AssetResolverTest, ConcurrentMultiThreadedReadsAreThreadSafe) {
     th.join();
   }
   EXPECT_FALSE(failed.load());
+}
+
+TEST(PlatformEnvTest, WebkitNvidiaWaylandMitigationDecisionAndDriverProbe) {
+  EXPECT_TRUE(ShouldDisableWebkitDmabufRenderer("wayland-0", true, std::nullopt, std::nullopt));
+  EXPECT_TRUE(ShouldDisableWebkitDmabufRenderer("wayland-0", true, "", std::nullopt));
+  EXPECT_TRUE(ShouldDisableWebkitDmabufRenderer("wayland-1", true, std::nullopt, "0"));
+
+  // Must NOT disable on X11, non-NVIDIA GPUs, or when explicitly overridden by user.
+  EXPECT_FALSE(ShouldDisableWebkitDmabufRenderer("", true, std::nullopt, std::nullopt));
+  EXPECT_FALSE(ShouldDisableWebkitDmabufRenderer("wayland-0", false, std::nullopt, std::nullopt));
+  EXPECT_FALSE(ShouldDisableWebkitDmabufRenderer("wayland-0", true, "0", std::nullopt));
+  EXPECT_FALSE(ShouldDisableWebkitDmabufRenderer("wayland-0", true, "1", std::nullopt));
+  EXPECT_FALSE(ShouldDisableWebkitDmabufRenderer("wayland-0", true, std::nullopt, "1"));
+
+  ScopedTempDir tmp;
+  const auto missing_mod = tmp.Path() / "no_mod";
+  const auto missing_proc = tmp.Path() / "no_proc";
+  EXPECT_FALSE(HasNvidiaDriverAtPaths(missing_mod, missing_proc));
+
+  const auto fake_mod = tmp.Path() / "nvidia_mod";
+  std::filesystem::create_directories(fake_mod);
+  EXPECT_TRUE(HasNvidiaDriverAtPaths(fake_mod, missing_proc));
+
+  const auto fake_proc = tmp.Path() / "nvidia_version";
+  {
+    std::ofstream ofs(fake_proc);
+    ofs << "NVRM version: 570.124\n";
+  }
+  EXPECT_TRUE(HasNvidiaDriverAtPaths(missing_mod, fake_proc));
+}
+
+TEST(PlatformEnvTest, SystemdAndJournalctlRuntimeDetectionAndNonSystemdFallback) {
+  ScopedTempDir tmp;
+  const auto marker = tmp.Path() / "systemd_run";
+  const auto bin_dir = tmp.Path() / "bin";
+  std::filesystem::create_directories(bin_dir);
+
+  // Non-systemd host (no /run/systemd/system marker).
+  EXPECT_FALSE(HasSystemdUserRuntime(marker, bin_dir.string()));
+  EXPECT_FALSE(HasJournalctlRuntime(marker, bin_dir.string()));
+
+  // Marker exists, but systemctl is missing or non-executable.
+  std::filesystem::create_directories(marker);
+  EXPECT_FALSE(HasSystemdUserRuntime(marker, bin_dir.string()));
+  const auto systemctl_bin = bin_dir / "systemctl";
+  {
+    std::ofstream ofs(systemctl_bin);
+    ofs << "#!/bin/sh\nexit 0\n";
+  }
+  ASSERT_EQ(::chmod(systemctl_bin.c_str(), 0644), 0);
+  EXPECT_FALSE(HasSystemdUserRuntime(marker, bin_dir.string()));
+
+  // Executable systemctl enables systemd user runtime; journalctl checked independently.
+  ASSERT_EQ(::chmod(systemctl_bin.c_str(), 0755), 0);
+  const std::string path_env = "/nonexistent:" + bin_dir.string();
+  EXPECT_TRUE(HasSystemdUserRuntime(marker, path_env));
+  EXPECT_FALSE(HasJournalctlRuntime(marker, path_env));
+
+  const auto journalctl_bin = bin_dir / "journalctl";
+  {
+    std::ofstream ofs(journalctl_bin);
+    ofs << "#!/bin/sh\nexit 0\n";
+  }
+  ASSERT_EQ(::chmod(journalctl_bin.c_str(), 0755), 0);
+  EXPECT_TRUE(HasJournalctlRuntime(marker, path_env));
+}
+
+TEST(VirtualDisplayQueueTest, DeterministicStdSortOrderingParityPreservesRelativeOrder) {
+  VirtualDisplayQueue q;
+  ASSERT_TRUE(q.Enqueue(VirtualDisplayRequestItem{"req-ord", 60, 501, false}).has_value());
+
+  // Interleave events across ranks and same-rank FIFO peers.
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayConnectedStateEvent",
+                                R"({"display_info":{"display_id":"99"}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateMainDisplayEvent",
+                                R"({"display_info":[{"display_id":"1"}]})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayLayoutEvent",
+                                R"({"display_info":{"display_id":"20","origin_x":100}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayEvent",
+                                R"({"add_flag":true,"display_info":{"display_id":"30"}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayEvent",
+                                R"({"add_flag":false,"display_info":{"display_id":"10"}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayEvent",
+                                R"({"add_flag":false,"display_info":{"display_id":"11"}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayEvent",
+                                R"({"add_flag":true,"display_info":{"display_id":"31"}})")
+                   .has_value());
+  EXPECT_FALSE(q.InterceptEvent("UpdateDisplayLayoutEvent",
+                                R"({"display_info":{"display_id":"21","origin_x":200}})")
+                   .has_value());
+
+  const auto batch =
+      q.OnAddCompleted(R"({"request_id":"req-ord","result":"kResultSuccess"})", true, 500);
+  ASSERT_TRUE(batch.has_value());
+  ASSERT_EQ(batch->ordered_events.size(), 8U);
+  EXPECT_NE(batch->ordered_events[0].contents.find("\"10\""), std::string::npos);
+  EXPECT_NE(batch->ordered_events[1].contents.find("\"11\""), std::string::npos);
+  EXPECT_NE(batch->ordered_events[2].contents.find("\"30\""), std::string::npos);
+  EXPECT_NE(batch->ordered_events[3].contents.find("\"31\""), std::string::npos);
+  EXPECT_EQ(batch->ordered_events[4].type, "UpdateDisplayConnectedStateEvent");
+  EXPECT_NE(batch->ordered_events[5].contents.find("\"20\""), std::string::npos);
+  EXPECT_NE(batch->ordered_events[6].contents.find("\"21\""), std::string::npos);
+  EXPECT_EQ(batch->ordered_events[7].type, "UpdateMainDisplayEvent");
+
+  // Also verify SelectBestLocalNetwork preserves original order on equal score & interface name.
+  base::LocalInterfaceInfo iface_a{};
+  iface_a.name = "eth0";
+  iface_a.ipv4 = "192.168.1.50";
+  iface_a.is_wireless = false;
+  iface_a.is_default_route = true;
+  base::LocalInterfaceInfo iface_b{};
+  iface_b.name = "eth0";
+  iface_b.ipv4 = "192.168.1.51";
+  iface_b.is_wireless = false;
+  iface_b.is_default_route = true;
+  const auto net = LinuxServiceSupervisor::SelectBestLocalNetwork({iface_a, iface_b});
+  ASSERT_EQ(net.ipv4_addresses.size(), 2U);
+  EXPECT_EQ(net.ipv4_addresses[0], "192.168.1.50");
+  EXPECT_EQ(net.ipv4_addresses[1], "192.168.1.51");
 }
 
 }  // namespace

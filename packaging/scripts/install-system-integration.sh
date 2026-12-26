@@ -100,6 +100,7 @@ render_template() {
 }
 
 UDEV_SRC="${PACKAGING_DIR}/udev/99-pico-vr.rules"
+MODULES_LOAD_SRC="${PACKAGING_DIR}/modules-load/openpico-uinput.conf"
 SERVICE_TMPL="${PACKAGING_DIR}/systemd/openpico-server.service.in"
 DESKTOP_TMPL="${PACKAGING_DIR}/desktop/openpico-connect.desktop.in"
 ICON_SRC="${PACKAGING_DIR}/icons/openpico-connect.svg"
@@ -108,12 +109,15 @@ ICON_SRC="${PACKAGING_DIR}/icons/openpico-connect.svg"
 if [[ ! -f "${UDEV_SRC}" && -f "${PREFIX%/}/lib/udev/rules.d/99-pico-vr.rules" ]]; then
   UDEV_SRC="${PREFIX%/}/lib/udev/rules.d/99-pico-vr.rules"
 fi
+if [[ ! -f "${MODULES_LOAD_SRC}" && -f "${PREFIX%/}/lib/modules-load.d/openpico-uinput.conf" ]]; then
+  MODULES_LOAD_SRC="${PREFIX%/}/lib/modules-load.d/openpico-uinput.conf"
+fi
 if [[ ! -f "${ICON_SRC}" && -f "${PREFIX%/}/share/icons/hicolor/scalable/apps/openpico-connect.svg" ]]; then
   ICON_SRC="${PREFIX%/}/share/icons/hicolor/scalable/apps/openpico-connect.svg"
 fi
 
 # ------------------------------------------------------------------------------
-# 1. System udev rules (/etc/udev/rules.d/99-pico-vr.rules)
+# 1. System udev rules (/etc/udev/rules.d/99-pico-vr.rules) & uinput autoload
 # ------------------------------------------------------------------------------
 if [[ "${INSTALL_UDEV}" -eq 1 ]]; then
   if [[ ! -f "${UDEV_SRC}" ]]; then
@@ -121,38 +125,59 @@ if [[ "${INSTALL_UDEV}" -eq 1 ]]; then
     exit 1
   fi
   UDEV_DST="/etc/udev/rules.d/99-pico-vr.rules"
-  SYSTEM_DEB_UDEV="/usr/lib/udev/rules.d/99-pico-vr.rules"
-  if [[ -f "${SYSTEM_DEB_UDEV}" && ! -f "${UDEV_DST}" ]]; then
-    echo "Note: ${SYSTEM_DEB_UDEV} already installed by package; skipping duplicate ${UDEV_DST}."
-    if command -v udevadm >/dev/null 2>&1; then
-      if [[ "${EUID}" -eq 0 ]]; then
-        run_cmd udevadm control --reload-rules
-        run_cmd udevadm trigger --subsystem-match=usb
-        run_cmd udevadm trigger --subsystem-match=misc --sysname-match=uinput
-      elif command -v sudo >/dev/null 2>&1; then
-        run_cmd sudo udevadm control --reload-rules
-        run_cmd sudo udevadm trigger --subsystem-match=usb
-        run_cmd sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
+  SYSTEM_PKG_UDEV="/usr/lib/udev/rules.d/99-pico-vr.rules"
+  MODULES_LOAD_DST="/etc/modules-load.d/openpico-uinput.conf"
+  SYSTEM_PKG_MODULES_LOAD="/usr/lib/modules-load.d/openpico-uinput.conf"
+
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -f "${SYSTEM_PKG_UDEV}" && ! -f "${UDEV_DST}" ]]; then
+      echo "Note: ${SYSTEM_PKG_UDEV} already installed by package; skipping duplicate ${UDEV_DST}."
+    else
+      run_cmd install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
+    fi
+    if [[ -f "${MODULES_LOAD_SRC}" ]]; then
+      if [[ -f "${SYSTEM_PKG_MODULES_LOAD}" && ! -f "${MODULES_LOAD_DST}" ]]; then
+        echo "Note: ${SYSTEM_PKG_MODULES_LOAD} already installed by package; skipping duplicate ${MODULES_LOAD_DST}."
+      else
+        run_cmd install -Dm644 "${MODULES_LOAD_SRC}" "${MODULES_LOAD_DST}"
       fi
     fi
-  elif [[ "${EUID}" -eq 0 ]]; then
-    run_cmd install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
+    if command -v modprobe >/dev/null 2>&1; then
+      run_cmd modprobe uinput || true
+    fi
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd udevadm control --reload-rules
       run_cmd udevadm trigger --subsystem-match=usb
       run_cmd udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    run_cmd sudo install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
+    if [[ -f "${SYSTEM_PKG_UDEV}" && ! -f "${UDEV_DST}" ]]; then
+      echo "Note: ${SYSTEM_PKG_UDEV} already installed by package; skipping duplicate ${UDEV_DST}."
+    else
+      run_cmd sudo install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
+    fi
+    if [[ -f "${MODULES_LOAD_SRC}" ]]; then
+      if [[ -f "${SYSTEM_PKG_MODULES_LOAD}" && ! -f "${MODULES_LOAD_DST}" ]]; then
+        echo "Note: ${SYSTEM_PKG_MODULES_LOAD} already installed by package; skipping duplicate ${MODULES_LOAD_DST}."
+      else
+        run_cmd sudo install -Dm644 "${MODULES_LOAD_SRC}" "${MODULES_LOAD_DST}"
+      fi
+    fi
+    if command -v modprobe >/dev/null 2>&1; then
+      run_cmd sudo modprobe uinput || true
+    fi
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd sudo udevadm control --reload-rules
       run_cmd sudo udevadm trigger --subsystem-match=usb
       run_cmd sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   else
-    echo "Warning: neither root nor sudo available; install udev rules manually:" >&2
+    echo "Warning: neither root nor sudo available; install udev/modules-load rules manually:" >&2
     echo "  install -Dm644 '${UDEV_SRC}' '${UDEV_DST}'" >&2
-    echo "  udevadm control --reload-rules && udevadm trigger --subsystem-match=usb" >&2
+    if [[ -f "${MODULES_LOAD_SRC}" ]]; then
+      echo "  install -Dm644 '${MODULES_LOAD_SRC}' '${MODULES_LOAD_DST}'" >&2
+    fi
+    echo "  modprobe uinput && udevadm control --reload-rules && udevadm trigger --subsystem-match=usb" >&2
   fi
 fi
 
@@ -212,11 +237,13 @@ if [[ "${INSTALL_USER_FILES}" -eq 1 ]]; then
     run_cmd gtk-update-icon-cache -f -t "${XDG_DATA_HOME}/icons/hicolor"
   fi
 
-  if command -v systemctl >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     run_cmd systemctl --user daemon-reload
     if [[ "${ENABLE_SYSTEMD}" -eq 1 ]]; then
       run_cmd systemctl --user enable --now openpico-server.service
     fi
+  elif command -v systemctl >/dev/null 2>&1; then
+    echo "Note: systemd is not active (/run/systemd/system missing); skipping systemctl --user."
   fi
 fi
 

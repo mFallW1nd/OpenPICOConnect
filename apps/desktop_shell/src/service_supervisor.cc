@@ -25,6 +25,7 @@
 
 #include "openpico/capture/system_info.h"
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/platform_env.h"
 #include "openpico/shell/webkit_ipc_codec.h"
 
 namespace openpico::shell {
@@ -809,7 +810,9 @@ bool LinuxServiceSupervisor::IsPipeConnectable() const {
 }
 
 bool LinuxServiceSupervisor::IsSystemdUnitActive() const {
-  if (daemon_unit_.empty()) return false;
+  if (daemon_unit_.empty() || !HasSystemdUserRuntime()) {
+    return false;
+  }
   return RunCommandNoShell({"systemctl", "--user", "is-active", "--quiet", daemon_unit_}) == 0;
 }
 
@@ -863,7 +866,7 @@ ServiceStatusSnapshot LinuxServiceSupervisor::ProbeServiceStatus() {
 
 ServiceStatusSnapshot LinuxServiceSupervisor::RestartOrStartDaemon() {
   bool started = false;
-  if (!daemon_unit_.empty()) {
+  if (!daemon_unit_.empty() && HasSystemdUserRuntime()) {
     if (RunCommandNoShell({"systemctl", "--user", "restart", daemon_unit_}, 5000) == 0) {
       started = true;
     }
@@ -1247,13 +1250,17 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
 LocalNetworkSnapshot LinuxServiceSupervisor::SelectBestLocalNetwork(
     const std::vector<base::LocalInterfaceInfo>& interfaces) {
   LocalNetworkSnapshot snap;
-  std::vector<const base::LocalInterfaceInfo*> usable;
+  struct IndexedInterface {
+    const base::LocalInterfaceInfo* iface = nullptr;
+    size_t original_index = 0;
+  };
+  std::vector<IndexedInterface> usable;
   usable.reserve(interfaces.size());
-  for (const auto& iface : interfaces) {
-    if (IsFilteredLanIp(iface.ipv4)) {
+  for (size_t i = 0; i < interfaces.size(); ++i) {
+    if (IsFilteredLanIp(interfaces[i].ipv4)) {
       continue;
     }
-    usable.push_back(&iface);
+    usable.push_back(IndexedInterface{.iface = &interfaces[i], .original_index = i});
   }
 
   // Prioritize default-route physical Ethernet, then wired private LAN, then Wi-Fi private LAN.
@@ -1264,15 +1271,17 @@ LocalNetworkSnapshot LinuxServiceSupervisor::SelectBestLocalNetwork(
     if (IsPrivateLanIp(iface->ipv4)) s += 2;
     return s;
   };
-  std::stable_sort(usable.begin(), usable.end(),
-                   [&](const base::LocalInterfaceInfo* a, const base::LocalInterfaceInfo* b) {
-                     const int sa = score(a);
-                     const int sb = score(b);
-                     if (sa != sb) return sa > sb;
-                     return a->name < b->name;
-                   });
+  std::sort(usable.begin(), usable.end(),
+            [&](const IndexedInterface& a, const IndexedInterface& b) {
+              const int sa = score(a.iface);
+              const int sb = score(b.iface);
+              if (sa != sb) return sa > sb;
+              if (a.iface->name != b.iface->name) return a.iface->name < b.iface->name;
+              return a.original_index < b.original_index;
+            });
 
-  for (const auto* iface : usable) {
+  for (const auto& item : usable) {
+    const auto* iface = item.iface;
     if (std::find(snap.ipv4_addresses.begin(), snap.ipv4_addresses.end(), iface->ipv4) ==
         snap.ipv4_addresses.end()) {
       snap.ipv4_addresses.push_back(iface->ipv4);
@@ -1405,16 +1414,20 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchiveWithDiagnostics(
       {server_unit, "PICO_Connect_logs/logs/openpico-server.journal.log"},
       {"openpico-connect-gui.service", "PICO_Connect_logs/logs/openpico-connect-gui.journal.log"},
   }};
-  for (const auto& [unit, arc_path] : journal_targets) {
-    const auto cap = CaptureCommandStdoutNoShell(
-        {"journalctl", "--user", "-u", unit, "-n", "2000", "--no-pager"}, kMaxJournalBytes,
-        kJournalTimeoutMs);
-    if (cap.ok && !cap.output.empty()) {
-      entries.emplace_back(arc_path, cap.output);
-      ++copied;
-    } else {
-      issues.push_back("journalctl unavailable or empty for " + unit);
+  if (HasJournalctlRuntime()) {
+    for (const auto& [unit, arc_path] : journal_targets) {
+      const auto cap = CaptureCommandStdoutNoShell(
+          {"journalctl", "--user", "-u", unit, "-n", "2000", "--no-pager"}, kMaxJournalBytes,
+          kJournalTimeoutMs);
+      if (cap.ok && !cap.output.empty()) {
+        entries.emplace_back(arc_path, cap.output);
+        ++copied;
+      } else {
+        issues.push_back("journalctl unavailable or empty for " + unit);
+      }
     }
+  } else {
+    issues.push_back("systemd/journalctl unavailable on this host");
   }
 
   nlohmann::json file_list = nlohmann::json::array();

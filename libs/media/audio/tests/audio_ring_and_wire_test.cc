@@ -676,6 +676,25 @@ TEST(AudioRingAndWireTest, Avx2VsScalarPcmConversionsAndGainBitExactParity) {
       ASSERT_EQ(g_simd, g_ref) << "ApplyGainS16 mismatch len=" << len << " gain=" << g;
     }
   }
+
+  // Exercise misaligned 2-byte/4-byte-offset spans to verify __m256i_u / __m128i_u UBSan safety.
+  std::vector<float> f_unaligned(65, 0.25F);
+  std::vector<int16_t> s_unaligned(65, 12345);
+  std::vector<int16_t> s_ref(64, 0);
+  std::vector<float> f_ref(64, 0.0F);
+  auto f_sub = std::span<float>(f_unaligned).subspan(1u, 64u);
+  auto s_sub = std::span<int16_t>(s_unaligned).subspan(1u, 64u);
+  ConvertF32ToS16(f_sub, s_sub, 0.8F);
+  detail::ConvertF32ToS16Scalar(f_sub, s_ref, 0.8F);
+  EXPECT_TRUE(std::equal(s_sub.begin(), s_sub.end(), s_ref.begin()));
+  ConvertS16ToF32(s_sub, f_sub, 0.9F);
+  detail::ConvertS16ToF32Scalar(s_sub, f_ref, 0.9F);
+  for (size_t i = 0; i < 64u; ++i) {
+    EXPECT_NEAR(f_sub[i], f_ref[i], 1e-6F);
+  }
+  ApplyGainS16(s_sub, 0.5F);
+  detail::ApplyGainS16Scalar(s_ref, 0.5F);
+  EXPECT_TRUE(std::equal(s_sub.begin(), s_sub.end(), s_ref.begin()));
 }
 
 }  // namespace

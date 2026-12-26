@@ -19,8 +19,8 @@
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
-  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
-  <img src="https://img.shields.io/badge/Tests-390%20Passing-08CB6D.svg" alt="Tests: 390 Passing" />
+  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
+  <img src="https://img.shields.io/badge/Tests-405%20Passing-08CB6D.svg" alt="Tests: 405 Passing" />
 </p>
 
 ---
@@ -67,7 +67,7 @@
 |---|---|---|
 | **头显端兼容性** | 头显原装 PICO 互联 | **100% 兼容头显原装 PICO 互联**（零侧载、零 Root、开箱即连） |
 | **Linux 平台支持** | 无官方支持 | **原生 Linux**（Wayland 优先 + X11 回退、`systemd --user`、`udev`） |
-| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `34.72 KiB`**，零 Electron） |
+| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb` / `.rpm` / Arch `PKGBUILD`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `32.61 KiB`**，零 Electron） |
 | **4K 硬件编码** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC**（RTX 3060 实测 4K HEVC **`7.69 ms` / 130 FPS**、HEVC 10-bit `7.81 ms`）+ **AMD/Intel VA-API** + BT.709 全范围 VUI + 250 ms VBV 与 Spatial AQ |
 | **Wayland 采屏与反控** | 不适用 | **GNOME ScreenCast v5 + PipeWire** + 零拷贝 `memfd` 跨进程通道 + **双 `/dev/uinput` Smart Type 键鼠反控** + `wl-clipboard` |
 | **虚拟音频** | CoreAudio HAL / Windows 驱动 | **纯用户态 PipeWire** 48 kHz 虚拟扬声器与麦克风（完整支持 `头显`/`电脑`/`同时输出`）+ 崩溃自动恢复默认设备 |
@@ -77,29 +77,28 @@
 
 ---
 
-## 兼容性矩阵
+## Linux 全平台兼容性矩阵
 
 | 类别 | 状态 | 说明 |
 |---|---|---|
 | **PICO Space Pro（`swan`）** | **核心目标 — 真机实测通过** | 已在 Ubuntu Wayland + RTX 3060 + PipeWire + 双 `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit 完整真机验证（原装 PICO 互联 `v20.6.7`） |
 | **其他 PICO 头显** | 协议兼容 | **PICO 4 Ultra**、**PICO 4**、**PICO Neo3**（兼容原装 PICO 互联 `v20.6.x` 协议） |
+| **Linux 发行版** | 原生安装包与源码 | **Ubuntu 22.04–26.04**、**Debian 12/13**（`.deb`）、**Fedora 40–43**、**openSUSE Tumbleweed**（`.rpm`，Fedora 41 CI 验证）、**Arch / CachyOS / SteamOS**（[`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)）、**NixOS**（源码构建） |
+| **桌面合成器与显示栈** | 实测通过 / 支持 | **GNOME Wayland**（Ubuntu 26.04 / GNOME 49 真机实测通过）、**KDE Plasma 6**、**Hyprland**、**Sway / wlroots**、**COSMIC**、**X11**（`XShm` / `XRandR` / `XTest`） |
 | **显卡与硬件编码** | 实测通过 | **NVIDIA**（NVENC H.264 / HEVC 8-bit &amp; 10-bit / Ada+ AV1，运行时 `dlopen` 加载，RTX 3060 实测通过）、**AMD**（VA-API H.264 / HEVC，RDNA/VCN 实测通过）、**Intel**（VA-API） |
-| **桌面环境** | 实测通过 / 支持 | **GNOME Wayland**（Ubuntu 26.04 / GNOME 49 真机实测通过）、**KDE Plasma Wayland**、**X11**（`XShm` / `XRandR` / `XTest`） |
-| **音频栈** | 实测通过 | **PipeWire + WirePlumber**（48 kHz 立体声 S16LE 虚拟扬声器与麦克风，零内核驱动） |
-| **Linux 发行版** | 支持 | **Ubuntu 24.04 / 26.04**、**Debian**（提供 CPack `.deb`）、**Fedora** 与 **Arch Linux**（源码构建） |
+| **音频与输入栈** | 实测通过 | **PipeWire + WirePlumber**（48 kHz 立体声 S16LE 虚拟扬声器与麦克风）· **双 `/dev/uinput`**（全发行版通用 `uaccess` + `modules-load.d`）/ **`libei`** / **`XTest`** |
 
 ---
 
 ## 30 秒快速上手
 
-### 方式一：安装 `.deb` 包（Ubuntu / Debian）
+### 方式一：Ubuntu / Debian / Linux Mint / Pop!_OS（`.deb`）
 
-从 [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) 下载最新 `openpicoconnect_*.deb`（或按下方步骤从源码打包）：
+从 [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) 下载最新 `openpicoconnect_*.deb`：
 
 ```bash
-# 1. 安装守护进程、CLI、桌面客户端、30 组 PICO USB + /dev/uinput udev 规则与 systemd 用户服务
-sudo dpkg -i openpicoconnect_0.1.0_amd64.deb
-sudo apt-get install -f -y
+# 1. 安装守护进程、CLI、桌面端、通用 uaccess udev 规则、uinput 自动加载配置与 systemd 用户服务
+sudo apt install ./openpicoconnect_1.0.0_amd64.deb
 
 # 2. 运行硬件与编码管线深度自检（含实时 NVENC/VA-API 强制 IDR -> ffmpeg 解码校验与 VPN 路由检测）
 openpico-cli doctor --deep
@@ -113,26 +112,62 @@ systemctl --user enable --now openpico-server.service
 openpico-connect
 ```
 
+### 方式二：Fedora / openSUSE（`.rpm`）
+
+从 [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) 下载最新 `openpicoconnect-*.rpm`：
+
+```bash
+# Fedora 40-43
+sudo dnf install ./openpicoconnect-1.0.0-1.x86_64.rpm
+
+# openSUSE Tumbleweed
+sudo zypper install --allow-unsigned-rpm ./openpicoconnect-1.0.0-1.x86_64.rpm
+
+# 自检并启动服务与客户端
+openpico-cli doctor --deep
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
+### 方式三：Arch Linux / CachyOS / EndeavourOS / SteamOS（`PKGBUILD`）
+
+```bash
+# 使用仓库自带的 Apache-2.0 Arch PKGBUILD 原生构建并安装
+cd packaging/arch
+makepkg -si
+
+# 启动服务与客户端
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
 随后在头显内打开原装 **PICO 互联** 应用，即可在局域网或 USB-C 连接下直接发现并连接你的 Linux 电脑。
 
 <details>
-<summary><strong>方式二：从源码构建、生成 .deb / .tar.gz 与运行完整测试</strong></summary>
+<summary><strong>方式四：全发行版源码构建、一键安装依赖、生成 .deb / .rpm / .tar.gz 与完整测试</strong></summary>
 
-#### 1. 构建 C++23 核心守护进程、CLI 与桌面壳
+#### 1. 一键安装构建/运行依赖（自动识别 `apt` / `dnf` / `pacman` / `zypper`）
 ```bash
-cmake --preset release
-cmake --build --preset release
+# 先预览计划执行的包管理器命令，再一键安装（仅运行依赖可传 --mode runtime）
+./packaging/scripts/install-deps.sh --dry-run
+./packaging/scripts/install-deps.sh --mode build --yes
 ```
 
-#### 2. 构建前端界面（`ui/dist/`）
+#### 2. 构建 C++23 核心守护进程、CLI 与桌面壳
+```bash
+cmake --preset release
+cmake --build --preset release -j"$(nproc)"
+```
+
+#### 3. 构建前端界面（`ui/dist/`）
 ```bash
 cd ui
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
 cd ..
 ```
 
-#### 3. 本地免安装运行
+#### 4. 本地免安装运行
 ```bash
 # 硬件自检与一键最佳配置预览
 ./build/release/apps/cli/openpico-cli doctor --deep
@@ -145,25 +180,26 @@ cd ..
 ./build/release/apps/desktop_shell/openpico-connect --ui-dir ui/dist
 ```
 
-#### 4. 系统集成与打包（`.deb` / `.tar.gz`）
+#### 5. 系统集成与多格式打包（`.deb` / `.rpm` / `.tar.gz`）
 ```bash
-# 安装 udev 规则、systemd --user 服务与桌面快捷方式
+# 安装 udev 规则、modules-load.d uinput 自动加载配置、systemd --user 服务与桌面快捷方式
 ./packaging/scripts/install-system-integration.sh --dry-run
 ./packaging/scripts/install-system-integration.sh
 
-# 使用 CPack 生成 .deb 与 .tar.gz
+# 使用 CPack 生成 .deb / .tar.gz / .rpm
 cmake --preset release -B build/pkg -DCMAKE_INSTALL_PREFIX=/usr
-cmake --build build/pkg
-(cd build/pkg && cpack -G "TGZ;DEB")
+cmake --build build/pkg -j"$(nproc)"
+(cd build/pkg && cpack -G "TGZ;DEB")   # Debian / Ubuntu
+(cd build/pkg && cpack -G "RPM")       # Fedora / openSUSE（需安装 rpm-build）
 ```
 
-#### 5. 全套测试、Sanitizer 与静态检查（`371` 项自动化测试）
+#### 6. 全套测试、Sanitizer 与静态检查（`405` 项自动化测试）
 ```bash
 # 统一本地 CI 门禁（--quick: lint + debug + UI；--full: lint + 4 套 C++ 预设 + UI + 烟测 + CPack）
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# 单项验证（347 项 C++ GTest 含双进程 ffmpeg 解码端到端 + 24 项 UI Vitest）
+# 静态检查（同时在 GitHub Actions 验证 GCC 14、Clang 18 与 Fedora 41）
 ./scripts/lint.sh
 ```
 </details>

@@ -20,8 +20,10 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
       [ -d "$d" ] && gtk-update-icon-cache -q -f -t "$d" >/dev/null 2>&1 || true
     done
   fi
-  echo "OpenPICOConnect removed. If openpico-server.service was enabled for your user, run:"
-  echo "  systemctl --user disable --now openpico-server.service && systemctl --user daemon-reload"
+  if [ -d /run/systemd/system ]; then
+    echo "OpenPICOConnect removed. If openpico-server.service was enabled for your user, run:"
+    echo "  systemctl --user disable --now openpico-server.service && systemctl --user daemon-reload"
+  fi
 fi
 
 exit 0

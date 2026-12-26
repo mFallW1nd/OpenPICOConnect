@@ -318,7 +318,7 @@ std::vector<BufferedJsonEvent> VirtualDisplayQueue::CompactAndOrderEvents(
     });
   }
 
-  std::stable_sort(kept.begin(), kept.end(), [](const RankedEvent& a, const RankedEvent& b) {
+  std::sort(kept.begin(), kept.end(), [](const RankedEvent& a, const RankedEvent& b) {
     if (a.rank != b.rank) return a.rank < b.rank;
     if (a.sub_rank != b.sub_rank) return a.sub_rank < b.sub_rank;
     return a.original_index < b.original_index;

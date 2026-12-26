@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "openpico/capture/gpu_monitor.h"
+#include "openpico/capture/wayland_display_probe.h"
 
 #if defined(OPENPICO_HAS_LIBVA) && defined(OPENPICO_HAS_LIBVA_DRM)
 #include <va/va.h>
@@ -40,17 +41,19 @@ std::string ReadFirstLine(const std::filesystem::path& path) {
 std::string ParseOsReleaseKey(std::string_view key) {
   std::ifstream in("/etc/os-release");
   if (!in.is_open()) return {};
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return detail::ParseOsReleaseValueFromText(content, key);
+}
+
+bool UeventHasWlanDevtype(const std::filesystem::path& uevent_path) {
+  std::ifstream in(uevent_path);
+  if (!in.is_open()) return false;
   std::string line;
-  const std::string prefix = std::string(key) + "=";
   while (std::getline(in, line)) {
-    if (!line.starts_with(prefix)) continue;
-    std::string val = line.substr(prefix.size());
-    if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
-      val = val.substr(1, val.size() - 2);
-    }
-    return val;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == "DEVTYPE=wlan") return true;
   }
-  return {};
+  return false;
 }
 
 // Runtime NVML architecture probe for accurate NVENC codec capability reporting (ADR-0003 §4.1).
@@ -153,6 +156,7 @@ bool ProbeVaapiCodecs(bool* avc, bool* hevc, bool* av1) {
             }
             if (!has_enc) continue;
             any = true;
+            (void)av1;
             switch (profiles[static_cast<size_t>(p)]) {
               case VAProfileH264Main:
               case VAProfileH264High:
@@ -168,8 +172,6 @@ bool ProbeVaapiCodecs(bool* avc, bool* hevc, bool* av1) {
               case VAProfileAV1Profile1:
                 *av1 = true;
                 break;
-#else
-              (void)av1;
 #endif
               default:
                 break;
@@ -324,7 +326,8 @@ int32_t SystemInfo::GetSystemNetType(std::string_view ip) {
   const std::filesystem::path net_dir = std::filesystem::path("/sys/class/net") / matched_ifname;
   std::error_code ec;
   if (std::filesystem::exists(net_dir / "wireless", ec) ||
-      std::filesystem::exists(net_dir / "phy80211", ec)) {
+      std::filesystem::exists(net_dir / "phy80211", ec) ||
+      UeventHasWlanDevtype(net_dir / "uevent")) {
     return kNetTypeOtherOrWifi;
   }
 

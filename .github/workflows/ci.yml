@@ -76,20 +76,41 @@ jobs:
           if-no-files-found: error
 
   cpp:
-    name: C++23 Build & Tests (${{ matrix.preset }})
+    name: C++23 Build & Tests (${{ matrix.compiler }} / ${{ matrix.preset }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        preset: [debug, release, asan-ubsan]
+        include:
+          - compiler: gcc-14
+            preset: debug
+            cc: gcc-14
+            cxx: g++-14
+          - compiler: gcc-14
+            preset: release
+            cc: gcc-14
+            cxx: g++-14
+          - compiler: gcc-14
+            preset: asan-ubsan
+            cc: gcc-14
+            cxx: g++-14
+          - compiler: clang-18
+            preset: debug
+            cc: clang-18
+            cxx: clang++-18
     steps:
       - uses: actions/checkout@v7
       - name: Install C++23 & Linux platform dependencies
         run: |
           sudo apt-get update
+          extra_compiler_pkgs=()
+          if [[ "${{ matrix.compiler }}" == "clang-18" ]]; then
+            extra_compiler_pkgs+=(clang-18)
+          fi
           sudo apt-get install -y --no-install-recommends \
             g++-14 \
             gcc-14 \
+            "${extra_compiler_pkgs[@]}" \
             cmake \
             ninja-build \
             pkg-config \
@@ -128,16 +149,16 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
-            ccache-${{ runner.os }}-${{ matrix.preset }}-
-      - name: Configure (${{ matrix.preset }}, C++23, -Werror)
+            ccache-${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.preset }}-
+      - name: Configure (${{ matrix.compiler }}, ${{ matrix.preset }}, C++23, -Werror)
         run: |
           ccache --zero-stats --max-size=1G
           cmake --preset "${{ matrix.preset }}" \
-            -DCMAKE_C_COMPILER=gcc-14 \
-            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_CXX_COMPILER="${{ matrix.cxx }}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
@@ -150,7 +171,7 @@ jobs:
         run: xvfb-run -a ctest --preset "${{ matrix.preset }}" --output-on-failure
 
   package:
-    name: Linux Package (.deb, .tar.gz) & Smoke Test
+    name: Ubuntu Package (.deb, .tar.gz) & Smoke Test
     runs-on: ubuntu-24.04
     needs: [ui, cpp]
     steps:
@@ -208,8 +229,8 @@ jobs:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-package-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
-            ccache-${{ runner.os }}-release-
+            ccache-${{ runner.os }}-gcc-14-release-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-${{ runner.os }}-gcc-14-release-
             ccache-${{ runner.os }}-package-
       - name: Configure & Build Release (/usr prefix)
         run: |
@@ -245,6 +266,7 @@ jobs:
             "bin/openpico-connect"
             "lib/systemd/user/openpico-server.service"
             "lib/udev/rules.d/99-pico-vr.rules"
+            "lib/modules-load.d/openpico-uinput.conf"
             "share/applications/openpico-connect.desktop"
             "share/icons/hicolor/scalable/apps/openpico-connect.svg"
             "share/openpicoconnect/ui/index.html"
@@ -272,7 +294,7 @@ jobs:
             sha256sum openpicoconnect_*.deb openpicoconnect-*.tar.gz > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
-      - name: Upload Linux release packages
+      - name: Upload Ubuntu Linux packages
         uses: actions/upload-artifact@v7
         with:
           name: openpicoconnect-linux-amd64
@@ -280,4 +302,159 @@ jobs:
             dist-artifacts/openpicoconnect_*.deb
             dist-artifacts/openpicoconnect-*.tar.gz
             dist-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+  fedora-rpm:
+    name: Fedora 41 Release Build & CPack (.rpm)
+    runs-on: ubuntu-24.04
+    container: fedora:41
+    needs: [ui]
+    steps:
+      - name: Bootstrap checkout tools in Fedora 41 container
+        run: dnf install -y --setopt=install_weak_deps=False git-core tar gzip zstd
+      - uses: actions/checkout@v7
+      - name: Download built UI dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: openpico-ui-dist
+          path: ui/dist
+      - name: Install Fedora 41 C++23, desktop & RPM build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc-c++ \
+            cmake \
+            ninja-build \
+            pkgconf-pkg-config \
+            ccache \
+            rpm-build \
+            file \
+            findutils \
+            which \
+            desktop-file-utils \
+            zlib-devel \
+            boost-devel \
+            protobuf-devel \
+            protobuf-compiler \
+            abseil-cpp-devel \
+            pipewire-devel \
+            pulseaudio-libs-devel \
+            alsa-lib-devel \
+            vulkan-headers \
+            vulkan-loader-devel \
+            libva-devel \
+            libdrm-devel \
+            mesa-libgbm-devel \
+            wayland-devel \
+            libei-devel \
+            libevdev-devel \
+            libX11-devel \
+            libXtst-devel \
+            libXext-devel \
+            libXrandr-devel \
+            libXdamage-devel \
+            glib2-devel \
+            dbus-devel \
+            systemd-devel \
+            openssl-devel \
+            gtk3-devel \
+            webkit2gtk4.1-devel \
+            libayatana-appindicator-gtk3-devel \
+            libusb1-devel \
+            avahi-devel \
+            xorg-x11-server-Xvfb \
+            xorg-x11-xauth
+      - name: Restore Fedora 41 ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.ccache
+          key: ccache-fedora41-rpm-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-fedora41-rpm-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-fedora41-rpm-
+      - name: Configure, Build & Test Release (/usr prefix)
+        run: |
+          ccache --zero-stats --max-size=1G
+          cmake --preset release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ccache --show-stats
+          xvfb-run -a ctest --preset release --output-on-failure
+      - name: Run headless desktop smoke test
+        run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
+      - name: Build & Verify CPack RPM payload, metadata & scripts
+        run: |
+          mkdir -p dist-rpm
+          (
+            cd build/release
+            cpack -G RPM
+          )
+
+          rpm_file=$(find build/release -maxdepth 1 -name 'openpicoconnect-*.rpm' -type f | head -n 1)
+          if [[ -z "${rpm_file}" ]]; then
+            echo "ERROR: CPack failed to generate .rpm" >&2
+            exit 1
+          fi
+
+          required_entries=(
+            "/usr/bin/openpico-server"
+            "/usr/bin/openpico-cli"
+            "/usr/bin/openpico-connect"
+            "/usr/lib/systemd/user/openpico-server.service"
+            "/usr/lib/udev/rules.d/99-pico-vr.rules"
+            "/usr/lib/modules-load.d/openpico-uinput.conf"
+            "/usr/share/applications/openpico-connect.desktop"
+            "/usr/share/icons/hicolor/scalable/apps/openpico-connect.svg"
+            "/usr/share/openpicoconnect/ui/index.html"
+            "/usr/share/doc/openpicoconnect/LICENSE"
+          )
+          rpm_listing="$(rpm -qlp "${rpm_file}")"
+          for entry in "${required_entries[@]}"; do
+            grep -Fxq "${entry}" <<<"${rpm_listing}" || { echo "Missing ${entry} in RPM" >&2; exit 1; }
+          done
+
+          forbidden_dirs=(
+            "/usr"
+            "/usr/bin"
+            "/usr/lib"
+            "/usr/lib64"
+            "/usr/lib/udev"
+            "/usr/lib/udev/rules.d"
+            "/usr/lib/systemd"
+            "/usr/lib/systemd/user"
+            "/usr/lib/modules-load.d"
+            "/usr/share"
+            "/usr/share/applications"
+            "/usr/share/icons"
+          )
+          for fdir in "${forbidden_dirs[@]}"; do
+            if grep -Fxq "${fdir}" <<<"${rpm_listing}"; then
+              echo "ERROR: RPM claims ownership of shared system dir ${fdir}" >&2
+              exit 1
+            fi
+          done
+
+          rpm_info="$(LC_ALL=C rpm -qpi "${rpm_file}")"
+          grep -Fq "openpicoconnect" <<<"${rpm_info}" || { echo "Missing package name in RPM info" >&2; exit 1; }
+          grep -Fq "Apache-2.0" <<<"${rpm_info}" || { echo "Missing Apache-2.0 license in RPM info" >&2; exit 1; }
+
+          rpm_scripts="$(rpm -qp --scripts "${rpm_file}")"
+          grep -Fq "postinstall" <<<"${rpm_scripts}" || { echo "Missing postinstall script in RPM" >&2; exit 1; }
+          grep -Fq "modprobe uinput" <<<"${rpm_scripts}" || { echo "Missing modprobe uinput in RPM postinstall" >&2; exit 1; }
+          grep -Fq "postuninstall" <<<"${rpm_scripts}" || { echo "Missing postuninstall script in RPM" >&2; exit 1; }
+
+          cp "${rpm_file}" dist-rpm/
+          (
+            cd dist-rpm
+            sha256sum openpicoconnect-*.rpm > SHA256SUMS.rpm.txt
+            cat SHA256SUMS.rpm.txt
+          )
+      - name: Upload Fedora RPM package
+        uses: actions/upload-artifact@v7
+        with:
+          name: openpicoconnect-fedora41-x86_64
+          path: |
+            dist-rpm/openpicoconnect-*.rpm
+            dist-rpm/SHA256SUMS.rpm.txt
           if-no-files-found: error

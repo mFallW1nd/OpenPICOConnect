@@ -28,9 +28,11 @@
 
 #include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
+#include "openpico/capture/wayland_display_probe.h"
 #include "openpico/common/enums.h"
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(OPENPICO_FORCE_NO_AVX2) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define OPENPICO_HAS_X86_AVX2_DISPATCH 1
 #else
@@ -38,22 +40,40 @@
 #endif
 
 #if defined(OPENPICO_HAS_GIO) && defined(OPENPICO_HAS_PIPEWIRE)
-#include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <sys/mman.h>
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wshadow"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#if defined(__clang__)
+#define OPENPICO_PW_DIAG_PUSH                                                  \
+  _Pragma("clang diagnostic push")                                             \
+      _Pragma("clang diagnostic ignored \"-Wpedantic\"")                       \
+      _Pragma("clang diagnostic ignored \"-Wconversion\"")                     \
+      _Pragma("clang diagnostic ignored \"-Wsign-conversion\"")                \
+      _Pragma("clang diagnostic ignored \"-Wshadow\"")                         \
+      _Pragma("clang diagnostic ignored \"-Wmissing-field-initializers\"")     \
+      _Pragma("clang diagnostic ignored \"-Wgnu-statement-expression\"")       \
+      _Pragma("clang diagnostic ignored \"-Wc99-extensions\"")                 \
+      _Pragma("clang diagnostic ignored \"-Wzero-length-array\"")              \
+      _Pragma("clang diagnostic ignored \"-Wnested-anon-types\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("clang diagnostic pop")
+#else
+#define OPENPICO_PW_DIAG_PUSH                                                  \
+  _Pragma("GCC diagnostic push")                                               \
+      _Pragma("GCC diagnostic ignored \"-Wpedantic\"")                         \
+      _Pragma("GCC diagnostic ignored \"-Wconversion\"")                       \
+      _Pragma("GCC diagnostic ignored \"-Wsign-conversion\"")                  \
+      _Pragma("GCC diagnostic ignored \"-Wshadow\"")                           \
+      _Pragma("GCC diagnostic ignored \"-Wmissing-field-initializers\"")
+#define OPENPICO_PW_DIAG_POP _Pragma("GCC diagnostic pop")
+#endif
+
+OPENPICO_PW_DIAG_PUSH
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
 #include <spa/param/buffers.h>
 #include <spa/param/video/format-utils.h>
-#pragma GCC diagnostic pop
+OPENPICO_PW_DIAG_POP
 #endif
 
 namespace openpico::capture {
@@ -275,13 +295,13 @@ __attribute__((target("avx2"))) void NormalizeRowBgrxAvx2(const uint8_t* src, ui
       const uint8_t* sp = src + i * 4u;
       uint8_t* dp = dst + i * 4u;
       const __m256i v0 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 0u)), alpha);
       const __m256i v1 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 32u)), alpha);
       const __m256i v2 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 64u)), alpha);
       const __m256i v3 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 96u)), alpha);
       _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
       _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
       _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
@@ -293,23 +313,23 @@ __attribute__((target("avx2"))) void NormalizeRowBgrxAvx2(const uint8_t* src, ui
       const uint8_t* sp = src + i * 4u;
       uint8_t* dp = dst + i * 4u;
       const __m256i v0 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 0u)), alpha);
       const __m256i v1 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 32u)), alpha);
       const __m256i v2 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), alpha);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 64u)), alpha);
       const __m256i v3 =
-          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), alpha);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+          _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 96u)), alpha);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 0u), v0);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 32u), v1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 64u), v2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 96u), v3);
     }
   }
   for (; i + 8u <= pixels; i += 8u) {
-    const __m256i v =
-        _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 4u)), alpha);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i * 4u), v);
+    const __m256i v = _mm256_or_si256(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + i * 4u)), alpha);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst + i * 4u), v);
   }
   if (i < pixels) {
     NormalizeRowScalar(src + i * 4u, dst + i * 4u, pixels - i, PixelFormat32::kBgrx);
@@ -334,13 +354,17 @@ __attribute__((target("avx2"))) void NormalizeRowRgbaAvx2(const uint8_t* src, ui
       const uint8_t* sp = src + i * 4u;
       uint8_t* dp = dst + i * 4u;
       __m256i v0 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 0u)),
+                              shuf);
       __m256i v1 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 32u)),
+                              shuf);
       __m256i v2 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 64u)),
+                              shuf);
       __m256i v3 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 96u)),
+                              shuf);
       if constexpr (kForceOpaque) {
         v0 = _mm256_or_si256(v0, alpha);
         v1 = _mm256_or_si256(v1, alpha);
@@ -358,33 +382,37 @@ __attribute__((target("avx2"))) void NormalizeRowRgbaAvx2(const uint8_t* src, ui
       const uint8_t* sp = src + i * 4u;
       uint8_t* dp = dst + i * 4u;
       __m256i v0 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 0u)),
+                              shuf);
       __m256i v1 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 32u)),
+                              shuf);
       __m256i v2 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 64u)),
+                              shuf);
       __m256i v3 =
-          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u)), shuf);
+          _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(sp + 96u)),
+                              shuf);
       if constexpr (kForceOpaque) {
         v0 = _mm256_or_si256(v0, alpha);
         v1 = _mm256_or_si256(v1, alpha);
         v2 = _mm256_or_si256(v2, alpha);
         v3 = _mm256_or_si256(v3, alpha);
       }
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0u), v0);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), v1);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64u), v2);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96u), v3);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 0u), v0);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 32u), v1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 64u), v2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dp + 96u), v3);
     }
   }
   for (; i + 8u <= pixels; i += 8u) {
     __m256i v =
-        _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 4u)),
+        _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + i * 4u)),
                             shuf);
     if constexpr (kForceOpaque) {
       v = _mm256_or_si256(v, alpha);
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i * 4u), v);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst + i * 4u), v);
   }
   if (i < pixels) {
     NormalizeRowScalar(src + i * 4u, dst + i * 4u, pixels - i,
@@ -528,7 +556,7 @@ void BilinearResizeScalarImpl(const uint8_t* src, uint32_t src_width, uint32_t s
 
 template <bool kSwapRb>
 __attribute__((target("avx2"))) __m256i MakePairExtractMask0() noexcept {
-  constexpr char kZ = -1;
+  constexpr char kZ = static_cast<char>(-1);
   if constexpr (kSwapRb) {
     return _mm256_setr_epi8(2, kZ, 1, kZ, 0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ, 2, kZ, 1, kZ,
                             0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ);
@@ -540,7 +568,7 @@ __attribute__((target("avx2"))) __m256i MakePairExtractMask0() noexcept {
 
 template <bool kSwapRb>
 __attribute__((target("avx2"))) __m256i MakePairExtractMask1() noexcept {
-  constexpr char kZ = -1;
+  constexpr char kZ = static_cast<char>(-1);
   if constexpr (kSwapRb) {
     return _mm256_setr_epi8(6, kZ, 5, kZ, 4, kZ, 7, kZ, 14, kZ, 13, kZ, 12, kZ, 15, kZ, 6, kZ, 5,
                             kZ, 4, kZ, 7, kZ, 14, kZ, 13, kZ, 12, kZ, 15, kZ);
@@ -577,10 +605,12 @@ __attribute__((target("avx2"))) void Box2x2DownscaleAvx2(const uint8_t* src, uin
     uint32_t dx = 0;
     for (; dx + 8u <= dst_width; dx += 8u) {
       const size_t soff = static_cast<size_t>(dx) * 8u;
-      const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row0 + soff));
-      const __m256i r1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row1 + soff));
-      const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row0 + soff + 32u));
-      const __m256i r1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row1 + soff + 32u));
+      const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(row0 + soff));
+      const __m256i r1a = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(row1 + soff));
+      const __m256i r0b =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(row0 + soff + 32u));
+      const __m256i r1b =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(row1 + soff + 32u));
 
       const __m256i s0a =
           _mm256_add_epi16(_mm256_shuffle_epi8(r0a, mask0), _mm256_shuffle_epi8(r0a, mask1));
@@ -598,12 +628,12 @@ __attribute__((target("avx2"))) void Box2x2DownscaleAvx2(const uint8_t* src, uin
       if constexpr (kForceOpaque) {
         packed = _mm256_or_si256(packed, alpha);
       }
-      auto* dst_vec = reinterpret_cast<__m256i*>(out_row + static_cast<size_t>(dx) * 4u);
+      uint8_t* dst_ptr = out_row + static_cast<size_t>(dx) * 4u;
       if (row_stream) {
-        _mm256_stream_si256(dst_vec, packed);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst_ptr), packed);
         did_stream = true;
       } else {
-        _mm256_storeu_si256(dst_vec, packed);
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst_ptr), packed);
       }
     }
     for (; dx < dst_width; ++dx) {
@@ -635,7 +665,7 @@ __attribute__((target("avx2"))) void Box2x2DownscaleAvx2(const uint8_t* src, uin
 
 template <bool kSwapRb>
 __attribute__((target("avx2"))) __m256i MakeTripletMajorMask() noexcept {
-  constexpr char kZ = -1;
+  constexpr char kZ = static_cast<char>(-1);
   if constexpr (kSwapRb) {
     return _mm256_setr_epi8(2, kZ, 1, kZ, 0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ, 2, kZ, 1, kZ,
                             0, kZ, 3, kZ, 10, kZ, 9, kZ, 8, kZ, 11, kZ);
@@ -647,7 +677,7 @@ __attribute__((target("avx2"))) __m256i MakeTripletMajorMask() noexcept {
 
 template <bool kSwapRb>
 __attribute__((target("avx2"))) __m256i MakeTripletMidMask() noexcept {
-  constexpr char kZ = -1;
+  constexpr char kZ = static_cast<char>(-1);
   if constexpr (kSwapRb) {
     return _mm256_setr_epi8(6, kZ, 5, kZ, 4, kZ, 7, kZ, 6, kZ, 5, kZ, 4, kZ, 7, kZ, 6, kZ, 5, kZ,
                             4, kZ, 7, kZ, 6, kZ, 5, kZ, 4, kZ, 7, kZ);
@@ -696,14 +726,14 @@ __attribute__((target("avx2"))) void Box3x2DownscaleAvx2(const uint8_t* src, uin
 
       // Group A: 6 source px (row[sx..sx+27]) -> 4 horizontal sums [dx+0..dx+3].
       const __m256i r0a = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 12u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row0 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row0 + sx)));
       const __m256i r1a = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 12u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row1 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row1 + sx)));
       const __m256i r2a = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 12u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row2 + sx + 12u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row2 + sx)));
 
       const __m256i ac0a = _mm256_shuffle_epi8(r0a, m_major);
       const __m256i h0a = _mm256_add_epi16(
@@ -726,14 +756,14 @@ __attribute__((target("avx2"))) void Box3x2DownscaleAvx2(const uint8_t* src, uin
 
       // Group B: next 6 source px (row[sx+24..sx+51]) -> 4 horizontal sums [dx+4..dx+7].
       const __m256i r0b = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 36u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + sx + 24u)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row0 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row0 + sx + 24u)));
       const __m256i r1b = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 36u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + sx + 24u)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row1 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row1 + sx + 24u)));
       const __m256i r2b = _mm256_set_m128i(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 36u)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(row2 + sx + 24u)));
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row2 + sx + 36u)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(row2 + sx + 24u)));
 
       const __m256i ac0b = _mm256_shuffle_epi8(r0b, m_major);
       const __m256i h0b = _mm256_add_epi16(
@@ -766,8 +796,8 @@ __attribute__((target("avx2"))) void Box3x2DownscaleAvx2(const uint8_t* src, uin
         _mm256_stream_si256(reinterpret_cast<__m256i*>(out1 + doff), p1);
         did_stream = true;
       } else {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out0 + doff), p0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out1 + doff), p1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out0 + doff), p0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out1 + doff), p1);
       }
     }
 
@@ -851,11 +881,11 @@ __attribute__((target("avx2"))) void HorizontalBlendRowAvx2(
     const __m256i p00 = _mm256_shuffle_epi8(pairs, mask0);
     const __m256i p10 = _mm256_shuffle_epi8(pairs, mask1);
     const size_t base = static_cast<size_t>(dx) * 4u;
-    const __m256i fx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_fx_u16 + base));
+    const __m256i fx = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(x_fx_u16 + base));
     const __m256i ifx = _mm256_sub_epi16(c256, fx);
     const __m256i h =
         _mm256_add_epi16(_mm256_mullo_epi16(p00, ifx), _mm256_mullo_epi16(p10, fx));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_u16 + base), h);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out_u16 + base), h);
   }
   for (; dx < dst_width; ++dx) {
     const auto& sx = x_lut[dx];
@@ -884,17 +914,17 @@ __attribute__((target("avx2"))) void VerticalBlendRowAvx2(const uint16_t* hb0, c
     for (; dx + 8u <= dst_width; dx += 8u) {
       const size_t base = static_cast<size_t>(dx) * 4u;
       const __m256i v0 = _mm256_srli_epi16(
-          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb + base)), half),
+          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb + base)), half),
           8);
       const __m256i v1 = _mm256_srli_epi16(
-          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb + base + 16u)),
+          _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb + base + 16u)),
                            half),
           8);
       __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), 0xD8);
       if constexpr (kForceOpaque) {
         packed = _mm256_or_si256(packed, alpha);
       }
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row + base), packed);
+      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst_row + base), packed);
     }
     for (; dx < dst_width; ++dx) {
       const size_t base = static_cast<size_t>(dx) * 4u;
@@ -912,10 +942,10 @@ __attribute__((target("avx2"))) void VerticalBlendRowAvx2(const uint16_t* hb0, c
   const __m256i v_round = _mm256_set1_epi16(129);
   for (; dx + 8u <= dst_width; dx += 8u) {
     const size_t base = static_cast<size_t>(dx) * 4u;
-    const __m256i h0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb0 + base));
-    const __m256i h1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb1 + base));
-    const __m256i h0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb0 + base + 16u));
-    const __m256i h1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hb1 + base + 16u));
+    const __m256i h0a = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb0 + base));
+    const __m256i h1a = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb1 + base));
+    const __m256i h0b = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb0 + base + 16u));
+    const __m256i h1b = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(hb1 + base + 16u));
 
     const __m256i t0a = _mm256_mulhi_epu16(h0a, v_ify);
     const __m256i t1a = _mm256_mulhi_epu16(h1a, v_fy);
@@ -929,7 +959,7 @@ __attribute__((target("avx2"))) void VerticalBlendRowAvx2(const uint16_t* hb0, c
     if constexpr (kForceOpaque) {
       packed = _mm256_or_si256(packed, alpha);
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row + base), packed);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst_row + base), packed);
   }
   const uint32_t ify = 256u - fy;
   for (; dx < dst_width; ++dx) {
@@ -950,10 +980,9 @@ __attribute__((target("avx2"))) void VerticalBlendRowAvx2(const uint16_t* hb0, c
 }
 
 template <bool kSwapRb, bool kForceOpaque>
-__attribute__((target("avx2"))) void BilinearResizeAvx2Impl(
-    const uint8_t* src, uint32_t src_width, uint32_t src_height, uint32_t src_stride,
-    uint32_t dst_width, uint32_t dst_height, uint8_t* dst, uint32_t dst_stride,
-    BgraResizeScratch* scratch) {
+void BilinearResizeAvx2Impl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                            uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
+                            uint8_t* dst, uint32_t dst_stride, BgraResizeScratch* scratch) {
   BgraResizeScratch local_scratch;
   BgraResizeScratch* s = scratch != nullptr ? scratch : &local_scratch;
   PrepareResizeScratch(s, src_width, src_height, dst_width, dst_height);
@@ -1438,6 +1467,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       g_object_unref(bus);
     }
 
+    // Multi-compositor Wayland fallback chain: Hyprland -> Sway -> KDE Plasma -> wlroots -> DRM.
+    if (displays.empty()) {
+      displays = ProbeWaylandCompositorDisplays();
+    }
+
     if (displays.empty()) {
       DisplayInfo fallback{};
       fallback.type = DisplayType::kPhysical;
@@ -1518,20 +1552,14 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     }
     ctx->pw_fd = -1;  // Owned by pw_core now.
 
-    static const pw_stream_events kStreamEvents = {
-        PW_VERSION_STREAM_EVENTS,
-        nullptr,
-        &PortalPipeWireCapture::OnStreamStateChanged,
-        nullptr,
-        nullptr,
-        &PortalPipeWireCapture::OnStreamParamChanged,
-        nullptr,
-        nullptr,
-        &PortalPipeWireCapture::OnStreamProcess,
-        nullptr,
-        nullptr,
-        nullptr,
-    };
+    static const pw_stream_events kStreamEvents = []() noexcept {
+      pw_stream_events ev{};
+      ev.version = PW_VERSION_STREAM_EVENTS;
+      ev.state_changed = &PortalPipeWireCapture::OnStreamStateChanged;
+      ev.param_changed = &PortalPipeWireCapture::OnStreamParamChanged;
+      ev.process = &PortalPipeWireCapture::OnStreamProcess;
+      return ev;
+    }();
 
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen",
@@ -1541,6 +1569,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       DestroyStream(std::move(ctx));
       return false;
     }
+    OPENPICO_PW_DIAG_PUSH
     pw_stream_add_listener(ctx->stream, &ctx->stream_listener, &kStreamEvents, ctx.get());
 
     uint8_t pod_buf[1024];
@@ -1565,6 +1594,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
                                SPA_VIDEO_FORMAT_RGBA),
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps)));
+    OPENPICO_PW_DIAG_POP
 
     if (IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
       DestroyStream(std::move(ctx));
@@ -1828,6 +1858,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     const int32_t data_types = (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
 
     uint8_t pod_buf[1024];
+    OPENPICO_PW_DIAG_PUSH
     spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     const spa_pod* update_params[2];
     update_params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
@@ -1845,6 +1876,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
         SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size,
         SPA_POD_CHOICE_RANGE_Int(cursor_def, cursor_min, cursor_max)));
+    OPENPICO_PW_DIAG_POP
     (void)pw_stream_update_params(ctx->stream, update_params, 2);
 
     if (ctx->on_size_change) {

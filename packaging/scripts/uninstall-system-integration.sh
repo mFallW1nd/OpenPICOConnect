@@ -72,13 +72,13 @@ if [[ "${REMOVE_USER_FILES}" -eq 1 ]]; then
   USER_DESKTOP_DST="${USER_APPS_DIR}/openpico-connect.desktop"
   USER_ICON_DST="${XDG_DATA_HOME}/icons/hicolor/scalable/apps/openpico-connect.svg"
 
-  if command -v systemctl >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     run_cmd systemctl --user disable --now openpico-server.service || true
   fi
 
   run_cmd rm -f -- "${USER_UNIT_DST}" "${USER_AUTOSTART_DST}" "${USER_DESKTOP_DST}" "${USER_ICON_DST}"
 
-  if command -v systemctl >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     run_cmd systemctl --user daemon-reload || true
   fi
   if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${USER_APPS_DIR}" ]]; then
@@ -90,27 +90,28 @@ if [[ "${REMOVE_USER_FILES}" -eq 1 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Remove system udev rules (/etc/udev/rules.d/99-pico-vr.rules)
+# 2. Remove system udev rules & modules-load.d config
 # ------------------------------------------------------------------------------
 if [[ "${REMOVE_UDEV}" -eq 1 ]]; then
   UDEV_DST="/etc/udev/rules.d/99-pico-vr.rules"
+  MODULES_LOAD_DST="/etc/modules-load.d/openpico-uinput.conf"
   if [[ "${EUID}" -eq 0 ]]; then
-    run_cmd rm -f -- "${UDEV_DST}"
+    run_cmd rm -f -- "${UDEV_DST}" "${MODULES_LOAD_DST}"
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd udevadm control --reload-rules
       run_cmd udevadm trigger --subsystem-match=usb
       run_cmd udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    run_cmd sudo rm -f -- "${UDEV_DST}"
+    run_cmd sudo rm -f -- "${UDEV_DST}" "${MODULES_LOAD_DST}"
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd sudo udevadm control --reload-rules
       run_cmd sudo udevadm trigger --subsystem-match=usb
       run_cmd sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   else
-    echo "Warning: neither root nor sudo available; remove udev rules manually:" >&2
-    echo "  rm -f '${UDEV_DST}' && udevadm control --reload-rules && udevadm trigger --subsystem-match=usb" >&2
+    echo "Warning: neither root nor sudo available; remove udev/modules-load files manually:" >&2
+    echo "  rm -f '${UDEV_DST}' '${MODULES_LOAD_DST}' && udevadm control --reload-rules" >&2
   fi
 fi
 

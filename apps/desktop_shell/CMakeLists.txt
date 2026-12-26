@@ -51,9 +51,18 @@ if(OPENPICO_BUILD_DESKTOP_SHELL AND OPENPICO_HAS_DESKTOP_SHELL_DEPS)
       openpico::desktop_orchestrator
       openpico::client_sdk
       PkgConfig::GTK3
-      PkgConfig::WEBKITGTK
-      PkgConfig::APPINDICATOR
+      ${OPENPICO_WEBKITGTK_TARGET}
   )
+
+  if(OPENPICO_HAS_APPINDICATOR AND OPENPICO_APPINDICATOR_TARGET)
+    target_link_libraries(openpico-connect PRIVATE ${OPENPICO_APPINDICATOR_TARGET})
+    target_compile_definitions(openpico-connect PRIVATE OPENPICO_HAS_APPINDICATOR=1)
+    if(OPENPICO_APPINDICATOR_LEGACY)
+      target_compile_definitions(openpico-connect PRIVATE OPENPICO_APPINDICATOR_LEGACY=1)
+    endif()
+  else()
+    target_compile_definitions(openpico-connect PRIVATE OPENPICO_HAS_APPINDICATOR=0)
+  endif()
 
   openpico_configure_target(openpico-connect)
 else()

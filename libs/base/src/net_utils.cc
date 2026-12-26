@@ -41,13 +41,42 @@ bool IsTransientPosixErrno(int err) noexcept {
 }
 
 bool IsWirelessInterface(std::string_view name) {
-  std::error_code ec;
-  const std::filesystem::path wireless_path =
-      std::filesystem::path("/sys/class/net") / name / "wireless";
-  return std::filesystem::exists(wireless_path, ec);
+  if (name.empty() || name == "." || name == ".." ||
+      name.find('/') != std::string_view::npos) {
+    return false;
+  }
+  return IsWirelessSysfsDir(std::filesystem::path("/sys/class/net") / name);
 }
 
 }  // namespace
+
+bool IsWirelessSysfsDir(const std::filesystem::path& iface_sysfs_dir) {
+  if (iface_sysfs_dir.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  if (std::filesystem::exists(iface_sysfs_dir / "wireless", ec)) {
+    return true;
+  }
+  ec.clear();
+  if (std::filesystem::exists(iface_sysfs_dir / "phy80211", ec)) {
+    return true;
+  }
+  std::ifstream uevent(iface_sysfs_dir / "uevent");
+  if (!uevent.is_open()) {
+    return false;
+  }
+  std::string line;
+  while (std::getline(uevent, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line == "DEVTYPE=wlan") {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool IsVirtualInterfaceName(std::string_view name) {
   std::string lower;
@@ -55,10 +84,14 @@ bool IsVirtualInterfaceName(std::string_view name) {
   for (char ch : name) {
     lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
   }
-  static constexpr std::array<std::string_view, 20> kVirtualPrefixes = {
-      "lo",      "tun",     "tap",     "wg",       "utun",    "docker",  "br-",
-      "virbr",   "lxc",     "lxd",     "podman",   "veth",    "cni",     "flannel",
-      "kube",    "flclash", "clash",   "mihomo",   "tailscale", "zt",
+  static constexpr std::array<std::string_view, 45> kVirtualPrefixes = {
+      "lo",        "tun",        "tap",      "wg",      "utun",      "docker",   "br-",
+      "virbr",     "lxc",        "lxd",      "podman",  "veth",      "cni",      "flannel",
+      "kube",      "flclash",    "clash",    "mihomo",  "tailscale", "zt",       "nordlynx",
+      "mullvad",   "proton",     "singbox",  "sing-box", "xray",     "v2ray",    "nekoray",
+      "meta",      "warp",       "cloudflare", "cscotun", "ppp",     "vboxnet",  "vmnet",
+      "incusbr",   "waydroid",   "anbox",    "cilium",  "cali",      "weave",    "dummy",
+      "sit",       "ip6tnl",     "gre",
   };
   for (std::string_view prefix : kVirtualPrefixes) {
     if (lower.starts_with(prefix)) {

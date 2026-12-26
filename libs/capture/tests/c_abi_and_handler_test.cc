@@ -780,14 +780,32 @@ class ReentrantErrorStopBackend final : public ICaptureBackend {
     StopAll();
     std::lock_guard<std::mutex> lock(mutex_);
     active_ = true;
+    {
+      std::lock_guard<std::mutex> wl(wait_mu_);
+      trigger_error_ = false;
+      stop_requested_ = false;
+    }
     worker_ = std::thread([this, object_id, cb = std::move(on_error_stopped)]() {
       worker_tid_.store(std::hash<std::thread::id>{}(std::this_thread::get_id()),
                         std::memory_order_release);
+      {
+        std::unique_lock<std::mutex> l(wait_mu_);
+        wait_cv_.wait(l, [this]() { return trigger_error_ || stop_requested_; });
+        if (stop_requested_) return;
+      }
       if (cb) cb(object_id);
       std::unique_lock<std::mutex> l(wait_mu_);
       wait_cv_.wait(l, [this]() { return stop_requested_; });
     });
     return true;
+  }
+
+  void TriggerAsyncError() {
+    {
+      std::lock_guard<std::mutex> wl(wait_mu_);
+      trigger_error_ = true;
+    }
+    wait_cv_.notify_all();
   }
 
   void StopCapture(uint64_t) override { StopAll(); }
@@ -823,6 +841,7 @@ class ReentrantErrorStopBackend final : public ICaptureBackend {
   std::mutex wait_mu_;
   std::condition_variable wait_cv_;
   bool active_ = false;
+  bool trigger_error_ = false;
   bool stop_requested_ = false;
   std::thread worker_;
   std::atomic<size_t> worker_tid_{0};
@@ -860,6 +879,12 @@ TEST_F(CoreCApiTest, AsyncCaptureErrorStoppedAllowsReentrantStopWithoutDeadlock)
 
   ReentrantStopState st{};
   g_reentrant_state = &st;
+  struct ScopeReset {
+    ~ScopeReset() {
+      (void)::Finalize();
+      g_reentrant_state = nullptr;
+    }
+  } scope_reset;
 
   auto cap = std::make_unique<ReentrantErrorStopBackend>();
   ReentrantErrorStopBackend* raw_cap = cap.get();
@@ -875,6 +900,7 @@ TEST_F(CoreCApiTest, AsyncCaptureErrorStoppedAllowsReentrantStopWithoutDeadlock)
   ASSERT_EQ(::Initialize(), 0);
   const uint64_t did = raw_cap->EnumerateDisplays()[0].id;
   ASSERT_TRUE(::StartCapture(did, 1920.0, 1080.0, 60));
+  raw_cap->TriggerAsyncError();
 
   {
     std::unique_lock<std::mutex> l(st.mu);

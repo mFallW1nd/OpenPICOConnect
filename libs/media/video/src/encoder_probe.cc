@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(OPENPICO_HAS_VAAPI)
@@ -20,6 +22,12 @@
 
 #if defined(OPENPICO_HAS_VULKAN)
 #include <vulkan/vulkan.h>
+#endif
+
+#if defined(OPENPICO_HAS_VAAPI)
+extern "C" {
+static void SilenceVaProbeMessageCallback(void* /*user_context*/, const char* /*message*/) {}
+}
 #endif
 
 namespace openpico::media::video {
@@ -37,6 +45,18 @@ constexpr bool kRunningUnderSanitizer = false;
 #else
 constexpr bool kRunningUnderSanitizer = false;
 #endif
+
+std::string_view TrimAsciiWhitespace(std::string_view s) noexcept {
+  while (!s.empty() &&
+         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+    s.remove_prefix(1U);
+  }
+  while (!s.empty() &&
+         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+    s.remove_suffix(1U);
+  }
+  return s;
+}
 
 struct DrmRenderNodeInfo {
   std::string dev_path;
@@ -156,7 +176,7 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
     return true;
   }
 
-  void* nv_lib = dlopen("libnvidia-encode.so.1", RTLD_LAZY);
+  void* nv_lib = OpenSharedLibraryWithFallbacks("OPENPICO_NVENC_LIB", kNvencLibraryCandidates);
   if (nv_lib == nullptr) return false;
 
   auto get_max_ver = reinterpret_cast<int (*)(uint32_t*)>(
@@ -174,7 +194,7 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
     return false;
   }
 
-  void* cu_lib = dlopen("libcuda.so.1", RTLD_LAZY);
+  void* cu_lib = OpenSharedLibraryWithFallbacks("OPENPICO_CUDA_LIB", kCudaLibraryCandidates);
   if (cu_lib == nullptr) {
     dlclose(nv_lib);
     return false;
@@ -297,6 +317,10 @@ bool ProbeVaapiNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
     close(fd);
     return false;
   }
+
+  // Silence libva info/error stderr chatter on hybrid-GPU laptops and headless CI.
+  vaSetInfoCallback(dpy, SilenceVaProbeMessageCallback, nullptr);
+  vaSetErrorCallback(dpy, SilenceVaProbeMessageCallback, nullptr);
 
   int major = 0;
   int minor = 0;
@@ -467,6 +491,67 @@ bool CapabilityMatchesCodec(const GpuEncoderCapability& cap, common::VideoCodecT
 }
 
 }  // namespace
+
+std::vector<std::string> BuildSharedLibraryCandidates(
+    std::string_view env_override_value,
+    std::span<const std::string_view> default_candidates) {
+  std::vector<std::string> out;
+  out.reserve(default_candidates.size() + 1U);
+  auto append_unique = [&](std::string_view entry) {
+    const std::string_view trimmed = TrimAsciiWhitespace(entry);
+    if (trimmed.empty()) return;
+    for (const std::string& existing : out) {
+      if (existing == trimmed) return;
+    }
+    out.emplace_back(trimmed);
+  };
+  append_unique(env_override_value);
+  for (const std::string_view candidate : default_candidates) {
+    append_unique(candidate);
+  }
+  return out;
+}
+
+void* OpenSharedLibraryWithFallbacks(const char* env_var_name,
+                                     std::span<const std::string_view> default_candidates) {
+  std::string_view env_val;
+  if (env_var_name != nullptr && env_var_name[0] != '\0') {
+    if (const char* raw = std::getenv(env_var_name); raw != nullptr) {
+      env_val = raw;
+    }
+  }
+  const std::vector<std::string> candidates =
+      BuildSharedLibraryCandidates(env_val, default_candidates);
+  for (const std::string& path : candidates) {
+    void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (handle != nullptr) {
+      return handle;
+    }
+  }
+  return nullptr;
+}
+
+std::string SelectVaapiRenderNode(const std::vector<GpuEncoderCapability>& caps,
+                                  std::string_view preferred_node,
+                                  common::VideoCodecType codec,
+                                  common::VideoBitDepth bit_depth) {
+  if (!preferred_node.empty()) {
+    return std::string(preferred_node);
+  }
+  std::string first_vaapi_node;
+  for (const auto& cap : caps) {
+    if (cap.backend != EncoderBackendType::kVaapi || cap.render_node.empty()) {
+      continue;
+    }
+    if (CapabilityMatchesCodec(cap, codec, bit_depth)) {
+      return cap.render_node;
+    }
+    if (first_vaapi_node.empty()) {
+      first_vaapi_node = cap.render_node;
+    }
+  }
+  return first_vaapi_node;
+}
 
 std::vector<GpuEncoderCapability> ProbeSystemEncoders() {
   std::vector<GpuEncoderCapability> caps;

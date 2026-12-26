@@ -17,6 +17,7 @@ add_library(openpico_capture_objs OBJECT
   src/system_info.cc
   src/uinput_input_backend.cc
   src/virtual_display_manager.cc
+  src/wayland_display_probe.cc
   src/x11_shm_capture.cc
   src/xtest_input_backend.cc
 )

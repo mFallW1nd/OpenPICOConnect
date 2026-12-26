@@ -20,6 +20,7 @@
 #include "openpico/base/time_util.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/media/video/bitstream_parser.h"
+#include "openpico/media/video/encoder_probe.h"
 
 namespace openpico::media::video {
 
@@ -354,8 +355,8 @@ class NvencEncoder final : public IVideoEncoder {
     std::lock_guard<std::mutex> lock(mutex_);
     ShutdownLocked();
 
-    cu_lib_ = dlopen("libcuda.so.1", RTLD_LAZY);
-    nv_lib_ = dlopen("libnvidia-encode.so.1", RTLD_LAZY);
+    cu_lib_ = OpenSharedLibraryWithFallbacks("OPENPICO_CUDA_LIB", kCudaLibraryCandidates);
+    nv_lib_ = OpenSharedLibraryWithFallbacks("OPENPICO_NVENC_LIB", kNvencLibraryCandidates);
     if (cu_lib_ == nullptr || nv_lib_ == nullptr) {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
@@ -984,7 +985,6 @@ class NvencEncoder final : public IVideoEncoder {
     entry.aligned_size = aligned_size;
     entry.last_use = ++pin_lru_clock_;
     entry.we_registered = (rc == 0);
-    entry.supported = (rc == 0 || rc == kCuErrHostMemoryAlreadyRegistered);
     pinned_ranges_.push_back(entry);
   }
 
@@ -1243,7 +1243,6 @@ class NvencEncoder final : public IVideoEncoder {
     size_t aligned_size = 0U;
     uint64_t last_use = 0U;
     bool we_registered = false;
-    bool supported = false;
   };
 
   mutable std::mutex mutex_;

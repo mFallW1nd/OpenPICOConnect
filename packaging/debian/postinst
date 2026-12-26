@@ -2,6 +2,9 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+  if command -v modprobe >/dev/null 2>&1; then
+    modprobe uinput >/dev/null 2>&1 || true
+  fi
   if command -v ldconfig >/dev/null 2>&1; then
     ldconfig >/dev/null 2>&1 || true
   fi
@@ -20,8 +23,12 @@ if [ "$1" = "configure" ]; then
       [ -d "$d" ] && gtk-update-icon-cache -q -f -t "$d" >/dev/null 2>&1 || true
     done
   fi
-  echo "OpenPICOConnect installed. To enable/start the user daemon:"
-  echo "  systemctl --user daemon-reload && systemctl --user enable --now openpico-server.service"
+  if [ -d /run/systemd/system ]; then
+    echo "OpenPICOConnect installed. To enable/start the user daemon:"
+    echo "  systemctl --user daemon-reload && systemctl --user enable --now openpico-server.service"
+  else
+    echo "OpenPICOConnect installed. Start the streaming daemon with: openpico-server"
+  fi
 fi
 
 exit 0

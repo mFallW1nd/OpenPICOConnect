@@ -80,6 +80,10 @@ class PipeWireAudioBackend final : public IAudioBackend {
       std::string_view bus, std::string_view api_name, std::string_view node_name,
       bool is_virtual) noexcept;
 
+  // Pure helper parsing WirePlumber 0.4/0.5 metadata values (JSON {"name":"..."}, JSON string,
+  // or plain Spa:String) while trimming whitespace and rejecting malformed JSON/null values.
+  [[nodiscard]] static std::string ExtractNameFromMetadataValue(std::string_view value);
+
   // Pure helper resolving the effective default device ID from PipeWire metadata and node list.
   // Prefers WirePlumber's active default.audio.{sink,source} over stale configured entries while
   // still surfacing dangling pico_virtual_* configured defaults for crash/teardown recovery.

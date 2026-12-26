@@ -21,6 +21,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wdouble-promotion
     -fno-omit-frame-pointer
   )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Preserve strict C++ diagnostics (-Wall -Wextra -Wpedantic -Wconversion -Wshadow
+    # -Wformat=2 -Wnull-dereference -Werror), while silencing Clang+ccache arg pass-through
+    # noise and C99/GNU macro-expansion pedantry from system GLib/PipeWire headers.
+    list(APPEND _openpico_warn_flags
+      -Wno-unused-command-line-argument
+      -Wno-gnu-statement-expression-from-macro-expansion
+      -Wno-gnu-zero-variadic-macro-arguments
+      -Wno-c99-extensions
+      -Wno-c99-designator
+    )
+  endif()
   if(OPENPICO_WARNINGS_AS_ERRORS)
     list(APPEND _openpico_warn_flags -Werror)
   endif()

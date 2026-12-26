@@ -289,14 +289,20 @@ class LinuxClipboardBackend final : public IClipboardBackend {
       os_ok = RunSubprocessWrite(argv, data, kClipboardWriteTimeoutMs, kClipboardWriteExitGraceMs);
     } else if (HasNonEmptyEnv("DISPLAY")) {
       os_attempted = true;
-      const char* const argv[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
-      os_ok = RunSubprocessWrite(argv, data, kClipboardWriteTimeoutMs, kClipboardWriteExitGraceMs);
+      const char* const argv_xclip[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
+      os_ok = RunSubprocessWrite(argv_xclip, data, kClipboardWriteTimeoutMs,
+                                 kClipboardWriteExitGraceMs);
+      if (!os_ok) {
+        const char* const argv_xsel[] = {"xsel", "--clipboard", "--input", nullptr};
+        os_ok = RunSubprocessWrite(argv_xsel, data, kClipboardWriteTimeoutMs,
+                                   kClipboardWriteExitGraceMs);
+      }
     }
     if (os_attempted && !os_ok && !logged_write_warn_) {
       logged_write_warn_ = true;
       OPENPICO_LOG_WARN(
-          "LinuxClipboardBackend: OS clipboard write failed (ensure wl-clipboard or xclip is "
-          "installed)");
+          "LinuxClipboardBackend: OS clipboard write failed (ensure wl-clipboard, xclip, or "
+          "xsel is installed)");
     }
 
     cached_ = ClipboardContent{
@@ -339,6 +345,11 @@ class LinuxClipboardBackend final : public IClipboardBackend {
       const char* const argv_xclip[] = {"xclip", "-o", "-selection", "clipboard", nullptr};
       ok =
           RunSubprocessRead(argv_xclip, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes, &bytes);
+      if (!ok) {
+        const char* const argv_xsel[] = {"xsel", "--clipboard", "--output", nullptr};
+        ok = RunSubprocessRead(argv_xsel, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
+                               &bytes);
+      }
     }
     if (!ok) return;
 

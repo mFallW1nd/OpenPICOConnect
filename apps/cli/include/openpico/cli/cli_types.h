@@ -43,7 +43,7 @@ enum class StreamAction : uint8_t {
 };
 
 struct BuildFeatures {
-  std::string version = "0.1.0";
+  std::string version = "1.0.0";
   bool has_nvenc_runtime = true;
   bool has_vaapi = false;
   bool has_vulkan = false;

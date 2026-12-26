@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "openpico/capture/service_bridge.h"
 #include "openpico/capture/system_info.h"
 #include "openpico/capture/virtual_display_manager.h"
+#include "openpico/capture/wayland_display_probe.h"
 #include "openpico/common/enums.h"
 
 #if defined(__SANITIZE_THREAD__)
@@ -973,6 +975,254 @@ TEST(ClipboardTest, SubprocessReapBoundsHungChildAndAllowsLarge1MiBWrite) {
   const std::vector<uint8_t> small_payload = {'o', 'k'};
   EXPECT_TRUE(detail::RunClipboardSubprocessWrite(slow_exit_argv, small_payload,
                                                   /*timeout_ms=*/100, /*exit_grace_ms=*/400));
+}
+
+TEST(WaylandDisplayProbeTest, HyprlandSwayKdeAndWlrootsParsers) {
+  // 1. Hyprland (`hyprctl -j monitors`): multi-monitor, HiDPI, fractional Hz, disabled skipped.
+  const std::string hypr_json = R"([
+    {
+      "id": 0, "name": "DP-1", "model": "LG ULTRAGEAR",
+      "width": 3840, "height": 2160, "refreshRate": 143.9989,
+      "x": 0, "y": 0, "scale": 1.5, "transform": 0,
+      "focused": true, "disabled": false,
+      "availableModes": ["3840x2160@144.00Hz", "3840x2160@60.00Hz", "2560x1440@120.00Hz"]
+    },
+    {
+      "id": 1, "name": "HDMI-A-1", "description": "Side Monitor",
+      "width": 2560, "height": 1440, "refreshRate": 59.95,
+      "x": 2560, "y": 0, "scale": 1.0, "transform": 1,
+      "focused": false, "disabled": false,
+      "availableModes": ["2560x1440@60.00Hz"]
+    },
+    {
+      "id": 2, "name": "DP-2", "width": 1920, "height": 1080,
+      "refreshRate": 60.0, "disabled": true
+    }
+  ])";
+  const auto hypr = ParseHyprctlMonitorsJson(hypr_json);
+  ASSERT_EQ(hypr.size(), 2u);
+  EXPECT_EQ(hypr[0].name, "LG ULTRAGEAR");
+  EXPECT_TRUE(hypr[0].primary);
+  EXPECT_EQ(hypr[0].refresh_rate, 144u);
+  EXPECT_EQ(hypr[0].rotate_deg, 0u);
+  ASSERT_EQ(hypr[0].supported_resolutions.size(), 2u);
+  EXPECT_DOUBLE_EQ(hypr[0].supported_resolutions[hypr[0].current_resolution_index].width, 3840.0);
+  EXPECT_DOUBLE_EQ(hypr[0].supported_resolutions[hypr[0].current_resolution_index].scale, 1.5);
+  EXPECT_EQ(hypr[1].name, "Side Monitor");
+  EXPECT_FALSE(hypr[1].primary);
+  EXPECT_EQ(hypr[1].refresh_rate, 60u);
+  EXPECT_EQ(hypr[1].rotate_deg, 90u);
+  EXPECT_DOUBLE_EQ(hypr[1].coord_x, 2560.0);
+  EXPECT_TRUE(ParseHyprctlMonitorsJson("{not-json").empty());
+  EXPECT_TRUE(ParseHyprctlMonitorsJson("{}").empty());
+
+  // 2. Sway (`swaymsg -t get_outputs`): millihertz refresh, HiDPI, inactive skipped, transform.
+  const std::string sway_json = R"([
+    {
+      "name": "DP-1", "model": "DELL U2723QE", "active": true,
+      "primary": false, "focused": true, "scale": 2.0, "transform": "flipped-270",
+      "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+      "current_mode": {"width": 3840, "height": 2160, "refresh": 59997},
+      "modes": [
+        {"width": 3840, "height": 2160, "refresh": 59997},
+        {"width": 1920, "height": 1080, "refresh": 60000}
+      ]
+    },
+    {
+      "name": "DP-2", "model": "Unknown", "active": true,
+      "scale": 1.0, "transform": "normal",
+      "rect": {"x": 1920, "y": 0, "width": 2560, "height": 1440},
+      "current_mode": {"width": 2560, "height": 1440, "refresh": 144001}
+    },
+    {
+      "name": "HDMI-A-1", "active": false,
+      "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}
+    }
+  ])";
+  const auto sway = ParseSwayOutputsJson(sway_json);
+  ASSERT_EQ(sway.size(), 2u);
+  EXPECT_EQ(sway[0].name, "DELL U2723QE");
+  EXPECT_TRUE(sway[0].primary);
+  EXPECT_EQ(sway[0].refresh_rate, 60u);
+  EXPECT_EQ(sway[0].rotate_deg, 270u);
+  EXPECT_DOUBLE_EQ(sway[0].supported_resolutions[sway[0].current_resolution_index].width, 3840.0);
+  EXPECT_DOUBLE_EQ(sway[0].supported_resolutions[sway[0].current_resolution_index].scale, 2.0);
+  EXPECT_EQ(sway[1].name, "DP-2");
+  EXPECT_EQ(sway[1].refresh_rate, 144u);
+  EXPECT_DOUBLE_EQ(sway[1].coord_x, 1920.0);
+  EXPECT_TRUE(ParseSwayOutputsJson("invalid").empty());
+
+  // 3. KDE Plasma 6 (`kscreen-doctor -j`): ANSI prefix, priority primary, KScreen rotation masks.
+  const std::string kde_json =
+      "\x1b[01;32m"
+      R"({
+    "outputs": [
+      {
+        "id": 1, "name": "HDMI-A-1", "connected": true, "enabled": true, "priority": 2,
+        "pos": {"x": 3840, "y": 0}, "scale": 1.0, "rotation": 4, "currentModeId": "2",
+        "preferredModes": ["2"],
+        "modes": [
+          {"id": "1", "refreshRate": 60.0, "size": {"width": 1920, "height": 1080}},
+          {"id": "2", "refreshRate": 119.98, "size": {"width": 2560, "height": 1440}}
+        ]
+      },
+      {
+        "id": 2, "name": "DP-1", "connected": true, "enabled": true, "priority": 1,
+        "pos": {"x": 0, "y": 0}, "scale": 1.25, "rotation": 8, "currentModeId": 10,
+        "preferredModes": [10],
+        "modes": [
+          {"id": 10, "refreshRate": 143.85, "size": {"width": 3840, "height": 2160}}
+        ]
+      },
+      {
+        "id": 3, "name": "DP-2", "connected": false, "enabled": true, "priority": 3,
+        "size": {"width": 1920, "height": 1080}
+      },
+      {
+        "id": 4, "name": "eDP-1", "connected": true, "enabled": false, "priority": 4,
+        "size": {"width": 1920, "height": 1080}
+      }
+    ]
+  })"
+      "\x1b[0m";
+  const auto kde = ParseKscreenDoctorJson(kde_json);
+  ASSERT_EQ(kde.size(), 2u);
+  EXPECT_EQ(kde[0].name, "HDMI-A-1");
+  EXPECT_FALSE(kde[0].primary);
+  EXPECT_EQ(kde[0].rotate_deg, 180u);
+  EXPECT_EQ(kde[0].refresh_rate, 120u);
+  EXPECT_DOUBLE_EQ(kde[0].supported_resolutions[kde[0].current_resolution_index].width, 2560.0);
+  EXPECT_EQ(kde[1].name, "DP-1");
+  EXPECT_TRUE(kde[1].primary);
+  EXPECT_EQ(kde[1].rotate_deg, 270u);
+  EXPECT_EQ(kde[1].refresh_rate, 144u);
+  EXPECT_DOUBLE_EQ(kde[1].supported_resolutions[kde[1].current_resolution_index].scale, 1.25);
+  EXPECT_TRUE(ParseKscreenDoctorJson("not-json").empty());
+
+  // 4. Generic wlroots (`wlr-randr --json`): current/preferred flags, disabled skipped.
+  const std::string wlr_json = R"([
+    {
+      "name": "DP-3", "model": "ASUS ROG", "enabled": true,
+      "position": {"x": 0, "y": 0}, "transform": "180", "scale": 1.5,
+      "modes": [
+        {"width": 3840, "height": 2160, "refresh": 164.96, "preferred": true, "current": true},
+        {"width": 2560, "height": 1440, "refresh": 144.0, "preferred": false, "current": false}
+      ]
+    },
+    {
+      "name": "HDMI-A-2", "enabled": false,
+      "modes": [{"width": 1920, "height": 1080, "refresh": 60.0, "current": true}]
+    }
+  ])";
+  const auto wlr = ParseWlrRandrJson(wlr_json);
+  ASSERT_EQ(wlr.size(), 1u);
+  EXPECT_EQ(wlr[0].name, "ASUS ROG");
+  EXPECT_TRUE(wlr[0].primary);
+  EXPECT_EQ(wlr[0].refresh_rate, 165u);
+  EXPECT_EQ(wlr[0].rotate_deg, 180u);
+  ASSERT_EQ(wlr[0].supported_resolutions.size(), 2u);
+  EXPECT_DOUBLE_EQ(wlr[0].supported_resolutions[0].scale, 1.5);
+  EXPECT_TRUE(ParseWlrRandrJson("[]").empty());
+  EXPECT_TRUE(ParseWlrRandrJson("{bad").empty());
+}
+
+TEST(WaylandDisplayProbeTest, DrmSysfsFallbackAndBoundedProbeSubprocess) {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      ("openpico_drm_sysfs_test_" + std::to_string(static_cast<int64_t>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  auto write_file = [](const std::filesystem::path& p, std::string_view text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream out(p);
+    out << text;
+  };
+
+  // Connected + enabled with duplicate 4K mode lines (matches real Linux DRM sysfs).
+  write_file(root / "card0-DP-1" / "status", "connected\n");
+  write_file(root / "card0-DP-1" / "enabled", "enabled\n");
+  write_file(root / "card0-DP-1" / "modes",
+             "3840x2160\n3840x2160\n2560x1440\n1920x1080@120\nbadmode\n");
+
+  // Connected but disabled -> must be excluded.
+  write_file(root / "card0-HDMI-A-1" / "status", "connected\n");
+  write_file(root / "card0-HDMI-A-1" / "enabled", "disabled\n");
+  write_file(root / "card0-HDMI-A-1" / "modes", "1920x1080\n");
+
+  // Disconnected -> excluded.
+  write_file(root / "card0-DP-2" / "status", "disconnected\n");
+  write_file(root / "card0-DP-2" / "enabled", "disabled\n");
+
+  // Virtual Writeback connector -> excluded even if connected/enabled.
+  write_file(root / "card1-Writeback-1" / "status", "connected\n");
+  write_file(root / "card1-Writeback-1" / "enabled", "enabled\n");
+  write_file(root / "card1-Writeback-1" / "modes", "1920x1080\n");
+
+  // Connected without `enabled` file -> accepted (minimal sysfs fallback).
+  write_file(root / "card1-DP-2" / "status", "connected\n");
+  write_file(root / "card1-DP-2" / "modes", "2560x1440@144\n1920x1080\n");
+
+  const auto displays = EnumerateDrmSysfsDisplays(root);
+  ASSERT_EQ(displays.size(), 2u);
+  EXPECT_EQ(displays[0].name, "DP-1");
+  EXPECT_TRUE(displays[0].primary);
+  EXPECT_DOUBLE_EQ(displays[0].coord_x, 0.0);
+  ASSERT_EQ(displays[0].supported_resolutions.size(), 3u);
+  EXPECT_DOUBLE_EQ(displays[0].supported_resolutions[0].width, 3840.0);
+  EXPECT_DOUBLE_EQ(displays[0].supported_resolutions[0].height, 2160.0);
+  EXPECT_TRUE(displays[0].supported_resolutions[0].preferred);
+
+  EXPECT_EQ(displays[1].name, "DP-2");
+  EXPECT_FALSE(displays[1].primary);
+  EXPECT_DOUBLE_EQ(displays[1].coord_x, 3840.0);
+  EXPECT_EQ(displays[1].refresh_rate, 144u);
+  ASSERT_EQ(displays[1].supported_resolutions.size(), 2u);
+
+  std::filesystem::remove_all(root, ec);
+
+  // Bounded fork+execvp+poll subprocess probe checks (no shell/popen).
+  std::string cmd_out;
+  const char* const ok_argv[] = {"/bin/sh", "-c", "printf '[1,2,3]'", nullptr};
+  EXPECT_TRUE(detail::RunDisplayProbeCommand(ok_argv, 1000, 4096u, &cmd_out));
+  EXPECT_EQ(cmd_out, "[1,2,3]");
+
+  const char* const missing_argv[] = {"openpico_nonexistent_probe_tool_xyz", nullptr};
+  EXPECT_FALSE(detail::RunDisplayProbeCommand(missing_argv, 500, 4096u, &cmd_out));
+
+  const char* const hang_argv[] = {"/bin/sh", "-c", "sleep 10", nullptr};
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(detail::RunDisplayProbeCommand(hang_argv, 120, 4096u, &cmd_out));
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_LT(elapsed_ms, 1000);
+
+  EXPECT_TRUE(detail::IsExecutableInPath("/bin/sh"));
+  EXPECT_FALSE(detail::IsExecutableInPath("openpico_nonexistent_probe_tool_xyz"));
+}
+
+TEST(CapturePortabilityTest, OsReleaseSingleDoubleQuotingAndUinputHints) {
+  const std::string sample =
+      "NAME='Arch Linux'\r\n"
+      "ID=arch\n"
+      "PRETTY_NAME=\"Ubuntu \\\"24.04\\\" \\\\ LTS\"\n"
+      "VERSION_ID='24.11'\n";
+  EXPECT_EQ(detail::ParseOsReleaseValueFromText(sample, "NAME"), "Arch Linux");
+  EXPECT_EQ(detail::ParseOsReleaseValueFromText(sample, "ID"), "arch");
+  EXPECT_EQ(detail::ParseOsReleaseValueFromText(sample, "PRETTY_NAME"),
+            "Ubuntu \"24.04\" \\ LTS");
+  EXPECT_EQ(detail::ParseOsReleaseValueFromText(sample, "VERSION_ID"), "24.11");
+  EXPECT_TRUE(detail::ParseOsReleaseValueFromText(sample, "MISSING").empty());
+
+  const std::string_view enoent_hint = detail::FormatUinputFailureHint(ENOENT);
+  EXPECT_NE(enoent_hint.find("modprobe uinput"), std::string_view::npos);
+  const std::string_view eacces_hint = detail::FormatUinputFailureHint(EACCES);
+  EXPECT_NE(eacces_hint.find("99-pico-vr.rules"), std::string_view::npos);
+  EXPECT_NE(eacces_hint.find("uaccess"), std::string_view::npos);
+  const std::string_view eperm_hint = detail::FormatUinputFailureHint(EPERM);
+  EXPECT_NE(eperm_hint.find("99-pico-vr.rules"), std::string_view::npos);
+  EXPECT_TRUE(detail::FormatUinputFailureHint(0).empty());
 }
 
 TEST(LiveHostProbeTest, SystemInfoGpuMonitorAndHardwareCodecProbe) {

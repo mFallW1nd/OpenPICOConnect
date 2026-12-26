@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <system_error>
@@ -512,6 +514,103 @@ TEST(TransportLogicTest, LocalInterfacesAndIpsNoLeak) {
   EXPECT_FALSE(IsVirtualInterfaceName("wlp7s0"));
   EXPECT_FALSE(IsVirtualInterfaceName("eth0"));
   (void)GetDefaultRouteInterface();
+}
+
+TEST(TransportLogicTest, WirelessSysfsDirSupportsWextAndWextLessKernels) {
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("openpico_sysfs_net_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+  struct DirCleanup {
+    std::filesystem::path dir;
+    ~DirCleanup() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(dir, cleanup_ec);
+    }
+  } cleanup{root};
+
+  EXPECT_FALSE(IsWirelessSysfsDir({}));
+  EXPECT_FALSE(IsWirelessSysfsDir(root / "nonexistent_nic"));
+
+  // 1. Wired ethernet sysfs dir: no wireless/, no phy80211/, plain uevent.
+  const auto wired_dir = root / "enp4s0";
+  ASSERT_TRUE(std::filesystem::create_directories(wired_dir));
+  {
+    std::ofstream uevent(wired_dir / "uevent");
+    uevent << "INTERFACE=enp4s0\nIFINDEX=2\n";
+  }
+  EXPECT_FALSE(IsWirelessSysfsDir(wired_dir));
+
+  // 2. Legacy WEXT wireless sysfs dir (wireless/ exists).
+  const auto wext_dir = root / "wlan_wext";
+  ASSERT_TRUE(std::filesystem::create_directories(wext_dir / "wireless"));
+  EXPECT_TRUE(IsWirelessSysfsDir(wext_dir));
+
+  // 3. Modern WEXT-less kernel (phy80211/ exists, wireless/ absent).
+  const auto phy_dir = root / "wlp3s0_phy";
+  ASSERT_TRUE(std::filesystem::create_directories(phy_dir / "phy80211"));
+  EXPECT_TRUE(IsWirelessSysfsDir(phy_dir));
+
+  // 4. Modern WEXT-less kernel (uevent DEVTYPE=wlan, no wireless/ or phy80211/).
+  const auto uevent_dir = root / "wlp4s0_uevent";
+  ASSERT_TRUE(std::filesystem::create_directories(uevent_dir));
+  {
+    std::ofstream uevent(uevent_dir / "uevent");
+    uevent << "DEVTYPE=wlan\nINTERFACE=wlp4s0\nIFINDEX=3\n";
+  }
+  EXPECT_TRUE(IsWirelessSysfsDir(uevent_dir));
+
+  // 5. CRLF uevent line still matches exact DEVTYPE=wlan.
+  const auto crlf_dir = root / "wlp5s0_crlf";
+  ASSERT_TRUE(std::filesystem::create_directories(crlf_dir));
+  {
+    std::ofstream uevent(crlf_dir / "uevent", std::ios::binary);
+    uevent << "INTERFACE=wlp5s0\r\nDEVTYPE=wlan\r\n";
+  }
+  EXPECT_TRUE(IsWirelessSysfsDir(crlf_dir));
+
+  // 6. Non-exact DEVTYPE values must NOT false-positive as wireless.
+  const auto non_wlan_dir = root / "br_not_wlan";
+  ASSERT_TRUE(std::filesystem::create_directories(non_wlan_dir));
+  {
+    std::ofstream uevent(non_wlan_dir / "uevent");
+    uevent << "DEVTYPE=wlan_bridge\nFOO_DEVTYPE=wlan\nDEVTYPE=bridge\nDEVTYPE=vlan\n";
+  }
+  EXPECT_FALSE(IsWirelessSysfsDir(non_wlan_dir));
+}
+
+TEST(TransportLogicTest, VirtualInterfaceFilterCoversVpnsContainersAndPreservesPhysicalNics) {
+  const std::array<std::string_view, 34> kExpectedVirtual = {
+      "lo",         "tun0",        "tap0",        "wg0",           "utun3",
+      "docker0",    "br-1234abcd", "virbr0",      "lxcbr0",        "lxdbr0",
+      "podman0",    "veth9a8b",    "cni0",        "flannel.1",     "kube-ipvs0",
+      "FlClash",    "clash0",      "mihomo",      "tailscale0",    "zt012345",
+      "nordlynx",   "Mullvad-US",  "proton0",     "singbox_tun",   "sing-box",
+      "xray0",      "v2ray_tun",   "nekoray-tun", "Meta",          "warp0",
+      "Cloudflare", "cscotun0",    "ppp0",        "vboxnet0",
+  };
+  for (std::string_view name : kExpectedVirtual) {
+    EXPECT_TRUE(IsVirtualInterfaceName(name)) << "expected virtual: " << name;
+  }
+
+  const std::array<std::string_view, 11> kMoreVirtual = {
+      "vmnet8",  "incusbr0", "waydroid0", "anbox0",  "cilium_host", "cali1234",
+      "weave",   "dummy0",   "sit0",      "ip6tnl0", "gre0",
+  };
+  for (std::string_view name : kMoreVirtual) {
+    EXPECT_TRUE(IsVirtualInterfaceName(name)) << "expected virtual: " << name;
+  }
+
+  const std::array<std::string_view, 15> kPhysicalNics = {
+      "",         "eth0",     "eth1",            "enp4s0",   "eno1",
+      "ens33",    "enx001122334455", "wlan0",    "wlp3s0",   "wlo1",
+      "wlx001122334455", "usb0",     "rndis0",   "wwan0",    "bond0",
+  };
+  for (std::string_view name : kPhysicalNics) {
+    EXPECT_FALSE(IsVirtualInterfaceName(name)) << "expected physical: " << name;
+  }
 }
 
 TEST(RateStatisticsTest, SlidingWindowAndWp5Scale) {

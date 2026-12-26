@@ -80,4 +80,15 @@ class AudioDsp {
                                   double cutoff_hz, std::span<float> out) noexcept;
 };
 
+namespace detail {
+// Exact scalar reference DSP paths (used on non-x86_64 / ARM64 and exposed for AVX2 parity tests).
+bool CrossfadePrefixTrigScalar(std::span<const int16_t> prev, std::span<const int16_t> curr,
+                               int32_t fade_frames, int32_t channels,
+                               std::span<int16_t> out) noexcept;
+bool ApplyOnePoleLowpassScalar(std::span<const float> in, int32_t sample_rate, double cutoff_hz,
+                               std::span<float> out) noexcept;
+bool ApplyOnePoleHighpassScalar(std::span<const float> in, int32_t sample_rate, double cutoff_hz,
+                                std::span<float> out) noexcept;
+}  // namespace detail
+
 }  // namespace openpico::media::audio

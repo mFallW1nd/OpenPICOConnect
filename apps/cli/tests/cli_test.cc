@@ -521,12 +521,23 @@ TEST(DoctorLiveTest, ProducesValidJsonAndDetectsLiveHostHardware) {
   EXPECT_TRUE(doc["clipboard"]["backend"].is_string());
   EXPECT_TRUE(doc["clipboard"]["missing_tools"].is_array());
   bool has_clipboard_check = false;
+  bool has_distro_check = false;
+  bool has_firewall_check = false;
   for (const auto& chk : doc["checks"]) {
     if (chk["id"] == "clipboard") {
       has_clipboard_check = true;
+    } else if (chk["id"] == "linux_distro") {
+      has_distro_check = true;
+    } else if (chk["id"] == "firewall") {
+      has_firewall_check = true;
     }
   }
   EXPECT_TRUE(has_clipboard_check);
+  EXPECT_TRUE(has_distro_check);
+  EXPECT_TRUE(has_firewall_check);
+  EXPECT_TRUE(doc["system"]["distro_family"].is_string());
+  EXPECT_TRUE(doc["firewall"].is_object());
+  EXPECT_TRUE(doc["devices"]["uinput_status"].is_string());
   EXPECT_TRUE(doc["audio"]["pipewire_compiled"].is_boolean());
   EXPECT_TRUE(doc["usb"]["libusb_loaded"].is_boolean());
   if (!runtime.udev_rules_override.empty()) {
@@ -943,7 +954,17 @@ TEST(DoctorDeepEncodeLiveTest, LiveHwEncodeForcedIdrAndFfmpegDecode) {
   const int rc = RunCli(args, CliIo{&out, &err});
   const auto doc = nlohmann::json::parse(out.str());
   EXPECT_TRUE(doc["deep_encode"]["ran"].get<bool>());
-  if (doc["encoders"].empty()) {
+  bool has_hw_encoder = false;
+  for (const auto& enc : doc["encoders"]) {
+    const std::string backend = enc.value("backend", "");
+    const bool is_software = (backend == "software" || backend == "Software" ||
+                              backend == "stub" || backend == "Stub");
+    if (enc.value("implemented", false) && !is_software) {
+      has_hw_encoder = true;
+      break;
+    }
+  }
+  if (!has_hw_encoder) {
     GTEST_SKIP() << "No hardware encoder present on host";
   }
   EXPECT_EQ(rc, kExitOk) << out.str();
@@ -1531,6 +1552,186 @@ TEST(OptimizeSecurityTest, RefusesSymlinkConfigAndDefendsPredictableTempSymlink)
     EXPECT_EQ(line, "DO_NOT_TOUCH");
   }
 
+  std::filesystem::remove_all(base_tmp, ec);
+}
+
+TEST(DoctorDistroAndParsersTest, ParsesMajorLinuxDistrosAndFormatsPackageHints) {
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n"
+        "NAME=\"Ubuntu\"\n"
+        "VERSION_ID=\"24.04\"\n"
+        "ID=ubuntu\n"
+        "ID_LIKE=debian\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kDebianUbuntu);
+    EXPECT_EQ(d.id, "ubuntu");
+    EXPECT_EQ(d.pretty_name, "Ubuntu 24.04.1 LTS");
+    EXPECT_EQ(DistroFamilyToString(d.family), "debian/ubuntu");
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "NAME='Linux Mint'\n"
+        "ID='linuxmint'\n"
+        "ID_LIKE='ubuntu debian'\n"
+        "VERSION_ID='22'\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kDebianUbuntu);
+    EXPECT_EQ(d.id, "linuxmint");
+    EXPECT_EQ(d.pretty_name, "Linux Mint 22");
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"Fedora Linux 41 (Workstation Edition)\"\n"
+        "ID=fedora\n"
+        "VERSION_ID=41\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kFedoraRhel);
+    EXPECT_EQ(d.id, "fedora");
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"Bazzite 41\"\n"
+        "ID=bazzite\n"
+        "ID_LIKE=\"fedora\"\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kFedoraRhel);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"Arch Linux\"\n"
+        "ID=arch\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kArch);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"CachyOS Linux\"\n"
+        "ID=cachyos\n"
+        "ID_LIKE=arch\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kArch);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"SteamOS\"\n"
+        "ID=steamos\n"
+        "ID_LIKE=arch\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kArch);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"openSUSE Tumbleweed\"\n"
+        "ID=\"opensuse-tumbleweed\"\n"
+        "ID_LIKE=\"opensuse suse\"\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kOpenSuse);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"NixOS 24.11 (Vicuna)\"\n"
+        "ID=nixos\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kNixOs);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "PRETTY_NAME=\"Alpine Linux v3.21\"\n"
+        "ID=alpine\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kAlpine);
+  }
+  {
+    const auto d = ParseOsReleaseContent(
+        "# comment only\n"
+        "BROKEN_LINE_WITHOUT_EQUALS\n"
+        "=empty_key\n"
+        "ID=custom_weird_distro\n");
+    EXPECT_EQ(d.family, LinuxDistroFamily::kUnknown);
+    EXPECT_EQ(d.id, "custom_weird_distro");
+    EXPECT_EQ(d.pretty_name, "custom_weird_distro");
+  }
+
+  // Package install hint coverage across all distro families.
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kDebianUbuntu, "wl-clipboard")
+                .find("apt install wl-clipboard"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kFedoraRhel, "xdg-portal-gnome")
+                .find("dnf install xdg-desktop-portal xdg-desktop-portal-gnome"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kArch, "xdg-portal-hyprland")
+                .find("pacman -S xdg-desktop-portal xdg-desktop-portal-hyprland"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kOpenSuse, "libva")
+                .find("zypper install Mesa-libva"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kNixOs, "pipewire")
+                .find("services.pipewire"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kAlpine, "avahi")
+                .find("apk add avahi"),
+            std::string::npos);
+  EXPECT_NE(FormatPackageInstallHint(LinuxDistroFamily::kUnknown, "xdg-portal-wlr")
+                .find("xdg-desktop-portal-wlr"),
+            std::string::npos);
+}
+
+TEST(DoctorDistroAndParsersTest, ParsesUfwFirewalldAndWaylandPortalBackends) {
+  // UFW config parsing (quotes, case, comments).
+  EXPECT_TRUE(ParseUfwEnabledConfig("# /etc/ufw/ufw.conf\nENABLED=yes\nLOGLEVEL=low\n"));
+  EXPECT_TRUE(ParseUfwEnabledConfig("ENABLED=\"YES\"\n"));
+  EXPECT_TRUE(ParseUfwEnabledConfig("ENABLED='yes'\n"));
+  EXPECT_FALSE(ParseUfwEnabledConfig("# ENABLED=yes\nENABLED=no\n"));
+  EXPECT_FALSE(ParseUfwEnabledConfig(""));
+
+  // UFW rules parsing.
+  EXPECT_TRUE(ParseUfwRulesAllowDiscovery(
+      "### tuple ### allow udp 61537 0.0.0.0/0 any 0.0.0.0/0 in\n"
+      "-A ufw-user-input -p udp --dport 61537 -j ACCEPT\n"));
+  EXPECT_FALSE(ParseUfwRulesAllowDiscovery(
+      "-A ufw-user-input -p tcp --dport 61537 -j ACCEPT\n"
+      "-A ufw-user-input -p udp --dport 61537 -j DROP\n"));
+
+  // firewalld --list-ports parsing (exact port, range, TCP-only rejection, malformed).
+  EXPECT_TRUE(FirewalldPortsAllowDiscovery("80/tcp 61537/udp 443/tcp\n"));
+  EXPECT_TRUE(FirewalldPortsAllowDiscovery("61500-61600/udp\n"));
+  EXPECT_FALSE(FirewalldPortsAllowDiscovery("61537/tcp 8080/udp\n"));
+  EXPECT_FALSE(FirewalldPortsAllowDiscovery("61538-61600/udp bad-port/udp\n"));
+  EXPECT_FALSE(FirewalldPortsAllowDiscovery(""));
+
+  // XDG Desktop Portal backend matching.
+  const auto gnome = SelectExpectedPortalBackend("ubuntu:GNOME");
+  EXPECT_EQ(gnome.portal_file, "gnome.portal");
+  EXPECT_EQ(gnome.logical_pkg, "xdg-portal-gnome");
+
+  const auto kde = SelectExpectedPortalBackend("KDE");
+  EXPECT_EQ(kde.portal_file, "kde.portal");
+  EXPECT_EQ(kde.logical_pkg, "xdg-portal-kde");
+
+  const auto hypr = SelectExpectedPortalBackend("Hyprland");
+  EXPECT_EQ(hypr.portal_file, "hyprland.portal");
+  EXPECT_EQ(hypr.logical_pkg, "xdg-portal-hyprland");
+
+  const auto sway = SelectExpectedPortalBackend("sway");
+  EXPECT_EQ(sway.portal_file, "wlr.portal");
+  EXPECT_EQ(sway.logical_pkg, "xdg-portal-wlr");
+
+  const auto cosmic = SelectExpectedPortalBackend("COSMIC");
+  EXPECT_EQ(cosmic.portal_file, "cosmic.portal");
+  EXPECT_EQ(cosmic.logical_pkg, "xdg-portal-cosmic");
+
+  const auto fallback = SelectExpectedPortalBackend("");
+  EXPECT_EQ(fallback.portal_file, "gtk.portal");
+  EXPECT_EQ(fallback.logical_pkg, "xdg-portal-gtk");
+
+  // Portal filesystem lookup across standard & NixOS search directories.
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() /
+      ("openpico_cli_portal_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+  const auto usr_dir = base_tmp / "usr_portals";
+  const auto nix_dir = base_tmp / "nix_portals";
+  ASSERT_TRUE(std::filesystem::create_directories(usr_dir, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(nix_dir, ec));
+  {
+    std::ofstream f(nix_dir / "hyprland.portal");
+    f << "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.hyprland\n";
+  }
+  const std::vector<std::filesystem::path> dirs = {usr_dir, nix_dir};
+  EXPECT_TRUE(HasInstalledPortalBackend("hyprland.portal", dirs));
+  EXPECT_FALSE(HasInstalledPortalBackend("gnome.portal", dirs));
   std::filesystem::remove_all(base_tmp, ec);
 }
 

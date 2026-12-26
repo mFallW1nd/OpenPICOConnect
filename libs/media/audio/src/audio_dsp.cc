@@ -6,8 +6,12 @@
 #include <numbers>
 #include <vector>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_AUDIO_DISABLE_AVX2)
+#define OPENPICO_AUDIO_ENABLE_AVX2 1
 #include <immintrin.h>
+#else
+#define OPENPICO_AUDIO_ENABLE_AVX2 0
 #endif
 
 #include "openpico/media/audio/audio_ring_buffer.h"
@@ -24,7 +28,7 @@ inline float SanitizeUnitFloat(float sample) noexcept {
   return std::isfinite(sample) ? std::clamp(sample, -1.0F, 1.0F) : 0.0F;
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
 bool CpuHasAvx2() noexcept {
   static const bool kHasAvx2 = []() noexcept {
     __builtin_cpu_init();
@@ -87,8 +91,8 @@ __attribute__((target("avx2"))) void CrossfadeStereoTrigAvx2(const int16_t* prev
     const __m256 w_curr = _mm256_mul_ps(w8, v_scale);
     const __m256 w_prev = _mm256_mul_ps(_mm256_sub_ps(v_one, w8), v_scale);
 
-    const __m128i p8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + f * 2u));
-    const __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(curr + f * 2u));
+    const __m128i p8 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(prev + f * 2u));
+    const __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(curr + f * 2u));
     const __m256 fp = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(p8));
     const __m256 fq = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(q8));
 
@@ -96,7 +100,7 @@ __attribute__((target("avx2"))) void CrossfadeStereoTrigAvx2(const int16_t* prev
     const __m256i i32 = _mm256_cvttps_epi32(mixed);
     const __m128i out8 =
         _mm_packs_epi32(_mm256_castsi256_si128(i32), _mm256_extracti128_si256(i32, 1));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + f * 2u), out8);
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out + f * 2u), out8);
 
     const __m256d c_next = _mm256_sub_pd(_mm256_mul_pd(v_two_cos4, c_cur), c_prev);
     c_prev = c_cur;
@@ -345,10 +349,11 @@ bool AudioDsp::CrossfadePrefixLinearForLossPacket(std::span<const int16_t> prev,
   return true;
 }
 
-bool AudioDsp::CrossfadePrefixTrigWindowForLossPacket(std::span<const int16_t> prev,
-                                                      std::span<const int16_t> curr,
-                                                      int32_t fade_frames, int32_t channels,
-                                                      std::span<int16_t> out) noexcept {
+namespace detail {
+
+bool CrossfadePrefixTrigScalar(std::span<const int16_t> prev, std::span<const int16_t> curr,
+                               int32_t fade_frames, int32_t channels,
+                               std::span<int16_t> out) noexcept {
   if (fade_frames < 1 || channels < 1) {
     return false;
   }
@@ -365,13 +370,6 @@ bool AudioDsp::CrossfadePrefixTrigWindowForLossPacket(std::span<const int16_t> p
     }
     return true;
   }
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  if (ch_u == 2u && frames_u >= 4u && CpuHasAvx2()) {
-    CrossfadeStereoTrigAvx2(prev.data(), curr.data(), frames_u, out.data());
-    return true;
-  }
-#endif
 
   // Frame-outer, channel-inner Chebyshev cosine recurrence (zero std::cos inside loop).
   const double step = kPiD / static_cast<double>(frames_u - 1u);
@@ -400,6 +398,94 @@ bool AudioDsp::CrossfadePrefixTrigWindowForLossPacket(std::span<const int16_t> p
     c_cur = c_next;
   }
   return true;
+}
+
+bool ApplyOnePoleLowpassScalar(std::span<const float> in, int32_t sample_rate, double cutoff_hz,
+                               std::span<float> out) noexcept {
+  if (out.size() < in.size()) {
+    return false;
+  }
+  if (in.empty()) {
+    return true;
+  }
+  if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[i] = SanitizeUnitFloat(in[i]);
+    }
+    return true;
+  }
+
+  const double dt = 1.0 / static_cast<double>(sample_rate);
+  const double rc = 1.0 / (kTwoPi * cutoff_hz);
+  const double alpha = dt / (dt + rc);
+  const float a_f = static_cast<float>(alpha);
+  const float b_f = static_cast<float>(1.0 - alpha);
+  float prev_y = SanitizeUnitFloat(in[0]);
+  out[0] = prev_y;
+  for (size_t i = 1; i < in.size(); ++i) {
+    const float x = SanitizeUnitFloat(in[i]);
+    prev_y = std::clamp(b_f * prev_y + a_f * x, -1.0F, 1.0F);
+    out[i] = prev_y;
+  }
+  return true;
+}
+
+bool ApplyOnePoleHighpassScalar(std::span<const float> in, int32_t sample_rate, double cutoff_hz,
+                                std::span<float> out) noexcept {
+  if (out.size() < in.size()) {
+    return false;
+  }
+  if (in.empty()) {
+    return true;
+  }
+  if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[i] = SanitizeUnitFloat(in[i]);
+    }
+    return true;
+  }
+
+  const double dt = 1.0 / static_cast<double>(sample_rate);
+  const double rc = 1.0 / (kTwoPi * cutoff_hz);
+  const double alpha = rc / (dt + rc);
+  const float a_f = static_cast<float>(alpha);
+  const float x0 = SanitizeUnitFloat(in[0]);
+  out[0] = x0;
+  float prev_y = x0;
+  float prev_x = x0;
+
+  for (size_t i = 1; i < in.size(); ++i) {
+    const float x = SanitizeUnitFloat(in[i]);
+    prev_y = a_f * (prev_y + x - prev_x);
+    prev_x = x;
+    out[i] = std::clamp(prev_y, -1.0F, 1.0F);
+  }
+  return true;
+}
+
+}  // namespace detail
+
+bool AudioDsp::CrossfadePrefixTrigWindowForLossPacket(std::span<const int16_t> prev,
+                                                      std::span<const int16_t> curr,
+                                                      int32_t fade_frames, int32_t channels,
+                                                      std::span<int16_t> out) noexcept {
+  if (fade_frames < 1 || channels < 1) {
+    return false;
+  }
+  const size_t frames_u = static_cast<size_t>(fade_frames);
+  const size_t ch_u = static_cast<size_t>(channels);
+  const size_t total_samples = frames_u * ch_u;
+  if (prev.size() < total_samples || curr.size() < total_samples || out.size() < total_samples) {
+    return false;
+  }
+
+#if OPENPICO_AUDIO_ENABLE_AVX2
+  if (ch_u == 2u && frames_u >= 4u && CpuHasAvx2()) {
+    CrossfadeStereoTrigAvx2(prev.data(), curr.data(), frames_u, out.data());
+    return true;
+  }
+#endif
+  return detail::CrossfadePrefixTrigScalar(prev, curr, fade_frames, channels, out);
 }
 
 // Reconstructed verbatim from ps_engine::audio_process::BuildProgressiveSlopeMuteTakeover
@@ -486,33 +572,19 @@ bool AudioDsp::ApplyOnePoleLowpass(std::span<const float> in, int32_t sample_rat
     return true;
   }
   if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
-    for (size_t i = 0; i < in.size(); ++i) {
-      out[i] = SanitizeUnitFloat(in[i]);
-    }
-    return true;
+    return detail::ApplyOnePoleLowpassScalar(in, sample_rate, cutoff_hz, out);
   }
 
-  const double dt = 1.0 / static_cast<double>(sample_rate);
-  const double rc = 1.0 / (kTwoPi * cutoff_hz);
-  const double alpha = dt / (dt + rc);
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
   if (in.size() >= 16u && CpuHasAvx2() && AllSamplesUnitFiniteAvx2(in.data(), in.size())) {
+    const double dt = 1.0 / static_cast<double>(sample_rate);
+    const double rc = 1.0 / (kTwoPi * cutoff_hz);
+    const double alpha = dt / (dt + rc);
     ApplyOnePoleLowpassAvx2(in.data(), in.size(), alpha, out.data());
     return true;
   }
 #endif
-
-  const float a_f = static_cast<float>(alpha);
-  const float b_f = static_cast<float>(1.0 - alpha);
-  float prev_y = SanitizeUnitFloat(in[0]);
-  out[0] = prev_y;
-  for (size_t i = 1; i < in.size(); ++i) {
-    const float x = SanitizeUnitFloat(in[i]);
-    prev_y = std::clamp(b_f * prev_y + a_f * x, -1.0F, 1.0F);
-    out[i] = prev_y;
-  }
-  return true;
+  return detail::ApplyOnePoleLowpassScalar(in, sample_rate, cutoff_hz, out);
 }
 
 bool AudioDsp::ApplyOnePoleHighpass(std::span<const float> in, int32_t sample_rate,
@@ -524,36 +596,19 @@ bool AudioDsp::ApplyOnePoleHighpass(std::span<const float> in, int32_t sample_ra
     return true;
   }
   if (in.size() < 2u || sample_rate < 1 || !std::isfinite(cutoff_hz) || !(cutoff_hz > 0.0)) {
-    for (size_t i = 0; i < in.size(); ++i) {
-      out[i] = SanitizeUnitFloat(in[i]);
-    }
-    return true;
+    return detail::ApplyOnePoleHighpassScalar(in, sample_rate, cutoff_hz, out);
   }
 
-  const double dt = 1.0 / static_cast<double>(sample_rate);
-  const double rc = 1.0 / (kTwoPi * cutoff_hz);
-  const double alpha = rc / (dt + rc);
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
   if (in.size() >= 16u && CpuHasAvx2() && AllSamplesUnitFiniteAvx2(in.data(), in.size())) {
+    const double dt = 1.0 / static_cast<double>(sample_rate);
+    const double rc = 1.0 / (kTwoPi * cutoff_hz);
+    const double alpha = rc / (dt + rc);
     ApplyOnePoleHighpassAvx2(in.data(), in.size(), alpha, out.data());
     return true;
   }
 #endif
-
-  const float a_f = static_cast<float>(alpha);
-  const float x0 = SanitizeUnitFloat(in[0]);
-  out[0] = x0;
-  float prev_y = x0;
-  float prev_x = x0;
-
-  for (size_t i = 1; i < in.size(); ++i) {
-    const float x = SanitizeUnitFloat(in[i]);
-    prev_y = a_f * (prev_y + x - prev_x);
-    prev_x = x;
-    out[i] = std::clamp(prev_y, -1.0F, 1.0F);
-  }
-  return true;
+  return detail::ApplyOnePoleHighpassScalar(in, sample_rate, cutoff_hz, out);
 }
 
 void SmoothMuteWorkspace::Reserve(size_t frames, size_t channels) {

@@ -19,8 +19,8 @@
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
-  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
-  <img src="https://img.shields.io/badge/Tests-390%20Passing-08CB6D.svg" alt="Tests: 390 Passing" />
+  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
+  <img src="https://img.shields.io/badge/Tests-405%20Passing-08CB6D.svg" alt="Tests: 405 Passing" />
 </p>
 
 ---
@@ -67,7 +67,7 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 |---|---|---|
 | **Headset Compatibility** | Stock PICO Connect headset app | **Stock PICO Connect headset app** (zero sideloading, zero root, zero ADB hacks) |
 | **Linux Support** | None | **Native Linux** (Wayland-first + X11 fallback, `systemd --user`, `udev`) |
-| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb`** (GTK3 + WebKitGTK-4.1, pure React 18, **`34.72 KiB` CSS**, zero Electron) |
+| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb` / `.rpm` / Arch `PKGBUILD`** (GTK3 + WebKitGTK-4.1, pure React 18, **`32.61 KiB` CSS**, zero Electron) |
 | **4K Hardware Encoding** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC** (`7.69 ms` 4K HEVC = **130 FPS**, `7.81 ms` HEVC 10-bit on RTX 3060) + **AMD/Intel VA-API** + BT.709 Full-Range VUI + 250 ms VBV &amp; Spatial AQ |
 | **Wayland Capture &amp; Input** | N/A | **GNOME ScreenCast v5 + PipeWire** + zero-copy `memfd` IPC + **dual `/dev/uinput` Smart Type** + `wl-clipboard` |
 | **Virtual Audio** | CoreAudio HAL / Windows driver | **Userspace PipeWire** 48 kHz virtual speaker &amp; mic (`hmd`/`pc`/`both` `.monitor`) + crash-safe default restore |
@@ -77,29 +77,28 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 
 ---
 
-## Compatibility Matrix ("Works With")
+## Linux Compatibility Matrix ("Works With")
 
 | Category | Status | Details |
 |---|---|---|
 | **PICO Space Pro (`swan`)** | **Primary Target — Live Verified** | Verified live on Ubuntu Wayland + RTX 3060 + PipeWire + Dual `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit (stock PICO Connect `v20.6.7`) |
 | **Other PICO Headsets** | Protocol-Compatible | **PICO 4 Ultra**, **PICO 4**, **PICO Neo3** (stock PICO Connect `v20.6.x` wire protocol) |
+| **Linux Distros** | Native Packages &amp; Source | **Ubuntu 22.04–26.04** &amp; **Debian 12/13** (`.deb`), **Fedora 40–43** &amp; **openSUSE Tumbleweed** (`.rpm`, Fedora 41 CI-verified), **Arch / CachyOS / SteamOS** ([`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)), **NixOS** (source build) |
+| **Compositors &amp; Display** | Live Verified / Supported | **GNOME Wayland** (live-verified on GNOME 49 / Ubuntu 26.04), **KDE Plasma 6**, **Hyprland**, **Sway / wlroots**, **COSMIC**, **X11** (`XShm` / `XRandR` / `XTest`) |
 | **GPUs &amp; Encoders** | Live Verified | **NVIDIA** (NVENC H.264 / HEVC 8-bit &amp; 10-bit / AV1 on Ada+ via runtime `dlopen`, verified on RTX 3060), **AMD** (VA-API H.264 / HEVC, verified on RDNA/VCN), **Intel** (VA-API) |
-| **Desktops** | Live Verified / Supported | **GNOME Wayland** (live-verified on GNOME 49 / Ubuntu 26.04), **KDE Plasma Wayland**, **X11** (`XShm` / `XRandR` / `XTest`) |
-| **Audio** | Live Verified | **PipeWire + WirePlumber** (48 kHz stereo S16LE virtual speaker &amp; microphone, zero kernel modules) |
-| **Linux Distros** | Supported | **Ubuntu 24.04 / 26.04**, **Debian** (`.deb` via CPack), **Fedora** &amp; **Arch Linux** (build from source) |
+| **Audio &amp; Input** | Live Verified | **PipeWire + WirePlumber** (48 kHz stereo S16LE virtual speaker &amp; mic) · **Dual `/dev/uinput`** (cross-distro `uaccess` + `modules-load.d`) / **`libei`** / **`XTest`** |
 
 ---
 
 ## 30-Second Quickstart
 
-### Option A: Install `.deb` Package (Ubuntu / Debian)
+### Option A: Ubuntu / Debian / Linux Mint / Pop!_OS (`.deb`)
 
-Download the latest `openpicoconnect_*.deb` from [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) (or build it below):
+Download the latest `openpicoconnect_*.deb` from [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases):
 
 ```bash
-# 1. Install daemon, CLI, desktop app, 30-VID/PID PICO USB + /dev/uinput udev rules & systemd user unit
-sudo dpkg -i openpicoconnect_0.1.0_amd64.deb
-sudo apt-get install -f -y
+# 1. Install daemon, CLI, desktop app, udev uaccess rules, uinput module autoload & systemd user unit
+sudo apt install ./openpicoconnect_1.0.0_amd64.deb
 
 # 2. Verify GPU encoding, Wayland/PipeWire, clipboard, udev & VPN routing (with live ffmpeg pixel decode)
 openpico-cli doctor --deep
@@ -113,26 +112,62 @@ systemctl --user enable --now openpico-server.service
 openpico-connect
 ```
 
+### Option B: Fedora / openSUSE (`.rpm`)
+
+Download the latest `openpicoconnect-*.rpm` from [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases):
+
+```bash
+# Fedora 40-43
+sudo dnf install ./openpicoconnect-1.0.0-1.x86_64.rpm
+
+# openSUSE Tumbleweed
+sudo zypper install --allow-unsigned-rpm ./openpicoconnect-1.0.0-1.x86_64.rpm
+
+# Verify, optimize, and launch
+openpico-cli doctor --deep
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
+### Option C: Arch Linux / CachyOS / EndeavourOS / SteamOS (`PKGBUILD`)
+
+```bash
+# Build & install natively using the included Apache-2.0 Arch PKGBUILD
+cd packaging/arch
+makepkg -si
+
+# Enable daemon & launch
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
 Then open the stock **PICO Connect** app inside your headset — your Linux PC appears automatically over Wi-Fi or USB.
 
 <details>
-<summary><strong>Option B: Build from Source, Package (.deb / .tar.gz) &amp; Run Full Tests</strong></summary>
+<summary><strong>Option D: Build from Source (All Distros), One-Command Deps, Package (.deb / .rpm / .tar.gz) &amp; Tests</strong></summary>
 
-#### 1. Build C++23 Daemon, CLI &amp; Native Desktop Shell
+#### 1. Install Dependencies in One Command (`apt` / `dnf` / `pacman` / `zypper`)
 ```bash
-cmake --preset release
-cmake --build --preset release
+# Auto-detects your distro package manager (use --mode runtime for runtime-only deps)
+./packaging/scripts/install-deps.sh --dry-run
+./packaging/scripts/install-deps.sh --mode build --yes
 ```
 
-#### 2. Build Frontend UI (`ui/dist/`)
+#### 2. Build C++23 Daemon, CLI &amp; Native Desktop Shell
+```bash
+cmake --preset release
+cmake --build --preset release -j"$(nproc)"
+```
+
+#### 3. Build Frontend UI (`ui/dist/`)
 ```bash
 cd ui
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
 cd ..
 ```
 
-#### 3. Run Locally Without Installing
+#### 4. Run Locally Without Installing
 ```bash
 # Self-check + one-click hardware auto-optimize
 ./build/release/apps/cli/openpico-cli doctor --deep
@@ -145,31 +180,32 @@ cd ..
 ./build/release/apps/desktop_shell/openpico-connect --ui-dir ui/dist
 ```
 
-#### 4. System Integration &amp; Distributable Packaging
+#### 5. System Integration &amp; Distributable Packaging (`.deb` / `.rpm` / `.tar.gz`)
 ```bash
-# Install udev rules (30 PICO USB VID/PIDs + /dev/uinput), systemd --user unit & .desktop entry
+# Install udev uaccess rules (30 PICO USB VID/PIDs + /dev/uinput), modules-load.d, systemd --user unit & .desktop entry
 ./packaging/scripts/install-system-integration.sh --dry-run
 ./packaging/scripts/install-system-integration.sh
 
-# Build .deb & .tar.gz packages via CPack
+# Build .deb, .tar.gz, and/or .rpm packages via CPack
 cmake --preset release -B build/pkg -DCMAKE_INSTALL_PREFIX=/usr
-cmake --build build/pkg
-(cd build/pkg && cpack -G "TGZ;DEB")
+cmake --build build/pkg -j"$(nproc)"
+(cd build/pkg && cpack -G "TGZ;DEB")   # Debian / Ubuntu
+(cd build/pkg && cpack -G "RPM")       # Fedora / openSUSE (requires rpm-build)
 ```
 
-#### 5. Test Suites, Sanitizers &amp; Lint Gates (`371` Automated Tests)
+#### 6. Test Suites, Sanitizers &amp; Lint Gates (`405` Automated Tests)
 ```bash
 # Unified CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + smoke + CPack)
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# Or run individual gates (347 C++ GTests incl. 2-process ffmpeg E2E + 24 UI Vitest):
+# Or run individual gates (GCC 14/15 & Clang 18 clean under -Werror):
 for preset in debug release asan-ubsan tsan; do
   cmake --preset "$preset"
-  cmake --build --preset "$preset"
+  cmake --build --preset "$preset" -j"$(nproc)"
   ctest --preset "$preset" --output-on-failure
 done
-(cd ui && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build)
+(cd ui && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test -- --run && pnpm build)
 ./scripts/lint.sh
 ```
 </details>

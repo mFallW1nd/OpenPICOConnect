@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -58,8 +59,14 @@ using NetworkInterfaceInfo = LocalInterfaceInfo;
 // Returns the Linux IPv4 default-route interface name from /proc/net/route (or empty).
 [[nodiscard]] std::string GetDefaultRouteInterface();
 
-// Case-insensitive virtual/VPN/container interface name classifier (lo, tun*, wg*, docker*,
-// br-*, FlClash, clash*, mihomo*, tailscale*, etc.).
+// Classifies whether a Linux sysfs interface directory (/sys/class/net/<iface>) represents a
+// wireless (IEEE 802.11) device, supporting both WEXT and modern WEXT-less kernels
+// (wireless/, phy80211/, or DEVTYPE=wlan inside uevent).
+[[nodiscard]] bool IsWirelessSysfsDir(const std::filesystem::path& iface_sysfs_dir);
+
+// Case-insensitive virtual/VPN/proxy/VM/container interface name classifier (lo, tun*, wg*,
+// docker*, br-*, FlClash, clash*, mihomo*, tailscale*, nordlynx*, mullvad*, proton*, singbox*,
+// warp*, vboxnet*, vmnet*, incusbr*, waydroid*, cilium*, dummy*, sit*, gre*, etc.).
 [[nodiscard]] bool IsVirtualInterfaceName(std::string_view name);
 
 }  // namespace openpico::base

@@ -17,7 +17,7 @@ struct TrayCallbacks {
   std::function<void()> on_quit;
 };
 
-// Ayatana AppIndicator3 system tray integration for Linux desktops.
+// Optional Ayatana / legacy AppIndicator3 system tray integration for Linux desktops.
 class TrayIcon {
  public:
   explicit TrayIcon(TrayCallbacks callbacks);
@@ -26,7 +26,7 @@ class TrayIcon {
   TrayIcon(const TrayIcon&) = delete;
   TrayIcon& operator=(const TrayIcon&) = delete;
 
-  // Initializes the AppIndicator and builds its GTK menu (GTK main thread).
+  // Initializes AppIndicator3 and its GTK menu (GTK main thread); returns false if unavailable.
   bool Initialize();
 
   // Thread-safe status update reflecting HMD connection state.
@@ -45,6 +45,7 @@ class TrayIcon {
   };
 
  private:
+#if defined(OPENPICO_HAS_APPINDICATOR) && OPENPICO_HAS_APPINDICATOR
   void ApplyConnectionStateOnMainThread(bool connected, bool is_usb,
                                         const std::string& device_name);
   void ApplyLanguageOnMainThread(const std::string& locale);
@@ -65,6 +66,7 @@ class TrayIcon {
   bool is_usb_ = false;
   std::string device_name_;
   std::string locale_ = "zh-Hans-CN";
+#endif
   std::shared_ptr<SharedState> state_;
 };
 

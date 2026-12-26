@@ -1,15 +1,24 @@
 #include "openpico/shell/tray_icon.h"
 
-#include <glib.h>
-#include <gtk/gtk.h>
-#include <libayatana-appindicator/app-indicator.h>
+#include <spdlog/spdlog.h>
 
 #include <utility>
 
+#if defined(OPENPICO_HAS_APPINDICATOR) && OPENPICO_HAS_APPINDICATOR
+#include <glib.h>
+#include <gtk/gtk.h>
+#if defined(OPENPICO_APPINDICATOR_LEGACY) && OPENPICO_APPINDICATOR_LEGACY
+#include <libappindicator/app-indicator.h>
+#else
+#include <libayatana-appindicator/app-indicator.h>
+#endif
+
 #include "openpico/shell/tray_strings.h"
+#endif
 
 namespace openpico::shell {
 
+#if defined(OPENPICO_HAS_APPINDICATOR) && OPENPICO_HAS_APPINDICATOR
 namespace {
 
 struct TrayStateTask {
@@ -54,13 +63,13 @@ TrayIcon::~TrayIcon() {
 
 bool TrayIcon::Initialize() {
   const char* icon_name = SelectTrayIconName();
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
   indicator_ = app_indicator_new("openpico-connect", icon_name,
                                  APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
   if (indicator_ == nullptr) {
@@ -260,5 +269,33 @@ void TrayIcon::OnQuitActivated(GtkWidget* /*item*/, void* user_data) {
     self->callbacks_.on_quit();
   }
 }
+
+#else
+
+TrayIcon::TrayIcon(TrayCallbacks /*callbacks*/) : state_(std::make_shared<SharedState>()) {}
+
+TrayIcon::~TrayIcon() {
+  Dispose();
+}
+
+bool TrayIcon::Initialize() {
+  spdlog::info("TrayIcon: AppIndicator3 support is disabled in this build; "
+               "continuing without system tray icon");
+  return false;
+}
+
+void TrayIcon::UpdateConnectionState(bool /*connected*/, bool /*is_usb*/,
+                                     std::string_view /*device_name*/) {}
+
+void TrayIcon::SetLanguage(std::string_view /*locale*/) {}
+
+void TrayIcon::Dispose() {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->alive = false;
+  state_->initialized = false;
+  state_->tray = nullptr;
+}
+
+#endif
 
 }  // namespace openpico::shell

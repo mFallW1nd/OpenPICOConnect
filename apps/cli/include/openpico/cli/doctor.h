@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -9,6 +11,43 @@
 #include "openpico/cli/cli_types.h"
 
 namespace openpico::cli {
+
+enum class LinuxDistroFamily : uint8_t {
+  kDebianUbuntu = 0,
+  kFedoraRhel = 1,
+  kArch = 2,
+  kOpenSuse = 3,
+  kNixOs = 4,
+  kAlpine = 5,
+  kUnknown = 6,
+};
+
+struct DistroInfo {
+  LinuxDistroFamily family = LinuxDistroFamily::kUnknown;
+  std::string id;
+  std::string id_like;
+  std::string pretty_name;
+  std::string version_id;
+};
+
+struct ExpectedPortalBackend {
+  std::string backend_name;
+  std::string portal_file;
+  std::string logical_pkg;
+};
+
+[[nodiscard]] std::string_view DistroFamilyToString(LinuxDistroFamily family) noexcept;
+[[nodiscard]] DistroInfo ParseOsReleaseContent(std::string_view content);
+[[nodiscard]] std::string FormatPackageInstallHint(LinuxDistroFamily family,
+                                                   std::string_view logical_pkg);
+[[nodiscard]] bool ParseUfwEnabledConfig(std::string_view ufw_conf_content);
+[[nodiscard]] bool ParseUfwRulesAllowDiscovery(std::string_view ufw_rules_content);
+[[nodiscard]] bool FirewalldPortsAllowDiscovery(std::string_view firewalld_ports_output);
+[[nodiscard]] ExpectedPortalBackend SelectExpectedPortalBackend(
+    std::string_view xdg_current_desktop);
+[[nodiscard]] bool HasInstalledPortalBackend(
+    std::string_view portal_filename,
+    const std::vector<std::filesystem::path>& search_dirs);
 
 struct DoctorCheck {
   std::string id;
@@ -44,6 +83,7 @@ struct DoctorReport {
   std::string protocol_target;
   std::string os_name;
   std::string os_version;
+  DistroInfo distro;
   std::string kernel_release;
   std::string architecture;
   std::string session_type;
@@ -67,6 +107,7 @@ struct DoctorReport {
   std::string default_mic_id;
 
   bool uinput_rw = false;
+  std::string uinput_status = "unknown";  // "ok" | "missing" | "permission_denied" | "error"
   std::vector<std::string> dri_nodes_rw;
   std::vector<std::string> dri_nodes_denied;
 
@@ -83,6 +124,13 @@ struct DoctorReport {
 
   std::string frame_socket_path;
   bool frame_socket_ready = false;
+
+  std::string firewall_backend = "none";  // "firewalld" | "ufw" | "none"
+  bool firewall_active = false;
+  bool firewall_discovery_allowed = true;
+
+  std::string expected_portal_backend;
+  bool portal_backend_installed = false;
 
   bool clipboard_ready = false;
   std::string clipboard_backend;  // "wl-clipboard" | "xclip" | "none"

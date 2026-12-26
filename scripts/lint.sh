@@ -222,6 +222,14 @@ if [[ "${#SH_FILES[@]}" -gt 0 ]]; then
   fi
 fi
 
+if [[ -f "${REPO_ROOT}/packaging/arch/PKGBUILD" ]]; then
+  if bash -n "${REPO_ROOT}/packaging/arch/PKGBUILD"; then
+    log_pass "bash -n syntax check (packaging/arch/PKGBUILD)"
+  else
+    log_fail "bash -n syntax check failed for packaging/arch/PKGBUILD"
+  fi
+fi
+
 # ------------------------------------------------------------------------------
 # 5. First-party C++/CMake/UI hygiene, zero-stub, zero-raw-new & OSS license gate
 # ------------------------------------------------------------------------------
@@ -445,7 +453,7 @@ for sh_root in (os.path.join(repo, "scripts"), os.path.join(repo, "packaging")):
         continue
     for dp, _, fns in os.walk(sh_root):
         for fn in sorted(fns):
-            if fn.endswith(".sh") or fn in ("postinst", "postrm"):
+            if fn.endswith((".sh", ".conf")) or fn in ("postinst", "postrm", "PKGBUILD"):
                 sh_files.append(os.path.join(dp, fn))
 for fp in sorted(sh_files):
     rel = os.path.relpath(fp, repo)
@@ -481,9 +489,10 @@ import sys
 
 repo = sys.argv[1]
 md_files = []
-readme = os.path.join(repo, "README.md")
-if os.path.isfile(readme):
-    md_files.append(readme)
+for root_md in ("README.md", "README.zh-CN.md"):
+    readme = os.path.join(repo, root_md)
+    if os.path.isfile(readme):
+        md_files.append(readme)
 docs_dir = os.path.join(repo, "docs")
 if os.path.isdir(docs_dir):
     for dp, _, fns in os.walk(docs_dir):

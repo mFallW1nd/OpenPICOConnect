@@ -1,5 +1,11 @@
 #include "openpico/media/video/video_encoder.h"
 
+#include <memory>
+#include <string>
+
+#include "openpico/common/error_codes.h"
+
+#if defined(OPENPICO_HAS_VAAPI)
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -8,29 +14,32 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <memory>
 #include <mutex>
-#include <string>
 #include <vector>
 
-#if defined(OPENPICO_HAS_VAAPI)
 #include <va/va.h>
 #include <va/va_drm.h>
 #include <va/va_drmcommon.h>
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
-#endif
 
 #include "bitstream_builders.h"
 #include "openpico/base/time_util.h"
-#include "openpico/common/error_codes.h"
 #include "openpico/media/video/bitstream_parser.h"
 #include "openpico/media/video/encoder_probe.h"
+#endif
+
+#if defined(OPENPICO_HAS_VAAPI)
+extern "C" {
+static void SilenceVaEncoderMessageCallback(void* /*user_context*/, const char* /*message*/) {}
+}
+#endif
 
 namespace openpico::media::video {
 
 namespace {
+
+#if defined(OPENPICO_HAS_VAAPI)
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 constexpr bool kSanitizerBuild = true;
@@ -43,8 +52,6 @@ constexpr bool kSanitizerBuild = false;
 #else
 constexpr bool kSanitizerBuild = false;
 #endif
-
-#if defined(OPENPICO_HAS_VAAPI)
 
 constexpr uint32_t kMaxVaapiEncodeDim = 16384U;
 
@@ -108,15 +115,10 @@ std::vector<std::byte> StripParameterSetNals(common::VideoCodecType codec,
   return out;
 }
 
-std::string ResolveVaapiRenderNode(const std::string& preferred_node) {
+std::string ResolveVaapiRenderNode(const std::string& preferred_node, common::VideoCodecType codec,
+                                   common::VideoBitDepth bit_depth) {
   if (!preferred_node.empty()) return preferred_node;
-  const auto caps = ProbeSystemEncoders();
-  for (const auto& cap : caps) {
-    if (cap.backend == EncoderBackendType::kVaapi && !cap.render_node.empty()) {
-      return cap.render_node;
-    }
-  }
-  return {};
+  return SelectVaapiRenderNode(ProbeSystemEncoders(), preferred_node, codec, bit_depth);
 }
 
 class VaapiEncoder final : public IVideoEncoder {
@@ -149,7 +151,8 @@ class VaapiEncoder final : public IVideoEncoder {
       return common::errors::engine::kNotSupported.ToResult();
     }
 
-    const std::string node = ResolveVaapiRenderNode(params.render_node);
+    const std::string node =
+        ResolveVaapiRenderNode(params.render_node, params.codec, params.bit_depth);
     if (node.empty()) {
       return common::errors::engine::kNotSupported.ToResult();
     }
@@ -167,6 +170,9 @@ class VaapiEncoder final : public IVideoEncoder {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
     }
+
+    vaSetInfoCallback(dpy_, SilenceVaEncoderMessageCallback, nullptr);
+    vaSetErrorCallback(dpy_, SilenceVaEncoderMessageCallback, nullptr);
 
     int maj = 0;
     int min = 0;

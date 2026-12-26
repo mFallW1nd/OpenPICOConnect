@@ -12,7 +12,7 @@
 
 namespace openpico::server {
 
-inline constexpr std::string_view kServerVersion = "0.1.0";
+inline constexpr std::string_view kServerVersion = "1.0.0";
 inline constexpr std::string_view kProtocolTargetVersion = "20.6.7.8";
 inline constexpr std::string_view kDefaultControlShimPath = "/tmp/ps_server_control_swan";
 

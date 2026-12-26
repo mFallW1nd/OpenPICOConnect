@@ -1,12 +1,14 @@
-# OpenPICOConnect Linux packaging, install rules & CPack configuration (.deb, .tar.gz)
+# OpenPICOConnect Linux packaging, install rules & CPack configuration (.deb, .rpm, .tar.gz)
 
 include(GNUInstallDirs)
 
-# Multiarch-independent standard Linux systemd/udev paths (avoid lib/x86_64-linux-gnu)
+# Multiarch-independent standard Linux systemd/udev/modules-load paths (avoid lib/x86_64-linux-gnu)
 set(OPENPICO_INSTALL_SYSTEMD_USER_UNITDIR "lib/systemd/user"
     CACHE STRING "Install directory for systemd user units (relative to prefix)")
 set(OPENPICO_INSTALL_UDEV_RULESDIR "lib/udev/rules.d"
     CACHE STRING "Install directory for udev rules (relative to prefix)")
+set(OPENPICO_INSTALL_MODULES_LOAD_DIR "lib/modules-load.d"
+    CACHE STRING "Install directory for kernel modules-load.d configs (relative to prefix)")
 
 # ------------------------------------------------------------------------------
 # 1. Configure templated systemd user unit & desktop launcher
@@ -61,7 +63,7 @@ foreach(_lib
 endforeach()
 
 # ------------------------------------------------------------------------------
-# 3. Install Linux system integration assets (systemd, udev, .desktop, icon)
+# 3. Install Linux system integration assets (systemd, udev, modules-load, .desktop, icon)
 # ------------------------------------------------------------------------------
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/openpico-server.service"
   DESTINATION "${OPENPICO_INSTALL_SYSTEMD_USER_UNITDIR}"
@@ -69,6 +71,10 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/openpico-server.service"
 
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/udev/99-pico-vr.rules"
   DESTINATION "${OPENPICO_INSTALL_UDEV_RULESDIR}"
+)
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/modules-load/openpico-uinput.conf"
+  DESTINATION "${OPENPICO_INSTALL_MODULES_LOAD_DIR}"
 )
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/openpico-connect.desktop"
@@ -80,6 +86,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/icons/openpico-connect.svg"
 )
 
 install(PROGRAMS
+  "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-deps.sh"
   "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-system-integration.sh"
   "${CMAKE_CURRENT_SOURCE_DIR}/scripts/uninstall-system-integration.sh"
   DESTINATION "${CMAKE_INSTALL_DATADIR}/openpicoconnect/scripts"
@@ -98,7 +105,7 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/ui/dist/"
 )
 
 # ------------------------------------------------------------------------------
-# 4. CPack packaging (.deb for Debian/Ubuntu and .tar.gz portable archive)
+# 4. CPack packaging (.deb, .rpm via `cpack -G RPM`, and .tar.gz portable archive)
 # ------------------------------------------------------------------------------
 set(CPACK_PACKAGE_NAME "openpicoconnect")
 set(CPACK_PACKAGE_VENDOR "OpenPICOConnect Contributors")
@@ -139,10 +146,52 @@ set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
   "pipewire, wireplumber, avahi-daemon, xdg-desktop-portal, libusb-1.0-0, wl-clipboard"
 )
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS
-  "libva-drm2, mesa-vulkan-drivers, xclip, ffmpeg"
+  "libva-drm2, mesa-vulkan-drivers, xclip, xsel, ffmpeg"
 )
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst;${CMAKE_CURRENT_SOURCE_DIR}/debian/postrm"
+)
+
+# RPM (.rpm for Fedora / RHEL / openSUSE) metadata — generate with `cpack -G RPM`
+set(CPACK_RPM_PACKAGE_NAME "openpicoconnect")
+set(CPACK_RPM_PACKAGE_LICENSE "Apache-2.0")
+set(CPACK_RPM_PACKAGE_GROUP "Applications/Internet")
+set(CPACK_RPM_PACKAGE_SUMMARY "${CPACK_PACKAGE_DESCRIPTION_SUMMARY}")
+set(CPACK_RPM_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
+set(CPACK_RPM_PACKAGE_URL "${CPACK_PACKAGE_HOMEPAGE_URL}")
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+set(CPACK_RPM_PACKAGE_AUTOREQ ON)
+set(CPACK_RPM_PACKAGE_RECOMMENDS
+  "pipewire, wireplumber, avahi, xdg-desktop-portal, libusb1, wl-clipboard"
+)
+set(CPACK_RPM_PACKAGE_SUGGESTS
+  "libva, mesa-va-drivers, xclip, xsel, ffmpeg-free"
+)
+set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/rpm/postinst.sh"
+)
+set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/rpm/postrm.sh"
+)
+# Exclude standard system directories from RPM ownership to prevent Fedora/openSUSE conflicts
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+  "/usr"
+  "/usr/bin"
+  "/usr/lib"
+  "/usr/lib64"
+  "${CMAKE_INSTALL_FULL_LIBDIR}"
+  "/usr/lib/udev"
+  "/usr/lib/udev/rules.d"
+  "/usr/lib/systemd"
+  "/usr/lib/systemd/user"
+  "/usr/lib/modules-load.d"
+  "/usr/share"
+  "/usr/share/applications"
+  "/usr/share/doc"
+  "/usr/share/icons"
+  "/usr/share/icons/hicolor"
+  "/usr/share/icons/hicolor/scalable"
+  "/usr/share/icons/hicolor/scalable/apps"
 )
 
 include(CPack)

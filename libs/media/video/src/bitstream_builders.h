@@ -6,7 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
 #include <immintrin.h>
 #endif
 
@@ -451,7 +452,8 @@ inline void ConvertBgraToP010Scalar(const uint8_t* bgra, uint32_t src_stride, ui
   }
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
 // Single-pass fused 2-row x 16-pixel AVX2 BGRA -> NV12/P010 kernel.
 // Uses direct vpmaddubsw + vpmaddwd on raw BGRA pixels (zero byte-deinterleave shuffles):
 //   Y: split yg = 100 + (yg - 100) so B*yb + G*100 <= 30090 < 32767 (zero int16 saturation),
@@ -501,8 +503,8 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
   const __m256i v_ones16 = _mm256_set1_epi16(1);
   const __m256i v_yadd32 = _mm256_set1_epi32(kYAdd);
   const __m256i v_cadd32 = _mm256_set1_epi32(128 + (128 << 8));
-  const __m256i v_mask_ff = _mm256_set1_epi32(0xFF);
-  const __m256i v_mask_ff00 = _mm256_set1_epi32(0xFF00);
+  [[maybe_unused]] const __m256i v_mask_ff = _mm256_set1_epi32(0xFF);
+  [[maybe_unused]] const __m256i v_mask_ff00 = _mm256_set1_epi32(0xFF00);
   const __m256i v_255_16 = _mm256_set1_epi16(255);
 
   auto store_y_scalar = [&](uint8_t* y_ptr, uint32_t x, int32_t b, int32_t g, int32_t r) noexcept {
@@ -541,19 +543,22 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
     for (; x + 16U <= width; x += 16U) {
       // Row 0: 16 pixels -> y0_16 via direct vpmaddubsw + vpmaddwd (zero byte deinterleave!).
       const uint8_t* s0 = src0 + static_cast<size_t>(x) * 4U;
-      const __m256i p0_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
-      const __m256i p0_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32U));
+      const __m256i p0_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s0));
+      const __m256i p0_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s0 + 32U));
       const __m256i y0_a_raw =
           _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(p0_0, w_y1), v_ones16),
                            _mm256_add_epi32(_mm256_maddubs_epi16(p0_0, w_y2), v_yadd32));
       const __m256i y0_b_raw =
           _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(p0_1, w_y1), v_ones16),
                            _mm256_add_epi32(_mm256_maddubs_epi16(p0_1, w_y2), v_yadd32));
-      const __m256i y0_16 =
-          kP010 ? _mm256_packus_epi32(_mm256_and_si256(y0_a_raw, v_mask_ff00),
-                                      _mm256_and_si256(y0_b_raw, v_mask_ff00))
-                : _mm256_packus_epi32(_mm256_srli_epi32(y0_a_raw, 8),
-                                      _mm256_srli_epi32(y0_b_raw, 8));
+      __m256i y0_16;
+      if constexpr (kP010) {
+        y0_16 = _mm256_packus_epi32(_mm256_and_si256(y0_a_raw, v_mask_ff00),
+                                    _mm256_and_si256(y0_b_raw, v_mask_ff00));
+      } else {
+        y0_16 = _mm256_packus_epi32(_mm256_srli_epi32(y0_a_raw, 8),
+                                    _mm256_srli_epi32(y0_b_raw, 8));
+      }
 
       // UV from 8 even pixels of row 0 via direct vpmaddubsw + vpmaddwd.
       const __m256i ev_px = _mm256_castps_si256(
@@ -577,7 +582,7 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
         const __m128i v16 = _mm_unpackhi_epi32(uv_lo, uv_hi);
         const __m256i uv_p010 = _mm256_inserti128_si256(
             _mm256_castsi128_si256(_mm_unpacklo_epi16(u16, v16)), _mm_unpackhi_epi16(u16, v16), 1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_uv + static_cast<size_t>(x) * 2U),
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out_uv + static_cast<size_t>(x) * 2U),
                             uv_p010);
       } else {
         const __m128i uv_lo = _mm256_castsi256_si128(uv16);
@@ -585,37 +590,40 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
         const __m128i u128 = _mm_unpacklo_epi32(uv_lo, uv_hi);
         const __m128i v128 = _mm_unpackhi_epi32(uv_lo, uv_hi);
         const __m128i uv_bytes = _mm_or_si128(u128, _mm_slli_epi16(v128, 8));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_uv + x), uv_bytes);
+        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out_uv + x), uv_bytes);
       }
 
       // Row 1: 16 pixels -> y1_16.
       const uint8_t* s1 = src1 + static_cast<size_t>(x) * 4U;
-      const __m256i p1_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1));
-      const __m256i p1_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + 32U));
+      const __m256i p1_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s1));
+      const __m256i p1_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s1 + 32U));
       const __m256i y1_a_raw =
           _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(p1_0, w_y1), v_ones16),
                            _mm256_add_epi32(_mm256_maddubs_epi16(p1_0, w_y2), v_yadd32));
       const __m256i y1_b_raw =
           _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(p1_1, w_y1), v_ones16),
                            _mm256_add_epi32(_mm256_maddubs_epi16(p1_1, w_y2), v_yadd32));
-      const __m256i y1_16 =
-          kP010 ? _mm256_packus_epi32(_mm256_and_si256(y1_a_raw, v_mask_ff00),
-                                      _mm256_and_si256(y1_b_raw, v_mask_ff00))
-                : _mm256_packus_epi32(_mm256_srli_epi32(y1_a_raw, 8),
-                                      _mm256_srli_epi32(y1_b_raw, 8));
+      __m256i y1_16;
+      if constexpr (kP010) {
+        y1_16 = _mm256_packus_epi32(_mm256_and_si256(y1_a_raw, v_mask_ff00),
+                                    _mm256_and_si256(y1_b_raw, v_mask_ff00));
+      } else {
+        y1_16 = _mm256_packus_epi32(_mm256_srli_epi32(y1_a_raw, 8),
+                                    _mm256_srli_epi32(y1_b_raw, 8));
+      }
 
       if constexpr (kP010) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_y0 + static_cast<size_t>(x) * 2U),
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out_y0 + static_cast<size_t>(x) * 2U),
                             _mm256_permute4x64_epi64(y0_16, 0xD8));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_y1 + static_cast<size_t>(x) * 2U),
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out_y1 + static_cast<size_t>(x) * 2U),
                             _mm256_permute4x64_epi64(y1_16, 0xD8));
       } else {
         const __m256i y01 = _mm256_packus_epi16(y0_16, y1_16);
         const __m128i y01_lo = _mm256_castsi256_si128(y01);
         const __m128i y01_hi = _mm256_extracti128_si256(y01, 1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y0 + x),
+        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out_y0 + x),
                          _mm_unpacklo_epi32(y01_lo, y01_hi));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y1 + x),
+        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out_y1 + x),
                          _mm_unpackhi_epi32(y01_lo, y01_hi));
       }
     }
@@ -635,8 +643,8 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
     uint32_t x = 0U;
     for (; x + 16U <= width; x += 16U) {
       const uint8_t* s0 = src0 + static_cast<size_t>(x) * 4U;
-      const __m256i p0_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
-      const __m256i p0_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32U));
+      const __m256i p0_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s0));
+      const __m256i p0_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(s0 + 32U));
       const __m256i y0_a_raw =
           _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(p0_0, w_y1), v_ones16),
                            _mm256_add_epi32(_mm256_maddubs_epi16(p0_0, w_y2), v_yadd32));
@@ -646,7 +654,7 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
       if constexpr (kP010) {
         const __m256i y0_16 = _mm256_packus_epi32(_mm256_and_si256(y0_a_raw, v_mask_ff00),
                                                   _mm256_and_si256(y0_b_raw, v_mask_ff00));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_y0 + static_cast<size_t>(x) * 2U),
+        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(out_y0 + static_cast<size_t>(x) * 2U),
                             _mm256_permute4x64_epi64(y0_16, 0xD8));
       } else {
         const __m256i y0_16 = _mm256_packus_epi32(_mm256_srli_epi32(y0_a_raw, 8),
@@ -654,7 +662,7 @@ __attribute__((target("avx2"))) inline void ConvertBgraToYuv420Avx2Impl(
         const __m256i y0_ord = _mm256_permute4x64_epi64(y0_16, 0xD8);
         const __m128i y0_8 = _mm_packus_epi16(_mm256_castsi256_si128(y0_ord),
                                               _mm256_extracti128_si256(y0_ord, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y0 + x), y0_8);
+        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out_y0 + x), y0_8);
       }
     }
     for (; x < width; ++x) {
@@ -698,7 +706,8 @@ inline void ConvertBgraToNv12(const uint8_t* bgra, uint32_t src_stride, uint32_t
   if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr) return;
   const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
   if (__builtin_cpu_supports("avx2")) {
     ConvertBgraToNv12Avx2(bgra, eff_stride, width, height, dst_y, dst_y_stride, dst_uv,
                           dst_uv_stride, full_range);
@@ -717,7 +726,8 @@ inline void ConvertBgraToP010(const uint8_t* bgra, uint32_t src_stride, uint32_t
   if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr) return;
   const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
   if (__builtin_cpu_supports("avx2")) {
     ConvertBgraToP010Avx2(bgra, eff_stride, width, height, dst_y, dst_y_stride, dst_uv,
                           dst_uv_stride, full_range);

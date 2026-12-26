@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -51,10 +53,10 @@ __attribute__((target("avx2"))) void CopyFrameBytesStreamingAvx2(uint8_t* dst, c
     off += head;
   }
   for (; off + 128U <= bytes; off += 128U) {
-    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 0U));
-    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 32U));
-    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 64U));
-    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 96U));
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + off + 0U));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + off + 32U));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + off + 64U));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + off + 96U));
     _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 0U), v0);
     _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 32U), v1);
     _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 64U), v2);
@@ -516,18 +518,40 @@ bool DesktopFrameIpcClient::EnsurePoolReadyLocked(uint64_t display_id, uint32_t 
       return false;
     }
     // Pre-allocate backing pages once before sealing so the first 4K frames do not stall on
-    // thousands of kernel minor page faults in the hot streaming path.
-    (void)::fallocate(fd.Get(), 0, 0, static_cast<off_t>(total_bytes));
+    // thousands of kernel minor page faults in the hot streaming path. Fall back gracefully to
+    // ftruncate sizing on older/container tmpfs kernels where fallocate returns EOPNOTSUPP/EINVAL/
+    // ENOSYS, while failing fast on genuine ENOSPC/ENOMEM to prevent downstream SIGBUS crashes.
+    int falloc_rc = 0;
+    do {
+      falloc_rc = ::fallocate(fd.Get(), 0, 0, static_cast<off_t>(total_bytes));
+    } while (falloc_rc != 0 && errno == EINTR);
+    if (falloc_rc != 0) {
+      const int falloc_err = errno;
+      if (falloc_err == ENOSPC || falloc_err == ENOMEM) {
+        OPENPICO_LOG_WARN("DesktopFrameIpcClient fallocate({}) out of space: errno={}",
+                          total_bytes, falloc_err);
+        return false;
+      }
+      if (falloc_err != EOPNOTSUPP && falloc_err != EINVAL && falloc_err != ENOSYS) {
+        OPENPICO_LOG_DEBUG("DesktopFrameIpcClient fallocate({}) skipped: errno={}", total_bytes,
+                           falloc_err);
+      }
+    }
     if (::fcntl(fd.Get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
       OPENPICO_LOG_WARN("DesktopFrameIpcClient F_ADD_SEALS failed: errno={}", errno);
       return false;
     }
+#ifdef MAP_POPULATE
     void* ptr = ::mmap(nullptr, static_cast<size_t>(total_bytes), PROT_READ | PROT_WRITE,
                        MAP_SHARED | MAP_POPULATE, fd.Get(), 0);
     if (ptr == MAP_FAILED) {
       ptr = ::mmap(nullptr, static_cast<size_t>(total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED,
                    fd.Get(), 0);
     }
+#else
+    void* ptr = ::mmap(nullptr, static_cast<size_t>(total_bytes), PROT_READ | PROT_WRITE,
+                       MAP_SHARED, fd.Get(), 0);
+#endif
     if (ptr == MAP_FAILED) {
       OPENPICO_LOG_WARN("DesktopFrameIpcClient mmap({}) failed: errno={}", total_bytes, errno);
       return false;
@@ -1162,8 +1186,9 @@ bool DesktopFrameIpcServer::HandleClientReadable(ClientSession& client) {
     for (cmsghdr* cmsg = CMSG_FIRSTHDR(&hdr); cmsg != nullptr;
          cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
       if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-          cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-        const size_t data_bytes = cmsg->cmsg_len - CMSG_LEN(0);
+          static_cast<size_t>(cmsg->cmsg_len) >= static_cast<size_t>(CMSG_LEN(sizeof(int)))) {
+        const size_t data_bytes =
+            static_cast<size_t>(cmsg->cmsg_len) - static_cast<size_t>(CMSG_LEN(0));
         const size_t fd_count = data_bytes / sizeof(int);
         const auto* fds_ptr = reinterpret_cast<const unsigned char*>(CMSG_DATA(cmsg));
         for (size_t i = 0; i < fd_count; ++i) {

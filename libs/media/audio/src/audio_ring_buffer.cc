@@ -4,15 +4,19 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_AUDIO_DISABLE_AVX2)
+#define OPENPICO_AUDIO_ENABLE_AVX2 1
 #include <immintrin.h>
+#else
+#define OPENPICO_AUDIO_ENABLE_AVX2 0
 #endif
 
 namespace openpico::media::audio {
 
 namespace {
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
 bool CpuHasAvx2() noexcept {
   static const bool kHasAvx2 = []() noexcept {
     __builtin_cpu_init();
@@ -46,7 +50,7 @@ __attribute__((target("avx2"))) void ConvertF32ToS16Avx2(const float* src, int16
     const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(v0, vscale));
     const __m256i i1 = _mm256_cvttps_epi32(_mm256_mul_ps(v1, vscale));
     const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst + i), packed);
   }
   for (; i + 8u <= count; i += 8u) {
     __m256 v0 = _mm256_loadu_ps(src + i);
@@ -58,7 +62,7 @@ __attribute__((target("avx2"))) void ConvertF32ToS16Avx2(const float* src, int16
     const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(v0, vscale));
     const __m128i lo = _mm256_castsi256_si128(i0);
     const __m128i hi = _mm256_extracti128_si256(i0, 1);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packs_epi32(lo, hi));
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(dst + i), _mm_packs_epi32(lo, hi));
   }
   for (; i < count; ++i) {
     dst[i] = FloatToS16(src[i] * gain);
@@ -78,7 +82,7 @@ __attribute__((target("avx2"))) void ConvertS16ToF32Avx2(const int16_t* src, flo
 
   size_t i = 0;
   for (; i + 16u <= count; i += 16u) {
-    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(src + i));
     __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(raw)));
     __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(raw, 1)));
     if (fold_scale) {
@@ -96,7 +100,7 @@ __attribute__((target("avx2"))) void ConvertS16ToF32Avx2(const int16_t* src, flo
     _mm256_storeu_ps(dst + i + 8u, f1);
   }
   for (; i + 8u <= count; i += 8u) {
-    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(src + i));
     __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(raw8));
     f0 = fold_scale ? _mm256_mul_ps(f0, v_comb) : _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
     if (need_clamp) {
@@ -123,7 +127,7 @@ __attribute__((target("avx2"))) void ApplyGainS16Avx2(int16_t* samples, size_t c
 
   size_t i = 0;
   for (; i + 16u <= count; i += 16u) {
-    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(samples + i));
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(samples + i));
     __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(raw)));
     __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(raw, 1)));
     if (fold_scale) {
@@ -140,10 +144,10 @@ __attribute__((target("avx2"))) void ApplyGainS16Avx2(int16_t* samples, size_t c
     const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(f0, v_to_s16));
     const __m256i i1 = _mm256_cvttps_epi32(_mm256_mul_ps(f1, v_to_s16));
     const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(samples + i), packed);
+    _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(samples + i), packed);
   }
   for (; i + 8u <= count; i += 8u) {
-    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(samples + i));
+    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(samples + i));
     __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(raw8));
     f0 = fold_scale ? _mm256_mul_ps(f0, v_comb) : _mm256_mul_ps(_mm256_mul_ps(f0, v_s16), v_gain);
     if (need_clamp) {
@@ -152,7 +156,7 @@ __attribute__((target("avx2"))) void ApplyGainS16Avx2(int16_t* samples, size_t c
     const __m256i i0 = _mm256_cvttps_epi32(_mm256_mul_ps(f0, v_to_s16));
     const __m128i lo = _mm256_castsi256_si128(i0);
     const __m128i hi = _mm256_extracti128_si256(i0, 1);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(samples + i), _mm_packs_epi32(lo, hi));
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(samples + i), _mm_packs_epi32(lo, hi));
   }
   for (; i < count; ++i) {
     samples[i] = FloatToS16(S16ToFloat(samples[i]) * gain);
@@ -236,7 +240,7 @@ void ConvertF32ToS16(std::span<const float> src, std::span<int16_t> dst, float g
     std::memset(dst.data(), 0, count * sizeof(int16_t));
     return;
   }
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
   if (count >= 8u && CpuHasAvx2()) {
     ConvertF32ToS16Avx2(src.data(), dst.data(), count, gain);
     return;
@@ -254,7 +258,7 @@ void ConvertS16ToF32(std::span<const int16_t> src, std::span<float> dst, float g
     std::memset(dst.data(), 0, count * sizeof(float));
     return;
   }
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
   if (count >= 8u && CpuHasAvx2()) {
     ConvertS16ToF32Avx2(src.data(), dst.data(), count, gain);
     return;
@@ -274,7 +278,7 @@ void ApplyGainS16(std::span<int16_t> samples, float gain) noexcept {
   if (gain == 1.0F) {
     return;
   }
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if OPENPICO_AUDIO_ENABLE_AVX2
   if (samples.size() >= 8u && CpuHasAvx2()) {
     ApplyGainS16Avx2(samples.data(), samples.size(), gain);
     return;

@@ -201,7 +201,7 @@ uint64_t NextTempNonce() noexcept {
   try {
     std::random_device rd;
     const uint64_t r = (static_cast<uint64_t>(rd()) << 32u) ^ static_cast<uint64_t>(rd());
-    return r ^ (s * 0x9E3779B97F4A7C15ULL);
+    return r ^ (s * uint64_t{0x9E3779B97F4A7C15});
   } catch (...) {
     return (static_cast<uint64_t>(base::TimestampMs()) << 16u) ^ s;
   }

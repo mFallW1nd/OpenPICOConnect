@@ -857,5 +857,43 @@ TEST(DesktopFrameIpcTest, SubmitFrameInPlaceDirectWriteRollbackAndAntiTearing) {
   }
 }
 
+TEST(DesktopFrameIpcTest, Large4MiBUnalignedBgraRoundTripExercisesFallocateAndStreamingCopy) {
+  const std::string sock = MakeTempFrameSocket("large_4mib");
+  constexpr uint32_t kW = 1024U;
+  constexpr uint32_t kH = 1025U;  // > 4 MiB triggers AVX2 streaming copy path on x86_64.
+  constexpr uint32_t kStride = kW * 4U;
+  constexpr size_t kFrameBytes = static_cast<size_t>(kStride) * kH;
+
+  // Offset source by +3 bytes to verify misaligned loads are UBSan-clean on GCC & Clang.
+  constexpr size_t kUnalignedOffset = 3U;
+  std::vector<uint8_t> backing(kUnalignedOffset + kFrameBytes);
+  std::span<uint8_t> src(backing.data() + kUnalignedOffset, kFrameBytes);
+  for (size_t i = 0U; i < kFrameBytes; ++i) {
+    src[i] = static_cast<uint8_t>((i * 29U + 11U) & 0xFFU);
+  }
+
+  std::atomic<bool> matched{false};
+  std::atomic<int> received_count{0};
+  DesktopFrameIpcServer server(sock);
+  ASSERT_TRUE(server.Start([&](const ReceivedDesktopFrame& frame) {
+    const bool ok = frame.width == kW && frame.height == kH && frame.stride == kStride &&
+                    frame.bgra_view.size() == kFrameBytes &&
+                    std::memcmp(frame.bgra_view.data(), src.data(), kFrameBytes) == 0;
+    matched.store(ok, std::memory_order_release);
+    received_count.fetch_add(1, std::memory_order_acq_rel);
+  }));
+
+  DesktopFrameIpcClientConfig cfg;
+  cfg.socket_path = sock;
+  cfg.slot_count = 2U;
+  DesktopFrameIpcClient client(cfg);
+  ASSERT_TRUE(client.Connect());
+  ASSERT_TRUE(client.SubmitBgraFrame(1ULL, 9001ULL, 1ULL, kW, kH, kStride, src));
+  ASSERT_TRUE(WaitUntil([&]() { return received_count.load(std::memory_order_acquire) == 1; }));
+  EXPECT_TRUE(matched.load(std::memory_order_acquire));
+  EXPECT_EQ(server.RejectedMessages(), 0U);
+  EXPECT_EQ(server.DroppedTornFrames(), 0U);
+}
+
 }  // namespace
 }  // namespace openpico::common

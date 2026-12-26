@@ -5,9 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## [Unreleased]
+## [1.0.0] — 2026-12-26
 
 ### Added
+- **Universal Linux Distribution, Compositor, Compiler & Packaging Support (RSI-5):**
+  - Multi-compositor Wayland display enumeration (`GNOME Mutter D-Bus -> Hyprland -> Sway -> KDE Plasma 6 -> wlr-randr -> Linux DRM sysfs` zero-dependency fallback), X11 `xsel` + `xclip` clipboard fallback, and actionable `/dev/uinput` (`ENOENT`/`EACCES`) diagnostics.
+  - Multi-distro Desktop Shell portability: `webkit2gtk-4.1` -> `4.0` fallback, `ayatana-appindicator3-0.1` -> legacy `appindicator3-0.1` -> optional headless/no-tray degrade, automatic **NVIDIA + Wayland WebKitGTK DMA-BUF mitigation** (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, opt-out via `OPENPICO_WEBKIT_ALLOW_DMABUF=1`), and seamless **non-systemd** direct daemon management fallback.
+  - Distro-aware `openpico-cli doctor`: `/etc/os-release` distro family detection (`apt`/`dnf`/`pacman`/`zypper`/`apk`/`nix` remediation hints), non-invasive `ufw`/`firewalld` UDP `61537` checks, and Wayland `xdg-desktop-portal-*` backend verification.
+  - Modern WEXT-less Linux kernel Wi-Fi detection (`phy80211` + `uevent DEVTYPE=wlan`), expanded 45-prefix VPN/proxy/VM/container filter, cross-distro `udev` rules (`TAG+="uaccess"`, zero Debian-only `plugdev`), `modules-load.d/openpico-uinput.conf`, NixOS/multi-distro NVENC/CUDA loader fallbacks, quiet hybrid-GPU VA-API probing, PipeWire `0.3.48–1.4+` / WirePlumber `0.4–0.5` portability, and Clang 18+ / ARM64 (`aarch64`) zero-warning verification.
+  - Native **CPack `.rpm`** (Fedora/openSUSE) alongside `.deb` and `.tar.gz`, **Arch Linux `PKGBUILD`**, universal `packaging/scripts/install-deps.sh`, multi-compiler (`gcc-14` + `clang-18`) + `fedora:41` RPM CI, and automated tag-driven GitHub Releases (`.deb`, `.rpm`, `.tar.gz`, `SHA256SUMS.txt`).
+- **3×–26× Full-Pipeline Performance Engine & Benchmark Suite (RSI-4):**
+  - Built-in micro/pipeline benchmark binary `openpico_perf_bench` (`perf.bench_smoke`).
+  - Runtime AVX2 `NormalizeRowMajorToBgra` (`3.98×`), register-fused AVX2 bilinear/integer downscale (`6.51×`), zero-intermediate-copy live PipeWire-to-SHM submission (`3.12×`), CUDA async pinned-host LRU NVENC (`8.30 ms` / `120.5 fps` 4K HEVC on RTX 3060), fused AVX2 `BGRA->NV12`/`P010` (`3.15×`/`4.21×`), zero-copy `writev` TCP3 framing (`4.28×` throughput / `14.3×` fewer syscalls) & `PacketParser` (`9.0×`), AVX2 audio PCM/DSP (`9.4×–24.6×`), `26×` cached `AssetResolver`, and zero-render steady-state React UI (`32.61 KiB` CSS).
 - **One-Click Hardware Auto-Optimize (`418cc65`):**
   - Single-source `openpico::common::hardware_auto_tune` engine (`ClassifyGpuTier` + `ComputeOptimalStreamingConfig`) covering NVIDIA/AMD/Intel desktop & mobile GPUs, VRAM/RAM guardrails, probed NVENC/VA-API/HEVC-10/AV1 capabilities, USB vs wired/wireless PC transport profiles, and HMD model awareness.
   - Native Desktop Shell IPC (`linux:get-optimal-config`, `linux:apply-optimal-config`) probing live `nvidia-smi`/DRM VRAM, CPU/RAM, encoders, network, and live HMD transport with atomic `settings.json` + live `ChangeConfigEvent` apply.

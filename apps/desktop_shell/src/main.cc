@@ -14,6 +14,7 @@
 #include "openpico/shell/connect_core_adapter.h"
 #include "openpico/shell/desktop_orchestrator.h"
 #include "openpico/shell/ipc_channels.h"
+#include "openpico/shell/platform_env.h"
 #include "openpico/shell/preload_script.h"
 #include "openpico/shell/service_supervisor.h"
 #include "openpico/shell/settings_store.h"
@@ -172,6 +173,13 @@ int main(int argc, char** argv) {
   }
   if (!parsed.options.launch_uri.empty()) {
     spdlog::info("openpico-connect: launched with deep-link URI '{}'", parsed.options.launch_uri);
+  }
+
+  if (openpico::shell::ApplyWebkitNvidiaWaylandMitigation()) {
+    spdlog::info("openpico-connect: NVIDIA + Wayland detected; set "
+                 "WEBKIT_DISABLE_DMABUF_RENDERER=1 to avoid blank WebKitGTK windows "
+                 "(override with OPENPICO_WEBKIT_ALLOW_DMABUF=1 or "
+                 "WEBKIT_DISABLE_DMABUF_RENDERER=0)");
   }
 
   // Wire libs/capture's service bridge directly to libs/client_sdk::PICOConnectExternal

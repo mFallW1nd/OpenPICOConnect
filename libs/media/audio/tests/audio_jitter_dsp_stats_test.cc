@@ -828,5 +828,85 @@ TEST(AudioJitterDspStatsTest, PacketJitterEstimatorMonotonicDequeMatchesBruteFor
   }
 }
 
+TEST(AudioJitterDspStatsTest, AudioDspAvx2MatchesScalarFallbackParity) {
+  // 1. Trig Hann crossfade: dispatch path vs exact ARM64/non-x86_64 scalar fallback (<= 1 LSB).
+  for (int32_t frames : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 127, 480}) {
+    for (int32_t ch : {1, 2, 4}) {
+      const size_t total = static_cast<size_t>(frames) * static_cast<size_t>(ch);
+      std::vector<int16_t> prev(total);
+      std::vector<int16_t> curr(total);
+      for (size_t i = 0; i < total; ++i) {
+        prev[i] = static_cast<int16_t>(28000.0 * std::sin(static_cast<double>(i) * 0.13));
+        curr[i] = static_cast<int16_t>(25000.0 * std::cos(static_cast<double>(i) * 0.05));
+      }
+      std::vector<int16_t> dispatched(total);
+      std::vector<int16_t> scalar(total);
+      ASSERT_TRUE(
+          AudioDsp::CrossfadePrefixTrigWindowForLossPacket(prev, curr, frames, ch, dispatched));
+      ASSERT_TRUE(detail::CrossfadePrefixTrigScalar(prev, curr, frames, ch, scalar));
+      for (size_t i = 0; i < total; ++i) {
+        ASSERT_NEAR(dispatched[i], scalar[i], 1)
+            << "trig crossfade parity frames=" << frames << " ch=" << ch << " idx=" << i;
+      }
+    }
+  }
+
+  // 2. 1-pole LPF & HPF (OOP + in-place): dispatch path vs scalar fallback (<= 1e-5F).
+  for (size_t n : {size_t{1}, size_t{2}, size_t{7}, size_t{8}, size_t{15}, size_t{16}, size_t{17},
+                   size_t{31}, size_t{480}, size_t{1025}}) {
+    std::vector<float> sig(n);
+    for (size_t i = 0; i < n; ++i) {
+      sig[i] = 0.7F * std::sin(static_cast<float>(i) * 0.17F) -
+               0.2F * std::cos(static_cast<float>(i) * 0.37F);
+    }
+    if (n >= 4u) {
+      sig[2] = std::numeric_limits<float>::quiet_NaN();
+      sig[3] = std::numeric_limits<float>::infinity();
+    }
+
+    for (double fc : {50.0, 200.0, 8000.0}) {
+      std::vector<float> lp_disp(n);
+      std::vector<float> lp_disp_ip = sig;
+      std::vector<float> lp_scalar(n);
+      std::vector<float> lp_scalar_ip = sig;
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleLowpass(sig, 48000, fc, lp_disp));
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleLowpass(lp_disp_ip, 48000, fc, lp_disp_ip));
+      ASSERT_TRUE(detail::ApplyOnePoleLowpassScalar(sig, 48000, fc, lp_scalar));
+      ASSERT_TRUE(detail::ApplyOnePoleLowpassScalar(lp_scalar_ip, 48000, fc, lp_scalar_ip));
+
+      std::vector<float> hp_disp(n);
+      std::vector<float> hp_disp_ip = sig;
+      std::vector<float> hp_scalar(n);
+      std::vector<float> hp_scalar_ip = sig;
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleHighpass(sig, 48000, fc, hp_disp));
+      ASSERT_TRUE(AudioDsp::ApplyOnePoleHighpass(hp_disp_ip, 48000, fc, hp_disp_ip));
+      ASSERT_TRUE(detail::ApplyOnePoleHighpassScalar(sig, 48000, fc, hp_scalar));
+      ASSERT_TRUE(detail::ApplyOnePoleHighpassScalar(hp_scalar_ip, 48000, fc, hp_scalar_ip));
+
+      for (size_t i = 0; i < n; ++i) {
+        ASSERT_NEAR(lp_disp[i], lp_scalar[i], 1e-5F) << "LPF oop n=" << n << " fc=" << fc;
+        ASSERT_NEAR(lp_disp_ip[i], lp_scalar_ip[i], 1e-5F) << "LPF ip n=" << n << " fc=" << fc;
+        ASSERT_NEAR(hp_disp[i], hp_scalar[i], 1e-5F) << "HPF oop n=" << n << " fc=" << fc;
+        ASSERT_NEAR(hp_disp_ip[i], hp_scalar_ip[i], 1e-5F) << "HPF ip n=" << n << " fc=" << fc;
+      }
+    }
+  }
+
+  // Exercise misaligned 2-byte-offset stereo spans in trig crossfade (__m128i_u UBSan safety).
+  std::vector<int16_t> prev_u(65, 10000);
+  std::vector<int16_t> curr_u(65, -10000);
+  std::vector<int16_t> out_disp_u(65, 0);
+  std::vector<int16_t> out_scal_u(64, 0);
+  auto prev_sub = std::span<const int16_t>(prev_u).subspan(1u, 64u);
+  auto curr_sub = std::span<const int16_t>(curr_u).subspan(1u, 64u);
+  auto out_sub = std::span<int16_t>(out_disp_u).subspan(1u, 64u);
+  ASSERT_TRUE(
+      AudioDsp::CrossfadePrefixTrigWindowForLossPacket(prev_sub, curr_sub, 32, 2, out_sub));
+  ASSERT_TRUE(detail::CrossfadePrefixTrigScalar(prev_sub, curr_sub, 32, 2, out_scal_u));
+  for (size_t i = 0; i < 64u; ++i) {
+    ASSERT_NEAR(out_sub[i], out_scal_u[i], 1);
+  }
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

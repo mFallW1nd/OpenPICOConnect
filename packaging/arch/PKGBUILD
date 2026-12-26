@@ -1,0 +1,88 @@
+# Maintainer: OpenPICOConnect Contributors <maintainers@openpicoconnect.org>
+# Clean-room Apache-2.0 Arch Linux / CachyOS / EndeavourOS / SteamOS PKGBUILD
+# Build locally from a tagged release: makepkg -si
+# Update checksums before AUR upload: updpkgsums
+
+pkgname=openpicoconnect
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Native Linux client and streaming daemon for PICO Space Pro (PICO Connect v20.6.7 wire-compatible)'
+arch=('x86_64')
+url='https://github.com/mFallW1nd/OpenPICOConnect'
+license=('Apache-2.0')
+depends=(
+  'abseil-cpp'
+  'avahi'
+  'dbus'
+  'gcc-libs'
+  'glib2'
+  'glibc'
+  'gtk3'
+  'libayatana-appindicator'
+  'libdrm'
+  'libei'
+  'libevdev'
+  'libusb'
+  'libva'
+  'libx11'
+  'libxdamage'
+  'libxext'
+  'libxrandr'
+  'libxtst'
+  'mesa'
+  'openssl'
+  'pipewire'
+  'protobuf'
+  'systemd-libs'
+  'wayland'
+  'webkit2gtk-4.1'
+  'zlib'
+)
+makedepends=(
+  'alsa-lib'
+  'boost'
+  'cmake'
+  'git'
+  'libpulse'
+  'ninja'
+  'nodejs'
+  'pkgconf'
+  'pnpm'
+  'vulkan-headers'
+  'vulkan-icd-loader'
+)
+optdepends=(
+  'wireplumber: PipeWire session manager for automatic virtual speaker/mic routing'
+  'xdg-desktop-portal: Wayland ScreenCast desktop capture'
+  'wl-clipboard: Wayland clipboard synchronization'
+  'xclip: X11 clipboard synchronization'
+  'xsel: alternative X11 clipboard synchronization'
+  'nvidia-utils: NVIDIA NVENC hardware video encoding (loaded via runtime dlopen)'
+  'ffmpeg: live hardware encode/decode pixel verification in openpico-cli doctor --deep'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/OpenPICOConnect-${pkgver}"
+
+  pushd ui >/dev/null
+  pnpm install --frozen-lockfile
+  pnpm build
+  popd >/dev/null
+
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DOPENPICO_BUILD_TESTS=OFF \
+    -DOPENPICO_WARNINGS_AS_ERRORS=OFF
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "${srcdir}/OpenPICOConnect-${pkgver}"
+
+  DESTDIR="${pkgdir}" cmake --install build
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

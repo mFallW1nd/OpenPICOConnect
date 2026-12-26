@@ -1,12 +1,14 @@
 #include "openpico/capture/input_backend.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <utility>
 
 #include "openpico/base/log.h"
+#include "openpico/capture/wayland_display_probe.h"
 #include "openpico/common/error_codes.h"
 
 #if defined(OPENPICO_HAS_LIBEVDEV)
@@ -78,8 +80,8 @@ class UinputInputBackend final : public IInputBackend {
                                                  &kbd_uinput_);
     if (err != 0) {
       OPENPICO_LOG_WARN(
-          "UinputInputBackend: failed to create virtual keyboard via /dev/uinput ({}: {})", -err,
-          std::strerror(-err));
+          "UinputInputBackend: failed to create virtual keyboard via /dev/uinput ({}: {}){}", -err,
+          std::strerror(-err), detail::FormatUinputFailureHint(-err));
       DestroyDevicesLocked();
       return common::errors::engine::kNotSupported;
     }
@@ -126,8 +128,8 @@ class UinputInputBackend final : public IInputBackend {
     err = libevdev_uinput_create_from_device(ptr_dev_, LIBEVDEV_UINPUT_OPEN_MANAGED, &ptr_uinput_);
     if (err != 0) {
       OPENPICO_LOG_WARN(
-          "UinputInputBackend: failed to create virtual pointer via /dev/uinput ({}: {})", -err,
-          std::strerror(-err));
+          "UinputInputBackend: failed to create virtual pointer via /dev/uinput ({}: {}){}", -err,
+          std::strerror(-err), detail::FormatUinputFailureHint(-err));
       DestroyDevicesLocked();
       return common::errors::engine::kNotSupported;
     }
