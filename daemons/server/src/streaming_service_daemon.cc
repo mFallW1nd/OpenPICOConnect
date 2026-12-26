@@ -40,7 +40,6 @@ namespace openpico::server {
 
 namespace {
 
-constexpr size_t kDefaultDeviceIdLen = 16U;
 constexpr size_t kDefaultServiceSuffixLen = 8U;
 constexpr size_t kDefaultSessionIdLen = 8U;
 constexpr uint32_t kLocalIpcBufBytes = 1U * 1024U * 1024U;
@@ -57,11 +56,14 @@ std::string DetectHostname() {
 }
 
 // Mirrors upstream ps_server _main (0x100022564) deriving a stable machine UUID
-// via gethostuuid() + uuid_unparse(), using Linux /etc/machine-id.
+// via gethostuuid() + uuid_unparse(), using Linux machine-id / DMI / kernel boot_id
+// with a deterministic hostname-derived UUID fallback for minimal containers.
 std::string DetectMachineDeviceId() {
   static constexpr const char* kMachineIdPaths[] = {
       "/etc/machine-id",
       "/var/lib/dbus/machine-id",
+      "/sys/class/dmi/id/product_uuid",
+      "/proc/sys/kernel/random/boot_id",
   };
   for (const char* path : kMachineIdPaths) {
     std::ifstream in(path);
@@ -85,7 +87,25 @@ std::string DetectMachineDeviceId() {
              hex.substr(16, 4) + "-" + hex.substr(20, 12);
     }
   }
-  return protocol::GenerateRandomId(kDefaultDeviceIdLen);
+  const std::string host = DetectHostname();
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL;
+  for (char ch : host) {
+    const uint64_t b = static_cast<unsigned char>(ch);
+    h1 = (h1 ^ b) * 1099511628211ULL;
+    h2 = (h2 ^ (b + 0x5AU)) * 1099511628211ULL;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(32U);
+  for (int i = 15; i >= 0; --i) {
+    hex.push_back(kHex[(h1 >> static_cast<unsigned>(i * 4)) & 0x0FULL]);
+  }
+  for (int i = 15; i >= 0; --i) {
+    hex.push_back(kHex[(h2 >> static_cast<unsigned>(i * 4)) & 0x0FULL]);
+  }
+  return hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) + "-" +
+         hex.substr(16, 4) + "-" + hex.substr(20, 12);
 }
 
 std::vector<std::byte> StringToBytes(const std::string& str) {
