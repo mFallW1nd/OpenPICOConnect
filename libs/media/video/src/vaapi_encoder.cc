@@ -27,6 +27,7 @@
 #include "openpico/base/time_util.h"
 #include "openpico/media/video/bitstream_parser.h"
 #include "openpico/media/video/encoder_probe.h"
+#include "openpico/media/video/hdr_color_convert.h"
 #endif
 
 #if defined(OPENPICO_HAS_VAAPI)
@@ -142,7 +143,8 @@ class VaapiEncoder final : public IVideoEncoder {
       return common::errors::service::kInvalidParam.ToResult();
     }
     if (params.codec != common::VideoCodecType::kH264 &&
-        params.codec != common::VideoCodecType::kH265) {
+        params.codec != common::VideoCodecType::kH265 &&
+        params.codec != common::VideoCodecType::kAv1) {
       return common::errors::engine::kNotSupported.ToResult();
     }
 
@@ -189,9 +191,14 @@ class VaapiEncoder final : public IVideoEncoder {
     uint32_t rt_format = VA_RT_FORMAT_YUV420;
     if (params.codec == common::VideoCodecType::kH264) {
       profile = VAProfileH264High;
-    } else {
+    } else if (params.codec == common::VideoCodecType::kH265) {
       profile = ten_bit ? VAProfileHEVCMain10 : VAProfileHEVCMain;
       rt_format = ten_bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    } else {
+      // VA-API AV1 Main (VAProfileAV1Profile0) requires driver-specific packed-OBU back-annotation;
+      // probe cleanly and return kNotSupported rather than emitting an unverified AV1 bitstream.
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
     }
 
     VAEntrypoint ep = VAEntrypointEncSlice;
@@ -216,19 +223,51 @@ class VaapiEncoder final : public IVideoEncoder {
       }
     }
 
-    VAConfigAttrib attrs[2] = {
+    std::vector<VAConfigAttrib> attrs = {
         {VAConfigAttribRTFormat, rt_format},
         {VAConfigAttribRateControl, VA_RC_CBR},
     };
-    if (vaCreateConfig(dpy_, profile, ep, attrs, 2, &config_id_) != VA_STATUS_SUCCESS) {
+    packed_headers_caps_ = 0U;
+    {
+      VAConfigAttrib packed_attr{VAConfigAttribEncPackedHeaders, 0U};
+      if (vaGetConfigAttributes(dpy_, profile, ep, &packed_attr, 1) == VA_STATUS_SUCCESS &&
+          packed_attr.value != VA_ATTRIB_NOT_SUPPORTED) {
+        const uint32_t wanted =
+            packed_attr.value &
+            (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE);
+        if (wanted != 0U) {
+          packed_headers_caps_ = wanted;
+          attrs.push_back({VAConfigAttribEncPackedHeaders, wanted});
+        }
+      }
+    }
+    if (vaCreateConfig(dpy_, profile, ep, attrs.data(), static_cast<int>(attrs.size()),
+                       &config_id_) != VA_STATUS_SUCCESS) {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
     }
 
     // 3 surfaces: [0] CPU upload input, [1..2] ping-pong reconstructed reference frames.
-    if (vaCreateSurfaces(dpy_, rt_format, params.width, params.height, surfaces_.data(),
-                         static_cast<unsigned int>(surfaces_.size()), nullptr,
-                         0U) != VA_STATUS_SUCCESS) {
+    // Request explicit VA_FOURCC_P010 for 10-bit HEVC Main10 surfaces when supported by driver.
+    bool surfaces_ok = false;
+    if (ten_bit) {
+      VASurfaceAttrib p010_attrib{};
+      p010_attrib.type = VASurfaceAttribPixelFormat;
+      p010_attrib.flags = VA_SURFACE_ATTRIB_SETTABLE;
+      p010_attrib.value.type = VAGenericValueTypeInteger;
+      p010_attrib.value.value.i = static_cast<int32_t>(VA_FOURCC_P010);
+      surfaces_ok =
+          (vaCreateSurfaces(dpy_, rt_format, params.width, params.height, surfaces_.data(),
+                            static_cast<unsigned int>(surfaces_.size()), &p010_attrib, 1U) ==
+           VA_STATUS_SUCCESS);
+    }
+    if (!surfaces_ok) {
+      surfaces_ok =
+          (vaCreateSurfaces(dpy_, rt_format, params.width, params.height, surfaces_.data(),
+                            static_cast<unsigned int>(surfaces_.size()), nullptr, 0U) ==
+           VA_STATUS_SUCCESS);
+    }
+    if (!surfaces_ok) {
       ShutdownLocked();
       return common::errors::engine::kMemoryError.ToResult();
     }
@@ -307,13 +346,9 @@ class VaapiEncoder final : public IVideoEncoder {
     const VASurfaceID prev_recon = surfaces_[1U + (recon_idx_ ^ 1U)];
 
     std::vector<VABufferID> bufs;
-    if (bitrate_dirty_ || emit_idr) {
-      AddRateControlAndFpsBuffers(bufs);
-      bitrate_dirty_ = false;
-    }
-
+    const bool send_rc = bitrate_dirty_ || emit_idr;
     if (params_.codec == common::VideoCodecType::kH264) {
-      if (!BuildH264Buffers(emit_idr, curr_recon, prev_recon, bufs)) {
+      if (!BuildH264Buffers(emit_idr, send_rc, curr_recon, prev_recon, bufs)) {
         DestroyBuffers(bufs);
         if (imported_dmabuf_surf != VA_INVALID_SURFACE) {
           vaDestroySurfaces(dpy_, &imported_dmabuf_surf, 1);
@@ -321,13 +356,16 @@ class VaapiEncoder final : public IVideoEncoder {
         return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
       }
     } else {
-      if (!BuildHevcBuffers(emit_idr, curr_recon, prev_recon, bufs)) {
+      if (!BuildHevcBuffers(emit_idr, send_rc, curr_recon, prev_recon, bufs)) {
         DestroyBuffers(bufs);
         if (imported_dmabuf_surf != VA_INVALID_SURFACE) {
           vaDestroySurfaces(dpy_, &imported_dmabuf_surf, 1);
         }
         return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
       }
+    }
+    if (send_rc) {
+      bitrate_dirty_ = false;
     }
 
     VAStatus st = vaBeginPicture(dpy_, context_id_, input_surf);
@@ -380,20 +418,47 @@ class VaapiEncoder final : public IVideoEncoder {
 
     std::vector<std::byte> bitstream;
     const bool has_rap = IsClosedRandomAccessPoint(params_.codec, hw_bytes);
-    const bool missing_vui = has_rap && (ParseVideoFullRange(params_.codec, hw_bytes) < 0);
-    if (emit_idr && (!has_rap || missing_vui)) {
+    const ColorVuiParams target_vui =
+        ComputeColorVuiParams(params_.color_space, params_.full_range);
+    const int32_t target_range = target_vui.video_full_range_flag ? 1 : 0;
+    bool vui_mismatch = false;
+    if (has_rap) {
+      if (params_.codec == common::VideoCodecType::kH265) {
+        H265SpsInfo sps{};
+        vui_mismatch = !ParseH265SpsInfo(hw_bytes, &sps) ||
+                       sps.video_full_range_flag != target_range ||
+                       sps.colour_primaries != static_cast<int32_t>(target_vui.color_primaries) ||
+                       sps.transfer_characteristics !=
+                           static_cast<int32_t>(target_vui.transfer_characteristics) ||
+                       sps.matrix_coeffs != static_cast<int32_t>(target_vui.matrix_coefficients);
+      } else {
+        vui_mismatch = (ParseVideoFullRange(params_.codec, hw_bytes) != target_range) ||
+                       (params_.color_space != VideoColorSpace::kSdrBt709);
+      }
+    }
+    if (emit_idr && (!has_rap || vui_mismatch)) {
       const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
-      std::vector<std::byte> param_sets =
-          (params_.codec == common::VideoCodecType::kH264)
-              ? detail::BuildH264SpsPps(params_.width, params_.height, params_.fps,
-                                        params_.full_range)
-              : detail::BuildHevcVpsSpsPps(params_.width, params_.height, ten_bit,
-                                           params_.full_range);
-      std::vector<std::byte> slice_bytes =
-          missing_vui ? StripParameterSetNals(params_.codec, hw_bytes) : std::move(hw_bytes);
-      bitstream.reserve(param_sets.size() + slice_bytes.size());
-      bitstream.insert(bitstream.end(), param_sets.begin(), param_sets.end());
-      bitstream.insert(bitstream.end(), slice_bytes.begin(), slice_bytes.end());
+      // On HEVC drivers that already emitted VPS/SPS/PPS matching their slice headers, patch ONLY
+      // the SPS VUI in place so driver-specific PPS/SPS flags remain bit-exact with slice headers!
+      if (params_.codec == common::VideoCodecType::kH265 && has_rap && vui_mismatch) {
+        bitstream = RewriteHevcSpsVui(hw_bytes, target_vui.color_primaries,
+                                      target_vui.transfer_characteristics,
+                                      target_vui.matrix_coefficients,
+                                      target_vui.video_full_range_flag);
+      }
+      if (bitstream.empty()) {
+        std::vector<std::byte> param_sets =
+            (params_.codec == common::VideoCodecType::kH264)
+                ? detail::BuildH264SpsPps(params_.width, params_.height, params_.fps,
+                                          params_.full_range, params_.color_space)
+                : detail::BuildHevcVpsSpsPps(params_.width, params_.height, ten_bit,
+                                             params_.full_range, params_.color_space);
+        std::vector<std::byte> slice_bytes =
+            vui_mismatch ? StripParameterSetNals(params_.codec, hw_bytes) : std::move(hw_bytes);
+        bitstream.reserve(param_sets.size() + slice_bytes.size());
+        bitstream.insert(bitstream.end(), param_sets.begin(), param_sets.end());
+        bitstream.insert(bitstream.end(), slice_bytes.begin(), slice_bytes.end());
+      }
     } else {
       bitstream = std::move(hw_bytes);
     }
@@ -517,11 +582,14 @@ class VaapiEncoder final : public IVideoEncoder {
     if (input.plane_data[0] == nullptr) {
       return common::errors::service::kInvalidParam.ToResult();
     }
+    const bool is_hdr_rgb_10bit =
+        (input.storage == RawVideoSurface::Storage::kCpuAbgr2101010) ||
+        (input.storage == RawVideoSurface::Storage::kCpuRgba16F);
     if ((input.storage == RawVideoSurface::Storage::kCpuNv12 && ten_bit) ||
-        (input.storage == RawVideoSurface::Storage::kCpuP010 && !ten_bit) ||
+        ((input.storage == RawVideoSurface::Storage::kCpuP010 || is_hdr_rgb_10bit) && !ten_bit) ||
         (input.storage != RawVideoSurface::Storage::kCpuBgra &&
          input.storage != RawVideoSurface::Storage::kCpuNv12 &&
-         input.storage != RawVideoSurface::Storage::kCpuP010)) {
+         input.storage != RawVideoSurface::Storage::kCpuP010 && !is_hdr_rgb_10bit)) {
       return common::errors::service::kInvalidParam.ToResult();
     }
     const uint32_t src_w = input.width;
@@ -529,10 +597,24 @@ class VaapiEncoder final : public IVideoEncoder {
     if (src_w == 0U || src_h == 0U || src_w > params_.width || src_h > params_.height) {
       return common::errors::service::kInvalidParam.ToResult();
     }
-    const uint32_t min_stride0 =
-        (input.storage == RawVideoSurface::Storage::kCpuBgra)
-            ? (src_w * 4U)
-            : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
+    uint32_t min_stride0 = src_w;
+    switch (input.storage) {
+      case RawVideoSurface::Storage::kCpuRgba16F:
+        min_stride0 = src_w * 8U;
+        break;
+      case RawVideoSurface::Storage::kCpuBgra:
+      case RawVideoSurface::Storage::kCpuAbgr2101010:
+        min_stride0 = src_w * 4U;
+        break;
+      case RawVideoSurface::Storage::kCpuP010:
+        min_stride0 = src_w * 2U;
+        break;
+      case RawVideoSurface::Storage::kCpuNv12:
+      case RawVideoSurface::Storage::kDmaBufFd:
+      default:
+        min_stride0 = src_w;
+        break;
+    }
     if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
       return common::errors::service::kInvalidParam.ToResult();
     }
@@ -542,8 +624,36 @@ class VaapiEncoder final : public IVideoEncoder {
     }
 
     VAImage img{};
-    if (vaDeriveImage(dpy_, surf, &img) != VA_STATUS_SUCCESS) {
-      return common::errors::engine::kMemoryError.ToResult();
+    bool needs_put_image = false;
+    const uint32_t expected_fourcc = ten_bit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+    if (vaDeriveImage(dpy_, surf, &img) != VA_STATUS_SUCCESS ||
+        img.format.fourcc != expected_fourcc) {
+      if (img.image_id != VA_INVALID_ID && img.image_id != 0U) {
+        vaDestroyImage(dpy_, img.image_id);
+        img = VAImage{};
+      }
+      VAImageFormat fmt{};
+      fmt.fourcc = expected_fourcc;
+      fmt.byte_order = VA_LSB_FIRST;
+      fmt.bits_per_pixel = ten_bit ? 24U : 12U;
+      const int max_fmts = vaMaxNumImageFormats(dpy_);
+      if (max_fmts > 0) {
+        std::vector<VAImageFormat> fmts(static_cast<size_t>(max_fmts));
+        int n_fmts = 0;
+        if (vaQueryImageFormats(dpy_, fmts.data(), &n_fmts) == VA_STATUS_SUCCESS) {
+          for (int i = 0; i < std::min(n_fmts, max_fmts); ++i) {
+            if (fmts[static_cast<size_t>(i)].fourcc == expected_fourcc) {
+              fmt = fmts[static_cast<size_t>(i)];
+              break;
+            }
+          }
+        }
+      }
+      if (vaCreateImage(dpy_, &fmt, static_cast<int>(params_.width),
+                        static_cast<int>(params_.height), &img) != VA_STATUS_SUCCESS) {
+        return common::errors::engine::kMemoryError.ToResult();
+      }
+      needs_put_image = true;
     }
     void* mapped = nullptr;
     if (vaMapBuffer(dpy_, img.buf, &mapped) != VA_STATUS_SUCCESS || mapped == nullptr) {
@@ -559,8 +669,13 @@ class VaapiEncoder final : public IVideoEncoder {
 
     if (input.storage == RawVideoSurface::Storage::kCpuBgra) {
       if (ten_bit) {
-        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+        if (params_.color_space == VideoColorSpace::kHdr10PqBt2020) {
+          ConvertBgraToP010Bt2020(input.plane_data[0], src_w, src_h, input.stride[0], dst_y,
                                   y_pitch, dst_uv, uv_pitch, params_.full_range);
+        } else {
+          detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                    y_pitch, dst_uv, uv_pitch, params_.full_range);
+        }
         detail::FillP010Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
                                 params_.height, params_.full_range);
       } else {
@@ -569,6 +684,17 @@ class VaapiEncoder final : public IVideoEncoder {
         detail::FillNv12Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
                                 params_.height, params_.full_range);
       }
+    } else if (input.storage == RawVideoSurface::Storage::kCpuAbgr2101010 && ten_bit) {
+      const bool bt2020 = (params_.color_space == VideoColorSpace::kHdr10PqBt2020);
+      ConvertAbgr2101010ToP010(input.plane_data[0], src_w, src_h, input.stride[0], dst_y, y_pitch,
+                               dst_uv, uv_pitch, params_.full_range, bt2020);
+      detail::FillP010Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                              params_.height, params_.full_range);
+    } else if (input.storage == RawVideoSurface::Storage::kCpuRgba16F && ten_bit) {
+      ConvertRgba16FToP010Hdr10Pq(input.plane_data[0], src_w, src_h, input.stride[0], dst_y,
+                                  y_pitch, dst_uv, uv_pitch, params_.full_range);
+      detail::FillP010Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                              params_.height, params_.full_range);
     } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
                input.plane_data[0] != nullptr) {
       const uint32_t sy = (input.stride[0] >= src_w) ? input.stride[0] : src_w;
@@ -619,11 +745,25 @@ class VaapiEncoder final : public IVideoEncoder {
     }
 
     vaUnmapBuffer(dpy_, img.buf);
+    if (needs_put_image) {
+      const VAStatus put_st = vaPutImage(dpy_, surf, img.image_id, 0, 0, params_.width,
+                                         params_.height, 0, 0, params_.width, params_.height);
+      vaDestroyImage(dpy_, img.image_id);
+      if (put_st != VA_STATUS_SUCCESS) {
+        return common::errors::engine::kMemoryError.ToResult();
+      }
+      return common::Result::Ok();
+    }
     vaDestroyImage(dpy_, img.image_id);
     return common::Result::Ok();
   }
 
   void AddRateControlAndFpsBuffers(std::vector<VABufferID>& bufs) {
+    const uint64_t denom_kbps = std::max<uint64_t>(1ULL, std::max(target_kbps_, max_kbps_));
+    const uint64_t max_bps_u64 =
+        std::min<uint64_t>(denom_kbps * 1000ULL, static_cast<uint64_t>(UINT32_MAX));
+    const uint32_t max_bps = static_cast<uint32_t>(max_bps_u64);
+
     {
       std::vector<uint8_t> raw(sizeof(VAEncMiscParameterBuffer) +
                                sizeof(VAEncMiscParameterRateControl),
@@ -631,14 +771,11 @@ class VaapiEncoder final : public IVideoEncoder {
       auto* hdr = reinterpret_cast<VAEncMiscParameterBuffer*>(raw.data());
       hdr->type = VAEncMiscParameterTypeRateControl;
       VAEncMiscParameterRateControl rc{};
-      const uint64_t denom_kbps = std::max<uint64_t>(1ULL, std::max(target_kbps_, max_kbps_));
-      const uint64_t max_bps_u64 =
-          std::min<uint64_t>(denom_kbps * 1000ULL, static_cast<uint64_t>(UINT32_MAX));
-      rc.bits_per_second = static_cast<uint32_t>(max_bps_u64);
+      rc.bits_per_second = max_bps;
       const uint64_t pct = (static_cast<uint64_t>(target_kbps_) * 100ULL) / denom_kbps;
       rc.target_percentage = static_cast<uint32_t>(std::clamp<uint64_t>(pct, 10ULL, 100ULL));
       rc.window_size = 1000U;
-      rc.initial_qp = 26U;
+      rc.initial_qp = 0U;
       rc.rc_flags.bits.disable_bit_stuffing = 1U;
       rc.rc_flags.bits.disable_frame_skip = 1U;
       std::memcpy(hdr->data, &rc, sizeof(rc));
@@ -647,6 +784,23 @@ class VaapiEncoder final : public IVideoEncoder {
                          static_cast<unsigned int>(raw.size()), 1U, raw.data(),
                          &rc_id) == VA_STATUS_SUCCESS) {
         bufs.push_back(rc_id);
+      }
+    }
+
+    {
+      std::vector<uint8_t> raw(sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterHRD),
+                               0U);
+      auto* hdr = reinterpret_cast<VAEncMiscParameterBuffer*>(raw.data());
+      hdr->type = VAEncMiscParameterTypeHRD;
+      VAEncMiscParameterHRD hrd{};
+      hrd.buffer_size = max_bps;
+      hrd.initial_buffer_fullness = (max_bps / 4U) * 3U;
+      std::memcpy(hdr->data, &hrd, sizeof(hrd));
+      VABufferID hrd_id = VA_INVALID_ID;
+      if (vaCreateBuffer(dpy_, context_id_, VAEncMiscParameterBufferType,
+                         static_cast<unsigned int>(raw.size()), 1U, raw.data(),
+                         &hrd_id) == VA_STATUS_SUCCESS) {
+        bufs.push_back(hrd_id);
       }
     }
 
@@ -668,7 +822,30 @@ class VaapiEncoder final : public IVideoEncoder {
     }
   }
 
-  bool BuildH264Buffers(bool emit_idr, VASurfaceID curr_recon, VASurfaceID prev_recon,
+  void AddPackedHeaderBuffer(uint32_t header_type, std::span<const std::byte> data,
+                             std::vector<VABufferID>& bufs) {
+    if (data.empty()) return;
+    VAEncPackedHeaderParameterBuffer param{};
+    param.type = header_type;
+    param.bit_length = static_cast<unsigned int>(data.size() * 8U);
+    param.has_emulation_bytes = 1U;
+    VABufferID param_id = VA_INVALID_ID;
+    VABufferID data_id = VA_INVALID_ID;
+    if (vaCreateBuffer(dpy_, context_id_, VAEncPackedHeaderParameterBufferType, sizeof(param), 1U,
+                       &param, &param_id) != VA_STATUS_SUCCESS) {
+      return;
+    }
+    if (vaCreateBuffer(dpy_, context_id_, VAEncPackedHeaderDataBufferType,
+                       static_cast<unsigned int>(data.size()), 1U,
+                       const_cast<std::byte*>(data.data()), &data_id) != VA_STATUS_SUCCESS) {
+      vaDestroyBuffer(dpy_, param_id);
+      return;
+    }
+    bufs.push_back(param_id);
+    bufs.push_back(data_id);
+  }
+
+  bool BuildH264Buffers(bool emit_idr, bool send_rc, VASurfaceID curr_recon, VASurfaceID prev_recon,
                         std::vector<VABufferID>& bufs) {
     const uint32_t mb_w = (params_.width + 15U) / 16U;
     const uint32_t mb_h = (params_.height + 15U) / 16U;
@@ -702,6 +879,10 @@ class VaapiEncoder final : public IVideoEncoder {
         return false;
       }
       bufs.push_back(seq_id);
+    }
+
+    if (send_rc) {
+      AddRateControlAndFpsBuffers(bufs);
     }
 
     const uint32_t cur_gop_num = emit_idr ? 0U : gop_frame_num_;
@@ -760,7 +941,7 @@ class VaapiEncoder final : public IVideoEncoder {
     return true;
   }
 
-  bool BuildHevcBuffers(bool emit_idr, VASurfaceID curr_recon, VASurfaceID prev_recon,
+  bool BuildHevcBuffers(bool emit_idr, bool send_rc, VASurfaceID curr_recon, VASurfaceID prev_recon,
                         std::vector<VABufferID>& bufs) {
     const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
     const uint32_t gop = (params_.gop_frames > 0U) ? params_.gop_frames : 300U;
@@ -770,7 +951,8 @@ class VaapiEncoder final : public IVideoEncoder {
     if (emit_idr) {
       VAEncSequenceParameterBufferHEVC seq{};
       seq.general_profile_idc = ten_bit ? 2U : 1U;
-      seq.general_level_idc = 120U;
+      seq.general_level_idc =
+          (static_cast<uint64_t>(params_.width) * params_.height > 2228224ULL) ? 153U : 120U;
       seq.intra_period = gop;
       seq.intra_idr_period = gop;
       seq.ip_period = 1U;  // Zero B-frames!
@@ -780,15 +962,16 @@ class VaapiEncoder final : public IVideoEncoder {
       seq.seq_fields.bits.chroma_format_idc = 1U;
       seq.seq_fields.bits.bit_depth_luma_minus8 = ten_bit ? 2U : 0U;
       seq.seq_fields.bits.bit_depth_chroma_minus8 = ten_bit ? 2U : 0U;
-      seq.seq_fields.bits.strong_intra_smoothing_enabled_flag = 1U;
+      seq.seq_fields.bits.strong_intra_smoothing_enabled_flag = 0U;
+      seq.seq_fields.bits.amp_enabled_flag = 1U;
       seq.seq_fields.bits.sample_adaptive_offset_enabled_flag = 1U;
-      seq.seq_fields.bits.low_delay_seq = 1U;
+      seq.seq_fields.bits.low_delay_seq = 0U;
       seq.log2_min_luma_coding_block_size_minus3 = 0U;
       seq.log2_diff_max_min_luma_coding_block_size = 3U;
       seq.log2_min_transform_block_size_minus2 = 0U;
       seq.log2_diff_max_min_transform_block_size = 3U;
-      seq.max_transform_hierarchy_depth_inter = 2U;
-      seq.max_transform_hierarchy_depth_intra = 2U;
+      seq.max_transform_hierarchy_depth_inter = 0U;
+      seq.max_transform_hierarchy_depth_intra = 0U;
       seq.vui_parameters_present_flag = 1U;
       seq.vui_fields.bits.vui_timing_info_present_flag = 1U;
       seq.vui_num_units_in_tick = 1U;
@@ -802,11 +985,18 @@ class VaapiEncoder final : public IVideoEncoder {
       bufs.push_back(seq_id);
     }
 
+    if (send_rc) {
+      AddRateControlAndFpsBuffers(bufs);
+    }
+
     const uint32_t cur_gop_num = emit_idr ? 0U : gop_frame_num_;
     VAEncPictureParameterBufferHEVC pic{};
     pic.decoded_curr_pic.picture_id = curr_recon;
     pic.decoded_curr_pic.pic_order_cnt = static_cast<int32_t>(cur_gop_num & 0x7FFFFFFFU);
-    for (int i = 0; i < 15; ++i) pic.reference_frames[i].picture_id = VA_INVALID_SURFACE;
+    for (int i = 0; i < 15; ++i) {
+      pic.reference_frames[i].picture_id = VA_INVALID_SURFACE;
+      pic.reference_frames[i].flags = VA_PICTURE_HEVC_INVALID;
+    }
     if (!emit_idr) {
       const uint32_t ref_gop_num = (cur_gop_num > 0U) ? (cur_gop_num - 1U) : 0U;
       pic.reference_frames[0].picture_id = prev_recon;
@@ -814,12 +1004,17 @@ class VaapiEncoder final : public IVideoEncoder {
       pic.reference_frames[0].flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
     }
     pic.coded_buf = coded_buf_;
+    pic.collocated_ref_pic_index = 0xFFU;
     // IDR_W_RADL (19) on keyframes (NEVER CRA 21!), TRAIL_R (1) on P-frames.
     pic.nal_unit_type = emit_idr ? 19U : 1U;
     pic.pic_init_qp = 26U;
+    pic.diff_cu_qp_delta_depth = 0U;
     pic.pic_fields.bits.idr_pic_flag = emit_idr ? 1U : 0U;
     pic.pic_fields.bits.coding_type = emit_idr ? 1U : 2U;  // 1=I, 2=P
     pic.pic_fields.bits.reference_pic_flag = 1U;
+    pic.pic_fields.bits.transform_skip_enabled_flag = 1U;
+    pic.pic_fields.bits.cu_qp_delta_enabled_flag = 1U;
+    pic.pic_fields.bits.pps_loop_filter_across_slices_enabled_flag = 1U;
 
     VABufferID pic_id = VA_INVALID_ID;
     if (vaCreateBuffer(dpy_, context_id_, VAEncPictureParameterBufferType, sizeof(pic), 1U, &pic,
@@ -828,14 +1023,25 @@ class VaapiEncoder final : public IVideoEncoder {
     }
     bufs.push_back(pic_id);
 
+    if (emit_idr && (packed_headers_caps_ & VA_ENC_PACKED_HEADER_SEQUENCE) != 0U) {
+      const std::vector<std::byte> vps_sps_pps = detail::BuildHevcVpsSpsPps(
+          params_.width, params_.height, ten_bit, params_.full_range, params_.color_space);
+      AddPackedHeaderBuffer(VAEncPackedHeaderSequence, vps_sps_pps, bufs);
+    }
+
     VAEncSliceParameterBufferHEVC slc{};
     slc.slice_segment_address = 0U;
     slc.num_ctu_in_slice = ctu_w * ctu_h;
     slc.slice_type = emit_idr ? 2U : 1U;  // 2=I, 1=P
+    slc.max_num_merge_cand = 5U;
     slc.slice_fields.bits.last_slice_of_pic_flag = 1U;
+    slc.slice_fields.bits.slice_sao_luma_flag = 1U;
+    slc.slice_fields.bits.slice_sao_chroma_flag = 1U;
     for (int i = 0; i < 15; ++i) {
       slc.ref_pic_list0[i].picture_id = VA_INVALID_SURFACE;
+      slc.ref_pic_list0[i].flags = VA_PICTURE_HEVC_INVALID;
       slc.ref_pic_list1[i].picture_id = VA_INVALID_SURFACE;
+      slc.ref_pic_list1[i].flags = VA_PICTURE_HEVC_INVALID;
     }
     if (!emit_idr) {
       slc.ref_pic_list0[0] = pic.reference_frames[0];
@@ -895,6 +1101,7 @@ class VaapiEncoder final : public IVideoEncoder {
   std::array<VASurfaceID, 3> surfaces_{
       VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
   uint32_t rt_format_ = VA_RT_FORMAT_YUV420;
+  uint32_t packed_headers_caps_ = 0U;
   uint32_t target_kbps_ = 60000U;
   uint32_t max_kbps_ = 72000U;
   bool bitrate_dirty_ = true;

@@ -5,6 +5,7 @@ add_library(openpico_media_video STATIC
   src/abr_controller.cc
   src/bitstream_parser.cc
   src/encoder_probe.cc
+  src/hdr_color_convert.cc
   src/mesh_utils.cc
   src/nvenc_encoder.cc
   src/software_fallback_encoder.cc
@@ -60,6 +61,7 @@ if(OPENPICO_BUILD_TESTS)
   add_executable(openpico_media_video_test
     tests/abr_and_stats_test.cc
     tests/encoder_and_stream_test.cc
+    tests/hdr_and_av1_test.cc
     tests/packetizer_and_bitstream_test.cc
   )
 

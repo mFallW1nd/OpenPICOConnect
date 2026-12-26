@@ -73,7 +73,8 @@ class SoftwareFallbackEncoder final : public IVideoEncoder {
     switch (params_.codec) {
       case common::VideoCodecType::kH264: {
         if (emit_idr) {
-          bitstream = detail::BuildH264SpsPps(w, h, params_.fps, params_.full_range);
+          bitstream =
+              detail::BuildH264SpsPps(w, h, params_.fps, params_.full_range, params_.color_space);
         }
         detail::BitWriter slice;
         slice.WriteUe(0U);                     // first_mb_in_slice = 0
@@ -95,7 +96,8 @@ class SoftwareFallbackEncoder final : public IVideoEncoder {
 
       case common::VideoCodecType::kH265: {
         if (emit_idr) {
-          bitstream = detail::BuildHevcVpsSpsPps(w, h, ten_bit, params_.full_range);
+          bitstream =
+              detail::BuildHevcVpsSpsPps(w, h, ten_bit, params_.full_range, params_.color_space);
         }
         detail::BitWriter slice;
         slice.WriteBit(1U);                 // first_slice_segment_in_pic_flag = 1
@@ -114,8 +116,8 @@ class SoftwareFallbackEncoder final : public IVideoEncoder {
 
       case common::VideoCodecType::kAv1: {
         if (emit_idr) {
-          const auto seq_payload =
-              detail::BuildAv1SequenceHeaderPayload(w, h, ten_bit, params_.full_range);
+          const auto seq_payload = detail::BuildAv1SequenceHeaderPayload(
+              w, h, ten_bit, params_.full_range, params_.color_space);
           detail::AppendAv1Obu(bitstream, 1U, seq_payload);
         }
         // OBU_FRAME (type=6): byte 0 has show_existing_frame=0 (bit 7 = 0),

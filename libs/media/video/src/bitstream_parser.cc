@@ -15,6 +15,7 @@ class BitReader {
   explicit BitReader(std::span<const uint8_t> data) noexcept : data_(data) {}
 
   [[nodiscard]] bool Ok() const noexcept { return ok_; }
+  [[nodiscard]] size_t BitPos() const noexcept { return bit_pos_; }
   [[nodiscard]] size_t BitsRemaining() const noexcept {
     const size_t total = data_.size() * 8U;
     return bit_pos_ <= total ? (total - bit_pos_) : 0U;
@@ -413,6 +414,148 @@ bool StartsWithAnnexB4(std::span<const std::byte> buf) noexcept {
   return buf.size() >= 4U && std::memcmp(buf.data(), kAnnexBStartCode4.data(), 4U) == 0;
 }
 
+bool ParseHevcSpsRbspPrefix(std::span<const uint8_t> rbsp, H265SpsInfo* out_info,
+                            size_t* out_vui_flag_bit_pos) {
+  BitReader br(rbsp);
+  br.SkipBits(4U);  // sps_video_parameter_set_id
+  const uint32_t max_sub_layers_minus1 = br.ReadBits(3U);
+  br.SkipBits(1U);  // sps_temporal_id_nesting_flag
+
+  // profile_tier_level(1, max_sub_layers_minus1)
+  br.SkipBits(3U);  // general_profile_space(2) + general_tier_flag(1)
+  const uint32_t general_profile_idc = br.ReadBits(5U);
+  br.SkipBits(32U + 48U + 8U);  // compat flags + constraint flags + general_level_idc
+
+  std::array<uint8_t, 8> sub_profile_present{};
+  std::array<uint8_t, 8> sub_level_present{};
+  if (max_sub_layers_minus1 > 7U) return false;
+  for (uint32_t i = 0U; i < max_sub_layers_minus1; ++i) {
+    sub_profile_present[i] = static_cast<uint8_t>(br.ReadBit());
+    sub_level_present[i] = static_cast<uint8_t>(br.ReadBit());
+  }
+  if (max_sub_layers_minus1 > 0U) {
+    for (uint32_t i = max_sub_layers_minus1; i < 8U; ++i) {
+      br.SkipBits(2U);
+    }
+  }
+  for (uint32_t i = 0U; i < max_sub_layers_minus1; ++i) {
+    if (sub_profile_present[i] != 0U) br.SkipBits(88U);
+    if (sub_level_present[i] != 0U) br.SkipBits(8U);
+  }
+
+  (void)br.ReadUe();  // sps_seq_parameter_set_id
+  const uint32_t chroma_format_idc = br.ReadUe();
+  if (chroma_format_idc == 3U) br.SkipBits(1U);
+
+  const uint32_t width = br.ReadUe();
+  const uint32_t height = br.ReadUe();
+  if (br.ReadBit() != 0U) {  // conformance_window_flag
+    for (int i = 0; i < 4; ++i) (void)br.ReadUe();
+  }
+  const uint32_t bd_luma_minus8 = br.ReadUe();
+  const uint32_t bd_chroma_minus8 = br.ReadUe();
+  if (!br.Ok() || bd_luma_minus8 > 8U || bd_chroma_minus8 > 8U) return false;
+
+  if (out_info != nullptr) {
+    out_info->valid = true;
+    out_info->general_profile_idc = static_cast<uint8_t>(general_profile_idc);
+    out_info->bit_depth_luma = static_cast<uint8_t>(8U + bd_luma_minus8);
+    out_info->bit_depth_chroma = static_cast<uint8_t>(8U + bd_chroma_minus8);
+    out_info->pic_width_in_luma_samples = width;
+    out_info->pic_height_in_luma_samples = height;
+    out_info->video_full_range_flag = -1;
+  }
+
+  const uint32_t log2_max_poc_lsb_minus4 = br.ReadUe();
+  if (!br.Ok() || log2_max_poc_lsb_minus4 > 12U) return false;
+  const uint32_t ordering_present = br.ReadBit();
+  const uint32_t start_i = (ordering_present != 0U) ? 0U : max_sub_layers_minus1;
+  for (uint32_t i = start_i; i <= max_sub_layers_minus1 && br.Ok(); ++i) {
+    (void)br.ReadUe();
+    (void)br.ReadUe();
+    (void)br.ReadUe();
+  }
+  for (int i = 0; i < 6 && br.Ok(); ++i) (void)br.ReadUe();
+
+  if (br.ReadBit() != 0U) {    // scaling_list_enabled_flag
+    if (br.ReadBit() != 0U) {  // sps_scaling_list_data_present_flag
+      if (!SkipHevcScalingListData(br)) return false;
+    }
+  }
+  br.SkipBits(2U);           // amp_enabled_flag + sample_adaptive_offset_enabled_flag
+  if (br.ReadBit() != 0U) {  // pcm_enabled_flag
+    br.SkipBits(8U);
+    (void)br.ReadUe();
+    (void)br.ReadUe();
+    br.SkipBits(1U);
+  }
+  const uint32_t num_st_rps = br.ReadUe();
+  if (!SkipHevcShortTermRefPicSets(br, num_st_rps)) return false;
+
+  if (br.ReadBit() != 0U) {  // long_term_ref_pics_present_flag
+    const uint32_t num_lt = br.ReadUe();
+    if (!br.Ok() || num_lt > 32U) return false;
+    const uint64_t lt_bits = static_cast<uint64_t>(log2_max_poc_lsb_minus4) + 5U;
+    br.SkipBits(static_cast<uint64_t>(num_lt) * lt_bits);
+  }
+  br.SkipBits(2U);  // sps_temporal_mvp_enabled_flag + strong_intra_smoothing_enabled_flag
+  if (!br.Ok() || br.BitsRemaining() < 1U) return false;
+
+  if (out_vui_flag_bit_pos != nullptr) {
+    *out_vui_flag_bit_pos = br.BitPos();
+  }
+  if (out_info != nullptr && br.ReadBit() != 0U) {  // vui_parameters_present_flag
+    if (br.ReadBit() != 0U) {                       // aspect_ratio_info_present_flag
+      const uint32_t ar_idc = br.ReadBits(8U);
+      if (ar_idc == 255U) br.SkipBits(32U);
+    }
+    if (br.ReadBit() != 0U) br.SkipBits(1U);  // overscan_info_present_flag
+    if (br.Ok() && br.ReadBit() != 0U) {      // video_signal_type_present_flag
+      br.SkipBits(3U);                        // video_format
+      const uint32_t full_range = br.ReadBit();
+      if (br.Ok()) {
+        out_info->video_full_range_flag = static_cast<int32_t>(full_range);
+        if (br.ReadBit() != 0U) {  // colour_description_present_flag
+          const uint32_t cp = br.ReadBits(8U);
+          const uint32_t tc = br.ReadBits(8U);
+          const uint32_t mc = br.ReadBits(8U);
+          if (br.Ok()) {
+            out_info->colour_primaries = static_cast<int32_t>(cp);
+            out_info->transfer_characteristics = static_cast<int32_t>(tc);
+            out_info->matrix_coeffs = static_cast<int32_t>(mc);
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+class LocalBitWriter {
+ public:
+  void WriteBit(uint32_t bit) {
+    if (bit_offset_ == 0U) bytes_.push_back(0U);
+    if ((bit & 1U) != 0U) {
+      bytes_.back() |= static_cast<uint8_t>(1U << (7U - bit_offset_));
+    }
+    bit_offset_ = (bit_offset_ + 1U) & 7U;
+  }
+  void WriteBits(uint32_t value, uint32_t count) {
+    for (uint32_t i = 0U; i < count; ++i) {
+      WriteBit((value >> (count - 1U - i)) & 1U);
+    }
+  }
+  void WriteRbspTrailingBits() {
+    WriteBit(1U);
+    while (bit_offset_ != 0U) WriteBit(0U);
+  }
+  [[nodiscard]] const std::vector<uint8_t>& Bytes() const noexcept { return bytes_; }
+
+ private:
+  std::vector<uint8_t> bytes_;
+  uint32_t bit_offset_ = 0U;
+};
+
 }  // namespace
 
 bool Av1Parser::HasSequenceHeader() const noexcept {
@@ -461,10 +604,21 @@ bool Av1Parser::HasStrictKeyFrame() const noexcept {
 
 bool Av1Parser::GetVideoFullRange(int32_t* out_full_range) const noexcept {
   if (out_full_range == nullptr) return false;
+  Av1SequenceHeaderInfo info{};
+  if (!ParseSequenceHeader(&info) || info.color_range < 0) {
+    return false;
+  }
+  *out_full_range = info.color_range;
+  return true;
+}
+
+bool Av1Parser::ParseSequenceHeader(Av1SequenceHeaderInfo* out_info) const noexcept {
+  if (out_info == nullptr) return false;
+  *out_info = Av1SequenceHeaderInfo{};
   bool parsed = false;
   ForEachAv1Obu(data_, [&](const ObuRecord& obu) noexcept {
-    if (obu.type == 1U) {
-      parsed = ParseSequenceHeaderColorRange(obu.payload, out_full_range);
+    if (obu.type == static_cast<uint8_t>(Av1ObuType::kSequenceHeader)) {
+      parsed = ParseSequenceHeaderPayload(obu.payload, out_info);
       return false;
     }
     return true;
@@ -472,9 +626,45 @@ bool Av1Parser::GetVideoFullRange(int32_t* out_full_range) const noexcept {
   return parsed;
 }
 
-bool Av1Parser::ParseSequenceHeaderColorRange(std::span<const std::byte> payload,
-                                              int32_t* out_full_range) noexcept {
-  if (out_full_range == nullptr || payload.empty()) return false;
+bool Av1Parser::ParseFrameInfo(Av1BitstreamInfo* out_info) const noexcept {
+  if (out_info == nullptr) return false;
+  *out_info = Av1BitstreamInfo{};
+  bool reduced_still = false;
+  ForEachAv1Obu(data_, [&](const ObuRecord& obu) noexcept {
+    ++out_info->obu_count;
+    if (obu.type == static_cast<uint8_t>(Av1ObuType::kSequenceHeader)) {
+      out_info->has_sequence_header = true;
+      if (ParseSequenceHeaderPayload(obu.payload, &out_info->seq_header)) {
+        reduced_still = out_info->seq_header.reduced_still_picture_header;
+      }
+    } else if (IsAv1FrameHeaderObuType(obu.type) && !obu.payload.empty()) {
+      out_info->has_frame_header = true;
+      const uint8_t b = static_cast<uint8_t>(obu.payload[0]);
+      if (reduced_still) {
+        out_info->frame_type = 0U;  // KEY_FRAME implied by reduced_still_picture_header
+        out_info->is_keyframe = true;
+        out_info->is_strict_keyframe = true;
+        out_info->is_inter_frame = false;
+      } else {
+        const bool show_existing = (b & 0x80U) != 0U;
+        const uint8_t ft = static_cast<uint8_t>((b >> 5U) & 0x03U);
+        out_info->frame_type = ft;
+        if (!show_existing) {
+          out_info->is_inter_frame = (ft == 1U);
+          out_info->is_keyframe = (ft != 1U);
+          out_info->is_strict_keyframe = (ft == 0U);
+        }
+      }
+    }
+    return true;
+  });
+  return out_info->obu_count > 0U && (out_info->has_sequence_header || out_info->has_frame_header);
+}
+
+bool Av1Parser::ParseSequenceHeaderPayload(std::span<const std::byte> payload,
+                                           Av1SequenceHeaderInfo* out_info) noexcept {
+  if (out_info == nullptr || payload.empty()) return false;
+  *out_info = Av1SequenceHeaderInfo{};
   std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
   BitReader br(bytes);
 
@@ -518,8 +708,8 @@ bool Av1Parser::ParseSequenceHeaderColorRange(std::span<const std::byte> payload
 
   const uint32_t frame_width_bits_minus_1 = br.ReadBits(4U);
   const uint32_t frame_height_bits_minus_1 = br.ReadBits(4U);
-  br.SkipBits(static_cast<uint64_t>(frame_width_bits_minus_1) + 1U);
-  br.SkipBits(static_cast<uint64_t>(frame_height_bits_minus_1) + 1U);
+  const uint32_t max_frame_width_minus_1 = br.ReadBits(frame_width_bits_minus_1 + 1U);
+  const uint32_t max_frame_height_minus_1 = br.ReadBits(frame_height_bits_minus_1 + 1U);
 
   if (reduced_still_picture_header == 0U) {
     if (br.ReadBit() != 0U) {  // frame_id_numbers_present_flag
@@ -546,34 +736,58 @@ bool Av1Parser::ParseSequenceHeaderColorRange(std::span<const std::byte> payload
 
   // color_config() (AV1 Spec §5.5.2)
   const uint32_t high_bitdepth = br.ReadBit();
+  uint8_t bit_depth = (high_bitdepth != 0U) ? 10U : 8U;
   if (seq_profile == 2U && high_bitdepth != 0U) {
-    (void)br.ReadBit();  // twelve_bit
+    if (br.ReadBit() != 0U) {  // twelve_bit
+      bit_depth = 12U;
+    }
   }
   const uint32_t mono_chrome = (seq_profile == 1U) ? 0U : br.ReadBit();
 
   uint32_t color_primaries = 2U;
   uint32_t transfer_characteristics = 2U;
   uint32_t matrix_coefficients = 2U;
-  if (br.ReadBit() != 0U) {  // color_description_present_flag
+  const uint32_t color_desc_present = br.ReadBit();
+  if (color_desc_present != 0U) {
     color_primaries = br.ReadBits(8U);
     transfer_characteristics = br.ReadBits(8U);
     matrix_coefficients = br.ReadBits(8U);
   }
   if (!br.Ok()) return false;
 
+  int32_t range = -1;
   if (mono_chrome != 0U) {
-    const uint32_t range = br.ReadBit();
+    range = static_cast<int32_t>(br.ReadBit());
     if (!br.Ok()) return false;
-    *out_full_range = static_cast<int32_t>(range);
-    return true;
+  } else if (color_primaries == 1U && transfer_characteristics == 13U &&
+             matrix_coefficients == 0U) {
+    range = 1;  // sRGB implies full range
+  } else {
+    range = static_cast<int32_t>(br.ReadBit());
+    if (!br.Ok()) return false;
   }
-  if (color_primaries == 1U && transfer_characteristics == 13U && matrix_coefficients == 0U) {
-    *out_full_range = 1;  // sRGB implies full range
-    return true;
+
+  out_info->valid = true;
+  out_info->seq_profile = static_cast<uint8_t>(seq_profile);
+  out_info->bit_depth = bit_depth;
+  out_info->max_frame_width = max_frame_width_minus_1 + 1U;
+  out_info->max_frame_height = max_frame_height_minus_1 + 1U;
+  out_info->color_primaries = static_cast<int32_t>(color_primaries);
+  out_info->transfer_characteristics = static_cast<int32_t>(transfer_characteristics);
+  out_info->matrix_coefficients = static_cast<int32_t>(matrix_coefficients);
+  out_info->color_range = range;
+  out_info->reduced_still_picture_header = (reduced_still_picture_header != 0U);
+  return true;
+}
+
+bool Av1Parser::ParseSequenceHeaderColorRange(std::span<const std::byte> payload,
+                                              int32_t* out_full_range) noexcept {
+  if (out_full_range == nullptr) return false;
+  Av1SequenceHeaderInfo info{};
+  if (!ParseSequenceHeaderPayload(payload, &info) || info.color_range < 0) {
+    return false;
   }
-  const uint32_t range = br.ReadBit();
-  if (!br.Ok()) return false;
-  *out_full_range = static_cast<int32_t>(range);
+  *out_full_range = info.color_range;
   return true;
 }
 
@@ -725,107 +939,100 @@ bool ParseH265SpsInfo(std::span<const std::byte> bitstream, H265SpsInfo* out_inf
 
     const std::vector<uint8_t> rbsp =
         UnescapeRbsp(bitstream.subspan(nal_start + 2U, nal_end - nal_start - 2U));
-    BitReader br(rbsp);
-
-    br.SkipBits(4U);  // sps_video_parameter_set_id
-    const uint32_t max_sub_layers_minus1 = br.ReadBits(3U);
-    br.SkipBits(1U);  // sps_temporal_id_nesting_flag
-
-    // profile_tier_level(1, max_sub_layers_minus1)
-    br.SkipBits(3U);  // general_profile_space(2) + general_tier_flag(1)
-    const uint32_t general_profile_idc = br.ReadBits(5U);
-    br.SkipBits(32U + 48U + 8U);  // compat flags + constraint flags + general_level_idc
-
-    std::array<uint8_t, 8> sub_profile_present{};
-    std::array<uint8_t, 8> sub_level_present{};
-    if (max_sub_layers_minus1 > 7U) return false;
-    for (uint32_t i = 0U; i < max_sub_layers_minus1; ++i) {
-      sub_profile_present[i] = static_cast<uint8_t>(br.ReadBit());
-      sub_level_present[i] = static_cast<uint8_t>(br.ReadBit());
-    }
-    if (max_sub_layers_minus1 > 0U) {
-      for (uint32_t i = max_sub_layers_minus1; i < 8U; ++i) {
-        br.SkipBits(2U);
-      }
-    }
-    for (uint32_t i = 0U; i < max_sub_layers_minus1; ++i) {
-      if (sub_profile_present[i] != 0U) br.SkipBits(88U);
-      if (sub_level_present[i] != 0U) br.SkipBits(8U);
-    }
-
-    (void)br.ReadUe();  // sps_seq_parameter_set_id
-    const uint32_t chroma_format_idc = br.ReadUe();
-    if (chroma_format_idc == 3U) br.SkipBits(1U);
-
-    const uint32_t width = br.ReadUe();
-    const uint32_t height = br.ReadUe();
-    if (br.ReadBit() != 0U) {  // conformance_window_flag
-      for (int i = 0; i < 4; ++i) (void)br.ReadUe();
-    }
-    const uint32_t bd_luma_minus8 = br.ReadUe();
-    const uint32_t bd_chroma_minus8 = br.ReadUe();
-    if (!br.Ok() || bd_luma_minus8 > 8U || bd_chroma_minus8 > 8U) return false;
-
-    out_info->valid = true;
-    out_info->general_profile_idc = static_cast<uint8_t>(general_profile_idc);
-    out_info->bit_depth_luma = static_cast<uint8_t>(8U + bd_luma_minus8);
-    out_info->bit_depth_chroma = static_cast<uint8_t>(8U + bd_chroma_minus8);
-    out_info->pic_width_in_luma_samples = width;
-    out_info->pic_height_in_luma_samples = height;
-    out_info->video_full_range_flag = -1;
-    parsed = true;
-
-    // Best-effort parse onward into VUI for video_full_range_flag.
-    const uint32_t log2_max_poc_lsb_minus4 = br.ReadUe();
-    if (!br.Ok() || log2_max_poc_lsb_minus4 > 12U) return false;
-    const uint32_t ordering_present = br.ReadBit();
-    const uint32_t start_i = (ordering_present != 0U) ? 0U : max_sub_layers_minus1;
-    for (uint32_t i = start_i; i <= max_sub_layers_minus1 && br.Ok(); ++i) {
-      (void)br.ReadUe();
-      (void)br.ReadUe();
-      (void)br.ReadUe();
-    }
-    for (int i = 0; i < 6 && br.Ok(); ++i) (void)br.ReadUe();
-
-    if (br.ReadBit() != 0U) {  // scaling_list_enabled_flag
-      if (br.ReadBit() != 0U) {  // sps_scaling_list_data_present_flag
-        if (!SkipHevcScalingListData(br)) return false;
-      }
-    }
-    br.SkipBits(2U);  // amp_enabled_flag + sample_adaptive_offset_enabled_flag
-    if (br.ReadBit() != 0U) {  // pcm_enabled_flag
-      br.SkipBits(8U);
-      (void)br.ReadUe();
-      (void)br.ReadUe();
-      br.SkipBits(1U);
-    }
-    const uint32_t num_st_rps = br.ReadUe();
-    if (!SkipHevcShortTermRefPicSets(br, num_st_rps)) return false;
-
-    if (br.ReadBit() != 0U) {  // long_term_ref_pics_present_flag
-      const uint32_t num_lt = br.ReadUe();
-      if (!br.Ok() || num_lt > 32U) return false;
-      const uint64_t lt_bits = static_cast<uint64_t>(log2_max_poc_lsb_minus4) + 5U;
-      br.SkipBits(static_cast<uint64_t>(num_lt) * lt_bits);
-    }
-    br.SkipBits(2U);  // sps_temporal_mvp_enabled_flag + strong_intra_smoothing_enabled_flag
-    if (!br.Ok() || br.ReadBit() == 0U) return false;  // vui_parameters_present_flag
-
-    if (br.ReadBit() != 0U) {  // aspect_ratio_info_present_flag
-      const uint32_t ar_idc = br.ReadBits(8U);
-      if (ar_idc == 255U) br.SkipBits(32U);
-    }
-    if (br.ReadBit() != 0U) br.SkipBits(1U);  // overscan_info_present_flag
-    if (br.Ok() && br.ReadBit() != 0U) {      // video_signal_type_present_flag
-      br.SkipBits(3U);                        // video_format
-      const uint32_t full_range = br.ReadBit();
-      if (br.Ok()) {
-        out_info->video_full_range_flag = static_cast<int32_t>(full_range);
-      }
-    }
+    (void)ParseHevcSpsRbspPrefix(rbsp, out_info, nullptr);
+    parsed = out_info->valid;
     return false;
   });
   return parsed;
+}
+
+std::vector<std::byte> RewriteHevcSpsVui(std::span<const std::byte> annexb_bitstream,
+                                         uint8_t color_primaries,
+                                         uint8_t transfer_characteristics, uint8_t matrix_coeffs,
+                                         bool full_range) {
+  const size_t n = annexb_bitstream.size();
+  if (n < 8U) return {};
+  const auto* raw = reinterpret_cast<const uint8_t*>(annexb_bitstream.data());
+
+  size_t sps_nal_start = n;
+  size_t sps_nal_end = n;
+  ForEachAnnexBNalHeader(annexb_bitstream, [&](size_t nal_start) noexcept -> bool {
+    if (nal_start + 4U > n) return false;
+    const uint8_t nal_type = static_cast<uint8_t>((raw[nal_start] >> 1U) & 0x3FU);
+    if (nal_type <= 21U) return false;
+    if (nal_type != 33U) return true;
+    size_t next_sc_len = 0U;
+    size_t nal_end = FindNextAnnexBStartCode(raw, n, nal_start, &next_sc_len);
+    while (nal_end > nal_start && raw[nal_end - 1U] == 0x00U && next_sc_len == 3U && nal_end < n) {
+      --nal_end;
+    }
+    if (nal_end <= nal_start + 3U) return true;
+    sps_nal_start = nal_start;
+    sps_nal_end = nal_end;
+    return false;
+  });
+  if (sps_nal_start >= n || sps_nal_end <= sps_nal_start + 3U) return {};
+
+  const std::vector<uint8_t> rbsp = UnescapeRbsp(
+      annexb_bitstream.subspan(sps_nal_start + 2U, sps_nal_end - sps_nal_start - 2U));
+  size_t vui_bit_pos = 0U;
+  if (!ParseHevcSpsRbspPrefix(rbsp, nullptr, &vui_bit_pos)) {
+    return {};
+  }
+
+  LocalBitWriter bw;
+  for (size_t b = 0U; b < vui_bit_pos; ++b) {
+    const uint8_t byte = rbsp[b >> 3U];
+    const uint32_t shift = 7U - static_cast<uint32_t>(b & 7U);
+    bw.WriteBit((static_cast<uint32_t>(byte) >> shift) & 1U);
+  }
+  bw.WriteBit(1U);                                 // vui_parameters_present_flag
+  bw.WriteBit(0U);                                 // aspect_ratio_info_present_flag
+  bw.WriteBit(0U);                                 // overscan_info_present_flag
+  bw.WriteBit(1U);                                 // video_signal_type_present_flag
+  bw.WriteBits(5U, 3U);                            // video_format = Unspecified
+  bw.WriteBit(full_range ? 1U : 0U);               // video_full_range_flag
+  bw.WriteBit(1U);                                 // colour_description_present_flag
+  bw.WriteBits(color_primaries, 8U);               // colour_primaries
+  bw.WriteBits(transfer_characteristics, 8U);      // transfer_characteristics
+  bw.WriteBits(matrix_coeffs, 8U);                 // matrix_coeffs
+  bw.WriteBit(0U);                                 // chroma_loc_info_present_flag
+  bw.WriteBit(0U);                                 // neutral_chroma_indication_flag
+  bw.WriteBit(0U);                                 // field_seq_flag
+  bw.WriteBit(0U);                                 // frame_field_info_present_flag
+  bw.WriteBit(0U);                                 // default_display_window_flag
+  bw.WriteBit(0U);                                 // vui_timing_info_present_flag
+  bw.WriteBit(0U);                                 // bitstream_restriction_flag
+  bw.WriteBit(0U);                                 // sps_extension_present_flag
+  bw.WriteRbspTrailingBits();
+
+  // Reassemble Annex-B: [prefix including SPS 2-byte NAL hdr] + [escaped new RBSP] + [rest].
+  std::vector<std::byte> out;
+  out.reserve(n + 32U);
+  out.insert(out.end(), annexb_bitstream.begin(),
+             annexb_bitstream.begin() + static_cast<ptrdiff_t>(sps_nal_start + 2U));
+  uint32_t zeros = 0U;
+  for (const uint8_t b : bw.Bytes()) {
+    if (zeros >= 2U && b <= 0x03U) {
+      out.push_back(std::byte{0x03});
+      zeros = 0U;
+    }
+    out.push_back(static_cast<std::byte>(b));
+    zeros = (b == 0x00U) ? (zeros + 1U) : 0U;
+  }
+  out.insert(out.end(), annexb_bitstream.begin() + static_cast<ptrdiff_t>(sps_nal_end),
+             annexb_bitstream.end());
+  return out;
+}
+
+bool ParseAv1SequenceHeader(std::span<const std::byte> bitstream,
+                            Av1SequenceHeaderInfo* out_info) noexcept {
+  return Av1Parser(bitstream).ParseSequenceHeader(out_info);
+}
+
+bool ParseAv1BitstreamInfo(std::span<const std::byte> bitstream,
+                           Av1BitstreamInfo* out_info) noexcept {
+  return Av1Parser(bitstream).ParseFrameInfo(out_info);
 }
 
 int32_t ParseVideoFullRange(common::VideoCodecType codec,

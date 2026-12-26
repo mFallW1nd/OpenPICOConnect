@@ -133,6 +133,8 @@ constexpr NvencGuid kNvencCodecH264{
     0x6bc82762U, 0x4e63U, 0x4ca4U, {0xaaU, 0x85U, 0x1eU, 0x50U, 0xf3U, 0x21U, 0xf6U, 0xbfU}};
 constexpr NvencGuid kNvencCodecHevc{
     0x790cdc88U, 0x4522U, 0x4d7bU, {0x94U, 0x25U, 0xbdU, 0xa9U, 0x97U, 0x5fU, 0x76U, 0x03U}};
+constexpr NvencGuid kNvencCodecAv1{
+    0x0a352289U, 0x0aa7U, 0x4759U, {0x86U, 0x2dU, 0x5dU, 0x15U, 0xcdU, 0x16U, 0xd2U, 0x54U}};
 
 constexpr uint32_t kNvencApiVer12 = 12U;
 constexpr uint32_t MakeNvencStructVer(uint32_t v) noexcept {
@@ -262,6 +264,7 @@ bool ProbeNvencNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
               for (uint32_t i = 0U; i < safe_cnt; ++i) {
                 if (GuidEqual(guids[i], kNvencCodecH264)) cap.supports_h264 = true;
                 if (GuidEqual(guids[i], kNvencCodecHevc)) cap.supports_hevc_8bit = true;
+                if (GuidEqual(guids[i], kNvencCodecAv1)) cap.supports_av1 = true;
               }
             }
           }
@@ -377,7 +380,7 @@ bool ProbeVaapiNode(const DrmRenderNodeInfo& node, GpuEncoderCapability* out_cap
           case VAProfileHEVCMain10:
             cap.supports_hevc_10bit = true;
             break;
-#if defined(VAProfileAV1Profile0)
+#if VA_CHECK_VERSION(1, 10, 0)
           case VAProfileAV1Profile0:
             cap.supports_av1 = true;
             break;

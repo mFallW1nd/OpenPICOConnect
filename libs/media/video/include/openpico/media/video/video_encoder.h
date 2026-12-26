@@ -23,6 +23,20 @@ enum class EncoderBackendType : uint32_t {
 
 [[nodiscard]] std::string_view ToString(EncoderBackendType backend) noexcept;
 
+// Video colorimetry space for VUI signaling and hardware/CPU CSC selection.
+enum class VideoColorSpace : uint32_t {
+  kSdrBt709 = 0,       // ITU-R BT.709 (primaries=1, transfer=1, matrix=1)
+  kHdr10PqBt2020 = 1,  // HDR10: BT.2020 + SMPTE ST 2084 PQ (primaries=9, transfer=16, matrix=9)
+};
+
+// Static HDR10 mastering display and content light level metadata (SMPTE ST 2086 / CTA-861.3).
+struct HdrMasteringMetadata {
+  uint32_t max_cll_nits = 0;            // MaxCLL in cd/m^2 (0 = unspecified)
+  uint32_t max_fall_nits = 0;           // MaxFALL in cd/m^2 (0 = unspecified)
+  uint32_t max_luminance_nits = 1000;   // Mastering peak luminance in cd/m^2
+  uint32_t min_luminance_10000th = 50;  // Mastering min luminance in 0.0001 cd/m^2 (0.005 nits)
+};
+
 // Raw frame surface passed into IVideoEncoder::Encode (DESIGN-0001 §4.4).
 struct RawVideoSurface {
   enum class Storage : uint32_t {
@@ -30,6 +44,8 @@ struct RawVideoSurface {
     kCpuBgra = 1,
     kCpuNv12 = 2,
     kCpuP010 = 3,
+    kCpuAbgr2101010 = 4,  // Packed 32-bit A2B10G10R10 UNORM (R=bits[9:0], G=[19:10], B=[29:20])
+    kCpuRgba16F = 5,      // 64-bit IEEE-754 binary16 RGBA linear/scRGB (4x uint16_t per pixel)
   };
 
   Storage storage = Storage::kCpuBgra;
@@ -72,6 +88,8 @@ struct VideoEncoderParams {
   std::string render_node;       // Optional preferred /dev/dri/renderD* node
   bool low_latency = true;       // Enforces B-frames=0, closed GOP, disableCRA=1, repeat headers
   bool full_range = true;        // VUI video_full_range_flag (1 = full BT.709 desktop default)
+  VideoColorSpace color_space = VideoColorSpace::kSdrBt709;
+  HdrMasteringMetadata hdr_metadata{};
   EncoderBackendType preferred_backend = EncoderBackendType::kNvenc;
   bool allow_software_fallback = false;
 

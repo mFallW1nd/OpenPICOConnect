@@ -13,6 +13,7 @@
 
 #include "openpico/common/enums.h"
 #include "openpico/media/video/bitstream_parser.h"
+#include "openpico/media/video/hdr_color_convert.h"
 #include "openpico/media/video/video_encoder.h"
 
 namespace openpico::media::video::detail {
@@ -95,8 +96,10 @@ inline void AppendAnnexBNal(std::vector<std::byte>& out, std::span<const uint8_t
 }
 
 // Builds a standards-compliant H.264 High profile Annex-B SPS (NAL 7) + PPS (NAL 8).
-inline std::vector<std::byte> BuildH264SpsPps(uint32_t width, uint32_t height, uint32_t fps,
-                                              bool full_range) {
+inline std::vector<std::byte> BuildH264SpsPps(
+    uint32_t width, uint32_t height, uint32_t fps, bool full_range,
+    VideoColorSpace color_space = VideoColorSpace::kSdrBt709) {
+  const ColorVuiParams vui = ComputeColorVuiParams(color_space, full_range);
   const uint32_t mb_w = std::max(1U, (width + 15U) / 16U);
   const uint32_t mb_h = std::max(1U, (height + 15U) / 16U);
   const uint32_t crop_r = (mb_w * 16U - width) / 2U;
@@ -135,11 +138,11 @@ inline std::vector<std::byte> BuildH264SpsPps(uint32_t width, uint32_t height, u
   sps.WriteBit(0U);  // overscan_info_present_flag
   sps.WriteBit(1U);  // video_signal_type_present_flag
   sps.WriteBits(5U, 3U);  // video_format = unspecified
-  sps.WriteBit(full_range ? 1U : 0U);
-  sps.WriteBit(1U);        // colour_description_present_flag
-  sps.WriteBits(1U, 8U);   // colour_primaries = BT.709
-  sps.WriteBits(1U, 8U);   // transfer_characteristics = BT.709
-  sps.WriteBits(1U, 8U);   // matrix_coefficients = BT.709
+  sps.WriteBit(vui.video_full_range_flag ? 1U : 0U);
+  sps.WriteBit(1U);                                // colour_description_present_flag
+  sps.WriteBits(vui.color_primaries, 8U);          // colour_primaries
+  sps.WriteBits(vui.transfer_characteristics, 8U); // transfer_characteristics
+  sps.WriteBits(vui.matrix_coefficients, 8U);      // matrix_coefficients
   sps.WriteBit(0U);        // chroma_loc_info_present_flag
   sps.WriteBit(1U);        // timing_info_present_flag
   sps.WriteBits(1U, 32U);
@@ -177,48 +180,35 @@ inline std::vector<std::byte> BuildH264SpsPps(uint32_t width, uint32_t height, u
   return out;
 }
 
-// Builds a standards-compliant HEVC Main (8-bit) or Main10 (10-bit) Annex-B VPS+SPS+PPS.
-inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height, bool ten_bit,
-                                                 bool full_range) {
+inline void WriteHevcProfileTierLevel(BitWriter& bw, uint32_t profile_idc, uint32_t level_idc) {
+  bw.WriteBits(0U, 2U);           // general_profile_space
+  bw.WriteBit(0U);                // general_tier_flag
+  bw.WriteBits(profile_idc, 5U);  // general_profile_idc (1=Main, 2=Main10)
+  bw.WriteBits(1U << (31U - profile_idc), 32U);
+  bw.WriteBits(0x80000000U, 32U);  // progressive_source_flag=1
+  bw.WriteBits(0U, 16U);
+  bw.WriteBits(level_idc, 8U);     // general_level_idc (120=4.0, 153=5.1)
+}
+
+// Builds a standards-compliant HEVC Annex-B SPS NAL (NAL 33) supporting 8-bit Main (profile_idc=1)
+// and 10-bit Main10 (profile_idc=2, bit_depth_luma/chroma_minus8=2) with full ITU-T H.273 VUI
+// (BT.709 SDR or BT.2020 + SMPTE ST 2084 PQ HDR10).
+inline std::vector<std::byte> BuildHevcSpsNal(
+    uint32_t width, uint32_t height, bool ten_bit, bool full_range,
+    VideoColorSpace color_space = VideoColorSpace::kSdrBt709) {
+  const ColorVuiParams vui = ComputeColorVuiParams(color_space, full_range);
   const uint32_t aligned_w = std::max(16U, ((width + 7U) / 8U) * 8U);
   const uint32_t aligned_h = std::max(16U, ((height + 7U) / 8U) * 8U);
   const uint32_t profile_idc = ten_bit ? 2U : 1U;  // 1=Main, 2=Main10
   const uint32_t bd_minus8 = ten_bit ? 2U : 0U;
-
-  auto write_ptl = [&](BitWriter& bw) {
-    bw.WriteBits(0U, 2U);           // general_profile_space
-    bw.WriteBit(0U);                // general_tier_flag
-    bw.WriteBits(profile_idc, 5U);  // general_profile_idc
-    bw.WriteBits(1U << (31U - profile_idc), 32U);
-    bw.WriteBits(0x80000000U, 32U);  // progressive_source_flag=1
-    bw.WriteBits(0U, 16U);
-    bw.WriteBits(120U, 8U);  // general_level_idc = 4.0
-  };
-
-  BitWriter vps;
-  vps.WriteBits(0U, 4U);  // vps_video_parameter_set_id
-  vps.WriteBit(1U);       // vps_base_layer_internal_flag
-  vps.WriteBit(1U);       // vps_base_layer_available_flag
-  vps.WriteBits(0U, 6U);  // vps_max_layers_minus1
-  vps.WriteBits(0U, 3U);  // vps_max_sub_layers_minus1
-  vps.WriteBit(1U);       // vps_temporal_id_nesting_flag
-  vps.WriteBits(0xFFFFU, 16U);
-  write_ptl(vps);
-  vps.WriteBit(0U);  // vps_sub_layer_ordering_info_present_flag
-  vps.WriteUe(1U);   // vps_max_dec_pic_buffering_minus1[0]
-  vps.WriteUe(0U);   // vps_max_num_reorder_pics[0] = 0 (zero B-frames!)
-  vps.WriteUe(0U);   // vps_max_latency_increase_plus1[0]
-  vps.WriteBits(0U, 6U);
-  vps.WriteUe(0U);
-  vps.WriteBit(0U);  // vps_timing_info_present_flag
-  vps.WriteBit(0U);  // vps_extension_flag
-  vps.WriteRbspTrailingBits();
+  const uint32_t level_idc =
+      (static_cast<uint64_t>(aligned_w) * aligned_h > 2228224ULL) ? 153U : 120U;
 
   BitWriter sps;
   sps.WriteBits(0U, 4U);  // sps_video_parameter_set_id
   sps.WriteBits(0U, 3U);  // sps_max_sub_layers_minus1
   sps.WriteBit(1U);       // sps_temporal_id_nesting_flag
-  write_ptl(sps);
+  WriteHevcProfileTierLevel(sps, profile_idc, level_idc);
   sps.WriteUe(0U);         // sps_seq_parameter_set_id
   sps.WriteUe(1U);         // chroma_format_idc = 4:2:0
   sps.WriteUe(aligned_w);  // pic_width_in_luma_samples
@@ -243,36 +233,73 @@ inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height
   sps.WriteUe(3U);         // log2_diff_max_min_luma_coding_block_size
   sps.WriteUe(0U);         // log2_min_luma_transform_block_size_minus2
   sps.WriteUe(3U);         // log2_diff_max_min_luma_transform_block_size
-  sps.WriteUe(2U);         // max_transform_hierarchy_depth_inter
-  sps.WriteUe(2U);         // max_transform_hierarchy_depth_intra
+  sps.WriteUe(4U);         // max_transform_hierarchy_depth_inter (matches VA-API VCN HEVC)
+  sps.WriteUe(4U);         // max_transform_hierarchy_depth_intra (matches VA-API VCN HEVC)
   sps.WriteBit(0U);        // scaling_list_enabled_flag
-  sps.WriteBit(0U);        // amp_enabled_flag
+  sps.WriteBit(1U);        // amp_enabled_flag (matches VA-API VCN HEVC)
   sps.WriteBit(1U);        // sample_adaptive_offset_enabled_flag
   sps.WriteBit(0U);        // pcm_enabled_flag
   sps.WriteUe(0U);         // num_short_term_ref_pic_sets
   sps.WriteBit(0U);        // long_term_ref_pics_present_flag
   sps.WriteBit(0U);        // sps_temporal_mvp_enabled_flag
-  sps.WriteBit(1U);        // strong_intra_smoothing_enabled_flag
+  sps.WriteBit(0U);        // strong_intra_smoothing_enabled_flag
   sps.WriteBit(1U);        // vui_parameters_present_flag
   sps.WriteBit(0U);        // aspect_ratio_info_present_flag
   sps.WriteBit(0U);        // overscan_info_present_flag
   sps.WriteBit(1U);        // video_signal_type_present_flag
   sps.WriteBits(5U, 3U);   // video_format = unspecified
-  sps.WriteBit(full_range ? 1U : 0U);
-  sps.WriteBit(1U);        // colour_description_present_flag
-  sps.WriteBits(1U, 8U);   // colour_primaries = BT.709
-  sps.WriteBits(1U, 8U);   // transfer_characteristics = BT.709
-  sps.WriteBits(1U, 8U);   // matrix_coeffs = BT.709
+  sps.WriteBit(vui.video_full_range_flag ? 1U : 0U);
+  sps.WriteBit(1U);                                // colour_description_present_flag
+  sps.WriteBits(vui.color_primaries, 8U);          // colour_primaries (1=BT.709, 9=BT.2020)
+  sps.WriteBits(vui.transfer_characteristics, 8U); // transfer_characteristics (1=BT.709, 16=PQ)
+  sps.WriteBits(vui.matrix_coefficients, 8U);      // matrix_coeffs (1=BT.709, 9=BT.2020 NCL)
   sps.WriteBit(0U);        // chroma_loc_info_present_flag
   sps.WriteBit(0U);        // neutral_chroma_indication_flag
   sps.WriteBit(0U);        // field_seq_flag
   sps.WriteBit(0U);        // frame_field_info_present_flag
   sps.WriteBit(0U);        // default_display_window_flag
   sps.WriteBit(0U);        // vui_timing_info_present_flag
-  sps.WriteBit(0U);        // vui_hrd_parameters_present_flag
   sps.WriteBit(0U);        // bitstream_restriction_flag
   sps.WriteBit(0U);        // sps_extension_present_flag
   sps.WriteRbspTrailingBits();
+
+  std::vector<std::byte> out;
+  const std::array<uint8_t, 2> sps_hdr{static_cast<uint8_t>(33U << 1U), 0x01U};
+  AppendAnnexBNal(out, sps_hdr, sps.Bytes());
+  return out;
+}
+
+// Builds a standards-compliant HEVC Main (8-bit) or Main10 (10-bit) Annex-B VPS+SPS+PPS.
+inline std::vector<std::byte> BuildHevcVpsSpsPps(
+    uint32_t width, uint32_t height, bool ten_bit, bool full_range,
+    VideoColorSpace color_space = VideoColorSpace::kSdrBt709) {
+  const uint32_t aligned_w = std::max(16U, ((width + 7U) / 8U) * 8U);
+  const uint32_t aligned_h = std::max(16U, ((height + 7U) / 8U) * 8U);
+  const uint32_t profile_idc = ten_bit ? 2U : 1U;  // 1=Main, 2=Main10
+  const uint32_t level_idc =
+      (static_cast<uint64_t>(aligned_w) * aligned_h > 2228224ULL) ? 153U : 120U;
+
+  BitWriter vps;
+  vps.WriteBits(0U, 4U);  // vps_video_parameter_set_id
+  vps.WriteBit(1U);       // vps_base_layer_internal_flag
+  vps.WriteBit(1U);       // vps_base_layer_available_flag
+  vps.WriteBits(0U, 6U);  // vps_max_layers_minus1
+  vps.WriteBits(0U, 3U);  // vps_max_sub_layers_minus1
+  vps.WriteBit(1U);       // vps_temporal_id_nesting_flag
+  vps.WriteBits(0xFFFFU, 16U);
+  WriteHevcProfileTierLevel(vps, profile_idc, level_idc);
+  vps.WriteBit(0U);  // vps_sub_layer_ordering_info_present_flag
+  vps.WriteUe(1U);   // vps_max_dec_pic_buffering_minus1[0]
+  vps.WriteUe(0U);   // vps_max_num_reorder_pics[0] = 0 (zero B-frames!)
+  vps.WriteUe(0U);   // vps_max_latency_increase_plus1[0]
+  vps.WriteBits(0U, 6U);
+  vps.WriteUe(0U);
+  vps.WriteBit(0U);  // vps_timing_info_present_flag
+  vps.WriteBit(0U);  // vps_extension_flag
+  vps.WriteRbspTrailingBits();
+
+  const std::vector<std::byte> sps_nal =
+      BuildHevcSpsNal(width, height, ten_bit, full_range, color_space);
 
   BitWriter pps;
   pps.WriteUe(0U);   // pps_pic_parameter_set_id
@@ -286,8 +313,9 @@ inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height
   pps.WriteUe(0U);   // num_ref_idx_l1_default_active_minus1
   pps.WriteSe(0);    // init_qp_minus26
   pps.WriteBit(0U);  // constrained_intra_pred_flag
-  pps.WriteBit(0U);  // transform_skip_enabled_flag
-  pps.WriteBit(0U);  // cu_qp_delta_enabled_flag
+  pps.WriteBit(1U);  // transform_skip_enabled_flag (matches VA-API VCN HEVC)
+  pps.WriteBit(1U);  // cu_qp_delta_enabled_flag (matches VA-API CBR rate control)
+  pps.WriteUe(0U);   // diff_cu_qp_delta_depth
   pps.WriteSe(0);    // pps_cb_qp_offset
   pps.WriteSe(0);    // pps_cr_qp_offset
   pps.WriteBit(0U);  // pps_slice_chroma_qp_offsets_present_flag
@@ -296,7 +324,7 @@ inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height
   pps.WriteBit(0U);  // transquant_bypass_enabled_flag
   pps.WriteBit(0U);  // tiles_enabled_flag
   pps.WriteBit(0U);  // entropy_coding_sync_enabled_flag
-  pps.WriteBit(1U);  // pps_loop_filter_across_slices_enabled_flag
+  pps.WriteBit(1U);  // pps_loop_filter_across_slices_enabled_flag (matches Mesa VCN slice header)
   pps.WriteBit(0U);  // deblocking_filter_control_present_flag
   pps.WriteBit(0U);  // pps_scaling_list_data_present_flag
   pps.WriteBit(0U);  // lists_modification_present_flag
@@ -307,10 +335,9 @@ inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height
 
   std::vector<std::byte> out;
   const std::array<uint8_t, 2> vps_hdr{static_cast<uint8_t>(32U << 1U), 0x01U};
-  const std::array<uint8_t, 2> sps_hdr{static_cast<uint8_t>(33U << 1U), 0x01U};
   const std::array<uint8_t, 2> pps_hdr{static_cast<uint8_t>(34U << 1U), 0x01U};
   AppendAnnexBNal(out, vps_hdr, vps.Bytes());
-  AppendAnnexBNal(out, sps_hdr, sps.Bytes());
+  out.insert(out.end(), sps_nal.begin(), sps_nal.end());
   AppendAnnexBNal(out, pps_hdr, pps.Bytes());
   return out;
 }
@@ -333,8 +360,10 @@ inline void AppendAv1Obu(std::vector<std::byte>& out, uint8_t obu_type,
 }
 
 // Builds a spec-compliant AV1 OBU_SEQUENCE_HEADER (type=1) matching Av1Parser.
-inline std::vector<uint8_t> BuildAv1SequenceHeaderPayload(uint32_t width, uint32_t height,
-                                                          bool ten_bit, bool full_range) {
+inline std::vector<uint8_t> BuildAv1SequenceHeaderPayload(
+    uint32_t width, uint32_t height, bool ten_bit, bool full_range,
+    VideoColorSpace color_space = VideoColorSpace::kSdrBt709) {
+  const ColorVuiParams vui = ComputeColorVuiParams(color_space, full_range);
   BitWriter bw;
   bw.WriteBits(0U, 3U);   // seq_profile = 0 (Main)
   bw.WriteBit(0U);        // still_picture = 0
@@ -351,13 +380,13 @@ inline std::vector<uint8_t> BuildAv1SequenceHeaderPayload(uint32_t width, uint32
   bw.WriteBit(1U);  // enable_cdef
   bw.WriteBit(0U);  // enable_restoration
   // color_config()
-  bw.WriteBit(ten_bit ? 1U : 0U);  // high_bitdepth
-  bw.WriteBit(0U);                 // mono_chrome = 0
-  bw.WriteBit(1U);                 // color_description_present_flag = 1
-  bw.WriteBits(1U, 8U);            // color_primaries = BT.709
-  bw.WriteBits(1U, 8U);            // transfer_characteristics = BT.709
-  bw.WriteBits(1U, 8U);            // matrix_coefficients = BT.709
-  bw.WriteBit(full_range ? 1U : 0U);
+  bw.WriteBit(ten_bit ? 1U : 0U);                 // high_bitdepth
+  bw.WriteBit(0U);                                // mono_chrome = 0
+  bw.WriteBit(1U);                                // color_description_present_flag = 1
+  bw.WriteBits(vui.color_primaries, 8U);          // color_primaries
+  bw.WriteBits(vui.transfer_characteristics, 8U); // transfer_characteristics
+  bw.WriteBits(vui.matrix_coefficients, 8U);      // matrix_coefficients
+  bw.WriteBit(vui.video_full_range_flag ? 1U : 0U);
   bw.WriteBits(0U, 2U);  // chroma_sample_position = UNKNOWN
   bw.WriteBit(0U);       // separate_uv_delta_q
   bw.WriteBit(0U);       // film_grain_params_present

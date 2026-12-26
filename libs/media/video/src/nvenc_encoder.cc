@@ -21,6 +21,7 @@
 #include "openpico/common/error_codes.h"
 #include "openpico/media/video/bitstream_parser.h"
 #include "openpico/media/video/encoder_probe.h"
+#include "openpico/media/video/hdr_color_convert.h"
 
 namespace openpico::media::video {
 
@@ -54,6 +55,8 @@ constexpr NvencGuid kCodecH264{
     0x6bc82762U, 0x4e63U, 0x4ca4U, {0xaaU, 0x85U, 0x1eU, 0x50U, 0xf3U, 0x21U, 0xf6U, 0xbfU}};
 constexpr NvencGuid kCodecHevc{
     0x790cdc88U, 0x4522U, 0x4d7bU, {0x94U, 0x25U, 0xbdU, 0xa9U, 0x97U, 0x5fU, 0x76U, 0x03U}};
+constexpr NvencGuid kCodecAv1{
+    0x0a352289U, 0x0aa7U, 0x4759U, {0x86U, 0x2dU, 0x5dU, 0x15U, 0xcdU, 0x16U, 0xd2U, 0x54U}};
 constexpr NvencGuid kPresetP1{
     0xfc0a8d3eU, 0x45f8U, 0x4cf8U, {0x80U, 0xc7U, 0x29U, 0x88U, 0x71U, 0x59U, 0x0eU, 0xbfU}};
 constexpr NvencGuid kPresetP4{
@@ -64,6 +67,8 @@ constexpr NvencGuid kProfileHevcMain{
     0xb514c39aU, 0xb55bU, 0x40faU, {0x87U, 0x8fU, 0xf1U, 0x25U, 0x3bU, 0x4dU, 0xfdU, 0xecU}};
 constexpr NvencGuid kProfileHevcMain10{
     0xfa4d2b6cU, 0x3a5bU, 0x411aU, {0x80U, 0x18U, 0x0aU, 0x3fU, 0x5eU, 0x3cU, 0x9bU, 0x44U}};
+constexpr NvencGuid kProfileAv1Main{
+    0x5f2a39f5U, 0xf14eU, 0x4f95U, {0x9aU, 0x9eU, 0xb7U, 0x6dU, 0x56U, 0x8fU, 0xcfU, 0x97U}};
 
 constexpr uint32_t kApiVer12 = 12U;
 constexpr uint32_t StructVer(uint32_t v) noexcept { return kApiVer12 | (v << 16U) | (0x7U << 28U); }
@@ -79,6 +84,10 @@ constexpr uint32_t kRcFlagEnableAq = 1U << 3U;       // NV_ENC_RC_PARAMS::enable
 constexpr uint32_t kRcAqStrengthMask = 0xFU << 12U;  // NV_ENC_RC_PARAMS::aqStrength [12..15]
 constexpr uint32_t kRcAqStrengthDefault = 8U;        // Balanced desktop text sharpness @ <10ms 4K
 constexpr uint32_t kMinVbvBits = 2000000U;           // >= 250 KB VBV floor for crisp 4K IDRs
+constexpr uint32_t kAv1LevelAutoselect = 24U;        // NV_ENC_LEVEL_AV1_AUTOSELECT
+constexpr uint32_t kAv1PartSizeAutoselect = 0U;      // NV_ENC_AV1_PART_SIZE_AUTOSELECT
+constexpr uint32_t kNvencBitDepth8 = 8U;             // NV_ENC_BIT_DEPTH_8 (v12.2+)
+constexpr uint32_t kNvencBitDepth10 = 10U;           // NV_ENC_BIT_DEPTH_10 (v12.2+)
 
 constexpr uint32_t kMaxEncodeDim = 16384U;
 constexpr size_t kPinnedHostCacheCapacity = 8U;
@@ -154,6 +163,84 @@ struct alignas(8) NvencPresetConfig {
   uint32_t pad;
   uint32_t cfg[1024];
 };
+
+// Clean-room NVENC v12 NV_ENC_CONFIG_AV1 prefix layout overlaid at NV_ENC_CONFIG + 0x0a8.
+struct alignas(8) NvencConfigAv1Prefix {
+  uint32_t level;                     // +0x00 (NV_ENC_LEVEL_AV1_AUTOSELECT = 24)
+  uint32_t tier;                      // +0x04 (0 = Main tier)
+  uint32_t min_part_size;             // +0x08 (0 = AUTOSELECT)
+  uint32_t max_part_size;             // +0x0c (0 = AUTOSELECT)
+  uint32_t flags;                     // +0x10 bitfields (AnnexB/Timing/SeqHdr/Chroma/BitDepth-8)
+  uint32_t idr_period;                // +0x14
+  uint32_t intra_refresh_period;      // +0x18
+  uint32_t intra_refresh_cnt;         // +0x1c
+  uint32_t max_num_ref_frames_dpb;    // +0x20
+  uint32_t num_tile_columns;          // +0x24
+  uint32_t num_tile_rows;             // +0x28
+  uint32_t reserved_pad0;             // +0x2c
+  uint32_t* tile_widths;              // +0x30
+  uint32_t* tile_heights;             // +0x38
+  uint32_t max_temporal_layers_m1;    // +0x40
+  uint32_t color_primaries;           // +0x44 (ITU-T H.273)
+  uint32_t transfer_characteristics;  // +0x48 (ITU-T H.273)
+  uint32_t matrix_coefficients;       // +0x4c (ITU-T H.273)
+  uint32_t color_range;               // +0x50 (0 = studio/limited, 1 = full)
+  uint32_t chroma_sample_position;    // +0x54 (0 = unknown)
+  uint32_t use_bframes_as_ref;        // +0x58
+  uint32_t reserved_pad1;             // +0x5c
+  void* film_grain_params;            // +0x60
+  uint32_t num_fwd_refs;              // +0x68
+  uint32_t num_bwd_refs;              // +0x6c
+  uint32_t output_bit_depth;          // +0x70 (NVENC v12.2+; reserved=0 under v12.0)
+  uint32_t input_bit_depth;           // +0x74 (NVENC v12.2+; reserved=0 under v12.0)
+};
+
+static_assert(offsetof(NvencConfigAv1Prefix, flags) == 0x10U);
+static_assert(offsetof(NvencConfigAv1Prefix, idr_period) == 0x14U);
+static_assert(offsetof(NvencConfigAv1Prefix, tile_widths) == 0x30U);
+static_assert(offsetof(NvencConfigAv1Prefix, color_primaries) == 0x44U);
+static_assert(offsetof(NvencConfigAv1Prefix, transfer_characteristics) == 0x48U);
+static_assert(offsetof(NvencConfigAv1Prefix, matrix_coefficients) == 0x4cU);
+static_assert(offsetof(NvencConfigAv1Prefix, color_range) == 0x50U);
+static_assert(offsetof(NvencConfigAv1Prefix, film_grain_params) == 0x60U);
+static_assert(offsetof(NvencConfigAv1Prefix, output_bit_depth) == 0x70U);
+static_assert(offsetof(NvencConfigAv1Prefix, input_bit_depth) == 0x74U);
+
+void ConfigureNvencAv1Prefix(NvencConfigAv1Prefix& av1, const ColorVuiParams& vui, uint32_t gop,
+                             bool ten_bit, bool use_v12_2_bit_depth) noexcept {
+  av1.level = kAv1LevelAutoselect;
+  av1.tier = 0U;
+  av1.min_part_size = kAv1PartSizeAutoselect;
+  av1.max_part_size = kAv1PartSizeAutoselect;
+
+  // NV_ENC_CONFIG_AV1 bitfields @ +0x10:
+  //   bit 0: outputAnnexBFormat = 0 (low-overhead OBU stream)
+  //   bit 1: enableTimingInfo = 0
+  //   bit 4: disableSeqHdr = 0
+  //   bit 5: repeatSeqHdr = 1 (emit OBU_SEQUENCE_HEADER on every keyframe)
+  //   bits 7..8: chromaFormatIDC = 1 (YUV 4:2:0)
+  //   bits 12..14: inputPixelBitDepthMinus8 (v12.0 ABI: 0=8-bit, 2=10-bit)
+  //   bits 15..17: pixelBitDepthMinus8      (v12.0 ABI: 0=8-bit, 2=10-bit)
+  constexpr uint32_t kClearMask =
+      (1U << 0U) | (1U << 1U) | (1U << 4U) | (0x3U << 7U) | (0x7U << 12U) | (0x7U << 15U);
+  av1.flags &= ~kClearMask;
+  av1.flags |= (1U << 5U) | (1U << 7U);
+  if (use_v12_2_bit_depth) {
+    const uint32_t bd = ten_bit ? kNvencBitDepth10 : kNvencBitDepth8;
+    av1.input_bit_depth = bd;
+    av1.output_bit_depth = bd;
+  } else {
+    const uint32_t bd_minus8 = ten_bit ? 2U : 0U;
+    av1.flags |= (bd_minus8 << 12U) | (bd_minus8 << 15U);
+  }
+
+  av1.idr_period = gop;
+  av1.color_primaries = vui.color_primaries;
+  av1.transfer_characteristics = vui.transfer_characteristics;
+  av1.matrix_coefficients = vui.matrix_coefficients;
+  av1.color_range = vui.video_full_range_flag ? 1U : 0U;
+  av1.chroma_sample_position = 0U;
+}
 
 struct NvencMeHintCounts {
   uint32_t bits;
@@ -346,9 +433,10 @@ class NvencEncoder final : public IVideoEncoder {
         codec_guid = kCodecHevc;
         break;
       case common::VideoCodecType::kAv1:
+        codec_guid = kCodecAv1;
+        break;
       case common::VideoCodecType::kUndefined:
       default:
-        // AV1 requires verified NV_ENC_CONFIG_AV1 VUI/IDR/10-bit ABI offsets; reject cleanly.
         return common::errors::engine::kNotSupported.ToResult();
     }
 
@@ -521,23 +609,23 @@ class NvencEncoder final : public IVideoEncoder {
       }
     }
 
-    // Configure strict WP-5 low-latency closed-GOP IPPP parameters + BT.709 VUI + Spatial AQ.
+    // Configure strict WP-5 low-latency closed-GOP IPPP parameters + VUI + Spatial AQ.
     const uint32_t gop = (params.gop_frames > 0U) ? params.gop_frames : 0xFFFFFFFFU;
     const NvencRateSettings rates =
         ComputeNvencRates(params.target_kbps, params.EffectiveMaxKbps());
-    const uint32_t full_range_bit = params.full_range ? 1U : 0U;
+    const ColorVuiParams vui = ComputeColorVuiParams(params.color_space, params.full_range);
+    const uint32_t full_range_bit = vui.video_full_range_flag ? 1U : 0U;
 
     if (params.codec == common::VideoCodecType::kH264) {
       std::memcpy(&preset_cfg_.cfg[1], &kProfileH264High, sizeof(NvencGuid));
-      // h264Config.h264VUIParameters (NVENC v12.0 ABI): instructs NVENC hardware ARGB->YUV CSC
-      // to use BT.709 (full/limited) and embeds matching VUI into SPS to eliminate green tint.
-      preset_cfg_.cfg[0x0f8U / 4U] = 1U;              // videoSignalTypePresentFlag
-      preset_cfg_.cfg[0x0fcU / 4U] = 5U;              // videoFormat = Unspecified
-      preset_cfg_.cfg[0x100U / 4U] = full_range_bit;  // videoFullRangeFlag
-      preset_cfg_.cfg[0x104U / 4U] = 1U;              // colourDescriptionPresentFlag
-      preset_cfg_.cfg[0x108U / 4U] = 1U;              // colourPrimaries = BT.709
-      preset_cfg_.cfg[0x10cU / 4U] = 1U;              // transferCharacteristics = BT.709
-      preset_cfg_.cfg[0x110U / 4U] = 1U;              // colourMatrix = BT.709
+      // h264Config.h264VUIParameters (NVENC v12.0 ABI): ITU-T H.273 colorimetry + VUI in SPS.
+      preset_cfg_.cfg[0x0f8U / 4U] = 1U;                             // videoSignalTypePresentFlag
+      preset_cfg_.cfg[0x0fcU / 4U] = 5U;                             // videoFormat = Unspecified
+      preset_cfg_.cfg[0x100U / 4U] = full_range_bit;                 // videoFullRangeFlag
+      preset_cfg_.cfg[0x104U / 4U] = 1U;                             // colourDescriptionPresentFlag
+      preset_cfg_.cfg[0x108U / 4U] = vui.color_primaries;            // colourPrimaries
+      preset_cfg_.cfg[0x10cU / 4U] = vui.transfer_characteristics;   // transferCharacteristics
+      preset_cfg_.cfg[0x110U / 4U] = vui.matrix_coefficients;        // colourMatrix
     } else if (params.codec == common::VideoCodecType::kH265) {
       const NvencGuid& prof = ten_bit ? kProfileHevcMain10 : kProfileHevcMain;
       std::memcpy(&preset_cfg_.cfg[1], &prof, sizeof(NvencGuid));
@@ -547,14 +635,20 @@ class NvencEncoder final : public IVideoEncoder {
         preset_cfg_.cfg[0x0b8U / 4U] &= ~(0x7U << 11U);
         preset_cfg_.cfg[0x0b8U / 4U] |= (2U << 11U);
       }
-      // hevcConfig.hevcVUIParameters (NVENC v12.0 ABI): BT.709 colorimetry for GPU CSC + SPS.
-      preset_cfg_.cfg[0x0f0U / 4U] = 1U;              // videoSignalTypePresentFlag
-      preset_cfg_.cfg[0x0f4U / 4U] = 5U;              // videoFormat = Unspecified
-      preset_cfg_.cfg[0x0f8U / 4U] = full_range_bit;  // videoFullRangeFlag
-      preset_cfg_.cfg[0x0fcU / 4U] = 1U;              // colourDescriptionPresentFlag
-      preset_cfg_.cfg[0x100U / 4U] = 1U;              // colourPrimaries = BT.709
-      preset_cfg_.cfg[0x104U / 4U] = 1U;              // transferCharacteristics = BT.709
-      preset_cfg_.cfg[0x108U / 4U] = 1U;              // colourMatrix = BT.709
+      // hevcConfig.hevcVUIParameters (NVENC v12.0 ABI): BT.709 SDR or BT.2020 PQ HDR10 VUI.
+      preset_cfg_.cfg[0x0f0U / 4U] = 1U;                             // videoSignalTypePresentFlag
+      preset_cfg_.cfg[0x0f4U / 4U] = 5U;                             // videoFormat = Unspecified
+      preset_cfg_.cfg[0x0f8U / 4U] = full_range_bit;                 // videoFullRangeFlag
+      preset_cfg_.cfg[0x0fcU / 4U] = 1U;                             // colourDescriptionPresentFlag
+      preset_cfg_.cfg[0x100U / 4U] = vui.color_primaries;            // colourPrimaries
+      preset_cfg_.cfg[0x104U / 4U] = vui.transfer_characteristics;   // transferCharacteristics
+      preset_cfg_.cfg[0x108U / 4U] = vui.matrix_coefficients;        // colourMatrix
+    } else if (params.codec == common::VideoCodecType::kAv1) {
+      std::memcpy(&preset_cfg_.cfg[1], &kProfileAv1Main, sizeof(NvencGuid));
+      NvencConfigAv1Prefix av1{};
+      std::memcpy(&av1, &preset_cfg_.cfg[0x0a8U / 4U], sizeof(av1));
+      ConfigureNvencAv1Prefix(av1, vui, gop, ten_bit, /*use_v12_2_bit_depth=*/false);
+      std::memcpy(&preset_cfg_.cfg[0x0a8U / 4U], &av1, sizeof(av1));
     }
 
     preset_cfg_.cfg[0x014U / 4U] = gop;               // gopLength
@@ -608,8 +702,12 @@ class NvencEncoder final : public IVideoEncoder {
     bitstream_buf_ = cbb.bitstream_buffer;
 
     params_ = params;
-    // Register native CUDA ARGB (LE BGRA32) surface for zero-CPU GPU hardware CSC!
-    if (!InitCudaArgbSurfaceLocked()) {
+    // Register native CUDA ARGB (LE BGRA32) surface for zero-CPU GPU hardware CSC on SDR paths;
+    // HDR10 PQ and 10-bit AV1 submit directly through the pinned P010 (YUV420_10BIT) input path.
+    const bool prefer_p010_only =
+        (params.color_space == VideoColorSpace::kHdr10PqBt2020) ||
+        (params.codec == common::VideoCodecType::kAv1 && ten_bit);
+    if (prefer_p010_only || !InitCudaArgbSurfaceLocked()) {
       if (!EnsureFallbackInputBufferLocked()) {
         ShutdownLocked();
         return common::errors::engine::kMemoryError.ToResult();
@@ -641,8 +739,11 @@ class NvencEncoder final : public IVideoEncoder {
     if (input.plane_data[0] == nullptr) {
       return std::unexpected(common::errors::service::kInvalidParam.ToResult());
     }
+    const bool is_hdr_rgb_10bit =
+        (input.storage == RawVideoSurface::Storage::kCpuAbgr2101010) ||
+        (input.storage == RawVideoSurface::Storage::kCpuRgba16F);
     if ((input.storage == RawVideoSurface::Storage::kCpuNv12 && ten_bit) ||
-        (input.storage == RawVideoSurface::Storage::kCpuP010 && !ten_bit)) {
+        ((input.storage == RawVideoSurface::Storage::kCpuP010 || is_hdr_rgb_10bit) && !ten_bit)) {
       return std::unexpected(common::errors::service::kInvalidParam.ToResult());
     }
     const uint32_t src_w = input.width;
@@ -650,10 +751,24 @@ class NvencEncoder final : public IVideoEncoder {
     if (src_w == 0U || src_h == 0U || src_w > w || src_h > h) {
       return std::unexpected(common::errors::service::kInvalidParam.ToResult());
     }
-    const uint32_t min_stride0 =
-        (input.storage == RawVideoSurface::Storage::kCpuBgra)
-            ? (src_w * 4U)
-            : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
+    uint32_t min_stride0 = src_w;
+    switch (input.storage) {
+      case RawVideoSurface::Storage::kCpuRgba16F:
+        min_stride0 = src_w * 8U;
+        break;
+      case RawVideoSurface::Storage::kCpuBgra:
+      case RawVideoSurface::Storage::kCpuAbgr2101010:
+        min_stride0 = src_w * 4U;
+        break;
+      case RawVideoSurface::Storage::kCpuP010:
+        min_stride0 = src_w * 2U;
+        break;
+      case RawVideoSurface::Storage::kCpuNv12:
+      case RawVideoSurface::Storage::kDmaBufFd:
+      default:
+        min_stride0 = src_w;
+        break;
+    }
     if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
       return std::unexpected(common::errors::service::kInvalidParam.ToResult());
     }
@@ -675,6 +790,8 @@ class NvencEncoder final : public IVideoEncoder {
     bool mapped_cuda_argb = false;
 
     const bool use_cuda_argb = (input.storage == RawVideoSurface::Storage::kCpuBgra) &&
+                               (params_.color_space == VideoColorSpace::kSdrBt709) &&
+                               !(params_.codec == common::VideoCodecType::kAv1 && ten_bit) &&
                                (input.plane_data[0] != nullptr) &&
                                (argb_reg_handle_ != nullptr) && (argb_dev_ptr_ != 0U);
     if (use_cuda_argb) {
@@ -1092,8 +1209,13 @@ class NvencEncoder final : public IVideoEncoder {
 
     if (input.storage == RawVideoSurface::Storage::kCpuBgra && input.plane_data[0] != nullptr) {
       if (ten_bit) {
-        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+        if (params_.color_space == VideoColorSpace::kHdr10PqBt2020) {
+          ConvertBgraToP010Bt2020(input.plane_data[0], src_w, src_h, input.stride[0], dst_y,
                                   lib.pitch, dst_uv, lib.pitch, params_.full_range);
+        } else {
+          detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                    lib.pitch, dst_uv, lib.pitch, params_.full_range);
+        }
         detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
                                 params_.full_range);
       } else {
@@ -1102,6 +1224,19 @@ class NvencEncoder final : public IVideoEncoder {
         detail::FillNv12Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
                                 params_.full_range);
       }
+    } else if (input.storage == RawVideoSurface::Storage::kCpuAbgr2101010 && ten_bit &&
+               input.plane_data[0] != nullptr) {
+      const bool bt2020 = (params_.color_space == VideoColorSpace::kHdr10PqBt2020);
+      ConvertAbgr2101010ToP010(input.plane_data[0], src_w, src_h, input.stride[0], dst_y, lib.pitch,
+                               dst_uv, lib.pitch, params_.full_range, bt2020);
+      detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                              params_.full_range);
+    } else if (input.storage == RawVideoSurface::Storage::kCpuRgba16F && ten_bit &&
+               input.plane_data[0] != nullptr) {
+      ConvertRgba16FToP010Hdr10Pq(input.plane_data[0], src_w, src_h, input.stride[0], dst_y,
+                                  lib.pitch, dst_uv, lib.pitch, params_.full_range);
+      detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                              params_.full_range);
     } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
                input.plane_data[0] != nullptr) {
       const uint32_t y_stride = (input.stride[0] >= src_w) ? input.stride[0] : src_w;
