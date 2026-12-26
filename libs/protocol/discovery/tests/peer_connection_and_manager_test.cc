@@ -2007,5 +2007,120 @@ TEST(UsbFaultTelemetryTest, SerializeEventJsonHandlesNonUtf8Safely) {
   EXPECT_NE(parsed["fault_code"].get<std::string>().find("\xEF\xBF\xBD"), std::string::npos);
 }
 
+TEST(PeerServiceManagerTest, DetectsV206AndV106AndCompatProtocolGenerations) {
+  auto tq = std::make_shared<base::TaskQueue>("proto-gen-test");
+  tq->Start();
+
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-GEN-HOST";
+  pc_cfg.local_device_info.device_name = "linux-host";
+  pc_cfg.local_device_info.device_os_type = "Linux";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_gen00001";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.enable_tcp_server = false;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto mgr_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(mgr_obs);
+  ASSERT_TRUE(pc_mgr->Start());
+
+  // 1. PICO Space Pro (swan, v2.5.6.7) -> kV20_6.
+  auto [pc_s1, hmd_s1] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  PeerServiceConnectionConfig hmd_v206_cfg{};
+  hmd_v206_cfg.local_device_info.device_id = "HMD-SWAN-01";
+  hmd_v206_cfg.local_device_info.device_name = "swan";
+  hmd_v206_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_v206_cfg.local_service_info.service_id = "hmd_swan0001";
+  hmd_v206_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_v206_cfg.keepalive_interval_ms = 50U;
+  hmd_v206_cfg.connect_rpc_timeout_ms = 500U;
+  hmd_v206_cfg.auto_start_clock_sync = false;
+
+  auto hmd_v206_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto hmd_v206 = std::make_shared<PeerServiceConnection>(hmd_s1, hmd_v206_cfg, tq);
+  auto pc_conn_v206 = pc_mgr->AttachTransportSession(pc_s1, false, "hmd_swan0001");
+  ASSERT_NE(pc_conn_v206, nullptr);
+  ASSERT_TRUE(hmd_v206->Start(hmd_v206_obs));
+  ASSERT_TRUE(mgr_obs->WaitPeerConnected(1U, 2s));
+  ASSERT_TRUE(hmd_v206_obs->WaitConnected(2s));
+
+  EXPECT_EQ(pc_conn_v206->ProtocolGeneration(), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(pc_mgr->PeerProtocolGeneration(pc_conn_v206->ConnectionId()),
+            HeadsetProtocolGeneration::kV20_6);
+  const auto info_v206 = pc_mgr->GetPeerDeviceInfo(pc_conn_v206->ConnectionId());
+  ASSERT_TRUE(info_v206.has_value());
+  EXPECT_EQ(info_v206->protocol_generation, HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(info_v206->device_info.device_name, "swan");
+  EXPECT_EQ(info_v206->service_info.service_version, "2.5.6.7");
+
+  // 2. PICO 4 Ultra running legacy PICO Connect v10.6 -> kV10_6.
+  auto [pc_s2, hmd_s2] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  PeerServiceConnectionConfig hmd_v106_cfg{};
+  hmd_v106_cfg.local_device_info.device_id = "HMD-P4U-01";
+  hmd_v106_cfg.local_device_info.device_name = "PICO 4 Ultra";
+  hmd_v106_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_v106_cfg.local_service_info.service_id = "hmd_p4u00001";
+  hmd_v106_cfg.local_service_info.service_version = "10.6.0.1";
+  hmd_v106_cfg.keepalive_interval_ms = 50U;
+  hmd_v106_cfg.connect_rpc_timeout_ms = 500U;
+  hmd_v106_cfg.auto_start_clock_sync = false;
+
+  auto hmd_v106_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto hmd_v106 = std::make_shared<PeerServiceConnection>(hmd_s2, hmd_v106_cfg, tq);
+  auto pc_conn_v106 = pc_mgr->AttachTransportSession(pc_s2, false, "hmd_p4u00001");
+  ASSERT_NE(pc_conn_v106, nullptr);
+  ASSERT_TRUE(hmd_v106->Start(hmd_v106_obs));
+  ASSERT_TRUE(mgr_obs->WaitPeerConnected(2U, 2s));
+  ASSERT_TRUE(hmd_v106_obs->WaitConnected(2s));
+
+  EXPECT_EQ(pc_conn_v106->ProtocolGeneration(), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(pc_mgr->PeerProtocolGeneration(pc_conn_v106->ConnectionId()),
+            HeadsetProtocolGeneration::kV10_6);
+  const auto info_v106 = pc_mgr->GetPeerDeviceInfo(pc_conn_v106->ConnectionId());
+  ASSERT_TRUE(info_v106.has_value());
+  EXPECT_EQ(info_v106->protocol_generation, HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(info_v106->device_info.device_name, "PICO 4 Ultra");
+
+  // 3. Legacy compatible-mode handshake (0x3E9, empty service_version) -> kV10_6.
+  auto [pc_s3, hmd_s3] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  auto pc_conn_compat = pc_mgr->AttachTransportSession(pc_s3, false, "hmd_leg00001");
+  ASSERT_NE(pc_conn_compat, nullptr);
+
+  ps_rpc::CompatibleConnectPeerServiceReq compat_req;
+  compat_req.set_service_id("hmd_leg00001");
+  compat_req.set_service_name("PICO-LEGACY");
+  compat_req.set_service_version("");
+  compat_req.set_device_id("HMD-P4-LEG");
+  compat_req.set_device_name("PICO 4");
+  compat_req.set_device_os_type("Android");
+  const auto compat_frame =
+      EncodeRpcRequestFrame(streaming_server_cmd::kCompatibleConnectToPeerService, 1U, compat_req);
+  ASSERT_TRUE(compat_frame.has_value());
+  pc_s3->InjectIncoming(0U, *compat_frame);
+  ASSERT_TRUE(mgr_obs->WaitPeerConnected(3U, 2s));
+
+  EXPECT_TRUE(pc_conn_compat->IsCompatibleMode());
+  EXPECT_EQ(pc_conn_compat->ProtocolGeneration(), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(pc_mgr->PeerProtocolGeneration(pc_conn_compat->ConnectionId()),
+            HeadsetProtocolGeneration::kV10_6);
+
+  // Unknown connection_id lookup returns empty / kAuto.
+  EXPECT_FALSE(pc_mgr->GetPeerDeviceInfo("missing-conn").has_value());
+  EXPECT_EQ(pc_mgr->PeerProtocolGeneration("missing-conn"), HeadsetProtocolGeneration::kAuto);
+
+  hmd_v206->Stop();
+  hmd_v106->Stop();
+  hmd_s3->Close();
+  pc_mgr->Stop();
+  tq->Stop();
+}
+
 }  // namespace
 }  // namespace openpico::protocol

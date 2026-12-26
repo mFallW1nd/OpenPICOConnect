@@ -6,7 +6,7 @@
 pkgname=openpicoconnect
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='Native Linux client and streaming daemon for PICO Space Pro (PICO Connect v20.6.7 wire-compatible)'
+pkgdesc='Native Linux client and streaming daemon for PICO Connect (v20.6.7 & v10.6 wire-compatible)'
 arch=('x86_64')
 url='https://github.com/mFallW1nd/OpenPICOConnect'
 license=('Apache-2.0')
@@ -14,6 +14,7 @@ depends=(
   'abseil-cpp'
   'avahi'
   'dbus'
+  'fmt'
   'gcc-libs'
   'glib2'
   'glibc'
@@ -33,6 +34,7 @@ depends=(
   'openssl'
   'pipewire'
   'protobuf'
+  'spdlog'
   'systemd-libs'
   'wayland'
   'webkit2gtk-4.1'
@@ -45,6 +47,7 @@ makedepends=(
   'git'
   'libpulse'
   'ninja'
+  'nlohmann-json'
   'nodejs'
   'pkgconf'
   'pnpm'
@@ -66,15 +69,18 @@ sha256sums=('SKIP')
 build() {
   cd "${srcdir}/OpenPICOConnect-${pkgver}"
 
-  pushd ui >/dev/null
-  pnpm install --frozen-lockfile
-  pnpm build
-  popd >/dev/null
+  if [[ ! -f ui/dist/index.html ]]; then
+    pushd ui >/dev/null
+    pnpm install --frozen-lockfile
+    pnpm build
+    popd >/dev/null
+  fi
 
   cmake -S . -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_INSTALL_LIBDIR=lib \
+    -DOPENPICO_USE_SYSTEM_DEPS=ON \
     -DOPENPICO_BUILD_TESTS=OFF \
     -DOPENPICO_WARNINGS_AS_ERRORS=OFF
   cmake --build build -j"$(nproc)"

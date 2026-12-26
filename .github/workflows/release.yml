@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish or update (e.g. v1.0.0)'
+        description: 'Release tag to publish or update (e.g. v2.0.0)'
         required: true
         type: string
 
@@ -19,11 +19,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-deb:
-    name: Build & Verify Ubuntu (.deb, .tar.gz) & UI
+  build-ui:
+    name: Lint & Build Frontend UI (CSS <= 35 KiB)
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve release tag
@@ -40,54 +41,20 @@ jobs:
             echo "ERROR: release tag must start with 'v' with no whitespace (got '${tag}')" >&2
             exit 1
           fi
+          version="${tag#v}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-          echo "Publishing release for tag: ${tag}"
-      - name: Install build, lint & packaging dependencies
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Publishing release for tag: ${tag} (version: ${version})"
+      - name: Install lint tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            g++-14 \
-            gcc-14 \
-            cmake \
-            ninja-build \
-            pkg-config \
-            ccache \
-            dpkg-dev \
-            file \
-            xvfb \
-            xauth \
+            libprotobuf-dev \
+            protobuf-compiler \
             desktop-file-utils \
             udev \
             shellcheck \
-            clang-format \
-            zlib1g-dev \
-            libboost-dev \
-            libprotobuf-dev \
-            protobuf-compiler \
-            libpipewire-0.3-dev \
-            libpulse-dev \
-            libasound2-dev \
-            libvulkan-dev \
-            libva-dev \
-            libdrm-dev \
-            libgbm-dev \
-            libwayland-dev \
-            libei-dev \
-            libevdev-dev \
-            libx11-dev \
-            libxtst-dev \
-            libxext-dev \
-            libxrandr-dev \
-            libxdamage-dev \
-            libglib2.0-dev \
-            libdbus-1-dev \
-            libsystemd-dev \
-            libudev-dev \
-            libssl-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            ffmpeg
+            clang-format
       - name: Run repository lint gate
         run: ./scripts/lint.sh
       - uses: pnpm/action-setup@v6
@@ -116,12 +83,66 @@ jobs:
             echo "ERROR: Built CSS size ${total_css_bytes} bytes violates <= 35840 byte budget" >&2
             exit 1
           fi
-      - name: Upload built UI dist for RPM job
+      - name: Upload built UI dist for parallel distro builds
         uses: actions/upload-artifact@v7
         with:
           name: openpico-release-ui-dist
           path: ui/dist
           if-no-files-found: error
+
+  build-deb:
+    name: Build & Verify Ubuntu (.deb, .tar.gz)
+    runs-on: ubuntu-24.04
+    needs: [build-ui]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download built UI dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: openpico-release-ui-dist
+          path: ui/dist
+      - name: Install Ubuntu build & DEB packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-14 \
+            gcc-14 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            ccache \
+            dpkg-dev \
+            file \
+            xvfb \
+            xauth \
+            zlib1g-dev \
+            libboost-dev \
+            libprotobuf-dev \
+            protobuf-compiler \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libva-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libwayland-dev \
+            libei-dev \
+            libevdev-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxdamage-dev \
+            libglib2.0-dev \
+            libdbus-1-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            ffmpeg
       - name: Restore Release ccache
         uses: actions/cache@v6
         with:
@@ -201,7 +222,7 @@ jobs:
     name: Build & Verify Fedora 41 (.rpm)
     runs-on: ubuntu-24.04
     container: fedora:41
-    needs: [build-deb]
+    needs: [build-ui]
     steps:
       - name: Bootstrap checkout tools in Fedora 41 container
         run: dnf install -y --setopt=install_weak_deps=False git-core tar gzip zstd
@@ -325,11 +346,171 @@ jobs:
           path: release-rpm/openpicoconnect-*.rpm
           if-no-files-found: error
 
+  build-arch:
+    name: Build & Verify Arch Linux (.pkg.tar.zst)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    needs: [build-ui]
+    steps:
+      - name: Bootstrap checkout tools in Arch Linux container
+        run: pacman -Syu --noconfirm --needed git tar gzip zstd
+      - uses: actions/checkout@v7
+      - name: Download built UI dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: openpico-release-ui-dist
+          path: ui/dist
+      - name: Install Arch Linux build, test & makepkg dependencies
+        run: |
+          pacman -S --noconfirm --needed \
+            base-devel \
+            cmake \
+            ninja \
+            pkgconf \
+            ccache \
+            file \
+            findutils \
+            which \
+            desktop-file-utils \
+            abseil-cpp \
+            alsa-lib \
+            avahi \
+            boost \
+            dbus \
+            fmt \
+            glib2 \
+            gtest \
+            gtk3 \
+            libayatana-appindicator \
+            libdrm \
+            libei \
+            libevdev \
+            libpulse \
+            libusb \
+            libva \
+            libx11 \
+            libxdamage \
+            libxext \
+            libxrandr \
+            libxtst \
+            mesa \
+            nlohmann-json \
+            openssl \
+            pipewire \
+            protobuf \
+            spdlog \
+            systemd \
+            systemd-libs \
+            vulkan-headers \
+            vulkan-icd-loader \
+            wayland \
+            wayland-protocols \
+            webkit2gtk-4.1 \
+            zlib \
+            xorg-server-xvfb \
+            xorg-xauth \
+            ffmpeg
+      - name: Restore Arch Linux ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-archlinux-pkg-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-archlinux-pkg-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'proto/**') }}-
+            ccache-archlinux-pkg-
+      - name: Configure, Build & Test Release (/usr prefix)
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/.ccache"
+          chmod 1777 "${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          ccache --zero-stats --max-size=1G
+          cmake --preset release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DOPENPICO_USE_SYSTEM_DEPS=ON \
+            -DOPENPICO_WARNINGS_AS_ERRORS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ccache --show-stats
+          xvfb-run -a ctest --preset release --output-on-failure
+      - name: Run headless desktop smoke test
+        run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
+      - name: Package & Verify Arch Linux (.pkg.tar.zst) via PKGBUILD
+        env:
+          RELEASE_VERSION: ${{ needs.build-ui.outputs.version }}
+        run: |
+          arch_pkgver="${RELEASE_VERSION//-/_}"
+          if ! id -u builder >/dev/null 2>&1; then
+            useradd -m -s /bin/bash builder
+          fi
+
+          rm -rf /tmp/arch-pkg /tmp/arch-out release-arch
+          mkdir -p "/tmp/arch-pkg/src/OpenPICOConnect-${arch_pkgver}" /tmp/arch-out release-arch
+          tar --exclude='.git' --exclude='build' --exclude='.ccache' -cf - . \
+            | tar -xf - -C "/tmp/arch-pkg/src/OpenPICOConnect-${arch_pkgver}"
+
+          cp packaging/arch/PKGBUILD /tmp/arch-pkg/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${arch_pkgver}/" /tmp/arch-pkg/PKGBUILD
+          sed -i "s/^source=.*/source=()/" /tmp/arch-pkg/PKGBUILD
+          sed -i "s/^sha256sums=.*/sha256sums=()/" /tmp/arch-pkg/PKGBUILD
+          printf "\noptions=('!debug')\n" >> /tmp/arch-pkg/PKGBUILD
+
+          chown -R builder:builder /tmp/arch-pkg /tmp/arch-out
+          su -s /bin/bash builder -c "
+            set -euo pipefail
+            export CCACHE_DIR='${GITHUB_WORKSPACE}/.ccache'
+            if [[ -d /usr/lib/ccache/bin ]]; then
+              export PATH='/usr/lib/ccache/bin:'\"\${PATH}\"
+            fi
+            cd /tmp/arch-pkg
+            PKGDEST=/tmp/arch-out makepkg --noextract --noconfirm --nodeps
+          "
+
+          arch_pkg=$(find /tmp/arch-out -maxdepth 1 -name 'openpicoconnect-[0-9]*.pkg.tar.zst' -type f | head -n 1)
+          if [[ -z "${arch_pkg}" ]]; then
+            echo "ERROR: makepkg failed to generate .pkg.tar.zst" >&2
+            ls -la /tmp/arch-out >&2
+            exit 1
+          fi
+
+          required_entries=(
+            ".PKGINFO"
+            "usr/bin/openpico-server"
+            "usr/bin/openpico-cli"
+            "usr/bin/openpico-connect"
+            "usr/lib/systemd/user/openpico-server.service"
+            "usr/lib/udev/rules.d/99-pico-vr.rules"
+            "usr/lib/modules-load.d/openpico-uinput.conf"
+            "usr/share/applications/openpico-connect.desktop"
+            "usr/share/icons/hicolor/scalable/apps/openpico-connect.svg"
+            "usr/share/openpicoconnect/ui/index.html"
+            "usr/share/doc/openpicoconnect/LICENSE"
+            "usr/share/licenses/openpicoconnect/LICENSE"
+          )
+          arch_listing="$(tar --zstd -tf "${arch_pkg}")"
+          for entry in "${required_entries[@]}"; do
+            grep -Fxq "${entry}" <<<"${arch_listing}" || { echo "Missing ${entry} in Arch package" >&2; exit 1; }
+          done
+
+          pkginfo="$(tar --zstd -xOf "${arch_pkg}" .PKGINFO)"
+          grep -Fq "pkgname = openpicoconnect" <<<"${pkginfo}" || { echo "Missing pkgname in .PKGINFO" >&2; exit 1; }
+          grep -Fq "license = Apache-2.0" <<<"${pkginfo}" || { echo "Missing Apache-2.0 license in .PKGINFO" >&2; exit 1; }
+
+          cp "${arch_pkg}" release-arch/
+      - name: Upload Arch Linux staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-arch
+          path: release-arch/openpicoconnect-*.pkg.tar.zst
+          if-no-files-found: error
+
   publish:
     name: Generate SHA256SUMS & Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-deb, build-rpm]
+    needs: [build-ui, build-deb, build-rpm, build-arch]
     steps:
+      - uses: actions/checkout@v7
       - name: Download DEB/TGZ assets
         uses: actions/download-artifact@v8
         with:
@@ -340,20 +521,68 @@ jobs:
         with:
           name: release-rpm
           path: release-assets
+      - name: Download Arch Linux assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-arch
+          path: release-assets
       - name: Compute unified SHA256SUMS.txt
         run: |
           (
             cd release-assets
-            sha256sum openpicoconnect_*.deb openpicoconnect-*.rpm openpicoconnect-*.tar.gz > SHA256SUMS.txt
+            sha256sum \
+              openpicoconnect_*.deb \
+              openpicoconnect-*.rpm \
+              openpicoconnect-*.pkg.tar.zst \
+              openpicoconnect-*.tar.gz > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ needs.build-ui.outputs.tag }}
+        run: |
+          python3 - "${RELEASE_TAG}" <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog_path = "CHANGELOG.md"
+          out_path = os.path.join("release-assets", "release-notes.md")
+
+          if not os.path.isfile(changelog_path):
+              sys.exit(0)
+
+          text = open(changelog_path, "r", encoding="utf-8").read()
+          header_re = re.compile(rf"^##\s+\[{re.escape(ver)}\][^\n]*\n", re.MULTILINE)
+          m = header_re.search(text)
+          if not m:
+              print(f"No explicit CHANGELOG.md section found for {ver}; will use --generate-notes")
+              sys.exit(0)
+
+          rest = text[m.end():]
+          next_hdr = re.search(r"^##\s+\[", rest, re.MULTILINE)
+          body = rest[:next_hdr.start()] if next_hdr else rest
+          lines = body.splitlines()
+          while lines and lines[-1].strip() in ("", "---"):
+              lines.pop()
+          while lines and lines[0].strip() == "":
+              lines.pop(0)
+          notes = "\n".join(lines).strip()
+          if notes:
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  fh.write(notes + "\n")
+              print(f"Extracted {len(notes)} bytes of CHANGELOG.md notes for {tag}")
+          PYEOF
       - name: Upload combined workflow release archive
         uses: actions/upload-artifact@v7
         with:
-          name: openpicoconnect-release-${{ needs.build-deb.outputs.tag }}
+          name: openpicoconnect-release-${{ needs.build-ui.outputs.tag }}
           path: |
             release-assets/openpicoconnect_*.deb
             release-assets/openpicoconnect-*.rpm
+            release-assets/openpicoconnect-*.pkg.tar.zst
             release-assets/openpicoconnect-*.tar.gz
             release-assets/SHA256SUMS.txt
           if-no-files-found: error
@@ -361,22 +590,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build-deb.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-ui.outputs.tag }}
         run: |
+          assets=(
+            release-assets/openpicoconnect_*.deb
+            release-assets/openpicoconnect-*.rpm
+            release-assets/openpicoconnect-*.pkg.tar.zst
+            release-assets/openpicoconnect-*.tar.gz
+            release-assets/SHA256SUMS.txt
+          )
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" \
-              release-assets/openpicoconnect_*.deb \
-              release-assets/openpicoconnect-*.rpm \
-              release-assets/openpicoconnect-*.tar.gz \
-              release-assets/SHA256SUMS.txt \
-              --clobber
+            gh release upload "${RELEASE_TAG}" "${assets[@]}" --clobber
+            if [[ -s release-assets/release-notes.md ]]; then
+              gh release edit "${RELEASE_TAG}" --notes-file release-assets/release-notes.md
+            fi
           else
-            gh release create "${RELEASE_TAG}" \
-              release-assets/openpicoconnect_*.deb \
-              release-assets/openpicoconnect-*.rpm \
-              release-assets/openpicoconnect-*.tar.gz \
-              release-assets/SHA256SUMS.txt \
+            notes_args=(--generate-notes)
+            if [[ -s release-assets/release-notes.md ]]; then
+              notes_args=(--notes-file release-assets/release-notes.md)
+            fi
+            gh release create "${RELEASE_TAG}" "${assets[@]}" \
               --target "${GITHUB_SHA}" \
               --title "OpenPICOConnect ${RELEASE_TAG}" \
-              --generate-notes
+              "${notes_args[@]}"
           fi

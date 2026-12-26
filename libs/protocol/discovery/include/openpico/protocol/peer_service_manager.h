@@ -193,6 +193,10 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   [[nodiscard]] std::shared_ptr<PeerServiceConnection> FindConnection(
       std::string_view connection_id) const;
   [[nodiscard]] std::vector<std::shared_ptr<PeerServiceConnection>> ConnectedPeers() const;
+  [[nodiscard]] std::optional<PeerDeviceInfo> GetPeerDeviceInfo(
+      std::string_view connection_id) const;
+  [[nodiscard]] HeadsetProtocolGeneration PeerProtocolGeneration(
+      std::string_view connection_id) const;
   [[nodiscard]] size_t PendingConnectionCount() const;
   [[nodiscard]] std::shared_ptr<UsbFaultTelemetry> GetUsbFaultTelemetry(
       std::string_view connection_id) const;

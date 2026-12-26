@@ -14,6 +14,7 @@
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/udp.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 
@@ -892,6 +893,228 @@ TEST(ManualServerTest, EnforcesPendingPeersCapAndBoundedStop) {
   // Stop after TaskQueue stops must never deadlock or throw.
   tq->Stop();
   EXPECT_NO_THROW(server->Stop());
+}
+
+TEST(DiscoveryHelpersTest, DetectHeadsetProtocolGenerationClassification) {
+  EXPECT_EQ(ToString(HeadsetProtocolGeneration::kAuto), "auto");
+  EXPECT_EQ(ToString(HeadsetProtocolGeneration::kV20_6), "v20.6");
+  EXPECT_EQ(ToString(HeadsetProtocolGeneration::kV10_6), "v10.6");
+
+  // PICO Connect v20.6.x / streaming_service 2.5.x+ / swan (PICO Space Pro).
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("2.5.6.7", "swan"), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("2.5.0", ""), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("2.6.1.0", "PICO 4 Ultra"),
+            HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("20.6.7", "PICO Space Pro"),
+            HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("20.6.0", "PICO 4"), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("v20.6.7.3", ""), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration(" 21.0.0 ", ""), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "swan"), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "swan_hmd"), HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "PICO Space Pro"),
+            HeadsetProtocolGeneration::kV20_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("invalid", "pico space pro"),
+            HeadsetProtocolGeneration::kV20_6);
+
+  // Legacy PICO Connect v10.6 / 10.x / 1.x (PICO 4 / PICO 4 Ultra / PICO Neo3).
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10.6.0", "PICO 4"), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10.6.1.2", "PICO 4 Ultra"),
+            HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("v10.2.0.1", "PICO 4 Ultra"),
+            HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10.0.0.1", ""), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("1.4.2", "PICO 4"), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("1.0.0", ""), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration(" 1.9.8 ", ""), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "PICO 4"), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "PICO 4 Ultra"), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "PICO Neo3"), HeadsetProtocolGeneration::kV10_6);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", "A8110"), HeadsetProtocolGeneration::kV10_6);
+
+  // Unknown / empty / malformed fall back cleanly to kAuto.
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("", ""), HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("   ", "   "), HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("invalid", "CustomXR"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10abc", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("2.4.0", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("99999999999999999999.1", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+}
+
+TEST(BroadcastServerTest, MultiPortTargetResolutionDefaultsAndOverrides) {
+  // Default config targets PICO Connect v20.6.7 (61537) + v10.6 legacy/companion (61375, 61735).
+  const BroadcastServerConfig default_cfg{};
+  EXPECT_EQ(default_cfg.port, 61537U);
+  const std::vector<uint16_t> expected_default = {61537U, 61375U, 61735U};
+  EXPECT_EQ(default_cfg.ports, expected_default);
+  EXPECT_EQ(ResolveBroadcastListenPorts(default_cfg), expected_default);
+
+  // Even when only primary 61537 bound locally, TX still targets all configured discovery ports.
+  const std::array<uint16_t, 1> primary_only = {61537U};
+  EXPECT_EQ(ResolveBroadcastTargetPorts(default_cfg, primary_only), expected_default);
+
+  // Overriding `port` alone preserves single-port isolated test behavior.
+  BroadcastServerConfig single_override{};
+  single_override.port = 0U;
+  EXPECT_EQ(ResolveBroadcastListenPorts(single_override), (std::vector<uint16_t>{0U}));
+  const std::array<uint16_t, 1> bound_ephemeral = {51234U};
+  EXPECT_EQ(ResolveBroadcastTargetPorts(single_override, bound_ephemeral),
+            (std::vector<uint16_t>{51234U}));
+
+  // Opting out of legacy ports via explicit single-element `ports`.
+  BroadcastServerConfig opt_out{};
+  opt_out.ports = {kDefaultBroadcastPort};
+  EXPECT_EQ(ResolveBroadcastListenPorts(opt_out), (std::vector<uint16_t>{61537U}));
+
+  // Deduplication of explicit custom ports & explicit target_ports override.
+  BroadcastServerConfig custom{};
+  custom.ports = {40001U, 40002U, 40001U, 40003U};
+  EXPECT_EQ(ResolveBroadcastListenPorts(custom), (std::vector<uint16_t>{40001U, 40002U, 40003U}));
+  custom.target_ports = {61537U, 61375U, 0U, 61375U, 61735U};
+  EXPECT_EQ(ResolveBroadcastTargetPorts(custom, primary_only), expected_default);
+
+  // Cross-product of directed subnet broadcasts + global broadcast across all 3 ports.
+  const std::vector<std::string> local_bcasts = {"192.168.1.255", "10.0.0.255"};
+  const auto endpoints =
+      ResolveBroadcastEndpoints(true, "broadcast", local_bcasts, expected_default);
+  ASSERT_EQ(endpoints.size(), 9U);
+  EXPECT_EQ(endpoints[0].host, "192.168.1.255");
+  EXPECT_EQ(endpoints[0].port, 61537U);
+  EXPECT_EQ(endpoints[2].host, "255.255.255.255");
+  EXPECT_EQ(endpoints[2].port, 61537U);
+  EXPECT_EQ(endpoints[3].host, "192.168.1.255");
+  EXPECT_EQ(endpoints[3].port, 61375U);
+  EXPECT_EQ(endpoints[8].host, "255.255.255.255");
+  EXPECT_EQ(endpoints[8].port, 61735U);
+}
+
+TEST(BroadcastServerTest, MultiPortLoopbackBroadcastAndBestEffortSecondaryFallback) {
+  auto tq = std::make_shared<base::TaskQueue>("multiport-bcast-test");
+  tq->Start();
+
+  // Hold a UDP socket on 127.0.0.1 WITHOUT SO_REUSEADDR so binding the same port fails EADDRINUSE.
+  boost::asio::io_context blocker_ioc;
+  boost::asio::ip::udp::socket blocker_sock(blocker_ioc);
+  blocker_sock.open(boost::asio::ip::udp::v4());
+  blocker_sock.set_option(boost::asio::socket_base::reuse_address(false));
+  blocker_sock.bind(
+      boost::asio::ip::udp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+  const uint16_t busy_port = blocker_sock.local_endpoint().port();
+  ASSERT_GT(busy_port, 0U);
+
+  // Part 1: Busy secondary port triggers best-effort fallback without failing primary listener.
+  BroadcastServerConfig listener_cfg{};
+  listener_cfg.bind_host = "127.0.0.1";
+  listener_cfg.ports = {0U, busy_port, 0U};
+  listener_cfg.enable_broadcast = false;
+  listener_cfg.target_host = "127.0.0.1";
+  listener_cfg.tx_interval_ms = 500U;
+  auto listener = std::make_shared<BroadcastServer>(listener_cfg, tq);
+
+  std::mutex rx_mu;
+  std::condition_variable rx_cv;
+  std::map<std::string, DiscoveredPeer> seen_peers;
+  ASSERT_TRUE(listener->Start("xre_multi_rx", 40000U, [&](const DiscoveredPeer& peer, bool added) {
+    if (added) {
+      std::lock_guard<std::mutex> lock(rx_mu);
+      seen_peers[peer.remote_id] = peer;
+      rx_cv.notify_all();
+    }
+  }));
+
+  const std::vector<uint16_t> bound = listener->BoundPorts();
+  ASSERT_EQ(bound.size(), 2U);
+  EXPECT_EQ(listener->BoundPort(), bound[0]);
+  EXPECT_NE(bound[0], busy_port);
+  EXPECT_NE(bound[1], busy_port);
+  EXPECT_NE(bound[0], bound[1]);
+
+  // Send one peer broadcast to primary bound port and another to secondary bound port.
+  {
+    boost::asio::ip::udp::socket sender_sock(blocker_ioc);
+    sender_sock.open(boost::asio::ip::udp::v4());
+    const auto wire_primary = EncodeBroadcastMessage("hmd_v2060001", 41206U);
+    const auto wire_secondary = EncodeBroadcastMessage("hmd_v1060001", 41106U);
+    const auto addr = boost::asio::ip::make_address_v4("127.0.0.1");
+    sender_sock.send_to(boost::asio::buffer(wire_primary),
+                        boost::asio::ip::udp::endpoint(addr, bound[0]));
+    sender_sock.send_to(boost::asio::buffer(wire_secondary),
+                        boost::asio::ip::udp::endpoint(addr, bound[1]));
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(rx_mu);
+    ASSERT_TRUE(rx_cv.wait_for(lock, 2s, [&]() { return seen_peers.size() >= 2U; }));
+    EXPECT_EQ(seen_peers["hmd_v2060001"].tcp_port, 41206U);
+    EXPECT_EQ(seen_peers["hmd_v1060001"].tcp_port, 41106U);
+  }
+  listener->Stop();
+
+  // Part 2: Busy PRIMARY port must still fail Start() cleanly without leaking sockets.
+  BroadcastServerConfig busy_primary_cfg{};
+  busy_primary_cfg.bind_host = "127.0.0.1";
+  busy_primary_cfg.ports = {busy_port, 0U};
+  busy_primary_cfg.enable_broadcast = false;
+  busy_primary_cfg.target_host = "127.0.0.1";
+  auto busy_primary_srv = std::make_shared<BroadcastServer>(busy_primary_cfg, tq);
+  EXPECT_FALSE(busy_primary_srv->Start("xre_busy_pri", 40001U, nullptr));
+  EXPECT_TRUE(busy_primary_srv->BoundPorts().empty());
+  blocker_sock.close();
+
+  // Part 3: Multi-port TX reaches all three target ports simultaneously (v20.6 + v10.6 + comp).
+  std::mutex tx_mu;
+  std::condition_variable tx_cv;
+  std::array<bool, 3> rx_hit = {false, false, false};
+  std::array<std::shared_ptr<BroadcastServer>, 3> receivers;
+  std::vector<uint16_t> rx_ports;
+  rx_ports.reserve(3U);
+
+  for (size_t i = 0U; i < 3U; ++i) {
+    BroadcastServerConfig rx_cfg{};
+    rx_cfg.bind_host = "127.0.0.1";
+    rx_cfg.port = 0U;
+    rx_cfg.enable_broadcast = false;
+    rx_cfg.target_host = "127.0.0.1";
+    rx_cfg.tx_interval_ms = 500U;
+    receivers[i] = std::make_shared<BroadcastServer>(rx_cfg, tq);
+    ASSERT_TRUE(receivers[i]->Start("hmd_rx00000" + std::to_string(i),
+                                    static_cast<uint16_t>(42000U + i),
+                                    [&, i](const DiscoveredPeer& peer, bool added) {
+                                      if (added && peer.remote_id == "xre_multi_tx" &&
+                                          peer.tcp_port == 43555U) {
+                                        std::lock_guard<std::mutex> lock(tx_mu);
+                                        rx_hit[i] = true;
+                                        tx_cv.notify_all();
+                                      }
+                                    }));
+    ASSERT_GT(receivers[i]->BoundPort(), 0U);
+    rx_ports.push_back(receivers[i]->BoundPort());
+  }
+
+  BroadcastServerConfig tx_cfg{};
+  tx_cfg.bind_host = "127.0.0.1";
+  tx_cfg.port = 0U;
+  tx_cfg.enable_broadcast = false;
+  tx_cfg.target_host = "127.0.0.1";
+  tx_cfg.target_ports = rx_ports;
+  tx_cfg.tx_interval_ms = 50U;
+  auto sender = std::make_shared<BroadcastServer>(tx_cfg, tq);
+  ASSERT_TRUE(sender->Start("xre_multi_tx", 43555U, nullptr));
+
+  {
+    std::unique_lock<std::mutex> lock(tx_mu);
+    ASSERT_TRUE(tx_cv.wait_for(lock, 2s, [&]() { return rx_hit[0] && rx_hit[1] && rx_hit[2]; }));
+  }
+
+  sender->Stop();
+  for (auto& rx : receivers) {
+    rx->Stop();
+  }
+  tq->Stop();
 }
 
 }  // namespace

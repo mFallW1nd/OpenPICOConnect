@@ -19,6 +19,7 @@
 #include "openpico/common/models.h"
 #include "openpico/common/result.h"
 #include "openpico/protocol/clock_sync_session.h"
+#include "openpico/protocol/discovery.h"
 #include "openpico/protocol/media_channel.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 #include "openpico/protocol/rpc_endpoint.h"
@@ -149,6 +150,8 @@ class PeerServiceConnection : public std::enable_shared_from_this<PeerServiceCon
   [[nodiscard]] std::string TelemetryTraceId() const;
   [[nodiscard]] common::DeviceInfo RemoteDeviceInfo() const;
   [[nodiscard]] common::ServiceInfo RemoteServiceInfo() const;
+  [[nodiscard]] HeadsetProtocolGeneration ProtocolGeneration() const noexcept;
+  [[nodiscard]] PeerDeviceInfo GetPeerDeviceInfo() const;
   [[nodiscard]] base::NetworkEndpoint LocalEndpoint() const;
   [[nodiscard]] base::NetworkEndpoint RemoteEndpoint() const;
   [[nodiscard]] int64_t LastKeepAliveMs() const noexcept;
@@ -198,6 +201,7 @@ class PeerServiceConnection : public std::enable_shared_from_this<PeerServiceCon
   void RunWatchdogTick();
 
   void TransitionToConnectedLocked(bool notify_clock_sync);
+  void UpdateProtocolGenerationLocked() noexcept;
   void StartClockSyncAfterConnected();
   void DisconnectWithReason(const common::Result& reason, bool send_disconnect_rpc);
 
@@ -228,6 +232,7 @@ class PeerServiceConnection : public std::enable_shared_from_this<PeerServiceCon
   std::string telemetry_trace_id_;
   common::DeviceInfo remote_device_info_{};
   common::ServiceInfo remote_service_info_{};
+  HeadsetProtocolGeneration protocol_generation_ = HeadsetProtocolGeneration::kAuto;
 
   int64_t started_ts_ms_ = 0;
   int64_t connected_ts_ms_ = 0;

@@ -1049,6 +1049,24 @@ std::vector<std::shared_ptr<PeerServiceConnection>> PeerServiceManager::Connecte
   return out;
 }
 
+std::optional<PeerDeviceInfo> PeerServiceManager::GetPeerDeviceInfo(
+    std::string_view connection_id) const {
+  auto conn = FindConnection(connection_id);
+  if (conn == nullptr) {
+    return std::nullopt;
+  }
+  return conn->GetPeerDeviceInfo();
+}
+
+HeadsetProtocolGeneration PeerServiceManager::PeerProtocolGeneration(
+    std::string_view connection_id) const {
+  auto conn = FindConnection(connection_id);
+  if (conn == nullptr) {
+    return HeadsetProtocolGeneration::kAuto;
+  }
+  return conn->ProtocolGeneration();
+}
+
 size_t PeerServiceManager::PendingConnectionCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return pending_connections_.size();
@@ -1311,6 +1329,11 @@ void PeerServiceManager::HandlePeerConnectedInternal(
   }
   AllocateSwitchLocalChannelWithRetry(pico_connect_switch_, conn_id, kSwitchAllocMaxRetries);
   AllocateSwitchLocalChannelWithRetry(pdc_switch_, conn_id, kSwitchAllocMaxRetries);
+
+  OPENPICO_LOG_INFO(
+      "PeerServiceManager peer connected: conn_id={} device='{}' service_version='{}' gen={}",
+      conn_id, conn->RemoteDeviceInfo().device_name, conn->RemoteServiceInfo().service_version,
+      ToString(conn->ProtocolGeneration()));
 
   if (obs != nullptr) {
     obs->OnPeerConnected(conn);

@@ -69,53 +69,78 @@ if(TARGET Boost::headers)
 endif()
 
 # ------------------------------------------------------------------------------
-# 4. Pinned permissive OSS dependencies via FetchContent (CMake 4 + GCC 15 clean)
+# 4. Pinned permissive OSS dependencies (system packages or FetchContent)
 # ------------------------------------------------------------------------------
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+option(OPENPICO_USE_SYSTEM_DEPS
+  "Use system-installed nlohmann_json, fmt, spdlog, and GTest instead of FetchContent" OFF)
 
-# nlohmann/json (MIT) — v3.12.0 supports CMake 4.x & GCC 15 cleanly (wire-identical JSON)
-set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
-set(JSON_Install OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  nlohmann_json
-  URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  SYSTEM
-)
+if(OPENPICO_USE_SYSTEM_DEPS)
+  find_package(nlohmann_json CONFIG REQUIRED)
+  find_package(fmt CONFIG REQUIRED)
+  find_package(spdlog CONFIG REQUIRED)
 
-# fmt (MIT) — v12.1.0 (GCC 15 & C++23 clean)
-set(FMT_TEST OFF CACHE BOOL "" FORCE)
-set(FMT_DOC OFF CACHE BOOL "" FORCE)
-set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  fmt
-  URL https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  SYSTEM
-)
+  foreach(_sys_tgt nlohmann_json::nlohmann_json fmt::fmt spdlog::spdlog)
+    if(TARGET ${_sys_tgt})
+      get_target_property(_sys_inc ${_sys_tgt} INTERFACE_INCLUDE_DIRECTORIES)
+      if(_sys_inc)
+        set_target_properties(${_sys_tgt} PROPERTIES
+          INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_sys_inc}"
+        )
+      endif()
+    endif()
+  endforeach()
 
-# spdlog (MIT) — v1.17.0 using external pinned fmt
-set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL "" FORCE)
-set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
-set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  spdlog
-  URL https://github.com/gabime/spdlog/archive/refs/tags/v1.17.0.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  SYSTEM
-)
+  if(OPENPICO_BUILD_TESTS)
+    find_package(GTest CONFIG REQUIRED)
+  endif()
+  message(STATUS "OpenPICOConnect: Using system nlohmann_json, fmt, spdlog (offline/distro mode)")
+else()
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
-FetchContent_MakeAvailable(nlohmann_json fmt spdlog)
-
-if(OPENPICO_BUILD_TESTS)
-  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-  set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
+  # nlohmann/json (MIT) — v3.12.0 supports CMake 4.x & GCC 15 cleanly (wire-identical JSON)
+  set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+  set(JSON_Install OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(
-    googletest
-    URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.tar.gz
+    nlohmann_json
+    URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SYSTEM
   )
-  FetchContent_MakeAvailable(googletest)
+
+  # fmt (MIT) — v12.1.0 (GCC 15 & C++23 clean)
+  set(FMT_TEST OFF CACHE BOOL "" FORCE)
+  set(FMT_DOC OFF CACHE BOOL "" FORCE)
+  set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    fmt
+    URL https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SYSTEM
+  )
+
+  # spdlog (MIT) — v1.17.0 using external pinned fmt
+  set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    spdlog
+    URL https://github.com/gabime/spdlog/archive/refs/tags/v1.17.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SYSTEM
+  )
+
+  FetchContent_MakeAvailable(nlohmann_json fmt spdlog)
+
+  if(OPENPICO_BUILD_TESTS)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      googletest
+      URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.tar.gz
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SYSTEM
+    )
+    FetchContent_MakeAvailable(googletest)
+  endif()
 endif()

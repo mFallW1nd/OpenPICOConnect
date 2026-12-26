@@ -1,5 +1,6 @@
 #include "openpico/protocol/broadcast_server.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -16,6 +17,18 @@ namespace {
 [[nodiscard]] bool IsGlobalBroadcastTarget(std::string_view target_host) noexcept {
   return target_host.empty() || target_host == "broadcast" || target_host == "0.0.0.0" ||
          target_host == "255.255.255.255";
+}
+
+[[nodiscard]] bool IsDefaultPortList(std::span<const uint16_t> ports) noexcept {
+  return ports.size() == kDefaultBroadcastPorts.size() &&
+         std::equal(ports.begin(), ports.end(), kDefaultBroadcastPorts.begin());
+}
+
+void AppendUniqueNonZeroPort(uint16_t port, std::unordered_set<uint16_t>& seen,
+                             std::vector<uint16_t>& out) {
+  if (port != 0U && seen.insert(port).second) {
+    out.push_back(port);
+  }
 }
 
 }  // namespace
@@ -99,6 +112,100 @@ std::vector<std::string> ResolveBroadcastDestinations(
   return targets;
 }
 
+std::vector<uint16_t> ResolveBroadcastListenPorts(const BroadcastServerConfig& config) {
+  std::vector<uint16_t> result;
+  if (config.ports.empty()) {
+    result.push_back(config.port);
+    return result;
+  }
+
+  // If the caller overrode `port` away from the default 61537 (e.g. ephemeral 0 in tests) without
+  // customizing `ports`, honor the single overridden `port` rather than binding legacy ports.
+  if (config.port != kDefaultBroadcastPort && IsDefaultPortList(config.ports)) {
+    result.push_back(config.port);
+    return result;
+  }
+
+  std::unordered_set<uint16_t> seen_nonzero;
+  result.reserve(config.ports.size() + 1U);
+
+  // If caller explicitly set both a custom `port` and a custom `ports` list that omitted `port`,
+  // keep `port` as the primary listener at index 0.
+  const bool has_explicit_primary =
+      (config.port != kDefaultBroadcastPort) &&
+      (std::find(config.ports.begin(), config.ports.end(), config.port) == config.ports.end());
+  if (has_explicit_primary) {
+    result.push_back(config.port);
+    if (config.port != 0U) {
+      seen_nonzero.insert(config.port);
+    }
+  }
+
+  for (const uint16_t p : config.ports) {
+    if (p == 0U) {
+      result.push_back(0U);
+    } else if (seen_nonzero.insert(p).second) {
+      result.push_back(p);
+    }
+  }
+  if (result.empty()) {
+    result.push_back(config.port);
+  }
+  return result;
+}
+
+std::vector<uint16_t> ResolveBroadcastTargetPorts(const BroadcastServerConfig& config,
+                                                  std::span<const uint16_t> bound_ports) {
+  std::vector<uint16_t> targets;
+  std::unordered_set<uint16_t> seen;
+
+  if (!config.target_ports.empty()) {
+    targets.reserve(config.target_ports.size());
+    for (const uint16_t p : config.target_ports) {
+      AppendUniqueNonZeroPort(p, seen, targets);
+    }
+    return targets;
+  }
+
+  if (config.target_port != 0U) {
+    targets.push_back(config.target_port);
+    return targets;
+  }
+
+  const std::vector<uint16_t> listen_ports = ResolveBroadcastListenPorts(config);
+  targets.reserve(listen_ports.size() + bound_ports.size());
+  for (const uint16_t p : listen_ports) {
+    AppendUniqueNonZeroPort(p, seen, targets);
+  }
+  for (const uint16_t p : bound_ports) {
+    AppendUniqueNonZeroPort(p, seen, targets);
+  }
+  return targets;
+}
+
+std::vector<base::NetworkEndpoint> ResolveBroadcastEndpoints(
+    bool enable_broadcast, std::string_view target_host,
+    std::span<const std::string> local_directed_broadcasts,
+    std::span<const uint16_t> target_ports) {
+  const std::vector<std::string> hosts =
+      ResolveBroadcastDestinations(enable_broadcast, target_host, local_directed_broadcasts);
+  std::vector<uint16_t> unique_ports;
+  std::unordered_set<uint16_t> seen_ports;
+  unique_ports.reserve(target_ports.size());
+  for (const uint16_t p : target_ports) {
+    AppendUniqueNonZeroPort(p, seen_ports, unique_ports);
+  }
+
+  std::vector<base::NetworkEndpoint> endpoints;
+  endpoints.reserve(hosts.size() * unique_ports.size());
+  for (const uint16_t port : unique_ports) {
+    for (const std::string& host : hosts) {
+      endpoints.push_back(base::NetworkEndpoint{.host = host, .port = port});
+    }
+  }
+  return endpoints;
+}
+
 BroadcastServer::BroadcastServer(BroadcastServerConfig config,
                                  std::shared_ptr<base::TaskQueue> task_queue)
     : config_(std::move(config)),
@@ -132,31 +239,60 @@ bool BroadcastServer::Start(std::string local_service_id, uint16_t local_tcp_por
     peers_.clear();
   }
 
-  const uint16_t remote_port = (config_.target_port != 0U) ? config_.target_port : config_.port;
-  base::TransportSessionConfig udp_cfg{};
-  udp_cfg.type = base::TransportType::kUdp;
-  udp_cfg.framing.enable_packet = false;
-  udp_cfg.framing.enable_channel = false;
-  udp_cfg.broadcast_flag = config_.enable_broadcast;
-  udp_cfg.local_addr = base::NetworkEndpoint{.host = config_.bind_host, .port = config_.port};
-  udp_cfg.remote_addr = base::NetworkEndpoint{.host = config_.target_host, .port = remote_port};
+  const std::vector<uint16_t> listen_ports = ResolveBroadcastListenPorts(config_);
+  std::vector<BoundSession> bound_sessions;
+  bound_sessions.reserve(listen_ports.size());
 
-  auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, task_queue_);
-  session->SetObserver(weak_from_this());
-  if (!session->Start()) {
-    OPENPICO_LOG_ERROR("BroadcastServer failed to start UDP2 on {}:{}", config_.bind_host,
-                       config_.port);
-    session->Close();
-    session.reset();
-    running_.store(false, std::memory_order_release);
-    if (owns_task_queue_ && !task_queue_->IsCurrentThread()) {
-      task_queue_->Stop();
+  for (size_t idx = 0U; idx < listen_ports.size(); ++idx) {
+    const uint16_t listen_port = listen_ports[idx];
+    const uint16_t remote_port = (config_.target_port != 0U) ? config_.target_port : listen_port;
+
+    base::TransportSessionConfig udp_cfg{};
+    udp_cfg.type = base::TransportType::kUdp;
+    udp_cfg.framing.enable_packet = false;
+    udp_cfg.framing.enable_channel = false;
+    udp_cfg.broadcast_flag = config_.enable_broadcast;
+    udp_cfg.local_addr = base::NetworkEndpoint{.host = config_.bind_host, .port = listen_port};
+    udp_cfg.remote_addr = base::NetworkEndpoint{.host = config_.target_host, .port = remote_port};
+
+    auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, task_queue_);
+    session->SetObserver(weak_from_this());
+    if (!session->Start()) {
+      session->Close();
+      session.reset();
+      if (idx == 0U) {
+        OPENPICO_LOG_ERROR("BroadcastServer failed to start primary UDP2 on {}:{}",
+                           config_.bind_host, listen_port);
+        for (auto& bound : bound_sessions) {
+          if (bound.session != nullptr) {
+            bound.session->Close();
+          }
+        }
+        bound_sessions.clear();
+        running_.store(false, std::memory_order_release);
+        if (owns_task_queue_ && !task_queue_->IsCurrentThread()) {
+          task_queue_->Stop();
+        }
+        return false;
+      }
+
+      OPENPICO_LOG_WARN(
+          "BroadcastServer secondary UDP2 port {}:{} busy/unavailable; continuing with primary {}",
+          config_.bind_host, listen_port, bound_sessions.front().bound_port);
+      continue;
     }
-    return false;
+
+    const uint16_t actual_port = session->LocalEndpoint().port;
+    bound_sessions.push_back(BoundSession{
+        .configured_port = listen_port,
+        .bound_port = actual_port,
+        .session = std::move(session),
+    });
   }
+
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    udp_session_ = std::move(session);
+    udp_sessions_ = std::move(bound_sessions);
   }
 
   SendBroadcastNow();
@@ -170,19 +306,23 @@ void BroadcastServer::Stop() {
     return;
   }
 
-  std::shared_ptr<base::TransportSessionUdp2> sess;
+  std::vector<BoundSession> sessions;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     repeat_timer_.Cancel();
     peers_.clear();
     peer_callback_ = nullptr;
-    sess = std::move(udp_session_);
+    sessions = std::move(udp_sessions_);
+    udp_sessions_.clear();
   }
 
-  if (sess != nullptr) {
-    sess->Close();
+  for (auto& entry : sessions) {
+    if (entry.session != nullptr) {
+      entry.session->Close();
+      entry.session.reset();
+    }
   }
-  sess.reset();
+  sessions.clear();
 
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();
@@ -201,15 +341,23 @@ std::vector<DiscoveredPeer> BroadcastServer::SnapshotPeers() const {
 }
 
 uint16_t BroadcastServer::BoundPort() const noexcept {
-  std::shared_ptr<base::TransportSessionUdp2> sess;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sess = udp_session_;
-  }
-  if (sess == nullptr) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (udp_sessions_.empty() || udp_sessions_.front().session == nullptr) {
     return 0U;
   }
-  return sess->LocalEndpoint().port;
+  return udp_sessions_.front().bound_port;
+}
+
+std::vector<uint16_t> BroadcastServer::BoundPorts() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<uint16_t> ports;
+  ports.reserve(udp_sessions_.size());
+  for (const auto& entry : udp_sessions_) {
+    if (entry.session != nullptr && entry.bound_port != 0U) {
+      ports.push_back(entry.bound_port);
+    }
+  }
+  return ports;
 }
 
 bool BroadcastServer::SendBroadcastNow() {
@@ -219,15 +367,16 @@ bool BroadcastServer::SendBroadcastNow() {
 
   std::string local_id;
   uint16_t local_port = 0;
-  std::shared_ptr<base::TransportSessionUdp2> sess;
+  std::vector<BoundSession> sessions;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     local_id = local_service_id_;
     local_port = local_tcp_port_;
-    sess = udp_session_;
+    sessions = udp_sessions_;
   }
 
-  if (sess == nullptr || local_id.empty() || local_port == 0U) {
+  if (sessions.empty() || sessions.front().session == nullptr || local_id.empty() ||
+      local_port == 0U) {
     return false;
   }
 
@@ -236,19 +385,37 @@ bool BroadcastServer::SendBroadcastNow() {
     return false;
   }
 
-  const uint16_t dst_port =
-      (config_.target_port != 0U) ? config_.target_port : sess->LocalEndpoint().port;
+  std::vector<uint16_t> bound_ports;
+  bound_ports.reserve(sessions.size());
+  for (const auto& entry : sessions) {
+    if (entry.bound_port != 0U) {
+      bound_ports.push_back(entry.bound_port);
+    }
+  }
+
+  const std::vector<uint16_t> target_ports = ResolveBroadcastTargetPorts(config_, bound_ports);
+  if (target_ports.empty()) {
+    return false;
+  }
+
   const bool use_multi_iface =
       config_.enable_broadcast && IsGlobalBroadcastTarget(config_.target_host);
   const std::vector<std::string> local_directed =
       use_multi_iface ? base::GetLocalBroadcastAddresses() : std::vector<std::string>{};
-  const std::vector<std::string> dest_hosts =
-      ResolveBroadcastDestinations(config_.enable_broadcast, config_.target_host, local_directed);
+  const std::vector<base::NetworkEndpoint> endpoints = ResolveBroadcastEndpoints(
+      config_.enable_broadcast, config_.target_host, local_directed, target_ports);
 
+  const auto& primary_session = sessions.front().session;
   bool any_sent = false;
-  for (const std::string& host : dest_hosts) {
-    const base::NetworkEndpoint dest{.host = host, .port = dst_port};
-    if (sess->SendTo(dest, wire)) {
+  for (const base::NetworkEndpoint& dest : endpoints) {
+    std::shared_ptr<base::TransportSessionUdp2> tx_session = primary_session;
+    for (const auto& entry : sessions) {
+      if (entry.bound_port == dest.port && entry.session != nullptr) {
+        tx_session = entry.session;
+        break;
+      }
+    }
+    if (tx_session != nullptr && tx_session->SendTo(dest, wire)) {
       any_sent = true;
     }
   }

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "openpico/common/enums.h"
+#include "openpico/common/models.h"
 
 namespace openpico::protocol {
 
@@ -15,6 +16,31 @@ namespace openpico::protocol {
 inline constexpr std::string_view kHmdServiceIdPrefix = "hmd_";
 inline constexpr std::string_view kExternalServiceIdPrefix = "xre_";
 inline constexpr size_t kServiceIdRandomSuffixLength = 8U;
+
+// PICO Connect headset protocol generation for v20.6.7 vs legacy v10.6 wire adaptation.
+enum class HeadsetProtocolGeneration : uint8_t {
+  kAuto = 0,
+  kV20_6 = 1,
+  kV10_6 = 2,
+};
+
+[[nodiscard]] std::string_view ToString(HeadsetProtocolGeneration generation) noexcept;
+
+// Classifies headset protocol generation from peer service_version and device_model/device_name:
+//   - service_version 2.5.x+ or >= 20.x -> kV20_6
+//   - service_version 1.x or 10.x -> kV10_6
+//   - Otherwise falls back to device_model ("swan"/"PICO Space Pro" -> kV20_6;
+//     "PICO 4"/"PICO 4 Ultra"/"PICO Neo3" -> kV10_6; unrecognized -> kAuto).
+[[nodiscard]] HeadsetProtocolGeneration DetectHeadsetProtocolGeneration(
+    std::string_view service_version, std::string_view device_model) noexcept;
+
+struct PeerDeviceInfo {
+  common::DeviceInfo device_info{};
+  common::ServiceInfo service_info{};
+  HeadsetProtocolGeneration protocol_generation = HeadsetProtocolGeneration::kAuto;
+
+  friend bool operator==(const PeerDeviceInfo&, const PeerDeviceInfo&) noexcept = default;
+};
 
 struct DiscoveredPeer {
   std::string method;       // "mdns" | "broadcast" | "manual"

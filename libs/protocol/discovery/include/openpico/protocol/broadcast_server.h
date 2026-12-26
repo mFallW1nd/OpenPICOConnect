@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -21,8 +22,16 @@
 
 namespace openpico::protocol {
 
-// Exact upstream BroadcastServer wire constants (WP-3 §2.1, broadcast_server.cpp).
-inline constexpr uint16_t kDefaultBroadcastPort = 61537U;  // 0xF061
+// Exact upstream BroadcastServer wire constants (WP-3 §2.1, broadcast_server.cpp) plus legacy
+// PICO Connect v10.6 / companion discovery ports for seamless multi-generation headset discovery.
+inline constexpr uint16_t kDefaultBroadcastPort = 61537U;          // 0xF061 (PICO Connect v20.6.7)
+inline constexpr uint16_t kLegacyV106BroadcastPort = 61375U;       // PICO Connect v10.6 legacy
+inline constexpr uint16_t kLegacyCompanionBroadcastPort = 61735U;  // PICO Connect v10.6 companion
+inline constexpr std::array<uint16_t, 3> kDefaultBroadcastPorts = {
+    kDefaultBroadcastPort,
+    kLegacyV106BroadcastPort,
+    kLegacyCompanionBroadcastPort,
+};
 inline constexpr std::string_view kBroadcastPassword =
     "PicoStreamingServiceDiscoveryBroadcast000";  // 41 ASCII bytes
 inline constexpr uint32_t kDefaultBroadcastIntervalMs = 500U;
@@ -32,9 +41,14 @@ inline constexpr size_t kMaxBroadcastPeers = 128U;
 
 struct BroadcastServerConfig {
   uint16_t port = kDefaultBroadcastPort;
+  // Multi-port discovery list (primary port first, secondary legacy ports bound best-effort).
+  // Defaults to {61537, 61375, 61735}. When `port` is explicitly overridden away from 61537
+  // (e.g. ephemeral 0 in tests) without modifying `ports`, only `port` is used.
+  std::vector<uint16_t> ports{kDefaultBroadcastPorts.begin(), kDefaultBroadcastPorts.end()};
   std::string bind_host = "0.0.0.0";
   std::string target_host = "broadcast";
-  uint16_t target_port = 0;  // 0 = use bound/configured port
+  uint16_t target_port = 0;            // 0 = use target_ports / configured/bound ports
+  std::vector<uint16_t> target_ports;  // Optional explicit multi-port TX destinations
   bool enable_broadcast = true;
   uint32_t tx_interval_ms = kDefaultBroadcastIntervalMs;
   int64_t peer_expiry_ms = kDefaultBroadcastPeerExpiryMs;
@@ -65,7 +79,21 @@ struct BroadcastServerConfig {
     bool enable_broadcast, std::string_view target_host,
     std::span<const std::string> local_directed_broadcasts);
 
-// UDP2 broadcast discovery backend matching upstream ps_service::BroadcastServer.
+// Resolves ordered, deduplicated listen ports (index 0 = required primary, index >= 1 = secondary).
+[[nodiscard]] std::vector<uint16_t> ResolveBroadcastListenPorts(
+    const BroadcastServerConfig& config);
+
+// Resolves ordered, deduplicated non-zero TX destination ports for one broadcast tick.
+[[nodiscard]] std::vector<uint16_t> ResolveBroadcastTargetPorts(
+    const BroadcastServerConfig& config, std::span<const uint16_t> bound_ports);
+
+// Resolves the complete host x port destination endpoint list for one multi-port broadcast tick.
+[[nodiscard]] std::vector<base::NetworkEndpoint> ResolveBroadcastEndpoints(
+    bool enable_broadcast, std::string_view target_host,
+    std::span<const std::string> local_directed_broadcasts, std::span<const uint16_t> target_ports);
+
+// UDP2 multi-port broadcast discovery backend matching upstream ps_service::BroadcastServer
+// with best-effort legacy PICO Connect v10.6 companion port compatibility.
 class BroadcastServer : public IDiscoveryBackend,
                         public base::ITransportSessionObserver,
                         public std::enable_shared_from_this<BroadcastServer> {
@@ -81,6 +109,7 @@ class BroadcastServer : public IDiscoveryBackend,
   [[nodiscard]] std::vector<DiscoveredPeer> SnapshotPeers() const override;
 
   [[nodiscard]] uint16_t BoundPort() const noexcept;
+  [[nodiscard]] std::vector<uint16_t> BoundPorts() const;
   bool SendBroadcastNow();
 
   // Deterministic helpers for unit tests (bypassing wall-clock sleeps).
@@ -89,6 +118,12 @@ class BroadcastServer : public IDiscoveryBackend,
   void ExpirePeersAt(int64_t now_ms);
 
  private:
+  struct BoundSession {
+    uint16_t configured_port = 0U;
+    uint16_t bound_port = 0U;
+    std::shared_ptr<base::TransportSessionUdp2> session;
+  };
+
   void OnReceiveData(uint8_t channel_id, std::vector<std::byte> payload,
                      const base::NetworkEndpoint& peer) override;
   void OnClosed(int32_t transport_error_code, std::string_view reason) override;
@@ -99,7 +134,7 @@ class BroadcastServer : public IDiscoveryBackend,
   BroadcastServerConfig config_;
   bool owns_task_queue_ = false;
   std::shared_ptr<base::TaskQueue> task_queue_;
-  std::shared_ptr<base::TransportSessionUdp2> udp_session_;
+  std::vector<BoundSession> udp_sessions_;
 
   mutable std::mutex mutex_;
   std::string local_service_id_;

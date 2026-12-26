@@ -419,6 +419,20 @@ common::ServiceInfo PeerServiceConnection::RemoteServiceInfo() const {
   return remote_service_info_;
 }
 
+HeadsetProtocolGeneration PeerServiceConnection::ProtocolGeneration() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return protocol_generation_;
+}
+
+PeerDeviceInfo PeerServiceConnection::GetPeerDeviceInfo() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return PeerDeviceInfo{
+      .device_info = remote_device_info_,
+      .service_info = remote_service_info_,
+      .protocol_generation = protocol_generation_,
+  };
+}
+
 base::NetworkEndpoint PeerServiceConnection::LocalEndpoint() const {
   std::shared_ptr<base::ITransportSession> sess;
   {
@@ -803,6 +817,7 @@ void PeerServiceConnection::MaybeInitiateConnectRequest(bool compatible_mode) {
             }
             self->remote_device_info_ = common::cvt::FromProto(resp.device_info());
             self->remote_service_info_ = common::cvt::FromProto(resp.service_info());
+            self->UpdateProtocolGenerationLocked();
             if (!resp.connection_id().empty()) {
               self->connection_id_ = resp.connection_id();
             }
@@ -855,6 +870,7 @@ void PeerServiceConnection::MaybeInitiateConnectRequest(bool compatible_mode) {
             self->remote_device_info_.device_name = resp.device_name();
             self->remote_device_info_.device_os_type = resp.device_os_type();
             self->remote_device_info_.device_version = "invalid";
+            self->UpdateProtocolGenerationLocked();
             self->connection_id_ =
                 resp.service_id() + "_" + std::to_string(static_cast<int>(self->conn_type_));
             self->TransitionToConnectedLocked(false);
@@ -901,6 +917,7 @@ void PeerServiceConnection::HandleConnectPeerServiceReq(uint32_t /*cmd_id*/,
       is_compatible_mode_ = false;
       remote_device_info_ = common::cvt::FromProto(req.device_info());
       remote_service_info_ = common::cvt::FromProto(req.service_info());
+      UpdateProtocolGenerationLocked();
       if (grace_identity.has_value() && !grace_identity->first.empty()) {
         connection_id_ = grace_identity->first;
         if (!grace_identity->second.empty()) {
@@ -974,6 +991,7 @@ void PeerServiceConnection::HandleCompatibleConnectPeerServiceReq(uint32_t /*cmd
       remote_device_info_.device_name = req.device_name();
       remote_device_info_.device_os_type = req.device_os_type();
       remote_device_info_.device_version = "invalid";
+      UpdateProtocolGenerationLocked();
       connection_id_ = req.service_id() + "_" + std::to_string(static_cast<int>(conn_type_));
       if (telemetry_trace_id_.empty()) {
         telemetry_trace_id_ = GenerateRandomId(kPeerTelemetryTraceIdLength);
@@ -1141,6 +1159,18 @@ void PeerServiceConnection::TransitionToConnectedLocked(bool /*notify_clock_sync
   connected_ts_ms_ = now_ms;
   last_rx_ts_ms_ = now_ms;
   last_keepalive_ts_ms_ = now_ms;
+}
+
+void PeerServiceConnection::UpdateProtocolGenerationLocked() noexcept {
+  const HeadsetProtocolGeneration detected = DetectHeadsetProtocolGeneration(
+      remote_service_info_.service_version, remote_device_info_.device_name);
+  if (detected != HeadsetProtocolGeneration::kAuto) {
+    protocol_generation_ = detected;
+  } else if (is_compatible_mode_) {
+    protocol_generation_ = HeadsetProtocolGeneration::kV10_6;
+  } else {
+    protocol_generation_ = HeadsetProtocolGeneration::kAuto;
+  }
 }
 
 void PeerServiceConnection::StartClockSyncAfterConnected() {
