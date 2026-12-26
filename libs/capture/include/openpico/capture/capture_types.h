@@ -107,6 +107,7 @@ struct CapturedFrame {
   uint32_t ring_slot = 0;
   uint32_t drm_fourcc = 0;    // e.g., DRM_FORMAT_ARGB8888 (0x34325241) for BGRA8888
   uint64_t drm_modifier = 0;  // 0 = DRM_FORMAT_MOD_LINEAR
+  bool is_hdr = false;        // True when captured from a 10-bit HDR PipeWire stream
   common::GraphicsImage image{};
   std::vector<uint8_t> bgra_pixels;  // Populated when borrowed_src_pixels is null (e.g. cursor/X11)
   // Optional non-owning direct pixel source descriptor (valid strictly during FrameCallback).

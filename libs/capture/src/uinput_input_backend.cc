@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
 
 #include "openpico/base/log.h"
+#include "openpico/capture/input_capture_portal.h"
 #include "openpico/capture/wayland_display_probe.h"
 #include "openpico/common/error_codes.h"
 
@@ -143,6 +146,7 @@ class UinputInputBackend final : public IInputBackend {
   }
 
   void Shutdown() override {
+    StopCapture();
     std::lock_guard<std::mutex> lock(mutex_);
     DestroyDevicesLocked();
   }
@@ -240,16 +244,75 @@ class UinputInputBackend final : public IInputBackend {
     return true;
   }
 
-  bool StartCapture(CapturedEventCallback /*on_event*/, ShortcutCallback /*on_shortcut*/) override {
-    // OPENPICO_OPTIONAL_BACKEND: uinput is injection-only; PC->HMD capture requires InputCapture.
-    OPENPICO_LOG_WARN(
-        "UinputInputBackend: reverse PC->HMD input capture is unsupported on uinput backend");
+  bool StartCapture(CapturedEventCallback on_event, ShortcutCallback on_shortcut) override {
+    StopCapture();
+
+    const char* wl = std::getenv("WAYLAND_DISPLAY");
+    const bool has_wayland = (wl != nullptr && *wl != '\0');
+    if (has_wayland && InputCapturePortalBackend::IsCompiledWithSupport()) {
+      const char* edge_env = std::getenv("OPENPICO_PCH_EDGE");
+      const EdgePreference edge =
+          (edge_env != nullptr && *edge_env != '\0') ? ParseEdgePreference(edge_env)
+                                                     : EdgePreference::kRight;
+      auto portal = std::make_unique<InputCapturePortalBackend>(edge);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        portal->SetKeyboardForwardEnabled(keyboard_forward_);
+        portal->SetPeerDisconnecting(peer_disconnecting_);
+      }
+      if (portal->Start(std::move(on_event), std::move(on_shortcut))) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        input_capture_ = std::move(portal);
+        return true;
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!warned_capture_unsupported_) {
+        warned_capture_unsupported_ = true;
+        OPENPICO_LOG_WARN(
+            "UinputInputBackend: Wayland InputCapture portal unavailable on this compositor; "
+            "reverse PC->HMD edge-crossing capture disabled");
+      }
+      return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!warned_capture_unsupported_) {
+      warned_capture_unsupported_ = true;
+      // OPENPICO_OPTIONAL_BACKEND: reverse PC->HMD capture requires Wayland InputCapture portal.
+      OPENPICO_LOG_WARN(
+          "UinputInputBackend: reverse PC->HMD input capture requires Wayland InputCapture "
+          "portal + libei");
+    }
     return false;
   }
 
-  void StopCapture() override {}
-  void SetKeyboardForwardEnabled(bool /*enabled*/) override {}
-  void SetPeerDisconnecting(bool /*disconnecting*/) override {}
+  void StopCapture() override {
+    std::unique_ptr<InputCapturePortalBackend> local_capture;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      local_capture = std::move(input_capture_);
+    }
+    if (local_capture != nullptr) {
+      local_capture->Stop();
+    }
+  }
+
+  void SetKeyboardForwardEnabled(bool enabled) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    keyboard_forward_ = enabled;
+    if (input_capture_ != nullptr) {
+      input_capture_->SetKeyboardForwardEnabled(enabled);
+    }
+  }
+
+  void SetPeerDisconnecting(bool disconnecting) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    peer_disconnecting_ = disconnecting;
+    if (input_capture_ != nullptr) {
+      input_capture_->SetPeerDisconnecting(disconnecting);
+    }
+  }
+
   void SetInDisplayRegion(bool /*in_region*/) override {}
   MouseCursorStyle QueryCursorStyle() override { return MouseCursorStyle::kUnknown; }
 
@@ -286,6 +349,10 @@ class UinputInputBackend final : public IInputBackend {
   double scroll_hi_acc_h_ = 0.0;
   int detent_rem_v_ = 0;
   int detent_rem_h_ = 0;
+  std::unique_ptr<InputCapturePortalBackend> input_capture_;
+  bool keyboard_forward_ = true;
+  bool peer_disconnecting_ = false;
+  bool warned_capture_unsupported_ = false;
 };
 
 #endif

@@ -43,14 +43,46 @@ class ICaptureBackend {
 
 // Packed 32-bit capture pixel formats produced by Wayland PipeWire / X11 backends.
 enum class PixelFormat32 : uint32_t {
-  kBgra = 0,  // B, G, R, A
-  kBgrx = 1,  // B, G, R, X (alpha forced to 0xFF)
-  kRgba = 2,  // R, G, B, A (R <-> B swapped)
-  kRgbx = 3,  // R, G, B, X (R <-> B swapped, alpha forced to 0xFF)
+  kBgra = 0,       // B, G, R, A (8:8:8:8)
+  kBgrx = 1,       // B, G, R, X (8:8:8:8, alpha forced to 0xFF)
+  kRgba = 2,       // R, G, B, A (8:8:8:8, R <-> B swapped)
+  kRgbx = 3,       // R, G, B, X (8:8:8:8, R <-> B swapped, alpha forced to 0xFF)
+  kAbgr210Le = 4,  // [31:0] A:B:G:R 2:10:10:10 little-endian (DRM_FORMAT_ABGR2101010)
+  kXbgr210Le = 5,  // [31:0] x:B:G:R 2:10:10:10 little-endian (DRM_FORMAT_XBGR2101010)
+  kArgb210Le = 6,  // [31:0] A:R:G:B 2:10:10:10 little-endian (DRM_FORMAT_ARGB2101010)
+  kXrgb210Le = 7,  // [31:0] x:R:G:B 2:10:10:10 little-endian (DRM_FORMAT_XRGB2101010)
 };
 
-// DRM_FORMAT_ARGB8888 ('A','R','2','4' = little-endian BGRA8888).
-inline constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;
+// Standard DRM little-endian FourCCs for 8-bit BGRA and 10-bit 2:10:10:10 HDR formats.
+inline constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;     // 'AR24'
+inline constexpr uint32_t kDrmFormatAbgr2101010 = 0x30334241u;  // 'AB30'
+inline constexpr uint32_t kDrmFormatXbgr2101010 = 0x30334258u;  // 'XB30'
+inline constexpr uint32_t kDrmFormatArgb2101010 = 0x30335241u;  // 'AR30'
+inline constexpr uint32_t kDrmFormatXrgb2101010 = 0x30335258u;  // 'XR30'
+
+[[nodiscard]] constexpr bool IsHdr10BitFormat(PixelFormat32 fmt) noexcept {
+  return fmt == PixelFormat32::kAbgr210Le || fmt == PixelFormat32::kXbgr210Le ||
+         fmt == PixelFormat32::kArgb210Le || fmt == PixelFormat32::kXrgb210Le;
+}
+
+[[nodiscard]] constexpr uint32_t PixelFormat32ToDrmFourcc(PixelFormat32 fmt) noexcept {
+  switch (fmt) {
+    case PixelFormat32::kAbgr210Le:
+      return kDrmFormatAbgr2101010;
+    case PixelFormat32::kXbgr210Le:
+      return kDrmFormatXbgr2101010;
+    case PixelFormat32::kArgb210Le:
+      return kDrmFormatArgb2101010;
+    case PixelFormat32::kXrgb210Le:
+      return kDrmFormatXrgb2101010;
+    case PixelFormat32::kBgra:
+    case PixelFormat32::kBgrx:
+    case PixelFormat32::kRgba:
+    case PixelFormat32::kRgbx:
+    default:
+      return kDrmFormatArgb8888;
+  }
+}
 
 // Reusable fixed-point LUT & sliding-row scratch space for zero-allocation steady-state resizes.
 struct BgraResizeScratch {
@@ -101,7 +133,24 @@ struct BgraResizeScratch {
                                           uint32_t dst_height, std::vector<uint8_t>* out_bgra,
                                           BgraResizeScratch* scratch = nullptr);
 
+// Fast 10-bit HDR10 PQ (ST.2084) -> SDR BGRA8 preview tone-mapper using a precomputed LUT.
+// Supports kAbgr210Le / kXbgr210Le / kArgb210Le / kXrgb210Le; dst_stride == 0 -> width * 4.
+[[nodiscard]] bool ToneMapHdr10PqToBgraInto(const uint8_t* src, uint32_t width, uint32_t height,
+                                            uint32_t src_stride, PixelFormat32 src_format,
+                                            uint8_t* dst, uint32_t dst_stride = 0u);
+
 namespace detail {
+
+struct PipeWireSpaFormatSpec {
+  std::string_view name;
+  uint32_t spa_format_id = 0;
+  PixelFormat32 pixel_format = PixelFormat32::kBgrx;
+  bool is_hdr = false;
+};
+
+// Returns all PipeWire SPA video formats negotiated in SPA_PARAM_EnumFormat (8-bit + 10-bit HDR).
+[[nodiscard]] std::vector<PipeWireSpaFormatSpec> GetNegotiatedPipeWireSpaFormats();
+[[nodiscard]] PixelFormat32 MapPipeWireSpaVideoFormat(uint32_t spa_fmt) noexcept;
 
 // Internal scalar-reference entry points for bit-exact / <= 1 LSB SIMD parity testing.
 [[nodiscard]] bool NormalizeRowMajorToBgraScalarInto(const uint8_t* src, uint32_t width,

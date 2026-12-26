@@ -7,6 +7,7 @@ add_library(openpico_capture_objs OBJECT
   src/clipboard_backend.cc
   src/core_handler.cc
   src/gpu_monitor.cc
+  src/input_capture_portal.cc
   src/input_processor.cc
   src/keymap.cc
   src/libei_input_backend.cc
@@ -141,6 +142,7 @@ if(OPENPICO_BUILD_TESTS)
     tests/c_abi_and_handler_test.cc
     tests/capture_display_and_host_test.cc
     tests/keymap_and_input_test.cc
+    tests/wayland_virtual_and_pch_test.cc
   )
 
   target_link_libraries(openpico_capture_core_test

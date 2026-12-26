@@ -3,13 +3,22 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
+#include <nlohmann/json.hpp>
+
 #include "openpico/base/log.h"
+#include "openpico/capture/wayland_display_probe.h"
+
+#if defined(OPENPICO_HAS_GIO)
+#include <gio/gio.h>
+#endif
 
 #if defined(OPENPICO_HAS_X11)
 #include <X11/Xlib.h>
@@ -21,6 +30,102 @@ namespace {
 
 constexpr double kResolutionMatchEpsilon = 0.001;
 constexpr double kEdgeTouchEpsilon = 1e-6;
+constexpr uint32_t kPortalSourceVirtualBit = 4u;
+constexpr int kVirtualDisplayCmdTimeoutMs = 2000;
+constexpr size_t kVirtualDisplayCmdMaxOutputBytes = 512u * 1024u;
+constexpr uint32_t kVirtualDisplayMinPixelDim = 64u;
+constexpr int32_t kVirtualDisplayMaxOriginCoord = 65536;
+
+bool HasNonEmptyEnvVar(const char* name) noexcept {
+  const char* val = std::getenv(name);
+  return val != nullptr && *val != '\0';
+}
+
+uint32_t SanitizeVirtualFps(uint32_t fps) noexcept {
+  if (fps >= 1u && fps <= 240u) return fps;
+  return 60u;
+}
+
+uint32_t ClampBackingDimension(double logical_dim, double scale, uint32_t max_dim) noexcept {
+  const double safe_scale =
+      (std::isfinite(scale) && scale > 0.0) ? std::clamp(scale, 0.25, 4.0) : 1.0;
+  const double raw = std::isfinite(logical_dim) ? (logical_dim * safe_scale) : 0.0;
+  const double clamped = std::clamp(raw, static_cast<double>(kVirtualDisplayMinPixelDim),
+                                    static_cast<double>(max_dim));
+  return static_cast<uint32_t>(std::lround(clamped));
+}
+
+std::string FormatScaleDecimal(double scale) {
+  const double clamped =
+      (std::isfinite(scale) && scale > 0.0) ? std::clamp(scale, 0.25, 4.0) : 1.0;
+  const auto hundredths = static_cast<int32_t>(std::lround(clamped * 100.0));
+  const int32_t whole = hundredths / 100;
+  const int32_t frac = hundredths % 100;
+  if (frac == 0) {
+    return std::to_string(whole);
+  }
+  if ((frac % 10) == 0) {
+    return std::to_string(whole) + "." + std::to_string(frac / 10);
+  }
+  std::string frac_str = std::to_string(frac);
+  if (frac < 10) {
+    frac_str.insert(frac_str.begin(), '0');
+  }
+  return std::to_string(whole) + "." + frac_str;
+}
+
+bool DefaultRunVirtualDisplayCommand(const std::vector<std::string>& argv, int timeout_ms,
+                                     std::string* stdout_out) {
+  if (argv.empty()) return false;
+  std::vector<const char*> c_argv;
+  c_argv.reserve(argv.size() + 1u);
+  for (const auto& arg : argv) {
+    c_argv.push_back(arg.c_str());
+  }
+  c_argv.push_back(nullptr);
+  std::string ignored;
+  std::string* target = stdout_out != nullptr ? stdout_out : &ignored;
+  return detail::RunDisplayProbeCommand(c_argv.data(), timeout_ms,
+                                        kVirtualDisplayCmdMaxOutputBytes, target);
+}
+
+uint32_t QueryScreenCastAvailableSourceTypes() {
+#if defined(OPENPICO_HAS_GIO)
+  GError* err = nullptr;
+  GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+  if (err != nullptr) {
+    g_error_free(err);
+    err = nullptr;
+  }
+  if (bus == nullptr) return 0u;
+
+  GVariant* reply = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+  g_object_unref(bus);
+  if (err != nullptr) {
+    g_error_free(err);
+    return 0u;
+  }
+  if (reply == nullptr) return 0u;
+
+  uint32_t value = 0u;
+  GVariant* inner = nullptr;
+  g_variant_get(reply, "(v)", &inner);
+  if (inner != nullptr) {
+    if (g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
+      value = static_cast<uint32_t>(g_variant_get_uint32(inner));
+    }
+    g_variant_unref(inner);
+  }
+  g_variant_unref(reply);
+  return value;
+#else
+  return 0u;
+#endif
+}
 
 std::string ToLowerAscii(std::string_view s) {
   std::string out(s);
@@ -219,7 +324,429 @@ class X11VirtualDisplayBackend final : public IVirtualDisplayBackend {
 };
 #endif
 
+class WaylandVirtualDisplayBackend final : public IVirtualDisplayBackend {
+ public:
+  WaylandVirtualDisplayBackend(VirtualDisplayBackendKind kind,
+                               VirtualDisplayCommandRunner command_runner)
+      : kind_(kind),
+        runner_(command_runner ? std::move(command_runner) : DefaultRunVirtualDisplayCommand) {}
+
+  ~WaylandVirtualDisplayBackend() override { CleanupAllOutputs(); }
+
+  [[nodiscard]] std::string_view Name() const noexcept override {
+    return VirtualDisplayBackendName(kind_);
+  }
+
+  bool CreateVirtualDisplay(uint32_t slot_index, std::string_view name, uint32_t fps,
+                            uint32_t* out_raw_id) override {
+    if (out_raw_id == nullptr || slot_index >= kMaxVirtualDisplays) return false;
+
+    const uint32_t eff_fps = SanitizeVirtualFps(fps);
+    const auto& def_mode = kVirtualDisplayHiDpiModes[0];
+    const uint32_t default_w =
+        ClampBackingDimension(def_mode.width, def_mode.scale, kVirtualDisplayMaxWidth);
+    const uint32_t default_h =
+        ClampBackingDimension(def_mode.height, def_mode.scale, kVirtualDisplayMaxHeight);
+    const double default_scale = def_mode.scale;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint32_t raw_id = RawIdForSlot(slot_index);
+    if (active_outputs_.contains(raw_id)) {
+      OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend({}): slot {} already active", Name(),
+                        slot_index);
+      return false;
+    }
+
+    if (kind_ == VirtualDisplayBackendKind::kHyprlandHeadless) {
+      const std::string output_name = MakeHyprlandVirtualOutputName(slot_index);
+      std::string cmd_out;
+      if (!runner_(BuildHyprctlCreateOutputArgs(output_name), kVirtualDisplayCmdTimeoutMs,
+                   &cmd_out)) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: hyprctl create headless '{}' failed",
+                          output_name);
+        return false;
+      }
+      if (!runner_(BuildHyprctlMonitorRuleArgs(output_name, default_w, default_h, eff_fps,
+                                               default_scale),
+                   kVirtualDisplayCmdTimeoutMs, &cmd_out)) {
+        OPENPICO_LOG_WARN(
+            "WaylandVirtualDisplayBackend: hyprctl monitor rule failed for '{}'; rolling back",
+            output_name);
+        (void)runner_(BuildHyprctlRemoveOutputArgs(output_name), kVirtualDisplayCmdTimeoutMs,
+                      &cmd_out);
+        return false;
+      }
+      active_outputs_.emplace(
+          raw_id, TrackedOutput{slot_index, raw_id, output_name, default_w, default_h, eff_fps,
+                                default_scale, std::nullopt});
+      *out_raw_id = raw_id;
+      OPENPICO_LOG_INFO("WaylandVirtualDisplayBackend: created Hyprland headless '{}' ({}x{}@{})",
+                        output_name, default_w, default_h, eff_fps);
+      return true;
+    }
+
+    if (kind_ == VirtualDisplayBackendKind::kSwayHeadless) {
+      std::string before_json;
+      if (!runner_(BuildSwayGetOutputsArgs(), kVirtualDisplayCmdTimeoutMs, &before_json)) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: swaymsg get_outputs (before) failed");
+        return false;
+      }
+      const auto before_names = ExtractSwayHeadlessOutputNames(before_json);
+
+      std::string create_out;
+      if (!runner_(BuildSwayCreateOutputArgs(), kVirtualDisplayCmdTimeoutMs, &create_out)) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: swaymsg create_output failed");
+        return false;
+      }
+
+      std::string after_json;
+      if (!runner_(BuildSwayGetOutputsArgs(), kVirtualDisplayCmdTimeoutMs, &after_json)) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: swaymsg get_outputs (after) failed");
+        return false;
+      }
+      const auto after_names = ExtractSwayHeadlessOutputNames(after_json);
+      const auto created_name = FindNewlyCreatedSwayHeadlessOutput(before_names, after_names);
+      if (!created_name.has_value()) {
+        OPENPICO_LOG_WARN(
+            "WaylandVirtualDisplayBackend: could not identify newly created Sway HEADLESS output");
+        return false;
+      }
+
+      std::string cfg_out;
+      if (!runner_(BuildSwayResolutionArgs(*created_name, default_w, default_h, eff_fps),
+                   kVirtualDisplayCmdTimeoutMs, &cfg_out) ||
+          !runner_(BuildSwayScaleArgs(*created_name, default_scale), kVirtualDisplayCmdTimeoutMs,
+                   &cfg_out)) {
+        OPENPICO_LOG_WARN(
+            "WaylandVirtualDisplayBackend: Sway mode setup failed for '{}'; unplugging",
+            *created_name);
+        (void)runner_(BuildSwayUnplugArgs(*created_name), kVirtualDisplayCmdTimeoutMs, &cfg_out);
+        return false;
+      }
+
+      active_outputs_.emplace(
+          raw_id, TrackedOutput{slot_index, raw_id, *created_name, default_w, default_h, eff_fps,
+                                default_scale, std::nullopt});
+      *out_raw_id = raw_id;
+      OPENPICO_LOG_INFO("WaylandVirtualDisplayBackend: created Sway headless '{}' ({}x{}@{})",
+                        *created_name, default_w, default_h, eff_fps);
+      return true;
+    }
+
+    if (kind_ == VirtualDisplayBackendKind::kWaylandVirtualPortal) {
+      const std::string slot_name =
+          !name.empty() ? std::string(name)
+                        : (std::string(kVirtualDisplayNamePrefix) + std::to_string(slot_index));
+      active_outputs_.emplace(
+          raw_id, TrackedOutput{slot_index, raw_id, slot_name, default_w, default_h, eff_fps,
+                                default_scale, std::nullopt});
+      *out_raw_id = raw_id;
+      OPENPICO_LOG_INFO(
+          "WaylandVirtualDisplayBackend: allocated ScreenCast Virtual portal slot {} ('{}', "
+          "{}x{}@{}fps)",
+          slot_index, slot_name, default_w, default_h, eff_fps);
+      return true;
+    }
+
+    return false;
+  }
+
+  bool DestroyVirtualDisplay(uint32_t raw_id) override {
+    std::string output_name;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = active_outputs_.find(raw_id);
+      if (it == active_outputs_.end()) return false;
+      output_name = std::move(it->second.output_name);
+      active_outputs_.erase(it);
+    }
+    return RemoveOutputByName(output_name);
+  }
+
+  bool ApplyResolution(uint64_t display_id, double width, double height, double scale) override {
+    if (!std::isfinite(width) || !std::isfinite(height) || !std::isfinite(scale) || width <= 0.0 ||
+        height <= 0.0 || scale <= 0.0) {
+      return false;
+    }
+    const uint32_t raw_id = ExtractRawDisplayId(display_id);
+    const uint32_t px_w = ClampBackingDimension(width, scale, kVirtualDisplayMaxWidth);
+    const uint32_t px_h = ClampBackingDimension(height, scale, kVirtualDisplayMaxHeight);
+    const double safe_scale = std::clamp(scale, 0.25, 4.0);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = active_outputs_.find(raw_id);
+    if (it == active_outputs_.end()) {
+      return true;
+    }
+
+    TrackedOutput& out = it->second;
+    std::string cmd_out;
+    bool ok = true;
+    if (kind_ == VirtualDisplayBackendKind::kHyprlandHeadless) {
+      ok = runner_(BuildHyprctlMonitorRuleArgs(out.output_name, px_w, px_h, out.fps, safe_scale,
+                                               out.position),
+                   kVirtualDisplayCmdTimeoutMs, &cmd_out);
+    } else if (kind_ == VirtualDisplayBackendKind::kSwayHeadless) {
+      ok = runner_(BuildSwayResolutionArgs(out.output_name, px_w, px_h, out.fps),
+                   kVirtualDisplayCmdTimeoutMs, &cmd_out) &&
+           runner_(BuildSwayScaleArgs(out.output_name, safe_scale), kVirtualDisplayCmdTimeoutMs,
+                   &cmd_out);
+    }
+    if (ok) {
+      out.width = px_w;
+      out.height = px_h;
+      out.scale = safe_scale;
+    }
+    return ok;
+  }
+
+  bool ApplyOrigins(const std::vector<DisplayOrigin>& origins) override {
+    if (origins.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool all_ok = true;
+    for (const auto& origin : origins) {
+      if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+        return false;
+      }
+      const uint32_t raw_id = ExtractRawDisplayId(origin.id);
+      const auto it = active_outputs_.find(raw_id);
+      if (it == active_outputs_.end()) continue;
+
+      const auto ix = static_cast<int32_t>(std::clamp<int64_t>(
+          std::llround(origin.x), -kVirtualDisplayMaxOriginCoord, kVirtualDisplayMaxOriginCoord));
+      const auto iy = static_cast<int32_t>(std::clamp<int64_t>(
+          std::llround(origin.y), -kVirtualDisplayMaxOriginCoord, kVirtualDisplayMaxOriginCoord));
+      TrackedOutput& out = it->second;
+      std::string cmd_out;
+      bool step_ok = true;
+      if (kind_ == VirtualDisplayBackendKind::kHyprlandHeadless) {
+        step_ok = runner_(BuildHyprctlMonitorRuleArgs(out.output_name, out.width, out.height,
+                                                      out.fps, out.scale, std::pair{ix, iy}),
+                          kVirtualDisplayCmdTimeoutMs, &cmd_out);
+      } else if (kind_ == VirtualDisplayBackendKind::kSwayHeadless) {
+        step_ok = runner_(BuildSwayPositionArgs(out.output_name, ix, iy),
+                          kVirtualDisplayCmdTimeoutMs, &cmd_out);
+      }
+      if (step_ok) {
+        out.position = std::pair{ix, iy};
+      } else {
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  }
+
+  bool ApplyPrivacy(uint64_t display_id, PrivacyState state) override {
+    if (state == PrivacyState::kOff) {
+      return true;
+    }
+    // OPENPICO_OPTIONAL_BACKEND: Wayland compositors do not expose physical monitor blanking.
+    OPENPICO_LOG_WARN(
+        "WaylandVirtualDisplayBackend({}): screen privacy (state={}) is unsupported on display {}",
+        Name(), static_cast<int32_t>(state), display_id);
+    return false;
+  }
+
+  void RestoreAllPrivacy() override {}
+
+ private:
+  struct TrackedOutput {
+    uint32_t slot_index = 0;
+    uint32_t raw_id = 0;
+    std::string output_name;
+    uint32_t width = 2560;
+    uint32_t height = 1440;
+    uint32_t fps = 60;
+    double scale = 2.0;
+    std::optional<std::pair<int32_t, int32_t>> position;
+  };
+
+  uint32_t RawIdForSlot(uint32_t slot_index) const noexcept {
+    switch (kind_) {
+      case VirtualDisplayBackendKind::kHyprlandHeadless:
+        return 0x7200u + slot_index;
+      case VirtualDisplayBackendKind::kSwayHeadless:
+        return 0x7300u + slot_index;
+      case VirtualDisplayBackendKind::kWaylandVirtualPortal:
+        return 0x7400u + slot_index;
+      case VirtualDisplayBackendKind::kX11XRandr:
+      case VirtualDisplayBackendKind::kHeadless:
+      default:
+        return 0x7000u + slot_index;
+    }
+  }
+
+  bool RemoveOutputByName(std::string_view output_name) {
+    if (output_name.empty()) return false;
+    std::string cmd_out;
+    if (kind_ == VirtualDisplayBackendKind::kHyprlandHeadless) {
+      const bool ok = runner_(BuildHyprctlRemoveOutputArgs(output_name),
+                              kVirtualDisplayCmdTimeoutMs, &cmd_out);
+      if (!ok) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: hyprctl output remove '{}' failed",
+                          output_name);
+      }
+      return ok;
+    }
+    if (kind_ == VirtualDisplayBackendKind::kSwayHeadless) {
+      const bool ok =
+          runner_(BuildSwayUnplugArgs(output_name), kVirtualDisplayCmdTimeoutMs, &cmd_out);
+      if (!ok) {
+        OPENPICO_LOG_WARN("WaylandVirtualDisplayBackend: swaymsg output '{}' unplug failed",
+                          output_name);
+      }
+      return ok;
+    }
+    return true;
+  }
+
+  void CleanupAllOutputs() {
+    std::vector<std::string> names;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      names.reserve(active_outputs_.size());
+      for (const auto& [raw_id, out] : active_outputs_) {
+        (void)raw_id;
+        names.push_back(out.output_name);
+      }
+      active_outputs_.clear();
+    }
+    for (const auto& name : names) {
+      (void)RemoveOutputByName(name);
+    }
+  }
+
+  VirtualDisplayBackendKind kind_;
+  VirtualDisplayCommandRunner runner_;
+  mutable std::mutex mutex_;
+  std::unordered_map<uint32_t, TrackedOutput> active_outputs_;
+};
+
 }  // namespace
+
+std::string_view VirtualDisplayBackendName(VirtualDisplayBackendKind kind) noexcept {
+  switch (kind) {
+    case VirtualDisplayBackendKind::kX11XRandr:
+      return "x11-xrandr";
+    case VirtualDisplayBackendKind::kHyprlandHeadless:
+      return "hyprland-headless";
+    case VirtualDisplayBackendKind::kSwayHeadless:
+      return "sway-headless";
+    case VirtualDisplayBackendKind::kWaylandVirtualPortal:
+      return "wayland-virtual-portal";
+    case VirtualDisplayBackendKind::kHeadless:
+    default:
+      return "headless";
+  }
+}
+
+VirtualDisplayBackendKind SelectVirtualDisplayBackendKind(
+    const VirtualDisplayEnvironment& env) noexcept {
+  if (env.has_wayland) {
+    if (env.has_hyprland_sig && env.has_hyprctl) {
+      return VirtualDisplayBackendKind::kHyprlandHeadless;
+    }
+    if (env.has_swaysock && env.has_swaymsg) {
+      return VirtualDisplayBackendKind::kSwayHeadless;
+    }
+    if ((env.portal_available_source_types & kPortalSourceVirtualBit) != 0u) {
+      return VirtualDisplayBackendKind::kWaylandVirtualPortal;
+    }
+    return VirtualDisplayBackendKind::kHeadless;
+  }
+  if (env.has_x11 && env.has_x11_support) {
+    return VirtualDisplayBackendKind::kX11XRandr;
+  }
+  return VirtualDisplayBackendKind::kHeadless;
+}
+
+std::string MakeHyprlandVirtualOutputName(uint32_t slot_index) {
+  return "PICO-VIRTUAL-" + std::to_string(slot_index);
+}
+
+std::vector<std::string> BuildHyprctlCreateOutputArgs(std::string_view output_name) {
+  return {"hyprctl", "output", "create", "headless", std::string(output_name)};
+}
+
+std::vector<std::string> BuildHyprctlMonitorRuleArgs(
+    std::string_view output_name, uint32_t width, uint32_t height, uint32_t fps, double scale,
+    std::optional<std::pair<int32_t, int32_t>> position) {
+  const uint32_t eff_fps = SanitizeVirtualFps(fps);
+  const std::string pos =
+      position.has_value()
+          ? (std::to_string(position->first) + "x" + std::to_string(position->second))
+          : std::string("auto");
+  const std::string rule = std::string(output_name) + "," + std::to_string(width) + "x" +
+                           std::to_string(height) + "@" + std::to_string(eff_fps) + "," + pos +
+                           "," + FormatScaleDecimal(scale);
+  return {"hyprctl", "keyword", "monitor", rule};
+}
+
+std::vector<std::string> BuildHyprctlRemoveOutputArgs(std::string_view output_name) {
+  return {"hyprctl", "output", "remove", std::string(output_name)};
+}
+
+std::vector<std::string> BuildSwayCreateOutputArgs() {
+  return {"swaymsg", "create_output"};
+}
+
+std::vector<std::string> BuildSwayGetOutputsArgs() {
+  return {"swaymsg", "-t", "get_outputs"};
+}
+
+std::vector<std::string> BuildSwayResolutionArgs(std::string_view output_name, uint32_t width,
+                                                 uint32_t height, uint32_t fps) {
+  const uint32_t eff_fps = SanitizeVirtualFps(fps);
+  const std::string mode =
+      std::to_string(width) + "x" + std::to_string(height) + "@" + std::to_string(eff_fps) + "Hz";
+  return {"swaymsg", "output", std::string(output_name), "resolution", mode};
+}
+
+std::vector<std::string> BuildSwayScaleArgs(std::string_view output_name, double scale) {
+  return {"swaymsg", "output", std::string(output_name), "scale", FormatScaleDecimal(scale)};
+}
+
+std::vector<std::string> BuildSwayPositionArgs(std::string_view output_name, int32_t x, int32_t y) {
+  return {"swaymsg", "output", std::string(output_name), "position", std::to_string(x),
+          std::to_string(y)};
+}
+
+std::vector<std::string> BuildSwayUnplugArgs(std::string_view output_name) {
+  return {"swaymsg", "output", std::string(output_name), "unplug"};
+}
+
+std::vector<std::string> ExtractSwayHeadlessOutputNames(std::string_view sway_outputs_json) {
+  std::vector<std::string> names;
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(sway_outputs_json);
+  } catch (...) {
+    return names;
+  }
+  if (!root.is_array()) return names;
+  std::unordered_set<std::string> seen;
+  for (const auto& entry : root) {
+    if (!entry.is_object()) continue;
+    if (!entry.contains("name") || !entry["name"].is_string()) continue;
+    const std::string name = entry["name"].get<std::string>();
+    if (name.starts_with("HEADLESS-") && seen.insert(name).second) {
+      names.push_back(name);
+    }
+  }
+  return names;
+}
+
+std::optional<std::string> FindNewlyCreatedSwayHeadlessOutput(
+    const std::vector<std::string>& before, const std::vector<std::string>& after) {
+  std::unordered_set<std::string_view> prior(before.begin(), before.end());
+  std::optional<std::string> newest;
+  for (const auto& candidate : after) {
+    if (candidate.starts_with("HEADLESS-") && !prior.contains(candidate)) {
+      newest = candidate;
+    }
+  }
+  return newest;
+}
 
 bool IsPicoVirtualDisplayName(std::string_view name) noexcept {
   return name.starts_with(kVirtualDisplayNamePrefix);
@@ -243,13 +770,43 @@ std::unique_ptr<IVirtualDisplayBackend> CreateX11VirtualDisplayBackend() {
 #endif
 }
 
-std::unique_ptr<IVirtualDisplayBackend> CreateBestVirtualDisplayBackend() {
-#if defined(OPENPICO_HAS_X11)
-  if (std::getenv("DISPLAY") != nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
+std::unique_ptr<IVirtualDisplayBackend> CreateWaylandVirtualDisplayBackend(
+    VirtualDisplayBackendKind kind, VirtualDisplayCommandRunner command_runner) {
+  if (kind == VirtualDisplayBackendKind::kHyprlandHeadless ||
+      kind == VirtualDisplayBackendKind::kSwayHeadless ||
+      kind == VirtualDisplayBackendKind::kWaylandVirtualPortal) {
+    return std::make_unique<WaylandVirtualDisplayBackend>(kind, std::move(command_runner));
+  }
+  if (kind == VirtualDisplayBackendKind::kX11XRandr) {
     return CreateX11VirtualDisplayBackend();
   }
-#endif
   return CreateHeadlessVirtualDisplayBackend();
+}
+
+std::unique_ptr<IVirtualDisplayBackend> CreateBestVirtualDisplayBackend() {
+  VirtualDisplayEnvironment env{};
+  env.has_wayland = HasNonEmptyEnvVar("WAYLAND_DISPLAY");
+  env.has_x11 = HasNonEmptyEnvVar("DISPLAY");
+#if defined(OPENPICO_HAS_X11)
+  env.has_x11_support = true;
+#endif
+  if (env.has_wayland) {
+    env.has_hyprland_sig = HasNonEmptyEnvVar("HYPRLAND_INSTANCE_SIGNATURE");
+    env.has_hyprctl = env.has_hyprland_sig && detail::IsExecutableInPath("hyprctl");
+    env.has_swaysock = HasNonEmptyEnvVar("SWAYSOCK");
+    env.has_swaymsg = env.has_swaysock && detail::IsExecutableInPath("swaymsg");
+    if (!env.has_hyprctl && !env.has_swaymsg) {
+      env.portal_available_source_types = QueryScreenCastAvailableSourceTypes();
+    }
+  }
+
+  const VirtualDisplayBackendKind kind = SelectVirtualDisplayBackendKind(env);
+  OPENPICO_LOG_INFO(
+      "CreateBestVirtualDisplayBackend: selected '{}' (wayland={}, hyprland={}, sway={}, "
+      "portal_sources={:#x}, x11={})",
+      VirtualDisplayBackendName(kind), env.has_wayland, env.has_hyprctl, env.has_swaymsg,
+      env.portal_available_source_types, env.has_x11);
+  return CreateWaylandVirtualDisplayBackend(kind);
 }
 
 size_t EnsureActiveResolution(std::vector<DisplayModeInfo>& modes, double active_w,

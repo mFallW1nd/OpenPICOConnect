@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -265,6 +266,87 @@ bool HasAvx2Runtime() noexcept {
 #endif
 }
 
+// Exact rounded 10-bit [0..1023] -> 8-bit [0..255] lookup table: round(v * 255 / 1023).
+constexpr std::array<uint8_t, 1024> kLut10To8 = []() noexcept {
+  std::array<uint8_t, 1024> lut{};
+  for (uint32_t i = 0; i < 1024u; ++i) {
+    lut[i] = static_cast<uint8_t>((i * 255u + 511u) / 1023u);
+  }
+  return lut;
+}();
+
+const std::array<uint8_t, 1024>& GetHdr10PqToSdrLut() noexcept {
+  static const std::array<uint8_t, 1024> kLut = []() noexcept {
+    constexpr double kM1 = 2610.0 / 16384.0;
+    constexpr double kM2 = (2523.0 / 4096.0) * 128.0;
+    constexpr double kC1 = 3424.0 / 4096.0;
+    constexpr double kC2 = (2413.0 / 4096.0) * 32.0;
+    constexpr double kC3 = (2392.0 / 4096.0) * 32.0;
+    constexpr double kSdrRefWhiteNits = 203.0;
+    constexpr double kMaxPeakNits = 10000.0;
+    constexpr double kLMax = kMaxPeakNits / kSdrRefWhiteNits;
+
+    std::array<uint8_t, 1024> lut{};
+    lut[0] = 0u;
+    for (uint32_t i = 1u; i < 1024u; ++i) {
+      const double v = static_cast<double>(i) / 1023.0;
+      const double p = std::pow(v, 1.0 / kM2);
+      const double num = std::max(p - kC1, 0.0);
+      const double den = std::max(kC2 - kC3 * p, 1e-12);
+      const double linear_nits = kMaxPeakNits * std::pow(num / den, 1.0 / kM1);
+      const double l = linear_nits / kSdrRefWhiteNits;
+      const double sdr_lin =
+          std::clamp((l * (1.0 + l / (kLMax * kLMax))) / (1.0 + l), 0.0, 1.0);
+      const double srgb = (sdr_lin <= 0.0031308)
+                              ? (12.92 * sdr_lin)
+                              : (1.055 * std::pow(sdr_lin, 1.0 / 2.4) - 0.055);
+      lut[i] = static_cast<uint8_t>(std::clamp(std::lround(srgb * 255.0), 0L, 255L));
+    }
+    return lut;
+  }();
+  return kLut;
+}
+
+template <bool kIsBgrOrder, bool kForceOpaque>
+inline void Unpack10BitPixelRaw(const uint8_t* src_px, uint32_t* out_b10, uint32_t* out_g10,
+                                uint32_t* out_r10, uint8_t* out_a8) noexcept {
+  uint32_t word = 0u;
+  std::memcpy(&word, src_px, sizeof(word));
+  if constexpr (kIsBgrOrder) {
+    // [31:30] A/x | [29:20] B | [19:10] G | [9:0] R
+    *out_r10 = word & 0x3FFu;
+    *out_g10 = (word >> 10u) & 0x3FFu;
+    *out_b10 = (word >> 20u) & 0x3FFu;
+  } else {
+    // [31:30] A/x | [29:20] R | [19:10] G | [9:0] B
+    *out_b10 = word & 0x3FFu;
+    *out_g10 = (word >> 10u) & 0x3FFu;
+    *out_r10 = (word >> 20u) & 0x3FFu;
+  }
+  if constexpr (kForceOpaque) {
+    *out_a8 = 0xFFu;
+  } else {
+    *out_a8 = static_cast<uint8_t>(((word >> 30u) & 0x3u) * 85u);
+  }
+}
+
+template <bool kIsBgrOrder, bool kForceOpaque>
+void ConvertRow10BitWithLut(const uint8_t* s_row, uint8_t* d_row, size_t pixels,
+                            const std::array<uint8_t, 1024>& lut) noexcept {
+  for (size_t x = 0; x < pixels; ++x) {
+    uint32_t b10 = 0u;
+    uint32_t g10 = 0u;
+    uint32_t r10 = 0u;
+    uint8_t a8 = 0xFFu;
+    Unpack10BitPixelRaw<kIsBgrOrder, kForceOpaque>(s_row + x * 4u, &b10, &g10, &r10, &a8);
+    const size_t off = x * 4u;
+    d_row[off + 0u] = lut[b10];
+    d_row[off + 1u] = lut[g10];
+    d_row[off + 2u] = lut[r10];
+    d_row[off + 3u] = a8;
+  }
+}
+
 void NormalizeRowScalar(const uint8_t* s_row, uint8_t* d_row, size_t pixels,
                         PixelFormat32 src_format) noexcept {
   switch (src_format) {
@@ -297,6 +379,18 @@ void NormalizeRowScalar(const uint8_t* s_row, uint8_t* d_row, size_t pixels,
         d_row[off + 2u] = s_row[off + 0u];
         d_row[off + 3u] = 0xFFu;
       }
+      return;
+    case PixelFormat32::kAbgr210Le:
+      ConvertRow10BitWithLut<true, false>(s_row, d_row, pixels, kLut10To8);
+      return;
+    case PixelFormat32::kXbgr210Le:
+      ConvertRow10BitWithLut<true, true>(s_row, d_row, pixels, kLut10To8);
+      return;
+    case PixelFormat32::kArgb210Le:
+      ConvertRow10BitWithLut<false, false>(s_row, d_row, pixels, kLut10To8);
+      return;
+    case PixelFormat32::kXrgb210Le:
+      ConvertRow10BitWithLut<false, true>(s_row, d_row, pixels, kLut10To8);
       return;
   }
 }
@@ -1078,6 +1172,79 @@ void BilinearResizeAvx2Impl(const uint8_t* src, uint32_t src_width, uint32_t src
 
 #endif
 
+template <bool kIsBgrOrder, bool kForceOpaque>
+void BilinearResize10BitScalarImpl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                                   uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
+                                   uint8_t* dst, uint32_t dst_stride, BgraResizeScratch* scratch) {
+  BgraResizeScratch local_scratch;
+  BgraResizeScratch* s = scratch != nullptr ? scratch : &local_scratch;
+  PrepareResizeScratch(s, src_width, src_height, dst_width, dst_height);
+  const auto& x_lut = s->x_lut;
+  const auto& y_lut = s->y_lut;
+
+  for (uint32_t dy = 0; dy < dst_height; ++dy) {
+    const auto& sy = y_lut[dy];
+    const uint32_t fy = sy.frac;
+    const uint32_t inv_fy = 256u - fy;
+
+    const uint8_t* row0 = src + static_cast<size_t>(sy.i0) * static_cast<size_t>(src_stride);
+    const uint8_t* row1 = src + static_cast<size_t>(sy.i1) * static_cast<size_t>(src_stride);
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
+
+    for (uint32_t dx = 0; dx < dst_width; ++dx) {
+      const auto& sx = x_lut[dx];
+      const uint32_t inv_fx = 256u - sx.frac;
+      const uint32_t w00 = inv_fx * inv_fy;
+      const uint32_t w10 = sx.frac * inv_fy;
+      const uint32_t w01 = inv_fx * fy;
+      const uint32_t w11 = sx.frac * fy;
+
+      uint32_t b00 = 0u;
+      uint32_t g00 = 0u;
+      uint32_t r00 = 0u;
+      uint8_t a00 = 0xFFu;
+      uint32_t b10 = 0u;
+      uint32_t g10 = 0u;
+      uint32_t r10 = 0u;
+      uint8_t a10 = 0xFFu;
+      uint32_t b01 = 0u;
+      uint32_t g01 = 0u;
+      uint32_t r01 = 0u;
+      uint8_t a01 = 0xFFu;
+      uint32_t b11 = 0u;
+      uint32_t g11 = 0u;
+      uint32_t r11 = 0u;
+      uint8_t a11 = 0xFFu;
+
+      Unpack10BitPixelRaw<kIsBgrOrder, kForceOpaque>(row0 + sx.i0, &b00, &g00, &r00, &a00);
+      Unpack10BitPixelRaw<kIsBgrOrder, kForceOpaque>(row0 + sx.i1, &b10, &g10, &r10, &a10);
+      Unpack10BitPixelRaw<kIsBgrOrder, kForceOpaque>(row1 + sx.i0, &b01, &g01, &r01, &a01);
+      Unpack10BitPixelRaw<kIsBgrOrder, kForceOpaque>(row1 + sx.i1, &b11, &g11, &r11, &a11);
+
+      // Interpolate in full 10-bit precision before exact rounded 10->8 quantization.
+      const uint32_t b10_avg = std::min<uint32_t>(
+          (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11 + 32768u) >> 16u, 1023u);
+      const uint32_t g10_avg = std::min<uint32_t>(
+          (g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11 + 32768u) >> 16u, 1023u);
+      const uint32_t r10_avg = std::min<uint32_t>(
+          (r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11 + 32768u) >> 16u, 1023u);
+
+      uint8_t* out_px = out_row + static_cast<size_t>(dx) * 4u;
+      out_px[0] = kLut10To8[b10_avg];
+      out_px[1] = kLut10To8[g10_avg];
+      out_px[2] = kLut10To8[r10_avg];
+      if constexpr (kForceOpaque) {
+        out_px[3] = 0xFFu;
+      } else {
+        out_px[3] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(a00) * w00 + static_cast<uint32_t>(a10) * w10 +
+             static_cast<uint32_t>(a01) * w01 + static_cast<uint32_t>(a11) * w11 + 32768u) >>
+            16u);
+      }
+    }
+  }
+}
+
 template <bool kSwapRb, bool kForceOpaque>
 void BilinearResizeImpl(const uint8_t* src, uint32_t src_width, uint32_t src_height,
                         uint32_t src_stride, uint32_t dst_width, uint32_t dst_height,
@@ -1125,6 +1292,14 @@ PixelFormat32 MapSpaVideoFormat(uint32_t spa_fmt) noexcept {
       return PixelFormat32::kRgba;
     case SPA_VIDEO_FORMAT_RGBx:
       return PixelFormat32::kRgbx;
+    case SPA_VIDEO_FORMAT_ABGR_210LE:
+      return PixelFormat32::kAbgr210Le;
+    case SPA_VIDEO_FORMAT_xBGR_210LE:
+      return PixelFormat32::kXbgr210Le;
+    case SPA_VIDEO_FORMAT_ARGB_210LE:
+      return PixelFormat32::kArgb210Le;
+    case SPA_VIDEO_FORMAT_xRGB_210LE:
+      return PixelFormat32::kXrgb210Le;
     default:
       return PixelFormat32::kBgrx;
   }
@@ -1650,15 +1825,18 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     const spa_fraction max_fps = SPA_FRACTION(240, 1);
 
     // Omit SPA_FORMAT_VIDEO_modifier so GNOME Mutter negotiates CPU-accessible linear MemFd
-    // buffers on NVIDIA/AMD GPUs instead of vendor-tiled DMA-BUF modifiers.
+    // buffers on NVIDIA/AMD GPUs instead of vendor-tiled DMA-BUF modifiers. Advertise both
+    // 8-bit SDR formats and 10-bit 2:10:10:10 HDR formats (ABGR/xBGR/ARGB/xRGB_210LE).
     const spa_pod* params[1];
     params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
         SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
         SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
-        SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+        SPA_POD_CHOICE_ENUM_Id(9, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
                                SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx,
-                               SPA_VIDEO_FORMAT_RGBA),
+                               SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_ABGR_210LE,
+                               SPA_VIDEO_FORMAT_xBGR_210LE, SPA_VIDEO_FORMAT_ARGB_210LE,
+                               SPA_VIDEO_FORMAT_xRGB_210LE),
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps)));
     OPENPICO_PW_DIAG_POP
@@ -2002,6 +2180,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
                                       ? static_cast<uint32_t>(d.chunk->stride)
                                       : src_w * 4u;
       const PixelFormat32 pix_fmt = MapSpaVideoFormat(ctx->video_info.format);
+      const bool is_hdr = IsHdr10BitFormat(pix_fmt);
 
       // Reuse persistent StreamContext frame & LUT buffers for zero per-frame heap allocation.
       CapturedFrame& frame = ctx->reusable_frame;
@@ -2009,6 +2188,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       frame.timestamp_ms = now_us / 1000;
       frame.drm_fourcc = kDrmFormatArgb8888;
       frame.drm_modifier = 0;
+      frame.is_hdr = is_hdr;
       frame.borrowed_src_pixels = nullptr;
       frame.borrowed_src_width = 0u;
       frame.borrowed_src_height = 0u;
@@ -2075,9 +2255,9 @@ class PortalPipeWireCapture final : public ICaptureBackend {
             static_cast<uint64_t>(src_stride) >= min_src_stride &&
             needed <= static_cast<uint64_t>(d.chunk->size)) {
           const auto* base_ptr = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
-          if (!need_cursor_composite) {
-            // Single-pass zero-intermediate-copy path (100% of active HMD control): expose the
-            // mapped PipeWire buffer directly so bridges convert/resize straight into SHM.
+          if (!need_cursor_composite && !is_hdr) {
+            // Single-pass zero-intermediate-copy path (100% of active HMD control on 8-bit):
+            // expose the mapped PipeWire buffer directly so bridges convert/resize into SHM.
             frame.bgra_pixels.clear();
             frame.width = out_w;
             frame.height = out_h;
@@ -2097,21 +2277,33 @@ class PortalPipeWireCapture final : public ICaptureBackend {
             frame.stride = out_w * 4u;
             frame.image.type = common::GraphicsImageType::kInvalid;
             frame.image.handle = 0;
-            (void)CompositeCursorBitmapToBgra(
-                ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
-                ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor_pos_x, cursor_pos_y,
-                cursor_hot_x, cursor_hot_y, src_w, src_h, frame.width, frame.height,
-                &frame.bgra_pixels);
+            if (need_cursor_composite) {
+              (void)CompositeCursorBitmapToBgra(
+                  ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
+                  ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor_pos_x, cursor_pos_y,
+                  cursor_hot_x, cursor_hot_y, src_w, src_h, frame.width, frame.height,
+                  &frame.bgra_pixels);
+            } else if (is_hdr) {
+              // Dual-path 10-bit HDR handoff: 8-bit consumers use bgra_pixels (BGRA8888 fallback)
+              // while 10-bit HDR10 NVENC/VA-API pipelines consume raw 2:10:10:10 pixels directly.
+              frame.borrowed_src_pixels = base_ptr;
+              frame.borrowed_src_width = src_w;
+              frame.borrowed_src_height = src_h;
+              frame.borrowed_src_stride = src_stride;
+              frame.borrowed_src_format = static_cast<uint32_t>(pix_fmt);
+            }
             have_frame_data = true;
           }
         }
       } else if (d.type == SPA_DATA_DmaBuf && d.fd >= 0 && ctx->video_info.modifier == 0u &&
                  src_w == out_w && src_h == out_h &&
-                 (pix_fmt == PixelFormat32::kBgra || pix_fmt == PixelFormat32::kBgrx)) {
+                 (pix_fmt == PixelFormat32::kBgra || pix_fmt == PixelFormat32::kBgrx || is_hdr)) {
         frame.bgra_pixels.clear();
         frame.width = src_w;
         frame.height = src_h;
         frame.stride = src_stride;
+        frame.drm_fourcc = PixelFormat32ToDrmFourcc(pix_fmt);
+        frame.is_hdr = is_hdr;
         frame.image.type = common::GraphicsImageType::kVulkanMemoryFd;
         frame.image.handle = static_cast<uint64_t>(d.fd);
         have_frame_data = true;
@@ -2668,6 +2860,11 @@ bool NormalizeRowMajorToBgraInto(const uint8_t* src, uint32_t width, uint32_t he
         case PixelFormat32::kBgra:
           std::memcpy(d_ptr, s_ptr, pixels * 4u);
           return;
+        case PixelFormat32::kAbgr210Le:
+        case PixelFormat32::kXbgr210Le:
+        case PixelFormat32::kArgb210Le:
+        case PixelFormat32::kXrgb210Le:
+          break;
       }
     }
 #endif
@@ -2742,6 +2939,22 @@ bool ConvertAndResizeToBgraInto(const uint8_t* src, uint32_t src_width, uint32_t
       BilinearResizeImpl<true, true>(src, src_width, src_height, src_stride, dst_width, dst_height,
                                      dst, eff_dst_stride, scratch);
       return true;
+    case PixelFormat32::kAbgr210Le:
+      BilinearResize10BitScalarImpl<true, false>(src, src_width, src_height, src_stride, dst_width,
+                                                 dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kXbgr210Le:
+      BilinearResize10BitScalarImpl<true, true>(src, src_width, src_height, src_stride, dst_width,
+                                                dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kArgb210Le:
+      BilinearResize10BitScalarImpl<false, false>(src, src_width, src_height, src_stride, dst_width,
+                                                  dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kXrgb210Le:
+      BilinearResize10BitScalarImpl<false, true>(src, src_width, src_height, src_stride, dst_width,
+                                                 dst_height, dst, eff_dst_stride, scratch);
+      return true;
   }
   return false;
 }
@@ -2766,7 +2979,79 @@ bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width, uint32_t src
                                     dst_height, out_bgra->data(), scratch, dst_stride);
 }
 
+bool ToneMapHdr10PqToBgraInto(const uint8_t* src, uint32_t width, uint32_t height,
+                              uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
+                              uint32_t dst_stride) {
+  if (src == nullptr || dst == nullptr || width == 0 || height == 0 ||
+      width > kMaxSupportedDim || height > kMaxSupportedDim || !IsHdr10BitFormat(src_format)) {
+    return false;
+  }
+  const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
+  const uint32_t eff_dst_stride =
+      dst_stride == 0u ? static_cast<uint32_t>(row_bytes64) : dst_stride;
+  if (static_cast<uint64_t>(src_stride) < row_bytes64 ||
+      static_cast<uint64_t>(eff_dst_stride) < row_bytes64) {
+    return false;
+  }
+  const auto& pq_lut = GetHdr10PqToSdrLut();
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t* s_row = src + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
+    uint8_t* d_row = dst + static_cast<size_t>(y) * static_cast<size_t>(eff_dst_stride);
+    switch (src_format) {
+      case PixelFormat32::kAbgr210Le:
+        ConvertRow10BitWithLut<true, false>(s_row, d_row, static_cast<size_t>(width), pq_lut);
+        break;
+      case PixelFormat32::kXbgr210Le:
+        ConvertRow10BitWithLut<true, true>(s_row, d_row, static_cast<size_t>(width), pq_lut);
+        break;
+      case PixelFormat32::kArgb210Le:
+        ConvertRow10BitWithLut<false, false>(s_row, d_row, static_cast<size_t>(width), pq_lut);
+        break;
+      case PixelFormat32::kXrgb210Le:
+        ConvertRow10BitWithLut<false, true>(s_row, d_row, static_cast<size_t>(width), pq_lut);
+        break;
+      case PixelFormat32::kBgra:
+      case PixelFormat32::kBgrx:
+      case PixelFormat32::kRgba:
+      case PixelFormat32::kRgbx:
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 namespace detail {
+
+std::vector<PipeWireSpaFormatSpec> GetNegotiatedPipeWireSpaFormats() {
+#if defined(OPENPICO_HAS_GIO) && defined(OPENPICO_HAS_PIPEWIRE)
+  return {
+      {"BGRx", static_cast<uint32_t>(SPA_VIDEO_FORMAT_BGRx), PixelFormat32::kBgrx, false},
+      {"BGRA", static_cast<uint32_t>(SPA_VIDEO_FORMAT_BGRA), PixelFormat32::kBgra, false},
+      {"RGBx", static_cast<uint32_t>(SPA_VIDEO_FORMAT_RGBx), PixelFormat32::kRgbx, false},
+      {"RGBA", static_cast<uint32_t>(SPA_VIDEO_FORMAT_RGBA), PixelFormat32::kRgba, false},
+      {"ABGR_210LE", static_cast<uint32_t>(SPA_VIDEO_FORMAT_ABGR_210LE),
+       PixelFormat32::kAbgr210Le, true},
+      {"xBGR_210LE", static_cast<uint32_t>(SPA_VIDEO_FORMAT_xBGR_210LE),
+       PixelFormat32::kXbgr210Le, true},
+      {"ARGB_210LE", static_cast<uint32_t>(SPA_VIDEO_FORMAT_ARGB_210LE),
+       PixelFormat32::kArgb210Le, true},
+      {"xRGB_210LE", static_cast<uint32_t>(SPA_VIDEO_FORMAT_xRGB_210LE),
+       PixelFormat32::kXrgb210Le, true},
+  };
+#else
+  return {};
+#endif
+}
+
+PixelFormat32 MapPipeWireSpaVideoFormat(uint32_t spa_fmt) noexcept {
+#if defined(OPENPICO_HAS_GIO) && defined(OPENPICO_HAS_PIPEWIRE)
+  return MapSpaVideoFormat(spa_fmt);
+#else
+  (void)spa_fmt;
+  return PixelFormat32::kBgrx;
+#endif
+}
 
 bool NormalizeRowMajorToBgraScalarInto(const uint8_t* src, uint32_t width, uint32_t height,
                                        uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
@@ -2826,6 +3111,22 @@ bool ConvertAndResizeToBgraScalarInto(const uint8_t* src, uint32_t src_width, ui
     case PixelFormat32::kRgbx:
       BilinearResizeScalarImpl<true, true>(src, src_width, src_height, src_stride, dst_width,
                                            dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kAbgr210Le:
+      BilinearResize10BitScalarImpl<true, false>(src, src_width, src_height, src_stride, dst_width,
+                                                 dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kXbgr210Le:
+      BilinearResize10BitScalarImpl<true, true>(src, src_width, src_height, src_stride, dst_width,
+                                                dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kArgb210Le:
+      BilinearResize10BitScalarImpl<false, false>(src, src_width, src_height, src_stride, dst_width,
+                                                  dst_height, dst, eff_dst_stride, scratch);
+      return true;
+    case PixelFormat32::kXrgb210Le:
+      BilinearResize10BitScalarImpl<false, true>(src, src_width, src_height, src_stride, dst_width,
+                                                 dst_height, dst, eff_dst_stride, scratch);
       return true;
   }
   return false;
@@ -2911,10 +3212,12 @@ bool CompositeCursorBitmapToBgraRaw(const uint8_t* cursor_pixels, uint32_t curso
   const int64_t y_end = std::min<int64_t>(static_cast<int64_t>(dst_h), top_left_y + scaled_h);
   if (x_start >= x_end || y_start >= y_end) return true;
 
+  const bool is_hdr_cursor = IsHdr10BitFormat(cursor_format);
   const bool swap_rb =
       (cursor_format == PixelFormat32::kRgba || cursor_format == PixelFormat32::kRgbx);
   const bool force_opaque =
-      (cursor_format == PixelFormat32::kBgrx || cursor_format == PixelFormat32::kRgbx);
+      (cursor_format == PixelFormat32::kBgrx || cursor_format == PixelFormat32::kRgbx ||
+       cursor_format == PixelFormat32::kXbgr210Le || cursor_format == PixelFormat32::kXrgb210Le);
   const size_t idx_b = swap_rb ? 2u : 0u;
   const size_t idx_r = swap_rb ? 0u : 2u;
 
@@ -2931,25 +3234,49 @@ bool CompositeCursorBitmapToBgraRaw(const uint8_t* cursor_pixels, uint32_t curso
           cursor_w - 1u, static_cast<uint32_t>((rel_x * static_cast<uint64_t>(cursor_w)) /
                                                static_cast<uint64_t>(scaled_w)));
       const uint8_t* spx = crow + static_cast<size_t>(cx) * 4u;
-      const uint32_t a = force_opaque ? 255u : static_cast<uint32_t>(spx[3]);
+      uint8_t sb = 0u;
+      uint8_t sg = 0u;
+      uint8_t sr = 0u;
+      uint32_t a = 255u;
+      if (is_hdr_cursor) {
+        uint32_t b10 = 0u;
+        uint32_t g10 = 0u;
+        uint32_t r10 = 0u;
+        uint8_t a8 = 0xFFu;
+        if (cursor_format == PixelFormat32::kAbgr210Le) {
+          Unpack10BitPixelRaw<true, false>(spx, &b10, &g10, &r10, &a8);
+        } else if (cursor_format == PixelFormat32::kXbgr210Le) {
+          Unpack10BitPixelRaw<true, true>(spx, &b10, &g10, &r10, &a8);
+        } else if (cursor_format == PixelFormat32::kArgb210Le) {
+          Unpack10BitPixelRaw<false, false>(spx, &b10, &g10, &r10, &a8);
+        } else {
+          Unpack10BitPixelRaw<false, true>(spx, &b10, &g10, &r10, &a8);
+        }
+        sb = kLut10To8[b10];
+        sg = kLut10To8[g10];
+        sr = kLut10To8[r10];
+        a = static_cast<uint32_t>(a8);
+      } else {
+        sb = spx[idx_b];
+        sg = spx[1];
+        sr = spx[idx_r];
+        a = force_opaque ? 255u : static_cast<uint32_t>(spx[3]);
+      }
       if (a == 0u) continue;
       uint8_t* dpx = drow + static_cast<size_t>(dx) * 4u;
       if (a == 255u) {
-        dpx[0] = spx[idx_b];
-        dpx[1] = spx[1];
-        dpx[2] = spx[idx_r];
+        dpx[0] = sb;
+        dpx[1] = sg;
+        dpx[2] = sr;
         dpx[3] = 0xFFu;
       } else {
         const uint32_t inv_a = 255u - a;
-        dpx[0] = static_cast<uint8_t>((static_cast<uint32_t>(spx[idx_b]) * a +
-                                       static_cast<uint32_t>(dpx[0]) * inv_a + 127u) /
-                                      255u);
-        dpx[1] = static_cast<uint8_t>((static_cast<uint32_t>(spx[1]) * a +
-                                       static_cast<uint32_t>(dpx[1]) * inv_a + 127u) /
-                                      255u);
-        dpx[2] = static_cast<uint8_t>((static_cast<uint32_t>(spx[idx_r]) * a +
-                                       static_cast<uint32_t>(dpx[2]) * inv_a + 127u) /
-                                      255u);
+        dpx[0] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(sb) * a + static_cast<uint32_t>(dpx[0]) * inv_a + 127u) / 255u);
+        dpx[1] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(sg) * a + static_cast<uint32_t>(dpx[1]) * inv_a + 127u) / 255u);
+        dpx[2] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(sr) * a + static_cast<uint32_t>(dpx[2]) * inv_a + 127u) / 255u);
         dpx[3] = 0xFFu;
       }
     }

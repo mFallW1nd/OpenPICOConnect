@@ -5,9 +5,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "openpico/capture/capture_types.h"
@@ -44,8 +46,62 @@ class IVirtualDisplayBackend {
   virtual void RestoreAllPrivacy() = 0;
 };
 
+// Concrete Linux virtual display backend variants selected by CreateBestVirtualDisplayBackend().
+enum class VirtualDisplayBackendKind : uint32_t {
+  kHeadless = 0,
+  kX11XRandr = 1,
+  kHyprlandHeadless = 2,
+  kSwayHeadless = 3,
+  kWaylandVirtualPortal = 4,
+};
+
+// Snapshot of compositor & portal capabilities used for deterministic backend selection.
+struct VirtualDisplayEnvironment {
+  bool has_wayland = false;
+  bool has_x11 = false;
+  bool has_hyprland_sig = false;
+  bool has_hyprctl = false;
+  bool has_swaysock = false;
+  bool has_swaymsg = false;
+  uint32_t portal_available_source_types = 0;  // Bit 4 = XDG ScreenCast SourceType::Virtual
+  bool has_x11_support = false;
+};
+
+// Subprocess runner hook for compositor CLIs (default executes argv directly via fork+execvp).
+using VirtualDisplayCommandRunner = std::function<bool(
+    const std::vector<std::string>& argv, int timeout_ms, std::string* stdout_out)>;
+
+[[nodiscard]] std::string_view VirtualDisplayBackendName(VirtualDisplayBackendKind kind) noexcept;
+[[nodiscard]] VirtualDisplayBackendKind SelectVirtualDisplayBackendKind(
+    const VirtualDisplayEnvironment& env) noexcept;
+
+// Pure Hyprland & Sway command builders and output-diff parsers (unit-testable without live WMs).
+[[nodiscard]] std::string MakeHyprlandVirtualOutputName(uint32_t slot_index);
+[[nodiscard]] std::vector<std::string> BuildHyprctlCreateOutputArgs(std::string_view output_name);
+[[nodiscard]] std::vector<std::string> BuildHyprctlMonitorRuleArgs(
+    std::string_view output_name, uint32_t width, uint32_t height, uint32_t fps, double scale,
+    std::optional<std::pair<int32_t, int32_t>> position = std::nullopt);
+[[nodiscard]] std::vector<std::string> BuildHyprctlRemoveOutputArgs(std::string_view output_name);
+
+[[nodiscard]] std::vector<std::string> BuildSwayCreateOutputArgs();
+[[nodiscard]] std::vector<std::string> BuildSwayGetOutputsArgs();
+[[nodiscard]] std::vector<std::string> BuildSwayResolutionArgs(std::string_view output_name,
+                                                               uint32_t width, uint32_t height,
+                                                               uint32_t fps);
+[[nodiscard]] std::vector<std::string> BuildSwayScaleArgs(std::string_view output_name,
+                                                          double scale);
+[[nodiscard]] std::vector<std::string> BuildSwayPositionArgs(std::string_view output_name,
+                                                             int32_t x, int32_t y);
+[[nodiscard]] std::vector<std::string> BuildSwayUnplugArgs(std::string_view output_name);
+[[nodiscard]] std::vector<std::string> ExtractSwayHeadlessOutputNames(
+    std::string_view sway_outputs_json);
+[[nodiscard]] std::optional<std::string> FindNewlyCreatedSwayHeadlessOutput(
+    const std::vector<std::string>& before, const std::vector<std::string>& after);
+
 [[nodiscard]] std::unique_ptr<IVirtualDisplayBackend> CreateHeadlessVirtualDisplayBackend();
 [[nodiscard]] std::unique_ptr<IVirtualDisplayBackend> CreateX11VirtualDisplayBackend();
+[[nodiscard]] std::unique_ptr<IVirtualDisplayBackend> CreateWaylandVirtualDisplayBackend(
+    VirtualDisplayBackendKind kind, VirtualDisplayCommandRunner command_runner = {});
 [[nodiscard]] std::unique_ptr<IVirtualDisplayBackend> CreateBestVirtualDisplayBackend();
 
 // Pure-geometry multi-monitor layout normalizer matching psdc::NormalizeDisplays (WP-7 §5.2).
