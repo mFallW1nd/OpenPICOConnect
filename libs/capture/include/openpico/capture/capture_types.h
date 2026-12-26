@@ -19,6 +19,7 @@ inline constexpr int32_t kCaptureFpsHeadroom = 5;
 inline constexpr uint32_t kMaxPhysicalDisplayRefreshHz = 90;
 inline constexpr uint32_t kVirtualDisplayMaxWidth = 5760;
 inline constexpr uint32_t kVirtualDisplayMaxHeight = 3240;
+inline constexpr uint32_t kCaptureMaxDimension = 5760;
 inline constexpr std::string_view kVirtualDisplayNamePrefix = "PICO Streaming Display ";
 
 // Display object types matching WP-7 §4.6.

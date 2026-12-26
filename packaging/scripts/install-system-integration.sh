@@ -121,7 +121,21 @@ if [[ "${INSTALL_UDEV}" -eq 1 ]]; then
     exit 1
   fi
   UDEV_DST="/etc/udev/rules.d/99-pico-vr.rules"
-  if [[ "${EUID}" -eq 0 ]]; then
+  SYSTEM_DEB_UDEV="/usr/lib/udev/rules.d/99-pico-vr.rules"
+  if [[ -f "${SYSTEM_DEB_UDEV}" && ! -f "${UDEV_DST}" ]]; then
+    echo "Note: ${SYSTEM_DEB_UDEV} already installed by package; skipping duplicate ${UDEV_DST}."
+    if command -v udevadm >/dev/null 2>&1; then
+      if [[ "${EUID}" -eq 0 ]]; then
+        run_cmd udevadm control --reload-rules
+        run_cmd udevadm trigger --subsystem-match=usb
+        run_cmd udevadm trigger --subsystem-match=misc --sysname-match=uinput
+      elif command -v sudo >/dev/null 2>&1; then
+        run_cmd sudo udevadm control --reload-rules
+        run_cmd sudo udevadm trigger --subsystem-match=usb
+        run_cmd sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
+      fi
+    fi
+  elif [[ "${EUID}" -eq 0 ]]; then
     run_cmd install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd udevadm control --reload-rules
@@ -157,7 +171,9 @@ if [[ "${INSTALL_USER_FILES}" -eq 1 ]]; then
   USER_DESKTOP_DST="${USER_APPS_DIR}/openpico-connect.desktop"
   USER_ICON_DST="${USER_ICON_DIR}/openpico-connect.svg"
 
-  if [[ -n "${BUILD_DIR}" && -f "${BUILD_DIR}/packaging/openpico-server.service" ]]; then
+  if [[ "${PREFIX%/}" == "/usr" && -f "/usr/lib/systemd/user/openpico-server.service" ]]; then
+    echo "Note: /usr/lib/systemd/user/openpico-server.service already installed; skipping user shadow copy."
+  elif [[ -n "${BUILD_DIR}" && -f "${BUILD_DIR}/packaging/openpico-server.service" ]]; then
     run_cmd install -Dm644 "${BUILD_DIR}/packaging/openpico-server.service" "${USER_UNIT_DST}"
   elif [[ -f "${SERVICE_TMPL}" ]]; then
     render_template "${SERVICE_TMPL}" "${USER_UNIT_DST}"
@@ -169,7 +185,9 @@ if [[ "${INSTALL_USER_FILES}" -eq 1 ]]; then
     exit 1
   fi
 
-  if [[ -n "${BUILD_DIR}" && -f "${BUILD_DIR}/packaging/openpico-connect.desktop" ]]; then
+  if [[ "${PREFIX%/}" == "/usr" && -f "/usr/share/applications/openpico-connect.desktop" ]]; then
+    echo "Note: /usr/share/applications/openpico-connect.desktop already installed; skipping user shadow copy."
+  elif [[ -n "${BUILD_DIR}" && -f "${BUILD_DIR}/packaging/openpico-connect.desktop" ]]; then
     run_cmd install -Dm644 "${BUILD_DIR}/packaging/openpico-connect.desktop" "${USER_DESKTOP_DST}"
   elif [[ -f "${DESKTOP_TMPL}" ]]; then
     render_template "${DESKTOP_TMPL}" "${USER_DESKTOP_DST}"
@@ -181,7 +199,9 @@ if [[ "${INSTALL_USER_FILES}" -eq 1 ]]; then
     exit 1
   fi
 
-  if [[ -f "${ICON_SRC}" ]]; then
+  if [[ "${PREFIX%/}" == "/usr" && -f "/usr/share/icons/hicolor/scalable/apps/openpico-connect.svg" ]]; then
+    echo "Note: system icon already installed; skipping user shadow copy."
+  elif [[ -f "${ICON_SRC}" ]]; then
     run_cmd install -Dm644 "${ICON_SRC}" "${USER_ICON_DST}"
   fi
 

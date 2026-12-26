@@ -538,6 +538,9 @@ json DesktopOrchestrator::FormatDisplayInfo(const CaptureObject& obj) {
 }
 
 bool DesktopOrchestrator::Start(int64_t now_ms) {
+  bool clipboard_enabled = false;
+  bool saved_dark_theme = false;
+  std::string saved_language = "zh-Hans-CN";
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (started_) {
@@ -552,9 +555,20 @@ bool DesktopOrchestrator::Start(int64_t now_ms) {
     const std::string saved_version = settings_store_->LoadVersion();
     first_install_flag_ = (saved_version != config_.app_version);
     close_to_tray_prompt_eligible_ = first_install_flag_;
+    perf_panel_enabled_ = JsonBoolField(settings_["game"], "performancePanel", false);
+    clipboard_enabled = JsonBoolField(settings_["desktop"], "clipboard", false);
+    saved_language = JsonStringField(settings_["general"], "language", "zh-Hans-CN");
+    saved_dark_theme = (JsonStringField(settings_["general"], "theme", "light") == "dark");
     detect_results_ = settings_store_->LoadDetectResults();
     controller_pose_ = settings_store_->LoadControllerPose();
     started_ = true;
+  }
+
+  const bool steamvr_running =
+      service_supervisor_ ? service_supervisor_->CheckSteamVrRunning() : false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    (void)SyncSteamVrSnapshotLocked(steamvr_running);
   }
 
   std::string gpu_model;
@@ -582,6 +596,7 @@ bool DesktopOrchestrator::Start(int64_t now_ms) {
   if (core_adapter_) {
     const std::string log_prefix = (config_.log_dir / "connect_core").string();
     init_rc = core_adapter_->Initialize(this, log_prefix);
+    core_adapter_->SetClipboardSyncEnabled(clipboard_enabled);
   }
   if (init_rc != 0) {
     spdlog::warn("DesktopOrchestrator: core_adapter_->Initialize returned {}", init_rc);
@@ -592,6 +607,8 @@ bool DesktopOrchestrator::Start(int64_t now_ms) {
     svc = service_supervisor_->ProbeServiceStatus();
   }
   if (ui_sink_) {
+    ui_sink_->OnLanguageChanged(saved_language);
+    ui_sink_->OnThemeBackgroundChanged(saved_dark_theme);
     ui_sink_->EmitIpcEvent("set-service-state",
                            json::array({{
                                {"serviceStatus", svc.service_status},
@@ -653,6 +670,8 @@ void DesktopOrchestrator::Shutdown() {
     hmd_connected_ = false;
     streaming_active_ = false;
     steamvr_streaming_ = false;
+    steamvr_was_running_ = false;
+    steamvr_launch_config_.reset();
     active_capture_ids_.clear();
   }
 }
@@ -964,14 +983,7 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
     json snap;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const std::string res = JsonStringField(settings_["game"], "resolution", "ultra");
-      const int32_t br = JsonIntField(settings_["game"]["bitrate"], res, 100);
-      snap = {
-          {"resolution", res},
-          {"bitrate", br},
-          {"codec", JsonStringField(settings_["game"], "codec", "hevc")},
-          {"bitDepth", JsonIntField(settings_["game"], "bitDepth", 8)},
-      };
+      snap = SyncSteamVrSnapshotLocked(running);
     }
     return {true, {{"processExists", running}, {"defaultStreamingConfig", snap}}, ""};
   }
@@ -1238,36 +1250,36 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
     const bool enabled =
         args_array.is_array() && !args_array.empty() && args_array[0].is_boolean() &&
         args_array[0].get<bool>();
+    const bool applied = ApplyPrivacyToPhysicalDisplays(enabled);
+    const bool effective = enabled && applied;
     json settings_copy;
+    json desktop_wire;
     bool logged_in = false;
     bool guest_mode = true;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      privacy_mode_active_ = enabled;
-      settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, enabled);
+      privacy_mode_active_ = effective;
+      settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, effective);
       (void)settings_store_->SaveSettings(settings_);
       settings_copy = settings_;
+      desktop_wire = SettingsStore::BuildDesktopConfigWire(settings_);
       logged_in = logged_in_;
       guest_mode = guest_mode_;
     }
-    if (core_adapter_) {
-      const auto displays = core_adapter_->GetCaptureObjectList();
-      for (const auto& d : displays) {
-        if (!d.dead && d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
-          (void)core_adapter_->SetPrivacyForDisplay(d.id, enabled ? 1 : 0);
-        }
-      }
-    }
+    PushChangeConfig({{"desktop", desktop_wire}});
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("set-settings-state",
                              json::array({settings_copy, logged_in, guest_mode}));
     }
-    return {true, enabled, ""};
+    return {true, effective, ""};
   }
 
   if (channel == "linux:get-diagnostics") {
     RefreshCachedCodecSupport(/*force_refresh=*/true);
     json diag = service_supervisor_ ? service_supervisor_->ProbeLinuxDiagnostics() : json::object();
+    const bool render_node_exists = service_supervisor_
+                                        ? service_supervisor_->HasDrmRenderNode()
+                                        : LinuxServiceSupervisor::HasAnyDrmRenderNode();
     if (core_adapter_) {
       capture::CodecSupportReport report{};
       std::string gpu_model;
@@ -1281,7 +1293,7 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
         hevc10 = cached_hevc10_supported_;
       }
       const auto flags = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
-          report, gpu_model, /*render_node_exists=*/true);
+          report, gpu_model, render_node_exists);
       if (!diag.contains("encoders") || !diag["encoders"].is_object()) {
         diag["encoders"] = json::object();
       }
@@ -1323,8 +1335,10 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     bool perf_panel = false;
     bool close_modal_eligible = false;
     bool hmd_connected = false;
+    bool dark_theme = false;
     int32_t hmd_conn_type = 0;
     std::string hmd_name;
+    std::string saved_language = "zh-Hans-CN";
     json bones;
     ControllerPose pose;
     {
@@ -1336,6 +1350,8 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       hmd_connected = hmd_connected_;
       hmd_conn_type = hmd_state_.connection_type;
       hmd_name = hmd_state_.device_name;
+      saved_language = JsonStringField(settings_["general"], "language", "zh-Hans-CN");
+      dark_theme = (JsonStringField(settings_["general"], "theme", "light") == "dark");
       bones = bone_settings_;
       pose = controller_pose_.left;
     }
@@ -1344,6 +1360,8 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       svc = service_supervisor_->ProbeServiceStatus();
     }
     if (ui_sink_) {
+      ui_sink_->OnLanguageChanged(saved_language);
+      ui_sink_->OnThemeBackgroundChanged(dark_theme);
       ui_sink_->EmitIpcEvent("set-close-type-modal-state", json::array({close_modal_eligible}));
       ui_sink_->EmitIpcEvent("update-account-info", json::array({logged_in, nullptr, guest_mode}));
       ui_sink_->EmitIpcEvent("set-login-reminder-state", json::array({logged_in, guest_mode}));
@@ -1433,6 +1451,21 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
   if (channel == "window-start-drag") {
     if (ui_sink_) {
       ui_sink_->OnWindowCommand(ShellWindowCommand::kStartWindowDrag);
+    }
+    return;
+  }
+
+  if (channel == "set-theme-background") {
+    bool dark = false;
+    if (args_array.is_array() && !args_array.empty()) {
+      if (args_array[0].is_string()) {
+        dark = (args_array[0].get<std::string>() == "dark");
+      } else if (args_array[0].is_boolean()) {
+        dark = args_array[0].get<bool>();
+      }
+    }
+    if (ui_sink_) {
+      ui_sink_->OnThemeBackgroundChanged(dark);
     }
     return;
   }
@@ -1725,28 +1758,41 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_string()) {
       const std::string mode = args_array[0].get<std::string>();
       if (mode == "public" || mode == "private") {
+        json connect_wire;
         {
           std::lock_guard<std::mutex> lock(mutex_);
           discovery_mode_ = mode;
           (void)settings_store_->SaveDiscoveryMode(mode);
+          connect_wire =
+              SettingsStore::BuildConnectConfigWire(settings_, guest_mode_, "", discovery_mode_);
         }
-        PushChangeConfig({{"connect", {{"discoveryMode", mode}}}});
+        PushChangeConfig({{"connect", connect_wire}});
       }
     }
     return;
   }
 
-  if (channel == "update-perf-panel-state") {
+  if (channel == "update-perf-panel-state" || channel == "set-perf-panel") {
     const bool enabled = args_array.is_array() && !args_array.empty() &&
                          args_array[0].is_boolean() && args_array[0].get<bool>();
     json game_wire;
+    json settings_copy;
+    bool logged_in = false;
+    bool guest_mode = true;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       perf_panel_enabled_ = enabled;
+      settings_ = SettingsStore::ApplyMutation(settings_, "game", {"performancePanel"}, enabled);
+      (void)settings_store_->SaveSettings(settings_);
+      settings_copy = settings_;
+      logged_in = logged_in_;
+      guest_mode = guest_mode_;
       game_wire = SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_);
     }
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("set-perf-panel-state", json::array({enabled}));
+      ui_sink_->EmitIpcEvent("set-settings-state",
+                             json::array({settings_copy, logged_in, guest_mode}));
     }
     PushChangeConfig({{"game", game_wire}});
     return;
@@ -1783,6 +1829,14 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     json change_payload = json::object();
     bool privacy_changed = false;
     bool new_privacy = false;
+    bool clipboard_changed = false;
+    bool new_clipboard = false;
+    bool perf_panel_changed = false;
+    bool new_perf_panel = false;
+    bool theme_changed = false;
+    bool new_dark_theme = false;
+    bool lang_changed = false;
+    std::string new_language;
     bool autostart_changed = false;
     bool new_autostart = false;
     {
@@ -1794,10 +1848,17 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       (void)settings_store_->SaveSettings(settings_);
 
       if (section == "game" || section == "lab") {
+        if (section == "game" && key_path.size() == 1 && key_path[0] == "performancePanel") {
+          perf_panel_enabled_ = JsonBoolField(settings_["game"], "performancePanel", false);
+          perf_panel_changed = true;
+          new_perf_panel = perf_panel_enabled_;
+        }
         change_payload["game"] =
             SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_);
       } else if (section == "desktop") {
         change_payload["desktop"] = SettingsStore::BuildDesktopConfigWire(settings_);
+        clipboard_changed = true;
+        new_clipboard = JsonBoolField(settings_["desktop"], "clipboard", false);
         if (key_path.size() == 1 && key_path[0] == "privacyMode") {
           privacy_changed = true;
           new_privacy = JsonBoolField(settings_["desktop"], "privacyMode", false);
@@ -1806,28 +1867,61 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       } else if (section == "audio") {
         change_payload["audio"] = SettingsStore::BuildAudioConfigWire(settings_);
       } else if (section == "general") {
-        change_payload["connect"] = SettingsStore::BuildConnectConfigWire(settings_, guest_mode_);
+        change_payload["connect"] =
+            SettingsStore::BuildConnectConfigWire(settings_, guest_mode_, "", discovery_mode_);
         if (key_path.size() == 1 &&
             (key_path[0] == "loginItem" || key_path[0] == "launchOnStartup") &&
             value.is_boolean()) {
           autostart_changed = true;
           new_autostart = value.get<bool>();
+        } else if (key_path.size() == 1 && key_path[0] == "theme") {
+          theme_changed = true;
+          new_dark_theme = (JsonStringField(settings_["general"], "theme", "light") == "dark");
+        } else if (key_path.size() == 1 && key_path[0] == "language") {
+          lang_changed = true;
+          new_language = JsonStringField(settings_["general"], "language", "zh-Hans-CN");
         }
       }
     }
     if (autostart_changed) {
       ApplyAutostartDesktopEntry(new_autostart);
     }
-    if (!change_payload.empty()) {
-      PushChangeConfig(change_payload);
+    if (clipboard_changed && core_adapter_) {
+      core_adapter_->SetClipboardSyncEnabled(new_clipboard);
     }
-    if (privacy_changed && core_adapter_) {
-      const auto displays = core_adapter_->GetCaptureObjectList();
-      for (const auto& d : displays) {
-        if (!d.dead && d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
-          (void)core_adapter_->SetPrivacyForDisplay(d.id, new_privacy ? 1 : 0);
+    if (theme_changed && ui_sink_) {
+      ui_sink_->OnThemeBackgroundChanged(new_dark_theme);
+    }
+    if (lang_changed && ui_sink_) {
+      ui_sink_->OnLanguageChanged(new_language);
+    }
+    if (perf_panel_changed && ui_sink_) {
+      ui_sink_->EmitIpcEvent("set-perf-panel-state", json::array({new_perf_panel}));
+    }
+    if (privacy_changed) {
+      const bool applied = ApplyPrivacyToPhysicalDisplays(new_privacy);
+      if (new_privacy && !applied) {
+        json reverted_settings;
+        bool logged_in = false;
+        bool guest_mode = true;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          privacy_mode_active_ = false;
+          settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, false);
+          (void)settings_store_->SaveSettings(settings_);
+          change_payload["desktop"] = SettingsStore::BuildDesktopConfigWire(settings_);
+          reverted_settings = settings_;
+          logged_in = logged_in_;
+          guest_mode = guest_mode_;
+        }
+        if (ui_sink_) {
+          ui_sink_->EmitIpcEvent("set-settings-state",
+                                 json::array({reverted_settings, logged_in, guest_mode}));
         }
       }
+    }
+    if (!change_payload.empty()) {
+      PushChangeConfig(change_payload);
     }
     return;
   }
@@ -1840,10 +1934,19 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     json settings_copy;
     bool logged_in = false;
     bool guest_mode = true;
+    bool perf_panel = false;
+    bool clipboard_enabled = false;
+    bool dark_theme = false;
+    std::string language = "zh-Hans-CN";
     {
       std::lock_guard<std::mutex> lock(mutex_);
       settings_ = SettingsStore::ValidateAndNormalizeSettings(args_array[0]);
       (void)settings_store_->SaveSettings(settings_);
+      perf_panel_enabled_ = JsonBoolField(settings_["game"], "performancePanel", false);
+      perf_panel = perf_panel_enabled_;
+      clipboard_enabled = JsonBoolField(settings_["desktop"], "clipboard", false);
+      dark_theme = (JsonStringField(settings_["general"], "theme", "light") == "dark");
+      language = JsonStringField(settings_["general"], "language", "zh-Hans-CN");
       settings_copy = settings_;
       logged_in = logged_in_;
       guest_mode = guest_mode_;
@@ -1851,11 +1954,18 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
           {"game", SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_)},
           {"desktop", SettingsStore::BuildDesktopConfigWire(settings_)},
           {"audio", SettingsStore::BuildAudioConfigWire(settings_)},
-          {"connect", SettingsStore::BuildConnectConfigWire(settings_, guest_mode_)},
+          {"connect",
+           SettingsStore::BuildConnectConfigWire(settings_, guest_mode_, "", discovery_mode_)},
       };
+    }
+    if (core_adapter_) {
+      core_adapter_->SetClipboardSyncEnabled(clipboard_enabled);
     }
     PushChangeConfig(change_payload);
     if (ui_sink_) {
+      ui_sink_->OnLanguageChanged(language);
+      ui_sink_->OnThemeBackgroundChanged(dark_theme);
+      ui_sink_->EmitIpcEvent("set-perf-panel-state", json::array({perf_panel}));
       ui_sink_->EmitIpcEvent("set-settings-state",
                              json::array({settings_copy, logged_in, guest_mode}));
     }
@@ -1889,6 +1999,9 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
         guest_mode = guest_mode_;
       }
       if (ui_sink_) {
+        const std::string normalized_lang =
+            JsonStringField(settings_copy["general"], "language", "zh-Hans-CN");
+        ui_sink_->OnLanguageChanged(normalized_lang);
         ui_sink_->EmitIpcEvent("change-language",
                                json::array({settings_copy["general"]["language"]}));
         ui_sink_->EmitIpcEvent("set-settings-state",
@@ -1914,13 +2027,9 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     json snap;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const std::string res = JsonStringField(settings_["game"], "resolution", "ultra");
-      snap = {
-          {"resolution", res},
-          {"bitrate", JsonIntField(settings_["game"]["bitrate"], res, 100)},
-          {"codec", JsonStringField(settings_["game"], "codec", "hevc")},
-          {"bitDepth", JsonIntField(settings_["game"], "bitDepth", 8)},
-      };
+      snap = BuildCurrentSteamVrConfigSnapshotLocked();
+      steamvr_launch_config_ = snap;
+      steamvr_was_running_ = true;
     }
     const json cmd = {{"command", "restart_steamvr"}, {"action", "restart_steamvr"}};
     SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
@@ -2057,6 +2166,8 @@ void DesktopOrchestrator::OnConnectToService(int32_t err, std::string_view clien
   json settings_copy;
   json bones_copy;
   bool guest_mode = true;
+  bool clipboard_enabled = false;
+  std::string discovery_mode = "public";
   std::string gpu_model;
   std::string cpu_model;
   {
@@ -2067,10 +2178,15 @@ void DesktopOrchestrator::OnConnectToService(int32_t err, std::string_view clien
     settings_copy = settings_;
     bones_copy = bone_settings_;
     guest_mode = guest_mode_;
+    clipboard_enabled = JsonBoolField(settings_["desktop"], "clipboard", false);
+    discovery_mode = discovery_mode_;
     gpu_model = cached_gpu_model_;
     cpu_model = cached_cpu_model_;
   }
 
+  if (core_adapter_) {
+    core_adapter_->SetClipboardSyncEnabled(clipboard_enabled);
+  }
   if (ui_sink_) {
     ui_sink_->EmitIpcEvent("set-service-state",
                            json::array({{{"serviceStatus", 0},
@@ -2080,7 +2196,8 @@ void DesktopOrchestrator::OnConnectToService(int32_t err, std::string_view clien
   const auto vds = settings_store_->LoadVirtualDisplays("0");
   const int32_t mem_gb = service_supervisor_ ? service_supervisor_->GetTotalMemoryGb() : 16;
   const json init_evt = SettingsStore::BuildInitializeInfoEvent(
-      settings_copy, bones_copy, vds, guest_mode, "", "Linux", cpu_model, mem_gb, gpu_model);
+      settings_copy, bones_copy, vds, guest_mode, "", "Linux", cpu_model, mem_gb, gpu_model,
+      discovery_mode);
   SendJsonEventThroughQueue("InitializePICOConnectInfoEvent", init_evt);
 
   if (core_adapter_) {
@@ -2359,6 +2476,15 @@ void DesktopOrchestrator::OnUpdateGpuUtilization(const GPUUtilization& util) {
 
 void DesktopOrchestrator::OnUpdateClipboard(std::string_view mime, std::string_view /*tag*/,
                                             const uint8_t* /*data*/, size_t len) {
+  bool clipboard_enabled = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    clipboard_enabled = JsonBoolField(settings_["desktop"], "clipboard", false);
+  }
+  if (!clipboard_enabled) {
+    spdlog::trace("DesktopOrchestrator: ignoring clipboard update while desktop.clipboard=false");
+    return;
+  }
   // CoreHandler::OnClipboardUpdate fires on remote HMD -> PC updates after already writing
   // the host clipboard with echo suppression; never echo remote updates back to the HMD.
   spdlog::debug("DesktopOrchestrator: remote clipboard update mime='{}' bytes={}", mime, len);
@@ -2528,21 +2654,17 @@ void DesktopOrchestrator::HandleSetPrivacyModeRequest(const json& req) {
     if (display_id != 0) {
       ok = core_adapter_->SetPrivacyForDisplay(display_id, privacy_mode);
     } else {
-      const auto displays = core_adapter_->GetCaptureObjectList();
-      for (const auto& d : displays) {
-        if (!d.dead && d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
-          ok = core_adapter_->SetPrivacyForDisplay(d.id, privacy_mode) && ok;
-        }
-      }
+      ok = ApplyPrivacyToPhysicalDisplays(enabled);
     }
   }
+  const bool effective = enabled && ok;
   json settings_copy;
   bool logged_in = false;
   bool guest_mode = true;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    privacy_mode_active_ = enabled;
-    settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, enabled);
+    privacy_mode_active_ = effective;
+    settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, effective);
     (void)settings_store_->SaveSettings(settings_);
     settings_copy = settings_;
     logged_in = logged_in_;
@@ -2555,7 +2677,7 @@ void DesktopOrchestrator::HandleSetPrivacyModeRequest(const json& req) {
   SendJsonEventThroughQueue("SetPrivacyModeResponse",
                             {{"request_id", request_id},
                              {"result", MakeProtoResult(ok)},
-                             {"privacy_mode", privacy_mode}});
+                             {"privacy_mode", effective ? privacy_mode : 0}});
 }
 
 void DesktopOrchestrator::HandleStartDisplayDetectRequest(const json& req) {
@@ -3109,13 +3231,7 @@ void DesktopOrchestrator::HandleUpdateSteamVrStateEvent(const json& req) {
   json snap;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::string res = JsonStringField(settings_["game"], "resolution", "ultra");
-    snap = {
-        {"resolution", res},
-        {"bitrate", JsonIntField(settings_["game"]["bitrate"], res, 100)},
-        {"codec", JsonStringField(settings_["game"], "codec", "hevc")},
-        {"bitDepth", JsonIntField(settings_["game"], "bitDepth", 8)},
-    };
+    snap = SyncSteamVrSnapshotLocked(running);
   }
   if (ui_sink_) {
     ui_sink_->EmitIpcEvent("set-restart-button-state", json::array({running, snap}));
@@ -3151,13 +3267,19 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
   bool logged_in = false;
   bool guest_mode = true;
   bool changed = false;
+  bool clipboard_changed = false;
+  bool new_clipboard = false;
+  bool perf_panel_changed = false;
+  bool new_perf_panel = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (contents.contains("desktop") && contents["desktop"].is_object()) {
       const json& d = contents["desktop"];
       if (d.contains("clipboard") && d["clipboard"].is_boolean()) {
+        new_clipboard = d["clipboard"].get<bool>();
+        clipboard_changed = true;
         settings_ =
-            SettingsStore::ApplyMutation(settings_, "desktop", {"clipboard"}, d["clipboard"]);
+            SettingsStore::ApplyMutation(settings_, "desktop", {"clipboard"}, new_clipboard);
         changed = true;
       }
       if (d.contains("privacyMode") && d["privacyMode"].is_boolean()) {
@@ -3180,7 +3302,12 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
     if (contents.contains("game") && contents["game"].is_object()) {
       const json& g = contents["game"];
       if (g.contains("performancePanel") && g["performancePanel"].is_boolean()) {
-        perf_panel_enabled_ = g["performancePanel"].get<bool>();
+        new_perf_panel = g["performancePanel"].get<bool>();
+        perf_panel_enabled_ = new_perf_panel;
+        perf_panel_changed = true;
+        settings_ = SettingsStore::ApplyMutation(settings_, "game", {"performancePanel"},
+                                                 new_perf_panel);
+        changed = true;
       }
     }
     if (changed) {
@@ -3189,6 +3316,12 @@ void DesktopOrchestrator::HandleIncomingChangeConfigEvent(const json& req) {
     settings_copy = settings_;
     logged_in = logged_in_;
     guest_mode = guest_mode_;
+  }
+  if (clipboard_changed && core_adapter_) {
+    core_adapter_->SetClipboardSyncEnabled(new_clipboard);
+  }
+  if (perf_panel_changed && ui_sink_) {
+    ui_sink_->EmitIpcEvent("set-perf-panel-state", json::array({new_perf_panel}));
   }
   if (changed && ui_sink_) {
     ui_sink_->EmitIpcEvent("set-settings-state",
@@ -3385,6 +3518,8 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
   json change_payload;
   bool ft_enabled = false;
   bool dpvr_enabled = false;
+  bool want_privacy = false;
+  bool clipboard_enabled = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     hmd_connected_ = true;
@@ -3415,6 +3550,8 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
 
     ft_enabled = ComputeFaceTrackingEnabledLocked();
     dpvr_enabled = (req.connection_type == 4);
+    want_privacy = JsonBoolField(settings_["desktop"], "privacyMode", false);
+    clipboard_enabled = JsonBoolField(settings_["desktop"], "clipboard", false);
     json game_cfg = SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_);
     game_cfg["bodyTracker"] = SettingsStore::BuildBodyTrackerWire(bone_settings_);
     change_payload = {
@@ -3422,6 +3559,34 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
         {"desktop", SettingsStore::BuildDesktopConfigWire(settings_)},
         {"audio", SettingsStore::BuildAudioConfigWire(settings_)},
     };
+  }
+
+  if (core_adapter_) {
+    core_adapter_->SetClipboardSyncEnabled(clipboard_enabled);
+  }
+  if (want_privacy) {
+    const bool applied = ApplyPrivacyToPhysicalDisplays(true);
+    json reverted_settings;
+    bool logged_in = false;
+    bool guest_mode = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (applied) {
+        privacy_mode_active_ = true;
+      } else {
+        privacy_mode_active_ = false;
+        settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, false);
+        (void)settings_store_->SaveSettings(settings_);
+        change_payload["desktop"] = SettingsStore::BuildDesktopConfigWire(settings_);
+        reverted_settings = settings_;
+        logged_in = logged_in_;
+        guest_mode = guest_mode_;
+      }
+    }
+    if (!applied && ui_sink_) {
+      ui_sink_->EmitIpcEvent("set-settings-state",
+                             json::array({reverted_settings, logged_in, guest_mode}));
+    }
   }
 
   if (ui_sink_) {
@@ -3509,19 +3674,40 @@ void DesktopOrchestrator::RunDisconnectCleanup() {
 }
 
 void DesktopOrchestrator::RestoreDisplaysAfterSession() {
-  if (!core_adapter_) {
-    return;
+  if (core_adapter_) {
+    const auto displays = core_adapter_->GetCaptureObjectList();
+    for (const auto& d : displays) {
+      if (d.dead) {
+        continue;
+      }
+      if (d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
+        (void)core_adapter_->SetPrivacyForDisplay(d.id, 0);
+      } else if (d.type == static_cast<int32_t>(capture::DisplayType::kVirtual)) {
+        core_adapter_->RemoveVirtualDisplay(d.id);
+      }
+    }
   }
-  const auto displays = core_adapter_->GetCaptureObjectList();
-  for (const auto& d : displays) {
-    if (d.dead) {
-      continue;
+  bool emit_settings = false;
+  json settings_copy;
+  bool logged_in = false;
+  bool guest_mode = true;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    privacy_mode_active_ = false;
+    if (!shutting_down_ && JsonBoolField(settings_["desktop"], "privacyMode", false)) {
+      settings_ = SettingsStore::ApplyMutation(settings_, "desktop", {"privacyMode"}, false);
+      if (settings_store_) {
+        (void)settings_store_->SaveSettings(settings_);
+      }
+      settings_copy = settings_;
+      logged_in = logged_in_;
+      guest_mode = guest_mode_;
+      emit_settings = true;
     }
-    if (d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
-      (void)core_adapter_->SetPrivacyForDisplay(d.id, 0);
-    } else if (d.type == static_cast<int32_t>(capture::DisplayType::kVirtual)) {
-      core_adapter_->RemoveVirtualDisplay(d.id);
-    }
+  }
+  if (emit_settings && ui_sink_) {
+    ui_sink_->EmitIpcEvent("set-settings-state",
+                           json::array({settings_copy, logged_in, guest_mode}));
   }
 }
 
@@ -3536,7 +3722,8 @@ void DesktopOrchestrator::PushConnectVerificationConfig() {
   json connect_wire;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    connect_wire = SettingsStore::BuildConnectConfigWire(settings_, guest_mode_);
+    connect_wire =
+        SettingsStore::BuildConnectConfigWire(settings_, guest_mode_, "", discovery_mode_);
   }
   PushChangeConfig({{"connect", connect_wire}});
 }
@@ -3683,13 +3870,60 @@ void DesktopOrchestrator::RefreshCachedCodecSupport(bool force_refresh) {
   if (core_adapter_) {
     report = core_adapter_->ProbeHardwareCodecs();
   }
+  const bool render_node_exists = service_supervisor_
+                                      ? service_supervisor_->HasDrmRenderNode()
+                                      : LinuxServiceSupervisor::HasAnyDrmRenderNode();
   const auto enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
-      report, gpu_model, /*render_node_exists=*/true);
+      report, gpu_model, render_node_exists);
   std::lock_guard<std::mutex> lock(mutex_);
   cached_codec_report_ = std::move(report);
   cached_av1_supported_ = enc.av1;
   cached_hevc10_supported_ = enc.hevc10;
   codec_probe_cached_ = true;
+}
+
+json DesktopOrchestrator::BuildCurrentSteamVrConfigSnapshotLocked() const {
+  const std::string res = JsonStringField(settings_["game"], "resolution", "ultra");
+  return {
+      {"resolution", res},
+      {"bitrate", JsonIntField(settings_["game"]["bitrate"], res, 100)},
+      {"codec", JsonStringField(settings_["game"], "codec", "hevc")},
+      {"bitDepth", JsonIntField(settings_["game"], "bitDepth", 8)},
+  };
+}
+
+json DesktopOrchestrator::SyncSteamVrSnapshotLocked(bool running) {
+  if (running) {
+    if (!steamvr_was_running_ || !steamvr_launch_config_.has_value()) {
+      steamvr_launch_config_ = BuildCurrentSteamVrConfigSnapshotLocked();
+    }
+    steamvr_was_running_ = true;
+    return *steamvr_launch_config_;
+  }
+  steamvr_was_running_ = false;
+  steamvr_launch_config_.reset();
+  return BuildCurrentSteamVrConfigSnapshotLocked();
+}
+
+bool DesktopOrchestrator::ApplyPrivacyToPhysicalDisplays(bool enabled) {
+  if (!core_adapter_) {
+    return !enabled;
+  }
+  const auto displays = core_adapter_->GetCaptureObjectList();
+  size_t physical_count = 0;
+  size_t applied_count = 0;
+  for (const auto& d : displays) {
+    if (!d.dead && d.type == static_cast<int32_t>(capture::DisplayType::kPhysical)) {
+      ++physical_count;
+      if (core_adapter_->SetPrivacyForDisplay(d.id, enabled ? 1 : 0)) {
+        ++applied_count;
+      }
+    }
+  }
+  if (!enabled) {
+    return true;
+  }
+  return physical_count == 0 || applied_count > 0;
 }
 
 std::filesystem::path DesktopOrchestrator::ResolveAutostartDesktopPath() const {

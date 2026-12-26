@@ -75,5 +75,13 @@ if(OPENPICO_BUILD_TESTS)
   )
 
   openpico_configure_target(openpico_desktop_shell_test)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # tests/orchestrator_and_ipc_test.cc includes Boost.Asio local_stream_transport.h for
+    # MiniLocalRpcServer; GCC 15 -O2/-O3 emits a false-positive -Wnull-dereference inside
+    # boost/asio/io_context.hpp:872. Scope strictly to this single test TU in non-Debug builds.
+    set_source_files_properties(tests/orchestrator_and_ipc_test.cc PROPERTIES
+      COMPILE_OPTIONS $<$<NOT:$<CONFIG:Debug>>:-Wno-null-dereference>
+    )
+  endif()
   openpico_discover_tests(openpico_desktop_shell_test TEST_PREFIX "desktop_shell.")
 endif()

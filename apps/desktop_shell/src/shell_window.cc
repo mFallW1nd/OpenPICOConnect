@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <utility>
@@ -42,6 +43,10 @@ ShellWindow::~ShellWindow() {
 }
 
 int ShellWindow::Run(int argc, char** argv) {
+  if (!options_.offscreen) {
+    // Match StartupWMClass=openpico-connect in openpico-connect.desktop for GNOME/Wayland dock.
+    g_set_prgname("openpico-connect");
+  }
   const std::string app_id =
       options_.offscreen ? "org.openpicoconnect.Overlay" : std::string(kGtkAppId);
   const GApplicationFlags flags =
@@ -83,6 +88,18 @@ void ShellWindow::EmitLinuxEvent(std::string_view event_name, const nlohmann::js
 void ShellWindow::OnTrayStateChanged(bool connected, bool is_usb, std::string_view device_name) {
   if (tray_icon_) {
     tray_icon_->UpdateConnectionState(connected, is_usb, device_name);
+  }
+}
+
+void ShellWindow::OnThemeBackgroundChanged(bool dark) {
+  if (webkit_bridge_) {
+    webkit_bridge_->SetBackgroundDark(dark);
+  }
+}
+
+void ShellWindow::OnLanguageChanged(std::string_view locale) {
+  if (tray_icon_) {
+    tray_icon_->SetLanguage(locale);
   }
 }
 
@@ -226,16 +243,29 @@ void ShellWindow::OnActivate(GtkApplication* app) {
   const bool use_custom_titlebar =
       ShouldUseCustomTitlebar(screen_composited, std::getenv("OPENPICO_NATIVE_DECORATIONS"));
 
+  bool saved_dark_theme = false;
+  std::string saved_language = "zh-Hans-CN";
+  {
+    SettingsStore preflight_store(cfg_dir);
+    const auto saved = preflight_store.LoadSettings();
+    if (saved.contains("general") && saved["general"].is_object()) {
+      saved_dark_theme = (saved["general"].value("theme", "light") == "dark");
+      saved_language = saved["general"].value("language", "zh-Hans-CN");
+    }
+  }
+
   WebKitBridgeConfig bridge_cfg{};
   bridge_cfg.preload.has_custom_titlebar = use_custom_titlebar;
   bridge_cfg.enable_devtools =
       options_.enable_devtools || (std::getenv("OPENPICO_DEVTOOLS") != nullptr);
-  bridge_cfg.dark_background = options_.offscreen;
+  bridge_cfg.dark_background = options_.offscreen || saved_dark_theme;
   bridge_cfg.on_start_window_drag = [this]() { StartWindowDrag(); };
   webkit_bridge_ =
       std::make_unique<WebKitBridge>(std::move(resolver), orchestrator_.get(), this, bridge_cfg);
 
+  gtk_window_set_default_icon_name("openpico-connect");
   window_ = gtk_application_window_new(app);
+  gtk_window_set_icon_name(GTK_WINDOW(window_), "openpico-connect");
   gtk_window_set_title(GTK_WINDOW(window_),
                        options_.offscreen ? "OpenPICOConnect Overlay" : "OpenPICOConnect");
   gtk_window_set_decorated(GTK_WINDOW(window_), use_custom_titlebar ? FALSE : TRUE);
@@ -245,12 +275,14 @@ void ShellWindow::OnActivate(GtkApplication* app) {
   gtk_window_set_default_size(GTK_WINDOW(window_), width, height);
   gtk_window_set_resizable(GTK_WINDOW(window_), FALSE);
   gtk_window_set_position(GTK_WINDOW(window_), GTK_WIN_POS_CENTER);
-  spdlog::info("ShellWindow: initialized {}x{} (custom_titlebar={}, composited={})", width, height,
-               use_custom_titlebar, screen_composited);
+  spdlog::info("ShellWindow: initialized {}x{} (custom_titlebar={}, composited={}, dark={})",
+               width, height, use_custom_titlebar, screen_composited, bridge_cfg.dark_background);
 
   GtkWidget* web_widget = webkit_bridge_->CreateWidget();
   gtk_container_add(GTK_CONTAINER(window_), web_widget);
 
+  g_signal_connect(web_widget, "button-press-event",
+                   G_CALLBACK(&ShellWindow::OnWebViewButtonPressStatic), this);
   g_signal_connect(window_, "delete-event", G_CALLBACK(&ShellWindow::OnDeleteEventStatic), this);
   g_signal_connect(window_, "key-press-event", G_CALLBACK(&ShellWindow::OnKeyPressStatic), this);
 
@@ -268,7 +300,9 @@ void ShellWindow::OnActivate(GtkApplication* app) {
       }
     };
     tray_icon_ = std::make_unique<TrayIcon>(std::move(tray_cb));
-    (void)tray_icon_->Initialize();
+    if (tray_icon_->Initialize()) {
+      tray_icon_->SetLanguage(saved_language);
+    }
   }
 
   (void)orchestrator_->Start(MonotonicNowMs());
@@ -352,8 +386,17 @@ void ShellWindow::StartWindowDrag() {
   }
   gint root_x = 0;
   gint root_y = 0;
-  gdk_device_get_position(pointer, nullptr, &root_x, &root_y);
-  const guint32 event_time = gtk_get_current_event_time();
+  guint32 event_time = gtk_get_current_event_time();
+  if (has_last_button_press_) {
+    root_x = static_cast<gint>(std::llround(last_button_press_x_root_));
+    root_y = static_cast<gint>(std::llround(last_button_press_y_root_));
+    if (last_button_press_time_ != GDK_CURRENT_TIME) {
+      event_time = last_button_press_time_;
+    }
+    has_last_button_press_ = false;
+  } else {
+    gdk_device_get_position(pointer, nullptr, &root_x, &root_y);
+  }
   gtk_window_begin_move_drag(GTK_WINDOW(window_), GDK_BUTTON_PRIMARY, root_x, root_y, event_time);
 }
 
@@ -424,6 +467,19 @@ int ShellWindow::OnKeyPressStatic(GtkWidget* /*widget*/, GdkEventKey* event, voi
   if (emergency_mod && (event->keyval == GDK_KEY_q || event->keyval == GDK_KEY_Q)) {
     self->orchestrator_->TriggerEmergencyKmReleaseHotkey();
     return TRUE;
+  }
+  return FALSE;
+}
+
+int ShellWindow::OnWebViewButtonPressStatic(GtkWidget* /*widget*/, GdkEventButton* event,
+                                            void* user_data) {
+  auto* self = static_cast<ShellWindow*>(user_data);
+  if (self != nullptr && event != nullptr && event->type == GDK_BUTTON_PRESS &&
+      event->button == GDK_BUTTON_PRIMARY) {
+    self->has_last_button_press_ = true;
+    self->last_button_press_time_ = event->time;
+    self->last_button_press_x_root_ = event->x_root;
+    self->last_button_press_y_root_ = event->y_root;
   }
   return FALSE;
 }

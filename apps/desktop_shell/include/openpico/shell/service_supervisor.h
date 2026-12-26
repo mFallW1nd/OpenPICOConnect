@@ -66,6 +66,7 @@ class IServiceSupervisor {
   [[nodiscard]] virtual std::string GetCpuModel() = 0;
   [[nodiscard]] virtual int32_t GetTotalMemoryGb() = 0;
   [[nodiscard]] virtual std::string GetHostname() = 0;
+  [[nodiscard]] virtual bool HasDrmRenderNode() const { return false; }
 
   [[nodiscard]] virtual LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,
@@ -93,14 +94,26 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
   [[nodiscard]] std::string GetCpuModel() override;
   [[nodiscard]] int32_t GetTotalMemoryGb() override;
   [[nodiscard]] std::string GetHostname() override;
+  [[nodiscard]] bool HasDrmRenderNode() const override;
 
   [[nodiscard]] LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,
       const std::filesystem::path& config_dir,
       const std::filesystem::path& log_dir) override;
 
-  // Exposed pure helpers for deterministic unit-testing of archive, network filtering,
-  // and hardware encoder capability classification.
+  [[nodiscard]] LogExportResult ExportLogsArchiveWithDiagnostics(
+      const std::filesystem::path& destination_path,
+      const std::filesystem::path& config_dir,
+      const std::filesystem::path& log_dir,
+      const nlohmann::json& diagnostics) const;
+
+  // Exposed pure helpers for deterministic unit-testing of archive, redaction,
+  // DRM render-node probing, network filtering, and encoder capability classification.
+  [[nodiscard]] static bool HasAnyDrmRenderNode();
+
+  [[nodiscard]] static std::string RedactSensitiveConfigContent(
+      std::string_view filename, std::string_view content);
+
   [[nodiscard]] static bool WriteTarGzArchive(
       const std::filesystem::path& destination_path,
       const std::vector<std::pair<std::string, std::string>>& entries);

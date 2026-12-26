@@ -79,23 +79,16 @@ bool ServiceDetector::Start(std::weak_ptr<IServiceDetectorObserver> observer) {
         base::NetworkEndpoint{.host = config_.tcp_bind_host, .port = config_.tcp_bind_port};
     tcp_cfg.session_framing.enable_packet = true;
     tcp_cfg.session_framing.enable_channel = true;
-    // Dedicated TaskQueue isolates libs/base TransportServerTcp3's destructor (which always
-    // calls task_queue_->Stop()) from our caller's TaskQueue and lets Stop() join cleanly.
-    auto tcp_srv_tq = std::make_shared<base::TaskQueue>("tcp3-srv-io");
-    tcp_srv_tq->Start();
     auto srv =
-        std::make_shared<base::TransportServerTcp3>(tcp_cfg, tcp_srv_tq, config_.tcp3_timing);
+        std::make_shared<base::TransportServerTcp3>(tcp_cfg, task_queue_, config_.tcp3_timing);
     if (!srv->Start(server_observer_adapter_)) {
       OPENPICO_LOG_ERROR("ServiceDetector failed to start TCP3 server");
       srv->Stop();
-      tcp_srv_tq->Stop();
       srv.reset();
-      tcp_srv_tq.reset();
       Stop();
       return false;
     }
     major_service_port_.store(srv->BoundEndpoint().port, std::memory_order_release);
-    tcp_server_io_queue_ = std::move(tcp_srv_tq);
     tcp_server_ = std::move(srv);
   }
 
@@ -154,14 +147,8 @@ void ServiceDetector::Stop() {
     return;
   }
 
-  struct ClientHandle {
-    std::shared_ptr<base::TaskQueue> io_queue;
-    std::shared_ptr<base::TransportClientTcp3> client;
-  };
-
   std::vector<std::shared_ptr<IDiscoveryBackend>> backends_to_stop;
-  std::vector<ClientHandle> clients_to_close;
-  std::shared_ptr<base::TaskQueue> tcp_srv_tq;
+  std::vector<std::shared_ptr<base::TransportClientTcp3>> clients_to_close;
   std::shared_ptr<base::TransportServerTcp3> tcp_srv;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -172,58 +159,26 @@ void ServiceDetector::Stop() {
     for (auto& [id, entry] : outbound_clients_) {
       (void)id;
       entry.retry_timer.Cancel();
-      if (entry.client != nullptr || entry.io_queue != nullptr) {
-        clients_to_close.push_back(ClientHandle{
-            .io_queue = std::move(entry.io_queue),
-            .client = std::move(entry.client),
-        });
+      if (entry.client != nullptr) {
+        clients_to_close.push_back(std::move(entry.client));
       }
     }
     outbound_clients_.clear();
     observer_.reset();
     tcp_srv = std::move(tcp_server_);
-    tcp_srv_tq = std::move(tcp_server_io_queue_);
   }
 
   for (auto& backend : backends_to_stop) {
     backend->Stop();
   }
-  for (auto& handle : clients_to_close) {
-    if (handle.client != nullptr) {
-      handle.client->Close();
-    }
-    if (handle.io_queue != nullptr) {
-      if (!handle.io_queue->IsCurrentThread()) {
-        handle.io_queue->Stop();
-      } else if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-        task_queue_->Post([tq = std::move(handle.io_queue),
-                           cli = std::move(handle.client)]() mutable {
-          tq->Stop();
-          cli.reset();
-          tq.reset();
-        });
-      }
-    }
-    handle.client.reset();
-    handle.io_queue.reset();
+  for (auto& client : clients_to_close) {
+    client->Close();
+    client.reset();
   }
   if (tcp_srv != nullptr) {
     tcp_srv->Stop();
   }
-  if (tcp_srv_tq != nullptr) {
-    if (!tcp_srv_tq->IsCurrentThread()) {
-      tcp_srv_tq->Stop();
-    } else if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-      task_queue_->Post(
-          [tq = std::move(tcp_srv_tq), srv = std::move(tcp_srv)]() mutable {
-            tq->Stop();
-            srv.reset();
-            tq.reset();
-          });
-    }
-  }
   tcp_srv.reset();
-  tcp_srv_tq.reset();
   if (usb_server_ != nullptr) {
     usb_server_->Stop();
     usb_server_.reset();
@@ -262,7 +217,6 @@ void ServiceDetector::NotifyOutboundClientDisconnected(std::string_view remote_s
   }
 
   std::string key(remote_service_id);
-  std::shared_ptr<base::TaskQueue> stale_tq;
   std::shared_ptr<base::TransportClientTcp3> stale_client;
   auto weak_self = weak_from_this();
 
@@ -274,7 +228,6 @@ void ServiceDetector::NotifyOutboundClientDisconnected(std::string_view remote_s
         return;
       }
       stale_client = std::move(out_it->second.client);
-      stale_tq = std::move(out_it->second.io_queue);
       out_it->second.retry_timer.Cancel();
     }
 
@@ -313,7 +266,9 @@ void ServiceDetector::NotifyOutboundClientDisconnected(std::string_view remote_s
               if (obs != nullptr) {
                 obs->OnTransportSessionEstablished(started_client, /*outbound=*/true, key);
               }
-              (void)started_client->Start();
+              if (self->running_.load(std::memory_order_acquire)) {
+                (void)started_client->Start();
+              }
             }
           });
     }
@@ -322,19 +277,7 @@ void ServiceDetector::NotifyOutboundClientDisconnected(std::string_view remote_s
   if (stale_client != nullptr) {
     stale_client->Close();
   }
-  if (stale_tq != nullptr) {
-    if (!stale_tq->IsCurrentThread()) {
-      stale_tq->Stop();
-    } else if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-      task_queue_->Post([tq = std::move(stale_tq), cli = std::move(stale_client)]() mutable {
-        tq->Stop();
-        cli.reset();
-        tq.reset();
-      });
-    }
-  }
   stale_client.reset();
-  stale_tq.reset();
 }
 
 void ServiceDetector::HandlePeerDiscovered(const DiscoveredPeer& peer, bool added) {
@@ -388,7 +331,9 @@ void ServiceDetector::HandlePeerDiscovered(const DiscoveredPeer& peer, bool adde
       obs->OnTransportSessionEstablished(new_client, /*outbound=*/true, peer.remote_id);
     }
     // Idempotent if observer already started client after attaching its ITransportSessionObserver.
-    (void)new_client->Start();
+    if (running_.load(std::memory_order_acquire)) {
+      (void)new_client->Start();
+    }
   }
 }
 
@@ -404,15 +349,10 @@ void ServiceDetector::CheckInTcpClientLocked(const DiscoveredPeer& peer) {
   cfg.framing.enable_channel = true;
   cfg.remote_addr = base::NetworkEndpoint{.host = peer.ipv4, .port = peer.tcp_port};
 
-  // Dedicated TaskQueue per outbound client isolates libs/base TransportClientTcp3's destructor
-  // from ServiceDetector::task_queue_ and allows safe worker-thread join before destruction.
-  auto client_tq = std::make_shared<base::TaskQueue>("tcp3-cli-io");
-  client_tq->Start();
-  auto client = std::make_shared<base::TransportClientTcp3>(cfg, client_tq, config_.tcp3_timing);
+  auto client = std::make_shared<base::TransportClientTcp3>(cfg, task_queue_, config_.tcp3_timing);
   auto& entry = outbound_clients_[peer.remote_id];
   entry.retry_timer.Cancel();
   entry.attempt_id = next_attempt_id_++;
-  entry.io_queue = std::move(client_tq);
   entry.client = std::move(client);
 }
 

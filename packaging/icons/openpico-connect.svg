@@ -1,36 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="OpenPICOConnect">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#181D27"/>
-      <stop offset="100%" stop-color="#0E1118"/>
-    </linearGradient>
-    <linearGradient id="visor" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3D8BFF"/>
-      <stop offset="55%" stop-color="#2970FF"/>
-      <stop offset="100%" stop-color="#1ED6C8"/>
-    </linearGradient>
-    <linearGradient id="sheen" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
-    </linearGradient>
-  </defs>
-  <!-- Rounded squircle app plate -->
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#2A3346" stroke-width="2"/>
-  <!-- Wireless/streaming link arcs above visor -->
-  <path d="M 46 34 A 24 24 0 0 1 82 34" fill="none" stroke="#3D8BFF" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
-  <path d="M 54 43 A 14 14 0 0 1 74 43" fill="none" stroke="#1ED6C8" stroke-width="4" stroke-linecap="round"/>
-  <!-- Side head-strap anchors -->
-  <rect x="16" y="62" width="10" height="22" rx="5" fill="#323C4F"/>
-  <rect x="102" y="62" width="10" height="22" rx="5" fill="#323C4F"/>
-  <!-- Main VR headset shell -->
-  <path d="M 32 52 H 96 A 12 12 0 0 1 108 64 V 82 A 14 14 0 0 1 94 96 H 77 A 7 7 0 0 1 71 92 L 68 87 A 5 5 0 0 0 60 87 L 57 92 A 7 7 0 0 1 51 96 H 34 A 14 14 0 0 1 20 82 V 64 A 12 12 0 0 1 32 52 Z"
-        fill="#E9EEF6"/>
-  <!-- Front optical visor -->
-  <path d="M 35 58 H 93 A 8 8 0 0 1 101 66 V 80 A 9 9 0 0 1 92 89 H 76 A 4 4 0 0 1 72 86 L 69 81 A 6 6 0 0 0 59 81 L 56 86 A 4 4 0 0 1 52 89 H 36 A 9 9 0 0 1 27 80 V 66 A 8 8 0 0 1 35 58 Z"
-        fill="url(#visor)"/>
-  <!-- Subtle glass highlight -->
-  <path d="M 36 62 H 74 L 62 72 H 31 V 66 A 4 4 0 0 1 36 62 Z" fill="url(#sheen)"/>
-  <!-- Status indicator dot -->
-  <circle cx="64" cy="72" r="3.5" fill="#08CB6D"/>
+  <!-- Clean-room monochrome geometric visor emblem matching UI BrandLogoIcon -->
+  <rect x="8" y="8" width="112" height="112" rx="32" fill="#14161A"/>
+  <path d="M 34 46 H 94 C 100.64 46 106 51.36 106 58 V 69.6 C 106 76.24 100.64 81.6 94 81.6 H 77.6 C 74.2 81.6 71.12 79.8 69.36 76.88 L 67.4 73.68 C 65.84 71.12 62.16 71.12 60.6 73.68 L 58.64 76.88 C 56.88 79.8 53.8 81.6 50.4 81.6 H 34 C 27.36 81.6 22 76.24 22 69.6 V 58 C 22 51.36 27.36 46 34 46 Z" fill="#F2F4F8"/>
+  <rect x="38" y="56.8" width="52" height="9.6" rx="4.8" fill="#14161A" opacity="0.22"/>
 </svg>

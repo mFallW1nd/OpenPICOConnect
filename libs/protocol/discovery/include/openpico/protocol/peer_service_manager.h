@@ -181,6 +181,7 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   // ---------------------------------------------------------------------------
   [[nodiscard]] ps_rpc::pico_connect::PICOConnectStateType ConnectState() const noexcept;
   [[nodiscard]] bool IsConnectClientInitialized() const noexcept;
+  [[nodiscard]] std::string DiscoveryMode() const;
   [[nodiscard]] std::string ActiveTargetConnectionId() const;
   [[nodiscard]] std::string LocalServiceId() const;
   [[nodiscard]] uint16_t GetMajorServicePort() const noexcept;
@@ -210,6 +211,7 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
     bool auto_connect = false;
     bool confirm_wireless_connect = false;
     bool auto_km_reverse_control = false;
+    std::string discovery_mode = "public";
   };
 
   struct PendingConnectionRecord {

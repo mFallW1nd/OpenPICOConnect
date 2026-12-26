@@ -207,6 +207,69 @@ TEST(AudioDeviceManagerAndPipeWireTest, ChangeAudioConfigJsonAndDeferredMicVolum
   EXPECT_FALSE(std::filesystem::exists(opts.restore_state_path));
 }
 
+TEST(AudioDeviceManagerAndPipeWireTest, WireAudioLatencyMicDenoiseSpatialAndRouteCallback) {
+  auto backend = std::make_shared<NullTestAudioBackend>();
+  AudioDeviceManagerOptions opts{};
+  opts.restore_state_path = MakeTempRestorePath("wire_audio_settings");
+  AudioDeviceManager mgr(backend, opts);
+  ASSERT_TRUE(mgr.Init().ok());
+
+  // Defaults match settings.json schema (latency=30 ms, micDenoise=true, spatial=true).
+  EXPECT_EQ(mgr.AudioLatencyMs(), 30);
+  EXPECT_TRUE(mgr.MicDenoiseEnabled());
+  EXPECT_TRUE(mgr.DesktopSpatialAudioEnabled());
+  EXPECT_EQ(mgr.ConfigState().latency_ms, 30);
+  EXPECT_TRUE(mgr.ConfigState().mic_denoise);
+  EXPECT_TRUE(mgr.ConfigState().desktop_spatial_audio_enabled);
+
+  std::vector<AudioOutputRoute> routes;
+  std::vector<int32_t> latencies;
+  mgr.SetOutputRouteChangedCallback([&](AudioOutputRoute r) { routes.push_back(r); });
+  mgr.SetLatencyChangedCallback([&](int32_t ms) { latencies.push_back(ms); });
+
+  // Parse all 3 newly wired settings together with output route switch.
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(
+                      R"({"latency":75,"micDenoise":false,)"
+                      R"("desktopSpatialAudioEnabled":false,"output":"hmd"})")
+                  .ok());
+  EXPECT_EQ(mgr.AudioLatencyMs(), 75);
+  EXPECT_FALSE(mgr.MicDenoiseEnabled());
+  EXPECT_FALSE(mgr.DesktopSpatialAudioEnabled());
+  EXPECT_EQ(mgr.ConfigState().latency_ms, 75);
+  EXPECT_FALSE(mgr.ConfigState().mic_denoise);
+  EXPECT_FALSE(mgr.ConfigState().desktop_spatial_audio_enabled);
+  EXPECT_EQ(backend->GetDefaultSpeakerId(), kPicoVirtualSpeakerNodeName);
+  ASSERT_EQ(latencies.size(), 1u);
+  EXPECT_EQ(latencies[0], 75);
+  ASSERT_EQ(routes.size(), 1u);
+  EXPECT_EQ(routes[0], AudioOutputRoute::kHmd);
+
+  // Clamping: negative -> 0, > 200 -> 200, fractional rounds cleanly; toggles flip back to true.
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(R"({"latency":-25,"output":"both"})").ok());
+  EXPECT_EQ(mgr.AudioLatencyMs(), 0);
+  EXPECT_EQ(backend->GetDefaultSpeakerId(), "alsa_output.pci-builtin.analog-stereo");
+
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(R"({"latency":500,"output":"pc"})").ok());
+  EXPECT_EQ(mgr.AudioLatencyMs(), 200);
+
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(
+                      R"({"latency":42.6,"micDenoise":true,"desktopSpatialAudioEnabled":true})")
+                  .ok());
+  EXPECT_EQ(mgr.AudioLatencyMs(), 43);
+  EXPECT_TRUE(mgr.MicDenoiseEnabled());
+  EXPECT_TRUE(mgr.DesktopSpatialAudioEnabled());
+
+  // Unrelated JSON update does not spuriously invoke route or latency callbacks.
+  ASSERT_TRUE(mgr.ApplyChangeAudioConfigJson(R"({"micVolume":65})").ok());
+  ASSERT_EQ(latencies.size(), 4u);
+  EXPECT_EQ(latencies, (std::vector<int32_t>{75, 0, 200, 43}));
+  ASSERT_EQ(routes.size(), 3u);
+  EXPECT_EQ(routes, (std::vector<AudioOutputRoute>{AudioOutputRoute::kHmd, AudioOutputRoute::kBoth,
+                                                   AudioOutputRoute::kPc}));
+
+  mgr.Reset();
+}
+
 TEST(AudioDeviceManagerAndPipeWireTest, CrashRecoveryRestoresStaleAudioRestoreJson) {
   const auto restore_path = MakeTempRestorePath("crash_recovery");
 

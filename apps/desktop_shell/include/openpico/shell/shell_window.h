@@ -14,6 +14,7 @@
 typedef struct _GtkApplication GtkApplication;
 typedef struct _GtkWidget GtkWidget;
 typedef union _GdkEvent GdkEvent;
+typedef struct _GdkEventButton GdkEventButton;
 typedef struct _GdkEventKey GdkEventKey;
 
 namespace openpico::shell {
@@ -34,6 +35,8 @@ class ShellWindow final : public IUiEventSink {
   void EmitIpcEvent(std::string_view channel, const nlohmann::json& args_array) override;
   void EmitLinuxEvent(std::string_view event_name, const nlohmann::json& payload) override;
   void OnTrayStateChanged(bool connected, bool is_usb, std::string_view device_name) override;
+  void OnThemeBackgroundChanged(bool dark) override;
+  void OnLanguageChanged(std::string_view locale) override;
   void OnWindowCommand(ShellWindowCommand command) override;
   void OpenExternalUrl(std::string_view url) override;
   std::filesystem::path ChooseLogExportPath(std::string_view dialog_title,
@@ -58,6 +61,8 @@ class ShellWindow final : public IUiEventSink {
   static void OnShutdownStatic(GtkApplication* app, void* user_data);
   static int OnDeleteEventStatic(GtkWidget* widget, GdkEvent* event, void* user_data);
   static int OnKeyPressStatic(GtkWidget* widget, GdkEventKey* event, void* user_data);
+  static int OnWebViewButtonPressStatic(GtkWidget* widget, GdkEventButton* event,
+                                        void* user_data);
   static int OnTickTimerStatic(void* user_data);
   static int OnSigintStatic(void* user_data);
   static int OnSigtermStatic(void* user_data);
@@ -68,6 +73,10 @@ class ShellWindow final : public IUiEventSink {
   uint32_t tick_timer_id_ = 0;
   uint32_t sigint_source_id_ = 0;
   uint32_t sigterm_source_id_ = 0;
+  bool has_last_button_press_ = false;
+  uint32_t last_button_press_time_ = 0;
+  double last_button_press_x_root_ = 0.0;
+  double last_button_press_y_root_ = 0.0;
 
   std::unique_ptr<DesktopOrchestrator> orchestrator_;
   std::unique_ptr<WebKitBridge> webkit_bridge_;

@@ -51,7 +51,7 @@ body {
   top: 0;
   left: 0;
   width: 100%;
-  height: 40px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1056,13 +1056,19 @@ body {
   color: var(--ink-heading);
 }
 
+.ip-list-item.ip-list-empty {
+  font-family: inherit;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
 /* ============================================================================
  * Connected Dashboard (718 × 600 px — Unboxed Floating Hardware Showcase)
  * ============================================================================ */
 .connected-canvas {
   width: 100%;
   height: 100%;
-  padding: 36px 32px 16px;
+  padding: 40px 32px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1204,11 +1210,13 @@ body {
   border-right: 1px solid var(--divider-table);
 }
 
-.perf-table-col:first-child {
+.perf-table-col:first-child,
+.perf-display-col:first-child {
   padding-left: 0;
 }
 
-.perf-table-col:last-child {
+.perf-table-col:last-child,
+.perf-display-col:last-child {
   padding-right: 0;
   border-right: none;
 }
@@ -1249,15 +1257,6 @@ body {
 .perf-display-col {
   padding: 2px 12px;
   border-right: 1px solid var(--divider-table);
-}
-
-.perf-display-col:first-child {
-  padding-left: 0;
-}
-
-.perf-display-col:last-child {
-  padding-right: 0;
-  border-right: none;
 }
 
 /* Compact Collapsible Virtual Displays Row (48px) */
@@ -1424,19 +1423,22 @@ body {
 }
 
 .settings-group > .setting-row:first-child,
-.settings-group > .setting-aggregate:first-child {
+.settings-group > .setting-aggregate:first-child,
+.settings-group > .diag-row:first-child {
   border-top-left-radius: var(--radius-stack);
   border-top-right-radius: var(--radius-stack);
 }
 
 .settings-group > .setting-row:last-child,
-.settings-group > .setting-aggregate:last-child {
+.settings-group > .setting-aggregate:last-child,
+.settings-group > .diag-row:last-child {
   border-bottom-left-radius: var(--radius-stack);
   border-bottom-right-radius: var(--radius-stack);
 }
 
 .settings-group > .setting-row:only-child,
-.settings-group > .setting-aggregate:only-child {
+.settings-group > .setting-aggregate:only-child,
+.settings-group > .diag-row:only-child {
   border-radius: var(--radius-card);
 }
 
@@ -1903,20 +1905,6 @@ button.support-row:hover {
   gap: 14px;
 }
 
-.settings-group > .diag-row:first-child {
-  border-top-left-radius: var(--radius-stack);
-  border-top-right-radius: var(--radius-stack);
-}
-
-.settings-group > .diag-row:last-child {
-  border-bottom-left-radius: var(--radius-stack);
-  border-bottom-right-radius: var(--radius-stack);
-}
-
-.settings-group > .diag-row:only-child {
-  border-radius: var(--radius-card);
-}
-
 .diag-status-cell {
   display: inline-flex;
   align-items: center;
@@ -1944,6 +1932,11 @@ button.support-row:hover {
 
 .status-dot.error {
   background: var(--status-danger);
+}
+
+.status-dot.muted {
+  background: var(--ink-faint);
+  opacity: 0.7;
 }
 
 /* Progress bar & Floating Toast */

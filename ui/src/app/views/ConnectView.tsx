@@ -265,12 +265,12 @@ export function ConnectView(props: ConnectViewProps): ReactElement {
           )
         }
       >
-        {props.ipAddresses.length > 0 ? (
-          <div style={{ marginBottom: 16 }}>
-            <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginBottom: 8 }}>
-              {t('connect.ipListLabel')}
-              {props.networkInterface ? ` (${props.networkInterface})` : ''}
-            </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginBottom: 8 }}>
+            {t('connect.ipListLabel')}
+            {props.networkInterface ? ` (${props.networkInterface})` : ''}
+          </div>
+          {props.ipAddresses.length > 0 ? (
             <div className="ip-list-stack">
               {props.ipAddresses.map((ip) => (
                 <div key={ip} className="ip-list-item">
@@ -278,8 +278,12 @@ export function ConnectView(props: ConnectViewProps): ReactElement {
                 </div>
               ))}
             </div>
-          </div>
-        ) : null}
+          ) : (
+            <div className="ip-list-item ip-list-empty" data-testid="wifi-no-lan-ip">
+              {t('connect.noLanIp')}
+            </div>
+          )}
+        </div>
 
         <form id="manual-ip-form" onSubmit={handleManualSubmit}>
           <label

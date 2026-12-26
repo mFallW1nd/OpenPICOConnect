@@ -141,20 +141,13 @@ bool BroadcastServer::Start(std::string local_service_id, uint16_t local_tcp_por
   udp_cfg.local_addr = base::NetworkEndpoint{.host = config_.bind_host, .port = config_.port};
   udp_cfg.remote_addr = base::NetworkEndpoint{.host = config_.target_host, .port = remote_port};
 
-  // Dedicated TaskQueue isolates libs/base TransportSessionUdp2's destructor (which always
-  // calls task_queue_->Stop()) from our caller's TaskQueue and lets Stop() join the worker
-  // thread before ~TransportSessionUdp2() runs.
-  auto udp_tq = std::make_shared<base::TaskQueue>("bcast-sock");
-  udp_tq->Start();
-  auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, udp_tq);
+  auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, task_queue_);
   session->SetObserver(weak_from_this());
   if (!session->Start()) {
     OPENPICO_LOG_ERROR("BroadcastServer failed to start UDP2 on {}:{}", config_.bind_host,
                        config_.port);
     session->Close();
-    udp_tq->Stop();
     session.reset();
-    udp_tq.reset();
     running_.store(false, std::memory_order_release);
     if (owns_task_queue_ && !task_queue_->IsCurrentThread()) {
       task_queue_->Stop();
@@ -163,7 +156,6 @@ bool BroadcastServer::Start(std::string local_service_id, uint16_t local_tcp_por
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    udp_io_queue_ = std::move(udp_tq);
     udp_session_ = std::move(session);
   }
 
@@ -178,7 +170,6 @@ void BroadcastServer::Stop() {
     return;
   }
 
-  std::shared_ptr<base::TaskQueue> udp_tq;
   std::shared_ptr<base::TransportSessionUdp2> sess;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -186,25 +177,12 @@ void BroadcastServer::Stop() {
     peers_.clear();
     peer_callback_ = nullptr;
     sess = std::move(udp_session_);
-    udp_tq = std::move(udp_io_queue_);
   }
 
   if (sess != nullptr) {
     sess->Close();
   }
-  if (udp_tq != nullptr) {
-    if (!udp_tq->IsCurrentThread()) {
-      udp_tq->Stop();
-    } else if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-      task_queue_->Post([udp_tq = std::move(udp_tq), sess = std::move(sess)]() mutable {
-        udp_tq->Stop();
-        sess.reset();
-        udp_tq.reset();
-      });
-    }
-  }
   sess.reset();
-  udp_tq.reset();
 
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
     task_queue_->Stop();

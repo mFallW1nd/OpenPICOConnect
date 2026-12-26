@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <atomic>
 
+#include "openpico/capture/core_handler.h"
+
 namespace openpico::shell {
 
 namespace {
 
 std::atomic<IConnectCoreCallbacks*> g_active_callbacks{nullptr};
+std::atomic<bool> g_clipboard_sync_enabled{false};
 
 }  // namespace
 
@@ -77,6 +80,9 @@ void RealConnectCoreAdapter::OnGpuUtilTrampoline(const GPUUtilization* util) {
 
 void RealConnectCoreAdapter::OnClipboardTrampoline(const char* mime, const char* tag,
                                                    const uint8_t* data, size_t len) {
+  if (!g_clipboard_sync_enabled.load(std::memory_order_acquire)) {
+    return;
+  }
   auto* cb = g_active_callbacks.load(std::memory_order_acquire);
   if (cb != nullptr) {
     cb->OnUpdateClipboard(mime != nullptr ? mime : "", tag != nullptr ? tag : "", data, len);
@@ -121,6 +127,7 @@ int32_t RealConnectCoreAdapter::Initialize(IConnectCoreCallbacks* callbacks,
 
 int32_t RealConnectCoreAdapter::Finalize() {
   g_active_callbacks.store(nullptr, std::memory_order_release);
+  g_clipboard_sync_enabled.store(false, std::memory_order_release);
   if (!initialized_) {
     return 0;
   }
@@ -240,8 +247,16 @@ int64_t RealConnectCoreAdapter::GetClipboardChangeCount() {
   return ::GetClipboardChangeCount();
 }
 
+void RealConnectCoreAdapter::SetClipboardSyncEnabled(bool enabled) {
+  g_clipboard_sync_enabled.store(enabled, std::memory_order_release);
+  capture::GlobalCoreHandler().SetClipboardSyncEnabled(enabled);
+}
+
 void RealConnectCoreAdapter::SendClipboardUpdate(std::string_view mime, std::string_view tag,
                                                  const uint8_t* data, size_t len) {
+  if (!g_clipboard_sync_enabled.load(std::memory_order_acquire)) {
+    return;
+  }
   std::string mime_str(mime);
   std::string tag_str(tag);
   ::SendClipboardUpdate(mime_str.c_str(), tag_str.c_str(), data, len);

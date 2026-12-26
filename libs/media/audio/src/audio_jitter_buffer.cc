@@ -362,7 +362,12 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
   const int32_t rounded_ms = ((sum_ms + 9) / 10) * 10;
   const int32_t clamped_ms =
       std::clamp(rounded_ms, kMinClampedTargetBaseMs, kMaxClampedTargetBaseMs);
-  const int32_t target_ms = clamped_ms + kTargetHeadroomMs;  // [40, 150] ms
+  const int32_t adaptive_target_ms = clamped_ms + kTargetHeadroomMs;  // [40, 150] ms
+  const int32_t configured_floor_ms =
+      configured_target_latency_ms_.load(std::memory_order_acquire);
+  const int32_t target_ms =
+      std::clamp(std::max(adaptive_target_ms, configured_floor_ms),
+                 kMinClampedTargetBaseMs + kTargetHeadroomMs, kMaxConfiguredTargetLatencyMs);
   last_target_ms_.store(target_ms, std::memory_order_relaxed);
 
   const size_t max_bytes = MsToBufferSize(target_ms);
@@ -455,6 +460,11 @@ size_t AudioJitterBufferSimple::ReadableBytes() const noexcept {
   const uint64_t w = write_pos_.load(std::memory_order_acquire);
   const uint64_t r = read_pos_.load(std::memory_order_acquire);
   return static_cast<size_t>(w - r);
+}
+
+void AudioJitterBufferSimple::SetTargetLatencyMs(int32_t latency_ms) noexcept {
+  const int32_t clamped = std::clamp(latency_ms, 0, kMaxConfiguredTargetLatencyMs);
+  configured_target_latency_ms_.store(clamped, std::memory_order_release);
 }
 
 AudioJitterBufferStats AudioJitterBufferSimple::StatsSnapshot() const noexcept {

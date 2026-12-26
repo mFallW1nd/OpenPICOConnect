@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -9,7 +10,7 @@
 #include <span>
 #include <string_view>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "openpico/base/framing.h"
@@ -55,6 +56,8 @@ inline constexpr int32_t kUsbFaultSessionStop = 0x46E;
 
 inline constexpr uint32_t kUsbPollIntervalMs = 300U;
 inline constexpr uint32_t kUsbBulkInTimeoutMs = 1000U;
+inline constexpr uint32_t kUsbBulkOutTimeoutMs = 2000U;
+inline constexpr std::size_t kMaxUsbInflightOutBytes = 8U * 1024U * 1024U;
 
 // Checks (vid, pid) against allowlist; populates out_interface if matched.
 [[nodiscard]] bool MatchesUsbAllowlist(uint16_t vendor_id, uint16_t product_id,
@@ -113,10 +116,16 @@ class TransportSessionUsb2 : public ITransportSession,
   void Close() override;
   bool SendData(uint8_t channel_id, std::vector<std::byte> payload,
                 const TransportMediaMetadata& meta = {}) override;
+  [[nodiscard]] std::size_t QueuedBytes() const override {
+    return queued_out_bytes_.load(std::memory_order_acquire);
+  }
 
   [[nodiscard]] uint16_t PortKey() const noexcept;
   [[nodiscard]] int InflightTransfers() const noexcept {
     return inflight_transfers_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t BulkOutDropCount() const noexcept {
+    return bulk_out_drop_count_.load(std::memory_order_acquire);
   }
 
   // Invoked from libusb event loop callbacks.
@@ -144,8 +153,10 @@ class TransportSessionUsb2 : public ITransportSession,
   std::vector<std::byte> bulk_in_buf_;
   void* bulk_in_transfer_ = nullptr;
   bool bulk_in_inflight_ = false;
-  std::unordered_set<void*> active_bulk_out_transfers_;
+  std::unordered_map<void*, std::size_t> active_bulk_out_transfers_;
+  std::atomic<std::size_t> queued_out_bytes_{0};
   std::atomic<uint64_t> bulk_out_error_count_{0};
+  std::atomic<uint64_t> bulk_out_drop_count_{0};
   std::atomic<int> inflight_transfers_{0};
   std::atomic<bool> running_{false};
   std::atomic<bool> closing_{false};
@@ -190,5 +201,43 @@ class TransportServerUsb2 : public ITransportServer,
   std::jthread poll_thread_;
   std::jthread event_thread_;
 };
+
+namespace testing {
+
+struct RecordedUsbOutTransfer {
+  void* transfer = nullptr;
+  uint8_t endpoint = 0;
+  uint32_t timeout_ms = 0;
+  std::size_t length = 0;
+};
+
+struct Usb2SessionTestHarnessImpl;
+
+// Deterministic fake-libusb harness for unit testing TransportSessionUsb2
+// (QueuedBytes accounting, 8 MiB backpressure cap, finite timeout, cancel/error paths)
+// without physical USB hardware.
+class Usb2SessionTestHarness {
+ public:
+  explicit Usb2SessionTestHarness(const TransportSessionConfig& config = {});
+  ~Usb2SessionTestHarness();
+
+  Usb2SessionTestHarness(const Usb2SessionTestHarness&) = delete;
+  Usb2SessionTestHarness& operator=(const Usb2SessionTestHarness&) = delete;
+
+  [[nodiscard]] std::shared_ptr<TransportSessionUsb2> Session() const noexcept;
+  void SetNextSubmitOutError(int libusb_error) noexcept;
+  [[nodiscard]] std::vector<RecordedUsbOutTransfer> PendingOutTransfers() const;
+  [[nodiscard]] std::size_t SubmittedOutCount() const noexcept;
+  [[nodiscard]] std::size_t CancelledOutCount() const noexcept;
+  [[nodiscard]] std::size_t FreedTransferCount() const noexcept;
+  bool CompleteOutTransfer(void* transfer, int libusb_status);
+  void CompleteAllPendingOut(int libusb_status);
+  bool CompletePendingIn(int libusb_status);
+
+ private:
+  std::shared_ptr<Usb2SessionTestHarnessImpl> impl_;
+};
+
+}  // namespace testing
 
 }  // namespace openpico::base

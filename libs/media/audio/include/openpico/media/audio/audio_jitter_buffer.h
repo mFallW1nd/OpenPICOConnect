@@ -107,7 +107,8 @@ class AudioJitterBufferSimple {
   static constexpr size_t kRingMask = kRingCapacityBytes - 1u;
   static constexpr int32_t kMinClampedTargetBaseMs = 30;
   static constexpr int32_t kMaxClampedTargetBaseMs = 140;
-  static constexpr int32_t kTargetHeadroomMs = 10;  // final target in [40, 150] ms
+  static constexpr int32_t kTargetHeadroomMs = 10;  // final adaptive target in [40, 150] ms
+  static constexpr int32_t kMaxConfiguredTargetLatencyMs = 200;
   static constexpr uint32_t kLogIntervalPulls = 1000;
 
   explicit AudioJitterBufferSimple(AudioClockFn clock_fn = {});
@@ -130,6 +131,11 @@ class AudioJitterBufferSimple {
   [[nodiscard]] size_t MsToBufferSize(int32_t ms) const noexcept;
   [[nodiscard]] uint64_t GetBufferReadableSizeMs() const noexcept;
   [[nodiscard]] size_t ReadableBytes() const noexcept;
+  // Optional configured latency floor in [0, 200] ms (0 = pure adaptive [40, 150] ms).
+  void SetTargetLatencyMs(int32_t latency_ms) noexcept;
+  [[nodiscard]] int32_t TargetLatencyMs() const noexcept {
+    return configured_target_latency_ms_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] int32_t LastTargetMs() const noexcept {
     return last_target_ms_.load(std::memory_order_relaxed);
   }
@@ -193,6 +199,7 @@ class AudioJitterBufferSimple {
   std::atomic<uint64_t> fade_in_events_{0};
   std::atomic<uint64_t> crossfade_events_{0};
   std::atomic<uint64_t> overrun_drop_chunks_{0};
+  std::atomic<int32_t> configured_target_latency_ms_{0};
   std::atomic<int32_t> last_target_ms_{40};
 };
 
@@ -231,6 +238,12 @@ class AudioSink {
   }
   [[nodiscard]] AudioJitterBufferStats JitterStats() const noexcept {
     return jitter_buffer_.StatsSnapshot();
+  }
+  void SetTargetLatencyMs(int32_t latency_ms) noexcept {
+    jitter_buffer_.SetTargetLatencyMs(latency_ms);
+  }
+  [[nodiscard]] int32_t TargetLatencyMs() const noexcept {
+    return jitter_buffer_.TargetLatencyMs();
   }
   [[nodiscard]] const AudioStatistic& InputStats() const noexcept { return input_stats_; }
   [[nodiscard]] const AudioStatistic& OutputStats() const noexcept { return output_stats_; }

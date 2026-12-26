@@ -176,8 +176,10 @@ class InputProcessor {
   static constexpr int64_t kCursorPollIntervalMs = 50;
   static constexpr int64_t kDetectMouseLostMs = 1000;
   static constexpr float kDiscreteScrollScale = 32.0F;
-  static constexpr double kControllerScrollDivisor = 0.15;
+  static constexpr double kControllerScrollDetentScale = 0.25;
+  static constexpr float kControllerScrollDeadzone = 0.15F;
   static constexpr float kLeftStickArrowThreshold = 0.8F;
+  static constexpr float kLeftStickArrowReleaseThreshold = 0.4F;
 
   using OutgoingEventCallback = std::function<void(const common::InputDeviceEvent&)>;
   using ShortcutCallback = std::function<void(std::string_view shortcut)>;
@@ -204,6 +206,7 @@ class InputProcessor {
   void TickCursorPoll(int64_t now_ms, std::optional<MouseCursorStyle> stream_cursor = std::nullopt);
   void TickMouseLostCheck(int64_t now_ms);
   void ResetKeyboard();
+  void ReleaseAllRemoteInputs();
 
   // Outgoing PC -> HMD (EventTap / InputCapture) state machine.
   void ActivateHmdControl(std::span<const uint16_t> currently_held_local_keys = {});
@@ -231,6 +234,7 @@ class InputProcessor {
   void ProcessMouseEventLocked(const common::InputDeviceEvent& event, int64_t now_ms);
   void ProcessKeyboardEventLocked(uint16_t evdev_code, bool down, bool is_android, bool is_media,
                                   int32_t raw_android_key, int64_t now_ms);
+  void ReleaseAllRemoteInputsLocked();
   void EmitLeftButtonLocked(bool down, int64_t now_ms);
   void FlushMouseDeltaLocked(int64_t now_ms);
   void FlushDiscreteWheelLocked(int64_t now_ms);
@@ -259,6 +263,7 @@ class InputProcessor {
   // Incoming state.
   bool left_button_down_ = false;
   bool right_button_down_ = false;
+  uint32_t remote_other_buttons_down_mask_ = 0;
   bool dragged_since_left_down_ = false;
   uint32_t left_click_count_ = 0;
   int64_t last_left_down_ms_ = 0;
@@ -272,6 +277,8 @@ class InputProcessor {
   MouseCursorStyle last_cursor_style_ = MouseCursorStyle::kUnknown;
 
   // Incoming HMD -> PC keyboard modifier / Cmd+Q / auto-repeat state (isolated from host).
+  std::array<bool, 512> remote_keys_down_{};
+  bool synthetic_shift_active_ = false;
   bool remote_meta_left_down_ = false;
   bool remote_meta_right_down_ = false;
   bool remote_ctrl_left_down_ = false;
@@ -291,6 +298,8 @@ class InputProcessor {
   // Controller edge tracking.
   bool ctrl_right_btn_down_ = false;
   bool ctrl_middle_btn_down_ = false;
+  int left_stick_x_dir_ = 0;
+  int left_stick_y_dir_ = 0;
 
   // Outgoing EventTap / KBD_FIX state.
   bool hmd_control_active_ = false;

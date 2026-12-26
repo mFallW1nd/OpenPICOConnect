@@ -27,6 +27,7 @@ struct WebKitBridgeConfig {
   bool enable_devtools = false;
   bool dark_background = false;
   std::function<void()> on_start_window_drag;
+  std::function<void(bool)> on_theme_background_changed;
 };
 
 // Manages the WebKitGTK-4.1 WebView, custom `openpico://` URI scheme handler,
@@ -48,6 +49,9 @@ class WebKitBridge {
   // Navigates the WebView to a URI (e.g. "openpico://app/index.html").
   void LoadUri(std::string_view uri);
 
+  // Thread-safe update of the WebView background color (#eceef1 light / #101319 dark).
+  void SetBackgroundDark(bool dark);
+
   // Thread-safe marshalers pushing results/events into the WebView JS context.
   void ResolveInvoke(int64_t request_id, bool ok, std::string json_payload);
   void EmitIpcEvent(std::string_view channel, const nlohmann::json& args_array);
@@ -65,6 +69,7 @@ class WebKitBridge {
   };
 
  private:
+  void ApplyBackgroundDarkOnMainThread(bool dark);
   void EvaluateJsOnMainThread(std::string script);
   void HandleScriptMessage(WebKitJavascriptResult* js_result);
   void HandleUriSchemeRequest(WebKitURISchemeRequest* request);

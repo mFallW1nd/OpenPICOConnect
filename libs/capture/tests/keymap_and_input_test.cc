@@ -68,7 +68,7 @@ TEST(KeymapTest, Exact144AndroidToMacVkAndComposedAndroidToEvdev) {
   EXPECT_EQ(AndroidKeyToEvdev(333), 190u); // AKEYCODE_F20 -> KEY_F20
 }
 
-TEST(KeymapTest, Exact10AndroidMediaKeys) {
+TEST(KeymapTest, Exact14AndroidMediaKeys) {
   size_t count = 0;
   for (int32_t k = 0; k < 400; ++k) {
     if (IsAndroidMediaKey(k)) {
@@ -76,7 +76,7 @@ TEST(KeymapTest, Exact10AndroidMediaKeys) {
       EXPECT_NE(AndroidMediaKeyToEvdev(k), 0u) << "Missing evdev media mapping for AKEYCODE " << k;
     }
   }
-  EXPECT_EQ(count, 10u);
+  EXPECT_EQ(count, 14u);
   EXPECT_TRUE(IsAndroidMediaKey(24));   // VOLUME_UP
   EXPECT_TRUE(IsAndroidMediaKey(25));   // VOLUME_DOWN
   EXPECT_TRUE(IsAndroidMediaKey(83));   // NOTIFICATION
@@ -84,9 +84,32 @@ TEST(KeymapTest, Exact10AndroidMediaKeys) {
   EXPECT_TRUE(IsAndroidMediaKey(85));   // MEDIA_PLAY_PAUSE
   EXPECT_TRUE(IsAndroidMediaKey(87));   // MEDIA_NEXT
   EXPECT_TRUE(IsAndroidMediaKey(88));   // MEDIA_PREVIOUS
+  EXPECT_TRUE(IsAndroidMediaKey(89));   // MEDIA_REWIND -> KEY_REWIND (168)
+  EXPECT_TRUE(IsAndroidMediaKey(90));   // MEDIA_FAST_FORWARD -> KEY_FASTFORWARD (208)
+  EXPECT_TRUE(IsAndroidMediaKey(126));  // MEDIA_PLAY -> KEY_PLAY (207)
+  EXPECT_TRUE(IsAndroidMediaKey(127));  // MEDIA_PAUSE -> KEY_PAUSECD (201)
   EXPECT_TRUE(IsAndroidMediaKey(164));  // VOLUME_MUTE
   EXPECT_TRUE(IsAndroidMediaKey(220));  // BRIGHTNESS_DOWN
   EXPECT_TRUE(IsAndroidMediaKey(221));  // BRIGHTNESS_UP
+  EXPECT_EQ(AndroidMediaKeyToEvdev(89), 168u);
+  EXPECT_EQ(AndroidMediaKeyToEvdev(90), 208u);
+  EXPECT_EQ(AndroidMediaKeyToEvdev(126), 207u);
+  EXPECT_EQ(AndroidMediaKeyToEvdev(127), 201u);
+}
+
+TEST(KeymapTest, AndroidLinuxDirectOverridesAndShiftedPunctuation) {
+  EXPECT_EQ(AndroidKeyToEvdev(124), 110u);  // AKEYCODE_INSERT -> KEY_INSERT
+  EXPECT_EQ(AndroidKeyToEvdev(116), 70u);   // AKEYCODE_SCROLL_LOCK -> KEY_SCROLLLOCK
+  EXPECT_EQ(AndroidKeyToEvdev(121), 119u);  // AKEYCODE_BREAK -> KEY_PAUSE
+  EXPECT_EQ(AndroidKeyToEvdev(120), 99u);   // AKEYCODE_SYSRQ -> KEY_SYSRQ
+  EXPECT_EQ(AndroidKeyToEvdev(82), 127u);   // AKEYCODE_MENU -> KEY_COMPOSE
+
+  EXPECT_EQ(AndroidKeyToLinuxEvdevAction(77), (EvdevKeyAction{3u, true}));   // '@' -> Shift+2
+  EXPECT_EQ(AndroidKeyToLinuxEvdevAction(18), (EvdevKeyAction{4u, true}));   // '#' -> Shift+3
+  EXPECT_EQ(AndroidKeyToLinuxEvdevAction(81), (EvdevKeyAction{13u, true}));  // '+' -> Shift+=
+  // German/British layout overrides for keycode 81 still take precedence over default synthesis.
+  EXPECT_FALSE(AndroidKeyToLinuxEvdevAction(81, KeyboardLayoutKind::kGerman).needs_shift);
+  EXPECT_FALSE(AndroidKeyToLinuxEvdevAction(81, KeyboardLayoutKind::kBritish).needs_shift);
 }
 
 TEST(KeymapTest, AllJapanese14German6British1LayoutOverrides) {
@@ -210,13 +233,13 @@ TEST(InputProcessorTest, IncomingInjectionAntiEchoCmdQAutoRepeatAndScroll) {
   common::InputDeviceEvent scroll{};
   scroll.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
   scroll.keycode = 0;
-  scroll.rel_z = 0.0F;  // discrete
+  scroll.rel_z = 0.0F;  // discrete wheel detents
   scroll.abs_x = 1.0F;
   scroll.abs_y = -2.0F;
   proc.ProcessInputDeviceEvent(scroll, 2300);
   ASSERT_EQ(backend.Scrolls().size(), 1u);
-  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dx, 32.0);
-  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dy, -64.0);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dx, 1.0);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dy, -2.0);
   EXPECT_EQ(backend.Scrolls()[0].echo_tag, kAntiEchoTag);
 }
 
@@ -479,6 +502,152 @@ TEST(InputProcessorTest, LiveUinputBackendCreatesSeparateDevicesAndInjectsEvents
   EXPECT_TRUE(backend->InjectKey(30u, false, false));
   EXPECT_FALSE(backend->InjectKey(0u, true, false));
   backend->Shutdown();
+}
+
+TEST(InputProcessorTest, ReleaseAllRemoteInputsPreventsStuckKeysModifiersAndButtons) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  // Press Shift(59->42), Ctrl(113->29), 'A'(29->30), plus Left/Right/Middle mouse buttons.
+  auto send_android = [&](int32_t code, bool down, int64_t ts) {
+    common::InputDeviceEvent ev{};
+    ev.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+    ev.keycode = code;
+    ev.SetDown(down);
+    proc.ProcessInputDeviceEvent(ev, ts);
+  };
+  send_android(59, true, 100);   // LeftShift -> 42
+  send_android(113, true, 110);  // LeftCtrl -> 29
+  send_android(29, true, 120);   // A -> 30
+
+  common::InputDeviceEvent lmb{};
+  lmb.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
+  lmb.keycode = 1;
+  lmb.SetDown(true);
+  proc.ProcessInputDeviceEvent(lmb, 130);
+  lmb.keycode = 2;
+  proc.ProcessInputDeviceEvent(lmb, 140);
+  lmb.keycode = 4;
+  proc.ProcessInputDeviceEvent(lmb, 150);
+
+  backend.Clear();
+  // SetPeerDisconnecting(true) must synthesize key-up and button-up for EVERY held remote input!
+  proc.SetPeerDisconnecting(true);
+  const auto keys = backend.Keys();
+  ASSERT_EQ(keys.size(), 3u);
+  for (const auto& k : keys) {
+    EXPECT_FALSE(k.down);
+  }
+  const auto btns = backend.Buttons();
+  ASSERT_EQ(btns.size(), 3u);
+  for (const auto& b : btns) {
+    EXPECT_FALSE(b.down);
+  }
+
+  // Shifted '@' synthesis (AKEYCODE_AT=77) wraps KEY_2(3) in synthetic KEY_LEFTSHIFT(42).
+  proc.SetPeerDisconnecting(false);
+  backend.Clear();
+  send_android(77, true, 300);
+  send_android(77, false, 320);
+  ASSERT_EQ(backend.Keys().size(), 4u);
+  EXPECT_EQ(backend.Keys()[0].evdev_code, 42u);
+  EXPECT_TRUE(backend.Keys()[0].down);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 3u);
+  EXPECT_TRUE(backend.Keys()[1].down);
+  EXPECT_EQ(backend.Keys()[2].evdev_code, 3u);
+  EXPECT_FALSE(backend.Keys()[2].down);
+  EXPECT_EQ(backend.Keys()[3].evdev_code, 42u);
+  EXPECT_FALSE(backend.Keys()[3].down);
+
+  // Dropped '@' key-up still cleans up synthetic Shift on ResetKeyboard().
+  backend.Clear();
+  send_android(77, true, 400);
+  backend.Clear();
+  proc.ResetKeyboard();
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_FALSE(backend.Keys()[0].down);
+  EXPECT_FALSE(backend.Keys()[1].down);
+}
+
+TEST(InputProcessorTest, ScrollDetentParityAutoRepeatFixesAndLeftStickDebounce) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  // 1. Auto-repeat: LeftCtrl(29) & LeftShift(42) must NOT repeat; Up(103) & Delete(111) MUST.
+  auto send_uinput = [&](int32_t code, bool down, int64_t ts) {
+    common::InputDeviceEvent ev{};
+    ev.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardUInput);
+    ev.keycode = code;
+    ev.SetDown(down);
+    proc.ProcessInputDeviceEvent(ev, ts);
+  };
+  send_uinput(29, true, 1000);
+  proc.TickKeyHoldRepeat(1600);
+  EXPECT_EQ(backend.Keys().size(), 1u);
+  send_uinput(29, false, 1650);
+
+  backend.Clear();
+  send_uinput(42, true, 2000);
+  proc.TickKeyHoldRepeat(2600);
+  EXPECT_EQ(backend.Keys().size(), 1u);
+  send_uinput(42, false, 2650);
+
+  backend.Clear();
+  send_uinput(103, true, 3000);  // KEY_UP
+  proc.TickKeyHoldRepeat(3500);
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 103u);
+  EXPECT_TRUE(backend.Keys()[1].is_repeat);
+  send_uinput(103, false, 3550);
+
+  backend.Clear();
+  send_uinput(111, true, 4000);  // KEY_DELETE
+  proc.TickKeyHoldRepeat(4500);
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 111u);
+  EXPECT_TRUE(backend.Keys()[1].is_repeat);
+  send_uinput(111, false, 4550);
+
+  // 2. Scroll detent parity across MotionEvent scroll & right-controller thumbstick.
+  backend.Clear();
+  MotionInputEvent mscroll{};
+  mscroll.subtype = 8u;
+  mscroll.scroll_v = -1.0F;
+  proc.ProcessMotionEvent(mscroll, 5000);
+  common::ControllerButton rctrl{};
+  rctrl.active = true;
+  rctrl.side_type = common::SideType::kRight;
+  rctrl.joystick_y = 1.0F;
+  proc.ProcessControllerButtonEvent(rctrl, 5010);
+  ASSERT_EQ(backend.Scrolls().size(), 2u);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dy, -1.0);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[1].dy, InputProcessor::kControllerScrollDetentScale);
+
+  // 3. Left-stick navigation debounced (edge-triggered, no 90 Hz Ctrl+Arrow spam).
+  backend.Clear();
+  proc.SetInDisplayRegion(true);
+  common::ControllerButton lctrl{};
+  lctrl.active = true;
+  lctrl.side_type = common::SideType::kLeft;
+  lctrl.joystick_x = 0.95F;
+  for (int i = 0; i < 5; ++i) {
+    proc.ProcessControllerButtonEvent(lctrl, 6000 + i * 11);
+  }
+  ASSERT_EQ(backend.Keys().size(), 2u);  // Single KEY_RIGHT press + release (no Ctrl, no spam!)
+  EXPECT_EQ(backend.Keys()[0].evdev_code, 106u);
+  EXPECT_TRUE(backend.Keys()[0].down);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 106u);
+  EXPECT_FALSE(backend.Keys()[1].down);
+
+  // Releasing stick back to neutral (< 0.4) re-arms next edge.
+  lctrl.joystick_x = 0.0F;
+  proc.ProcessControllerButtonEvent(lctrl, 6100);
+  lctrl.joystick_y = 0.95F;
+  proc.ProcessControllerButtonEvent(lctrl, 6120);
+  ASSERT_EQ(backend.Keys().size(), 4u);
+  EXPECT_EQ(backend.Keys()[2].evdev_code, 103u);  // KEY_UP
 }
 
 }  // namespace

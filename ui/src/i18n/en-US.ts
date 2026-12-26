@@ -36,6 +36,7 @@ export const enUS = {
     manualConnect: 'Manual IP',
     wifiModalTitle: 'Wireless Connection',
     ipListLabel: 'Local IP Addresses',
+    noLanIp: 'No LAN IP detected',
     manualIpLabel: 'Connect by Headset IP',
     manualIpPlaceholder: 'e.g. 192.168.50.142',
     manualIpAction: 'Connect',
@@ -314,6 +315,8 @@ export const enUS = {
     serviceHealthy: 'Running',
     selectPath: 'Select Folder',
     restartService: 'Restart Service',
+    serviceRestarted: 'Streaming service restarted',
+    serviceRestartFailed: 'Failed to restart streaming service',
     recommendedTitle: 'Recommended Specifications',
     recommendedList: [
       'GPU: NVIDIA GTX 1070 / RTX 2070+ or AMD RX 5700-XT+',

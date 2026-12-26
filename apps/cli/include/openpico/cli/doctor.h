@@ -84,6 +84,10 @@ struct DoctorReport {
   std::string frame_socket_path;
   bool frame_socket_ready = false;
 
+  bool clipboard_ready = false;
+  std::string clipboard_backend;  // "wl-clipboard" | "xclip" | "none"
+  std::vector<std::string> clipboard_missing_tools;
+
   std::string daemon_endpoint;
   bool daemon_online = false;
   bool daemon_primary_client_busy = false;

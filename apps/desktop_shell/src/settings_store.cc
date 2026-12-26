@@ -28,6 +28,7 @@ constexpr std::array<std::string_view, 4> kAllowedColorModes = {
 };
 constexpr std::array<std::string_view, 3> kAllowedAudioOutputs = {"hmd", "pc", "both"};
 constexpr std::array<std::string_view, 2> kAllowedRuntimes = {"steamxr", "openxr"};
+constexpr std::array<std::string_view, 2> kAllowedThemes = {"light", "dark"};
 
 template <size_t N>
 bool ContainsString(const std::array<std::string_view, N>& list, std::string_view val) noexcept {
@@ -336,6 +337,7 @@ nlohmann::json SettingsStore::DefaultSettings() {
        {
            {"autoConnect", true},
            {"language", "zh-Hans-CN"},
+           {"theme", "light"},
            {"loginItem", true},
            {"closeToTray", true},
            {"confirmWirelessConnect", true},
@@ -500,6 +502,8 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     }
     std::string lang = ReadStringOr(src_gen, "language", "zh-Hans-CN");
     gen["language"] = (lang.empty() || lang == "unknown") ? "zh-Hans-CN" : lang;
+    std::string theme = ReadStringOr(src_gen, "theme", "light");
+    gen["theme"] = ContainsString(kAllowedThemes, theme) ? theme : "light";
     gen["loginItem"] = ReadBoolOr(src_gen, "loginItem", true);
     gen["closeToTray"] = ReadBoolOr(src_gen, "closeToTray", true);
     gen["confirmWirelessConnect"] = ReadBoolOr(src_gen, "confirmWirelessConnect", true);
@@ -960,6 +964,7 @@ nlohmann::json SettingsStore::BuildGameConfigWire(const nlohmann::json& settings
       {"resolution", resolution_obj},
       {"bitrateMbps", game.at("bitrate").at(res_id).get<int32_t>()},
       {"autoBitrate", game.at("autoBitrate").get<bool>()},
+      {"refreshRate", game.at("refreshRate").get<int32_t>()},
       {"codec", game.at("codec").get<std::string>()},
       {"bitDepth", game.at("bitDepth").get<int32_t>()},
       {"bright", 1},
@@ -973,8 +978,11 @@ nlohmann::json SettingsStore::BuildGameConfigWire(const nlohmann::json& settings
       {"asw", game.at("asw").get<bool>()},
       {"superResolution", game.at("superResolution").get<bool>()},
       {"dpMode", dpvr ? lab.at("dpvrClarityMode").get<int32_t>() : 0},
+      {"quic", lab.at("quic").get<bool>()},
       {"faceTrackingMode", lab.at("faceTrackingMode").get<int32_t>()},
       {"faceTrackingTransferProtocol", lab.at("faceTrackingTransferProtocol").get<int32_t>()},
+      {"bodyTracking", lab.at("bodyTracking").get<bool>()},
+      {"runtime", lab.at("runtime").get<std::string>()},
       {"controllerSensitivity",
        NormalizeControllerSensitivityForWire(lab.at("controllerSensitivity").get<double>())},
       {"hmdSensitivity", 33},
@@ -1004,6 +1012,7 @@ nlohmann::json SettingsStore::BuildAudioConfigWire(const nlohmann::json& setting
       {"mic", audio.at("mic").get<bool>()},
       {"micVolume", audio.at("volume").get<int32_t>()},
       {"output", audio.at("output").get<std::string>()},
+      {"latency", audio.at("latency").get<int32_t>()},
       {"changeDefaultMic", audio.at("changeDefaultMic").get<bool>()},
       {"micDenoise", audio.at("micDenoise").get<bool>()},
       {"desktopSpatialAudioEnabled", audio.at("desktopSpatialAudioEnabled").get<bool>()},
@@ -1012,16 +1021,19 @@ nlohmann::json SettingsStore::BuildAudioConfigWire(const nlohmann::json& setting
 
 nlohmann::json SettingsStore::BuildConnectConfigWire(const nlohmann::json& settings,
                                                      bool guest_mode,
-                                                     std::string_view token) {
+                                                     std::string_view token,
+                                                     std::string_view discovery_mode) {
   const auto norm = ValidateAndNormalizeSettings(settings);
   const auto& general = norm.at("general");
   const bool verification = !guest_mode;
+  const std::string normalized_mode = (discovery_mode == "private") ? "private" : "public";
   return nlohmann::json{
       {"autoConnect", general.at("autoConnect").get<bool>()},
       {"verification", verification},
       {"token", verification ? std::string(token) : std::string("")},
       {"confirmWirelessConnect", general.at("confirmWirelessConnect").get<bool>()},
       {"autoKmReverseControl", general.at("autoKmReverseControl").get<bool>()},
+      {"discoveryMode", normalized_mode},
   };
 }
 
@@ -1052,7 +1064,8 @@ nlohmann::json SettingsStore::BuildInitializeInfoEvent(
     std::string_view os_version,
     std::string_view cpu_model,
     int32_t memory_gb,
-    std::string_view gpu_model) {
+    std::string_view gpu_model,
+    std::string_view discovery_mode) {
   const auto norm = ValidateAndNormalizeSettings(settings);
   const bool perf_panel = norm.at("game").value("performancePanel", false);
 
@@ -1076,7 +1089,7 @@ nlohmann::json SettingsStore::BuildInitializeInfoEvent(
       {"game", std::move(game_cfg)},
       {"desktop", BuildDesktopConfigWire(norm)},
       {"audio", BuildAudioConfigWire(norm)},
-      {"connect", BuildConnectConfigWire(norm, guest_mode, token)},
+      {"connect", BuildConnectConfigWire(norm, guest_mode, token, discovery_mode)},
       {"virtualDisplays", std::move(vd_arr)},
   };
 

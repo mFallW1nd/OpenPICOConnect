@@ -191,7 +191,7 @@ int RunCli(std::span<const std::string_view> args, CliIo io, const CliRuntimeCon
     }
 
     case CommandKind::kLogs: {
-      const CommandResult res = RunLogsExportCommand(opts);
+      const CommandResult res = RunLogsExportCommand(opts, runtime);
       EmitResult(res, opts.json, io);
       return res.exit_code;
     }

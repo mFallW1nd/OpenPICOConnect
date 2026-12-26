@@ -92,7 +92,6 @@ class ServiceDetector : public std::enable_shared_from_this<ServiceDetector> {
   class ServerObserverAdapter;
   struct OutboundEntry {
     uint64_t attempt_id = 0;
-    std::shared_ptr<base::TaskQueue> io_queue;
     std::shared_ptr<base::TransportClientTcp3> client;
     base::TaskQueue::TimerHandle retry_timer;
   };
@@ -106,7 +105,6 @@ class ServiceDetector : public std::enable_shared_from_this<ServiceDetector> {
   bool owns_task_queue_ = false;
   std::shared_ptr<base::TaskQueue> task_queue_;
 
-  std::shared_ptr<base::TaskQueue> tcp_server_io_queue_;
   std::shared_ptr<base::TransportServerTcp3> tcp_server_;
   std::shared_ptr<base::TransportServerUsb2> usb_server_;
   std::shared_ptr<ServerObserverAdapter> server_observer_adapter_;

@@ -85,6 +85,9 @@ struct AudioConfigState {
   bool change_default_mic = true;
   AudioOutputRoute output = AudioOutputRoute::kBoth;
   bool bypass = false;
+  int32_t latency_ms = 30;  // [0, 200] ms (default 30 ms from settings.json)
+  bool mic_denoise = true;
+  bool desktop_spatial_audio_enabled = true;
 
   friend bool operator==(const AudioConfigState&, const AudioConfigState&) noexcept = default;
 };
@@ -132,15 +135,21 @@ class NullTestAudioBackend final : public IAudioBackend {
 
   common::Result Initialize() override;
   void Shutdown() override;
-  [[nodiscard]] bool IsInitialized() const noexcept override { return initialized_; }
+  [[nodiscard]] bool IsInitialized() const noexcept override {
+    return initialized_.load(std::memory_order_acquire);
+  }
 
   common::Result StartSpeakerCapture(AudioOutputRoute route, AudioCaptureCallback cb) override;
   void StopSpeakerCapture() override;
-  [[nodiscard]] bool IsCapturing() const noexcept override { return capturing_; }
+  [[nodiscard]] bool IsCapturing() const noexcept override {
+    return capturing_.load(std::memory_order_acquire);
+  }
 
   common::Result StartVirtualMicrophone(bool set_as_default, AudioRenderCallback cb) override;
   void StopVirtualMicrophone() override;
-  [[nodiscard]] bool IsRendering() const noexcept override { return rendering_; }
+  [[nodiscard]] bool IsRendering() const noexcept override {
+    return rendering_.load(std::memory_order_acquire);
+  }
 
   void SetMicMute(bool muted) override;
   void SetMicVolume(float volume_0_to_1) override;
@@ -158,26 +167,40 @@ class NullTestAudioBackend final : public IAudioBackend {
   void InjectCapturedSamples(std::span<const int16_t> samples);
   bool PullRenderedSamples(std::span<int16_t> out_samples);
 
-  [[nodiscard]] AudioOutputRoute ActiveCaptureRoute() const noexcept { return active_route_; }
-  [[nodiscard]] bool AppliedMicMuted() const noexcept { return mic_muted_; }
-  [[nodiscard]] float AppliedMicVolume() const noexcept { return mic_volume_; }
-  [[nodiscard]] uint32_t SetMicVolumeCallCount() const noexcept { return set_mic_vol_calls_; }
-  [[nodiscard]] uint32_t SetMicMuteCallCount() const noexcept { return set_mic_mute_calls_; }
-  [[nodiscard]] bool VirtualSpeakerVisible() const noexcept { return virtual_speaker_visible_; }
-  [[nodiscard]] bool VirtualMicVisible() const noexcept { return virtual_mic_visible_; }
+  [[nodiscard]] AudioOutputRoute ActiveCaptureRoute() const noexcept {
+    return active_route_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool AppliedMicMuted() const noexcept {
+    return mic_muted_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] float AppliedMicVolume() const noexcept {
+    return mic_volume_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint32_t SetMicVolumeCallCount() const noexcept {
+    return set_mic_vol_calls_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint32_t SetMicMuteCallCount() const noexcept {
+    return set_mic_mute_calls_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool VirtualSpeakerVisible() const noexcept {
+    return virtual_speaker_visible_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool VirtualMicVisible() const noexcept {
+    return virtual_mic_visible_.load(std::memory_order_acquire);
+  }
 
  private:
   mutable std::mutex mutex_;
-  bool initialized_ = false;
-  bool capturing_ = false;
-  bool rendering_ = false;
-  bool virtual_speaker_visible_ = false;
-  bool virtual_mic_visible_ = false;
-  AudioOutputRoute active_route_ = AudioOutputRoute::kHmd;
-  bool mic_muted_ = false;
-  float mic_volume_ = 1.0F;
-  uint32_t set_mic_vol_calls_ = 0;
-  uint32_t set_mic_mute_calls_ = 0;
+  std::atomic<bool> initialized_{false};
+  std::atomic<bool> capturing_{false};
+  std::atomic<bool> rendering_{false};
+  std::atomic<bool> virtual_speaker_visible_{false};
+  std::atomic<bool> virtual_mic_visible_{false};
+  std::atomic<AudioOutputRoute> active_route_{AudioOutputRoute::kHmd};
+  std::atomic<bool> mic_muted_{false};
+  std::atomic<float> mic_volume_{1.0F};
+  std::atomic<uint32_t> set_mic_vol_calls_{0};
+  std::atomic<uint32_t> set_mic_mute_calls_{0};
 
   std::vector<AudioDeviceInfo> speakers_;
   std::vector<AudioDeviceInfo> microphones_;

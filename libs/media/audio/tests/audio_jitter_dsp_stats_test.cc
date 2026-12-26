@@ -472,5 +472,46 @@ TEST(AudioJitterDspStatsTest, AudioStatisticConcurrentAtomicTsanStress) {
   EXPECT_EQ(stats.BucketCount(AudioEnergyLevel::kLevel20dBPlus), 2000u);
 }
 
+TEST(AudioJitterDspStatsTest, ConfiguredTargetLatencyAdjustsOverrunCeilingSafely) {
+  int64_t now_ms = 1000;
+  AudioSink sink([&]() { return now_ms; });
+  ASSERT_TRUE(sink.Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+  sink.Start();
+
+  // Verify clamping to [0, 200] ms.
+  sink.SetTargetLatencyMs(-50);
+  EXPECT_EQ(sink.TargetLatencyMs(), 0);
+  sink.SetTargetLatencyMs(999);
+  EXPECT_EQ(sink.TargetLatencyMs(), 200);
+  sink.SetTargetLatencyMs(120);
+  EXPECT_EQ(sink.TargetLatencyMs(), 120);
+
+  // Unlock 1000 ms holdoff.
+  now_ms = 2000;
+  std::vector<std::byte> out(kChunkBytes10Ms);
+  (void)sink.PullRenderData(out);
+  ASSERT_TRUE(sink.IsHoldoffComplete());
+
+  // With configured 120 ms target latency, a 90 ms burst (9 chunks) must NOT be dropped!
+  auto chunk = MakeConstantS16Chunk(6000);
+  for (int i = 0; i < 9; ++i) {
+    ASSERT_TRUE(sink.OnAudioData(chunk));
+  }
+  now_ms += 10;
+  AudioPullResult pull_120{};
+  EXPECT_EQ(sink.PullRenderData(out, &pull_120), kChunkBytes10Ms);
+  EXPECT_EQ(pull_120.drop_count, 0u);
+  EXPECT_EQ(sink.JitterBuffer().LastTargetMs(), 120);
+
+  // Lowering configured latency back to default 30 ms restores default 40 ms adaptive ceiling.
+  sink.SetTargetLatencyMs(30);
+  EXPECT_EQ(sink.TargetLatencyMs(), 30);
+  now_ms += 10;
+  AudioPullResult pull_30{};
+  EXPECT_EQ(sink.PullRenderData(out, &pull_30), kChunkBytes10Ms);
+  EXPECT_EQ(sink.JitterBuffer().LastTargetMs(), 40);
+  EXPECT_GT(pull_30.drop_count, 0u);
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

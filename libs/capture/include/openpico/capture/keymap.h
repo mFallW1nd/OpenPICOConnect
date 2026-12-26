@@ -26,10 +26,10 @@ inline constexpr size_t kAndroidKeyTableSize = 400;
 inline constexpr uint16_t kUnmappedMacVk = 0xFFFFu;
 inline constexpr uint16_t kUnmappedEvdev = 0u;
 
-// Exact counts verified in WP-7 §6.5 (re-verified #47/#49).
+// Exact counts verified in WP-7 §6.5 (re-verified #47/#49) + Linux media key expansion.
 inline constexpr size_t kMacVkToEvdevEntryCount = 119;
 inline constexpr size_t kAndroidToMacVkEntryCount = 144;
-inline constexpr size_t kAndroidMediaKeyCount = 10;
+inline constexpr size_t kAndroidMediaKeyCount = 14;
 inline constexpr size_t kJapaneseOverrideCount = 14;
 inline constexpr size_t kGermanOverrideCount = 6;
 inline constexpr size_t kBritishOverrideCount = 1;
@@ -45,9 +45,9 @@ inline constexpr size_t kNumpadNormalizeEndEvdev = 0x52;    // 82 = KEY_KP0
 // All 144 composed direct AKEYCODE -> Linux evdev mappings (0 = unmapped).
 [[nodiscard]] const std::array<uint16_t, kAndroidKeyTableSize>& AndroidToEvdevTable() noexcept;
 
-// All 10 entries of Keyboard::IsAndroidMediaKey.
+// Android media keys mapped to Linux media evdev codes (10 WP-7 + Rewind/FF/Play/Pause).
 inline constexpr std::array<int32_t, kAndroidMediaKeyCount> kAndroidMediaKeys = {
-    24, 25, 83, 84, 85, 87, 88, 164, 220, 221,
+    24, 25, 83, 84, 85, 87, 88, 89, 90, 126, 127, 164, 220, 221,
 };
 
 // Outgoing numpad normalization g_6e088 for evdev 0x47..0x52 (71..82).
@@ -107,10 +107,19 @@ inline constexpr std::array<KeyPair, kBritishOverrideCount> kBritishAndroidOverr
 }};
 
 // Lookup helpers.
+struct EvdevKeyAction {
+  uint16_t evdev_code = kUnmappedEvdev;
+  bool needs_shift = false;
+
+  friend bool operator==(const EvdevKeyAction&, const EvdevKeyAction&) noexcept = default;
+};
+
 [[nodiscard]] uint16_t MacVkToEvdev(uint16_t mac_vk) noexcept;
 [[nodiscard]] std::optional<uint16_t> AndroidKeyToMacVk(
     int32_t android_keycode, KeyboardLayoutKind layout = KeyboardLayoutKind::kDefault) noexcept;
 [[nodiscard]] uint16_t AndroidKeyToEvdev(
+    int32_t android_keycode, KeyboardLayoutKind layout = KeyboardLayoutKind::kDefault) noexcept;
+[[nodiscard]] EvdevKeyAction AndroidKeyToLinuxEvdevAction(
     int32_t android_keycode, KeyboardLayoutKind layout = KeyboardLayoutKind::kDefault) noexcept;
 [[nodiscard]] bool IsAndroidMediaKey(int32_t android_keycode) noexcept;
 [[nodiscard]] uint16_t AndroidMediaKeyToEvdev(int32_t android_keycode) noexcept;

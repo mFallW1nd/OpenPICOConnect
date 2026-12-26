@@ -192,12 +192,18 @@ describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
     expect(resetGame.lab.developerMode).toBe(true);
     expect(isSettingsDirty(resetGame, 'game', 'linux')).toBe(false);
 
-    // Audio reset matches platform defaults
+    // Audio reset matches platform defaults (including audio.latency & game.autoBitrate dirty checks)
     const loudAudio = applySettingsMutation(linuxDefaults, 'audio', ['volume'], 92);
     expect(isSettingsDirty(loudAudio, 'audio', 'linux')).toBe(true);
     expect(isSettingsDirty(createAudioResetSettings(loudAudio, 'linux'), 'audio', 'linux')).toBe(
       false,
     );
+    const delayedAudio = applySettingsMutation(linuxDefaults, 'audio', ['latency'], 80);
+    expect(isSettingsDirty(delayedAudio, 'audio', 'linux')).toBe(true);
+    const manualAbrGame = applySettingsMutation(linuxDefaults, 'game', ['autoBitrate'], false);
+    expect(isSettingsDirty(manualAbrGame, 'game', 'linux')).toBe(true);
+    const darkGeneral = applySettingsMutation(linuxDefaults, 'general', ['theme'], 'dark');
+    expect(darkGeneral.general.theme).toBe('dark');
 
     // Bug #5: English wireless translation fixed
     expect(enUS.connected.wirelessNetwork).toBe('Wireless Connection');
@@ -279,5 +285,16 @@ describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
       totalDelayMs: 15,
       gameRenderTimeMs: 0,
     });
+
+    // Static desktop frame: top-level bitrate_kbps=0 stays 0 (distinct from stream ceiling)
+    const idleSummary = extractDesktopTelemetrySummary({
+      bitrate_kbps: '0',
+      frame_rate: '90',
+      content_type: 'kStreamingContentDesktop',
+      video_stream_stats: [{ description: '1001', bitrate_kbps: '61440', frame_rate: '90' }],
+    });
+    expect(idleSummary.bitrateKbps).toBe(0);
+    expect(idleSummary.bitrateLimitKbps).toBe(61440);
+    expect(idleSummary.totalDelayMs).toBeNull();
   });
 });

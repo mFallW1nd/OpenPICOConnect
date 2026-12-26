@@ -29,7 +29,39 @@ struct EvalTask {
   std::string script;
 };
 
+struct BgColorTask {
+  std::shared_ptr<WebKitBridge::SharedState> state;
+  bool dark = false;
+};
+
 namespace {
+
+GdkRGBA ThemeBackgroundRgba(bool dark) {
+  return dark ? GdkRGBA{16.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0, 1.0}
+              : GdkRGBA{236.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0, 1.0};
+}
+
+gboolean RunBgColorTaskOnMainThread(gpointer user_data) {
+  auto* task = static_cast<BgColorTask*>(user_data);
+  if (task != nullptr && task->state) {
+    WebKitWebView* view = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(task->state->mutex);
+      if (task->state->alive) {
+        view = task->state->web_view;
+      }
+    }
+    if (view != nullptr) {
+      const GdkRGBA bg = ThemeBackgroundRgba(task->dark);
+      webkit_web_view_set_background_color(view, &bg);
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void DestroyBgColorTask(gpointer user_data) {
+  std::unique_ptr<BgColorTask> owned(static_cast<BgColorTask*>(user_data));
+}
 
 gboolean RunEvalTaskOnMainThread(gpointer user_data) {
   auto* task = static_cast<EvalTask*>(user_data);
@@ -115,11 +147,9 @@ GtkWidget* WebKitBridge::CreateWidget() {
   g_object_unref(settings);
 
   WebKitWebView* view = WEBKIT_WEB_VIEW(widget);
-  // Set initial neutral pearl #eceef1 (or dark #101319 for offscreen) background before
-  // first paint to prevent a harsh white flash during WebKitGTK startup.
-  const GdkRGBA bg = config_.dark_background
-                         ? GdkRGBA{16.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0, 1.0}
-                         : GdkRGBA{236.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0, 1.0};
+  // Set initial neutral pearl #eceef1 (or dark #101319 for dark theme / offscreen)
+  // background before first paint to prevent a harsh flash during WebKitGTK startup.
+  const GdkRGBA bg = ThemeBackgroundRgba(config_.dark_background);
   webkit_web_view_set_background_color(view, &bg);
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
@@ -136,6 +166,31 @@ void WebKitBridge::LoadUri(std::string_view uri) {
   }
   const std::string uri_str(uri);
   webkit_web_view_load_uri(view, uri_str.c_str());
+}
+
+void WebKitBridge::ApplyBackgroundDarkOnMainThread(bool dark) {
+  WebKitWebView* view = WebView();
+  if (view == nullptr) {
+    return;
+  }
+  const GdkRGBA bg = ThemeBackgroundRgba(dark);
+  webkit_web_view_set_background_color(view, &bg);
+}
+
+void WebKitBridge::SetBackgroundDark(bool dark) {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->alive || state_->web_view == nullptr) {
+      return;
+    }
+  }
+  if (g_main_context_is_owner(g_main_context_default()) != FALSE) {
+    ApplyBackgroundDarkOnMainThread(dark);
+    return;
+  }
+  auto task = std::make_unique<BgColorTask>(BgColorTask{state_, dark});
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, &RunBgColorTaskOnMainThread, task.release(),
+                  &DestroyBgColorTask);
 }
 
 void WebKitBridge::ResolveInvoke(int64_t request_id, bool ok, std::string json_payload) {
@@ -252,6 +307,21 @@ void WebKitBridge::HandleScriptMessage(WebKitJavascriptResult* js_result) {
   if (kind == "send") {
     if (channel == "window-start-drag" && config_.on_start_window_drag) {
       config_.on_start_window_drag();
+      return;
+    }
+    if (channel == "set-theme-background") {
+      bool dark = false;
+      if (args.is_array() && !args.empty()) {
+        if (args[0].is_string()) {
+          dark = (args[0].get<std::string>() == "dark");
+        } else if (args[0].is_boolean()) {
+          dark = args[0].get<bool>();
+        }
+      }
+      ApplyBackgroundDarkOnMainThread(dark);
+      if (config_.on_theme_background_changed) {
+        config_.on_theme_background_changed(dark);
+      }
       return;
     }
     orchestrator_->HandleSend(channel, args);

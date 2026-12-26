@@ -81,6 +81,7 @@ message DisplayInfo {
   string display_id = 101;
   DisplayType display_type = 102;
   string display_name = 103;
+  // NOTE: Field name is legacy; real PICO Connect populates raw Hz (e.g. 90), NOT kHz/mHz.
   int32 refresh_rate_khz = 104;
   bool main_display = 105;
   bool connected = 106;

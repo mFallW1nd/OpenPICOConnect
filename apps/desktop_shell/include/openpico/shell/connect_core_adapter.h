@@ -70,6 +70,7 @@ class IConnectCoreAdapter {
   virtual void StartGpuMonitor(GPUInfo* out_info) = 0;
   virtual void StopGpuMonitor() = 0;
   [[nodiscard]] virtual int64_t GetClipboardChangeCount() = 0;
+  virtual void SetClipboardSyncEnabled(bool enabled) = 0;
   virtual void SendClipboardUpdate(std::string_view mime, std::string_view tag,
                                    const uint8_t* data, size_t len) = 0;
   virtual void RequestScreenCapturePermission(bool reset) = 0;
@@ -116,6 +117,7 @@ class RealConnectCoreAdapter final : public IConnectCoreAdapter {
   void StartGpuMonitor(GPUInfo* out_info) override;
   void StopGpuMonitor() override;
   [[nodiscard]] int64_t GetClipboardChangeCount() override;
+  void SetClipboardSyncEnabled(bool enabled) override;
   void SendClipboardUpdate(std::string_view mime, std::string_view tag,
                            const uint8_t* data, size_t len) override;
   void RequestScreenCapturePermission(bool reset) override;

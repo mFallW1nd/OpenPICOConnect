@@ -1021,6 +1021,76 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                 });
   }
 
+  // 8b. Cross-Device Clipboard CLI Tools (wl-clipboard on Wayland, xclip on X11)
+  {
+    const bool has_wl_copy = !FindExecutableInPath("wl-copy").empty();
+    const bool has_wl_paste = !FindExecutableInPath("wl-paste").empty();
+    const bool has_xclip = !FindExecutableInPath("xclip").empty();
+    if (report.session_type == "wayland") {
+      report.clipboard_backend = "wl-clipboard";
+      if (!has_wl_copy) report.clipboard_missing_tools.emplace_back("wl-copy");
+      if (!has_wl_paste) report.clipboard_missing_tools.emplace_back("wl-paste");
+      report.clipboard_ready = has_wl_copy && has_wl_paste;
+      RecordCheck(
+          &report,
+          DoctorCheck{
+              .id = "clipboard",
+              .category = "clipboard",
+              .status = report.clipboard_ready ? "ok" : "warn",
+              .summary = report.clipboard_ready
+                             ? "Wayland clipboard tools ready (wl-copy, wl-paste)"
+                             : ("Missing Wayland clipboard tool(s): " +
+                                JoinStrings(report.clipboard_missing_tools, ", ")),
+              .detail = "Used by LinuxClipboardBackend when cross-device clipboard sync is enabled",
+              .remediation = report.clipboard_ready
+                                 ? ""
+                                 : "Install wl-clipboard: sudo apt install wl-clipboard",
+          });
+    } else if (report.session_type == "x11") {
+      report.clipboard_backend = "xclip";
+      if (!has_xclip) report.clipboard_missing_tools.emplace_back("xclip");
+      report.clipboard_ready = has_xclip;
+      RecordCheck(
+          &report,
+          DoctorCheck{
+              .id = "clipboard",
+              .category = "clipboard",
+              .status = report.clipboard_ready ? "ok" : "warn",
+              .summary = report.clipboard_ready ? "X11 clipboard tool ready (xclip)"
+                                                : "Missing X11 clipboard tool: xclip",
+              .detail = "Used by LinuxClipboardBackend when cross-device clipboard sync is enabled",
+              .remediation = report.clipboard_ready
+                                 ? ""
+                                 : "Install xclip: sudo apt install xclip",
+          });
+    } else {
+      if (has_wl_copy && has_wl_paste) {
+        report.clipboard_backend = "wl-clipboard";
+        report.clipboard_ready = true;
+      } else if (has_xclip) {
+        report.clipboard_backend = "xclip";
+        report.clipboard_ready = true;
+      } else {
+        report.clipboard_backend = "none";
+        report.clipboard_missing_tools = {"wl-copy", "wl-paste", "xclip"};
+      }
+      RecordCheck(
+          &report,
+          DoctorCheck{
+              .id = "clipboard",
+              .category = "clipboard",
+              .status = report.clipboard_ready ? "ok" : "warn",
+              .summary = report.clipboard_ready
+                             ? ("Clipboard tool available (" + report.clipboard_backend + ")")
+                             : "No Linux clipboard CLI tool found (wl-clipboard / xclip)",
+              .detail = "Headless session; install wl-clipboard (Wayland) or xclip (X11) for GUI",
+              .remediation = report.clipboard_ready
+                                 ? ""
+                                 : "Install wl-clipboard (Wayland) or xclip (X11).",
+          });
+    }
+  }
+
   // 9. Daemon Reachability (prefer read-only ControlShimServer so live GUI stays undisturbed)
   report.daemon_endpoint = ResolveEndpointDisplay(opts);
   std::string shim_frame_sock;
@@ -1243,6 +1313,12 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
        {
            {"socket_path", report.frame_socket_path},
            {"ready", report.frame_socket_ready},
+       }},
+      {"clipboard",
+       {
+           {"ready", report.clipboard_ready},
+           {"backend", report.clipboard_backend},
+           {"missing_tools", report.clipboard_missing_tools},
        }},
       {"daemon",
        {

@@ -13,8 +13,10 @@ import {
   getLinuxExtensions,
   hasCustomTitlebar,
   isMockBridge,
+  setNativeThemeBackground,
   startWindowDrag,
   type AccountInfo,
+  type AppTheme,
   type DesktopStreamingHmdEvent,
   type DesktopStreamingStats,
   type DetectResultsPayload,
@@ -140,7 +142,6 @@ export function App(): ReactElement {
   const [appVersion, setAppVersion] = useState('20.6.7');
   const [settings, setSettings] = useState<Settings>(() => createDefaultSettings(platform));
   const [accountInfo, setAccountInfo] = useState<AccountInfo | null>(null);
-  const [guestMode, setGuestMode] = useState(true);
   const [serviceState, setServiceState] = useState<ServiceStatePayload>({
     serviceStatus: 0,
     serviceUpdateRequired: false,
@@ -225,6 +226,7 @@ export function App(): ReactElement {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    setNativeThemeBackground(theme);
   }, [theme]);
 
   // Subscribe to ALL 40 Main App ipcRendererOn channels cleanly (WP-9 §2.4A)
@@ -283,9 +285,8 @@ export function App(): ReactElement {
         deviceName: deviceName ?? 'PICO Space Pro',
       });
     });
-    bridge.ipcRendererOn('update-account-info', (_loggedIn, info, isGuest) => {
+    bridge.ipcRendererOn('update-account-info', (_loggedIn, info) => {
       setAccountInfo(info);
-      setGuestMode(isGuest);
     });
     bridge.ipcRendererOn('hardware-detect-finished', (specs) => {
       setDetectResults((prev) => ({
@@ -306,7 +307,6 @@ export function App(): ReactElement {
       }));
     });
     bridge.ipcRendererOn('set-login-reminder-state', (isLoggedIn, isGuest) => {
-      setGuestMode(isGuest);
       if (isLoggedIn || isGuest) {
         bridge.startSoftwareDetect();
       }
@@ -392,9 +392,14 @@ export function App(): ReactElement {
     bridge.ipcRendererOn('set-dpvr-settings-enabled', (enabled) => {
       setDpvrControlsEnabled(enabled);
     });
-    bridge.ipcRendererOn('set-settings-state', (incoming, _isLoggedIn, isGuest) => {
+    bridge.ipcRendererOn('set-settings-state', (incoming) => {
       setSettings(incoming);
-      setGuestMode(isGuest);
+      if (
+        !preview.theme &&
+        (incoming.general.theme === 'light' || incoming.general.theme === 'dark')
+      ) {
+        setTheme(incoming.general.theme);
+      }
     });
     bridge.ipcRendererOn('feedback-result', (res) => {
       if (res.label === 'frequency' || res.label === 'freqency') {
@@ -796,7 +801,7 @@ export function App(): ReactElement {
               <UserAvatarIcon size={14} />
             </span>
             <span className="sidebar-account-label">
-              {accountInfo?.name ?? (guestMode ? t('nav.guestAccount') : t('nav.guestAccount'))}
+              {accountInfo?.name || t('nav.guestAccount')}
             </span>
           </div>
         </aside>
@@ -892,7 +897,10 @@ export function App(): ReactElement {
                   apis.getSettingsState();
                 }
               }}
-              onThemeChange={setTheme}
+              onThemeChange={(nextTheme: AppTheme) => {
+                setTheme(nextTheme);
+                handleMutateSetting('general', ['theme'], nextTheme, 'immediate');
+              }}
               onDiscoveryModeChange={(mode) => {
                 setDiscoveryMode(mode);
                 apis.saveDiscoveryMode(mode);
@@ -933,7 +941,29 @@ export function App(): ReactElement {
               }}
               onSelectSteamvrPath={(path) => apis.selectSteamvrPath(path)}
               onRestartService={() => {
-                void linuxExt?.restartDaemon();
+                void (async () => {
+                  if (!linuxExt) {
+                    apis.startSoftwareDetect();
+                    return;
+                  }
+                  try {
+                    const nextState = await linuxExt.restartDaemon();
+                    setServiceState(nextState);
+                    const healthy =
+                      nextState.serviceStatus === 0 && !nextState.serviceUpdateRequired;
+                    showToast(
+                      healthy ? 'success' : 'error',
+                      healthy
+                        ? tRef.current('diagnostics.serviceRestarted')
+                        : tRef.current('diagnostics.serviceRestartFailed'),
+                      3000,
+                    );
+                    const report = await linuxExt.getLinuxDiagnostics();
+                    setLinuxReport(report);
+                  } catch {
+                    showToast('error', tRef.current('diagnostics.serviceRestartFailed'), 3000);
+                  }
+                })();
               }}
             />
           ) : null}

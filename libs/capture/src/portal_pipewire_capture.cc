@@ -63,14 +63,18 @@ std::mutex& TokenFileMutex() {
   return m;
 }
 
+std::atomic<uint64_t> g_atomic_write_seq{1};
+
 bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json& j) {
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
   }
-  const std::filesystem::path tmp_path =
-      path.string() + ".tmp." + std::to_string(static_cast<int64_t>(::getpid()));
+  const uint64_t seq = g_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
+  const std::filesystem::path tmp_path = path.string() + ".tmp." +
+                                         std::to_string(static_cast<int64_t>(::getpid())) + "." +
+                                         std::to_string(seq);
   const std::string text = j.dump(2) + "\n";
   const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
@@ -612,7 +616,8 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     const spa_rectangle def_size = SPA_RECTANGLE(ctx->target_width, ctx->target_height);
     const spa_rectangle min_size = SPA_RECTANGLE(1, 1);
-    const spa_rectangle max_size = SPA_RECTANGLE(kVirtualDisplayMaxWidth, kVirtualDisplayMaxHeight);
+    // Allow portrait 4K (2160x3840) and landscape 5K (5760x3240) without height clipping.
+    const spa_rectangle max_size = SPA_RECTANGLE(kCaptureMaxDimension, kCaptureMaxDimension);
     const spa_fraction def_fps = SPA_FRACTION(static_cast<uint32_t>(ctx->target_fps), 1);
     const spa_fraction min_fps = SPA_FRACTION(0, 1);
     const spa_fraction max_fps = SPA_FRACTION(240, 1);
@@ -914,40 +919,43 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         have_frame_data = true;
       }
 
-      // Extract SPA_META_Cursor metadata (and composite bitmap if compositor uses Metadata mode).
-      if (auto* cursor = static_cast<spa_meta_cursor*>(
-              spa_buffer_find_meta_data(spa_buf, SPA_META_Cursor, sizeof(spa_meta_cursor)));
-          cursor != nullptr && spa_meta_cursor_is_valid(cursor)) {
-        frame.cursor_style = MouseCursorStyle::kArrow;
-        if (cursor->bitmap_offset >= sizeof(spa_meta_cursor)) {
-          auto* bmp = SPA_MEMBER(cursor, cursor->bitmap_offset, spa_meta_bitmap);
-          if (bmp != nullptr && spa_meta_bitmap_is_valid(bmp) && bmp->size.width > 0 &&
-              bmp->size.height > 0 && bmp->stride > 0) {
-            const uint32_t bw = bmp->size.width;
-            const uint32_t bh = bmp->size.height;
-            const auto bstride = static_cast<uint32_t>(bmp->stride);
-            const size_t bbytes = static_cast<size_t>(bstride) * static_cast<size_t>(bh);
-            const auto* bdata = SPA_MEMBER(bmp, bmp->offset, uint8_t);
-            if (bdata != nullptr && bw <= 256u && bh <= 256u && bbytes <= 256u * 256u * 4u) {
+      // Extract SPA_META_Cursor metadata with full meta->size bounds checking (prevents OOB).
+      if (spa_meta* cursor_meta = spa_buffer_find_meta(spa_buf, SPA_META_Cursor);
+          cursor_meta != nullptr && cursor_meta->data != nullptr &&
+          cursor_meta->size >= sizeof(spa_meta_cursor)) {
+        const auto* cursor = static_cast<const spa_meta_cursor*>(cursor_meta->data);
+        if (spa_meta_cursor_is_valid(cursor)) {
+          frame.cursor_style = MouseCursorStyle::kArrow;
+          if (cursor->bitmap_offset >= sizeof(spa_meta_cursor) &&
+              cursor->bitmap_offset <= cursor_meta->size &&
+              (cursor_meta->size - cursor->bitmap_offset) >= sizeof(spa_meta_bitmap)) {
+            const auto* bmp = SPA_MEMBER(cursor, cursor->bitmap_offset, const spa_meta_bitmap);
+            size_t bbytes = 0;
+            if (bmp != nullptr && spa_meta_bitmap_is_valid(bmp) &&
+                ValidateCursorBitmapMetaBounds(cursor_meta->size, sizeof(spa_meta_cursor),
+                                               cursor->bitmap_offset, sizeof(spa_meta_bitmap),
+                                               bmp->offset, bmp->size.width, bmp->size.height,
+                                               bmp->stride, &bbytes)) {
+              const auto* bdata = SPA_MEMBER(bmp, bmp->offset, const uint8_t);
               ctx->cached_cursor_id = cursor->id;
-              ctx->cached_cursor_w = bw;
-              ctx->cached_cursor_h = bh;
-              ctx->cached_cursor_stride = bstride;
+              ctx->cached_cursor_w = bmp->size.width;
+              ctx->cached_cursor_h = bmp->size.height;
+              ctx->cached_cursor_stride = static_cast<uint32_t>(bmp->stride);
               ctx->cached_cursor_fmt = MapSpaVideoFormat(bmp->format);
               ctx->cached_cursor_pixels.assign(bdata, bdata + bbytes);
             }
           }
-        }
-        const bool want_cursor =
-            ctx->show_cursor_ptr == nullptr ||
-            ctx->show_cursor_ptr->load(std::memory_order_acquire);
-        if (have_frame_data && ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
-            !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty()) {
-          (void)CompositeCursorBitmapToBgra(
-              ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
-              ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor->position.x,
-              cursor->position.y, cursor->hotspot.x, cursor->hotspot.y, src_w, src_h, frame.width,
-              frame.height, &frame.bgra_pixels);
+          const bool want_cursor =
+              ctx->show_cursor_ptr == nullptr ||
+              ctx->show_cursor_ptr->load(std::memory_order_acquire);
+          if (have_frame_data && ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
+              !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty()) {
+            (void)CompositeCursorBitmapToBgra(
+                ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
+                ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor->position.x,
+                cursor->position.y, cursor->hotspot.x, cursor->hotspot.y, src_w, src_h, frame.width,
+                frame.height, &frame.bgra_pixels);
+          }
         }
       }
 
@@ -1408,6 +1416,38 @@ bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width, uint32_t src
       return true;
   }
   return false;
+}
+
+bool ValidateCursorBitmapMetaBounds(size_t meta_size, size_t cursor_struct_size,
+                                    uint32_t bitmap_offset, size_t bitmap_struct_size,
+                                    uint32_t bitmap_data_offset, uint32_t width, uint32_t height,
+                                    int32_t stride, size_t* out_copy_bytes) noexcept {
+  if (meta_size < cursor_struct_size || bitmap_offset < cursor_struct_size ||
+      bitmap_offset > meta_size || (meta_size - bitmap_offset) < bitmap_struct_size) {
+    return false;
+  }
+  if (width == 0u || height == 0u || width > 256u || height > 256u || stride <= 0) {
+    return false;
+  }
+  const uint64_t min_stride = static_cast<uint64_t>(width) * 4ULL;
+  const auto stride64 = static_cast<uint64_t>(stride);
+  if (stride64 < min_stride || bitmap_data_offset < bitmap_struct_size) {
+    return false;
+  }
+  const uint64_t pixel_bytes = stride64 * static_cast<uint64_t>(height);
+  if (pixel_bytes > 256ULL * 256ULL * 4ULL) {
+    return false;
+  }
+  const uint64_t data_start =
+      static_cast<uint64_t>(bitmap_offset) + static_cast<uint64_t>(bitmap_data_offset);
+  if (data_start > static_cast<uint64_t>(meta_size) ||
+      pixel_bytes > (static_cast<uint64_t>(meta_size) - data_start)) {
+    return false;
+  }
+  if (out_copy_bytes != nullptr) {
+    *out_copy_bytes = static_cast<size_t>(pixel_bytes);
+  }
+  return true;
 }
 
 bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w,

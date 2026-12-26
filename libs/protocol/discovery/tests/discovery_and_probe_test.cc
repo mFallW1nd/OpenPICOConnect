@@ -57,13 +57,16 @@ class DummyTcpServerObserver : public base::ITransportServerObserver {
   }
 
   void CloseAll() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& session : accepted_) {
+    std::vector<std::shared_ptr<base::ITransportSession>> to_close;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      to_close.swap(accepted_);
+    }
+    for (auto& session : to_close) {
       if (session != nullptr) {
         session->Close();
       }
     }
-    accepted_.clear();
   }
 
  private:
@@ -113,8 +116,12 @@ class RecordingDetectorObserver : public IServiceDetectorObserver {
   }
 
   void CloseAll() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& item : established_) {
+    std::vector<Established> to_close;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      to_close = established_;
+    }
+    for (auto& item : to_close) {
       if (item.session != nullptr) {
         item.session->Close();
       }

@@ -53,9 +53,13 @@ class AudioDeviceManager {
  public:
   static constexpr int64_t kAvailabilityThrottleMs = 200;  // delta <= 0xc7 skipped (WP-6 §3.2)
   static constexpr size_t kMaxSnapshotDevices = 256;
+  static constexpr int32_t kMinAudioLatencyMs = 0;
+  static constexpr int32_t kMaxAudioLatencyMs = 200;
+  static constexpr int32_t kDefaultAudioLatencyMs = 30;
 
   using OutputRouteChangedCallback = std::function<void(AudioOutputRoute route)>;
   using BypassChangedCallback = std::function<void(bool bypass)>;
+  using LatencyChangedCallback = std::function<void(int32_t latency_ms)>;
 
   explicit AudioDeviceManager(std::shared_ptr<IAudioBackend> backend,
                               AudioDeviceManagerOptions options = {});
@@ -106,7 +110,9 @@ class AudioDeviceManager {
 
   // Exact ChangeAudioConfig JSON handler verified at ps_server 0x10015c260:
   // keys: "mic" (bool), "micVolume" (0..100, divided by 100.0f before SetMicrophoneVolume),
-  //       "changeDefaultMic" (bool), "output" ("hmd"|"pc"|"both"), "bypass" (bool).
+  //       "changeDefaultMic" (bool), "output" ("hmd"|"pc"|"both"), "bypass" (bool),
+  //       "latency" (0..200 ms, clamped), "micDenoise" (bool),
+  //       "desktopSpatialAudioEnabled" (bool).
   [[nodiscard]] common::Result ApplyChangeAudioConfigJson(std::string_view json_text);
 
   // Parses "hmd"->kHmd, "pc"->kPc, "both"->kBoth, unknown->kHmd (ConvertConfig 0x10015d6d0).
@@ -114,8 +120,12 @@ class AudioDeviceManager {
 
   void SetOutputRouteChangedCallback(OutputRouteChangedCallback cb);
   void SetBypassChangedCallback(BypassChangedCallback cb);
+  void SetLatencyChangedCallback(LatencyChangedCallback cb);
 
   [[nodiscard]] AudioConfigState ConfigState() const;
+  [[nodiscard]] int32_t AudioLatencyMs() const;
+  [[nodiscard]] bool MicDenoiseEnabled() const;
+  [[nodiscard]] bool DesktopSpatialAudioEnabled() const;
   [[nodiscard]] const std::filesystem::path& RestoreStatePath() const noexcept {
     return restore_state_path_;
   }
@@ -168,6 +178,7 @@ class AudioDeviceManager {
 
   OutputRouteChangedCallback on_output_route_changed_;
   BypassChangedCallback on_bypass_changed_;
+  LatencyChangedCallback on_latency_changed_;
 };
 
 }  // namespace openpico::media::audio

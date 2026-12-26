@@ -75,6 +75,14 @@ struct BgraResizeScratch {
                                           uint32_t dst_height, std::vector<uint8_t>* out_bgra,
                                           BgraResizeScratch* scratch = nullptr);
 
+// Validates SPA_META_Cursor bitmap offsets, stride, and bounds against meta_size (prevents OOB).
+[[nodiscard]] bool ValidateCursorBitmapMetaBounds(size_t meta_size, size_t cursor_struct_size,
+                                                  uint32_t bitmap_offset,
+                                                  size_t bitmap_struct_size,
+                                                  uint32_t bitmap_data_offset, uint32_t width,
+                                                  uint32_t height, int32_t stride,
+                                                  size_t* out_copy_bytes = nullptr) noexcept;
+
 // Alpha-composites a 32-bit cursor bitmap onto a tightly-packed BGRA frame (scaled from
 // src_w x src_h into dst_w x dst_h) when a compositor uses metadata-only cursor mode.
 [[nodiscard]] bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w,

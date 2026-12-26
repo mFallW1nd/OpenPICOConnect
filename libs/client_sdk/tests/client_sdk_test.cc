@@ -1672,5 +1672,128 @@ TEST(ClientSdkTest, CreateStreamDuplicateSpecificChannelAndUpdateAfterStop) {
   EXPECT_FALSE(client.GetSessionParam("sess_dup").has_value());
 }
 
+TEST(ClientSdkTest, MultiMotionAndMultipleTouchFastPathDispatchToOnMotionEvent) {
+  auto server = std::make_shared<MockIpcServer>(StreamingClientMode::kLocalStream);
+  ASSERT_TRUE(server->Start());
+
+  std::mutex rec_mtx;
+  std::atomic<int> json_count{0};
+  std::vector<MotionEventData> motions;
+
+  PicoConnectExternalConfig cfg;
+  cfg.client_config = server->ClientConfigForServer();
+  PicoConnectExternalCallbacks cbs;
+  cbs.on_json_event = [&](std::string_view, std::string_view) { json_count.fetch_add(1); };
+  cbs.on_motion_event = [&](const MotionEventData& d) {
+    std::lock_guard<std::mutex> l(rec_mtx);
+    motions.push_back(d);
+  };
+
+  PICOConnectExternal ext(std::move(cfg), std::move(cbs));
+  ASSERT_TRUE(ext.ConnectToServiceSync(2000ms).ok());
+
+  // 1. MultiMotionEvent selects pointers[action_index] and forwards buttons in axis_value.
+  {
+    ps_rpc::pico_connect::MultiMotionEvent mm;
+    mm.set_display_id("281474976710657");
+    mm.set_timestamp_ms(5001);
+    mm.set_action_masked(ps_rpc::pico_connect::kMultiMotionActionPointerDown);
+    mm.set_action_index(1);
+    mm.set_pointer_count(2);
+    mm.set_buttons(1);
+    auto* p0 = mm.add_pointers();
+    p0->set_pointer_id(10);
+    p0->set_x_norm(0.10F);
+    p0->set_y_norm(0.20F);
+    auto* p1 = mm.add_pointers();
+    p1->set_pointer_id(42);
+    p1->set_x_norm(0.72F);
+    p1->set_y_norm(0.28F);
+    ASSERT_TRUE(server->SendServerNotifyProto(mm));
+  }
+
+  // 2. Out-of-range action_index falls back to pointers[0]; Undef action is ignored.
+  {
+    ps_rpc::pico_connect::MultiMotionEvent undef_mm;
+    undef_mm.set_action_masked(ps_rpc::pico_connect::kMultiMotionActionUndef);
+    auto* p = undef_mm.add_pointers();
+    p->set_pointer_id(99);
+    p->set_x_norm(0.99F);
+    p->set_y_norm(0.99F);
+    ASSERT_TRUE(server->SendServerNotifyProto(undef_mm));
+
+    ps_rpc::pico_connect::MultiMotionEvent oob_mm;
+    oob_mm.set_display_id("disp_2");
+    oob_mm.set_timestamp_ms(5002);
+    oob_mm.set_action_masked(ps_rpc::pico_connect::kMultiMotionActionMove);
+    oob_mm.set_action_index(99);
+    auto* p0 = oob_mm.add_pointers();
+    p0->set_pointer_id(7);
+    p0->set_x_norm(0.55F);
+    p0->set_y_norm(0.45F);
+    ASSERT_TRUE(server->SendServerNotifyProto(oob_mm));
+  }
+
+  // 3. MultipleTouchEvent dispatches each non-Undef touch sample in order.
+  {
+    ps_rpc::pico_connect::MultipleTouchEvent mt;
+    mt.set_display_id("disp_touch");
+    auto* t0 = mt.add_events();
+    t0->set_timestamp(6001U);
+    t0->set_event_type(ps_rpc::pico_connect::kTouchEventTypeDown);
+    t0->set_pos_x(0.20F);
+    t0->set_pos_y(0.30F);
+    auto* t_skip = mt.add_events();
+    t_skip->set_timestamp(6002U);
+    t_skip->set_event_type(ps_rpc::pico_connect::kTouchEventTypeUndef);
+    t_skip->set_pos_x(0.0F);
+    t_skip->set_pos_y(0.0F);
+    auto* t1 = mt.add_events();
+    t1->set_timestamp(6003U);
+    t1->set_event_type(ps_rpc::pico_connect::kTouchEventTypeMove);
+    t1->set_pos_x(0.25F);
+    t1->set_pos_y(0.35F);
+    ASSERT_TRUE(server->SendServerNotifyProto(mt));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> l(rec_mtx);
+    return motions.size() == 4U;
+  }));
+
+  {
+    std::lock_guard<std::mutex> l(rec_mtx);
+    ASSERT_EQ(motions.size(), 4U);
+    EXPECT_EQ(motions[0].display_id, "281474976710657");
+    EXPECT_EQ(motions[0].timestamp_ms, 5001);
+    EXPECT_EQ(motions[0].device_id, 42);
+    EXPECT_EQ(motions[0].action_event,
+              static_cast<int32_t>(ps_rpc::pico_connect::kMultiMotionActionPointerDown));
+    EXPECT_NEAR(motions[0].normalized_x, 0.72F, 1e-4F);
+    EXPECT_NEAR(motions[0].normalized_y, 0.28F, 1e-4F);
+    EXPECT_EQ(motions[0].axis_value, 1);
+
+    EXPECT_EQ(motions[1].display_id, "disp_2");
+    EXPECT_EQ(motions[1].device_id, 7);
+    EXPECT_NEAR(motions[1].normalized_x, 0.55F, 1e-4F);
+    EXPECT_NEAR(motions[1].normalized_y, 0.45F, 1e-4F);
+
+    EXPECT_EQ(motions[2].display_id, "disp_touch");
+    EXPECT_EQ(motions[2].timestamp_ms, 6001);
+    EXPECT_EQ(motions[2].action_event,
+              static_cast<int32_t>(ps_rpc::pico_connect::kTouchEventTypeDown));
+    EXPECT_NEAR(motions[2].normalized_x, 0.20F, 1e-4F);
+    EXPECT_NEAR(motions[2].normalized_y, 0.30F, 1e-4F);
+
+    EXPECT_EQ(motions[3].display_id, "disp_touch");
+    EXPECT_EQ(motions[3].timestamp_ms, 6003);
+    EXPECT_EQ(motions[3].action_event,
+              static_cast<int32_t>(ps_rpc::pico_connect::kTouchEventTypeMove));
+    EXPECT_NEAR(motions[3].normalized_x, 0.25F, 1e-4F);
+    EXPECT_NEAR(motions[3].normalized_y, 0.35F, 1e-4F);
+  }
+  EXPECT_EQ(json_count.load(), 0);
+}
+
 }  // namespace
 }  // namespace openpico::client

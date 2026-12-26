@@ -1,4 +1,5 @@
 import type {
+  AppTheme,
   IpcListenerCallback,
   IpcListenerChannel,
   OpenPicoLinuxExtensions,
@@ -86,6 +87,26 @@ export function startWindowDrag(): void {
     kind: 'send',
     channel: 'window-start-drag',
     args: [],
+  });
+}
+
+/** Syncs the native WebKitGTK canvas background color immediately on theme switch. */
+export function setNativeThemeBackground(theme: AppTheme): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  if (typeof window.__OPENPICO_LINUX__?.setThemeBackground === 'function') {
+    window.__OPENPICO_LINUX__.setThemeBackground(theme);
+    return;
+  }
+  if (typeof window.openpicoLinux?.setThemeBackground === 'function') {
+    window.openpicoLinux.setThemeBackground(theme);
+    return;
+  }
+  window.webkit?.messageHandlers?.openpicoIpc?.postMessage({
+    kind: 'send',
+    channel: 'set-theme-background',
+    args: [theme],
   });
 }
 

@@ -409,6 +409,7 @@ export function createDefaultSettings(
     general: {
       autoConnect: true,
       language,
+      theme: 'light',
       loginItem: true,
       closeToTray: true,
       confirmWirelessConnect: true,
@@ -647,6 +648,8 @@ export function applySettingsMutation(
       next.general.autoConnect = value;
     } else if (key === 'language' && typeof value === 'string') {
       next.general.language = value as LocaleCode;
+    } else if (key === 'theme' && (value === 'light' || value === 'dark')) {
+      next.general.theme = value;
     } else if (key === 'loginItem' && typeof value === 'boolean') {
       next.general.loginItem = value;
     } else if (key === 'closeToTray' && typeof value === 'boolean') {
@@ -746,6 +749,7 @@ export function isSettingsDirty(
       a.mic !== def.mic ||
       a.volume !== def.volume ||
       a.output !== def.output ||
+      a.latency !== def.latency ||
       a.changeDefaultMic !== def.changeDefaultMic ||
       a.micDenoise !== def.micDenoise ||
       a.desktopSpatialAudioEnabled !== def.desktopSpatialAudioEnabled
@@ -770,6 +774,7 @@ export function isSettingsDirty(
   return (
     g.resolution !== defGame.resolution ||
     bitrateDiff ||
+    g.autoBitrate !== defGame.autoBitrate ||
     g.refreshRate !== defGame.refreshRate ||
     g.codec !== defGame.codec ||
     g.bitDepth !== defGame.bitDepth ||
@@ -1165,7 +1170,11 @@ export function extractDesktopTelemetrySummary(
     return topNum ?? nestedNum;
   };
 
-  const bitrateKbps = pickPositiveOrPresent(stats.bitrate_kbps, firstStream?.bitrate_kbps);
+  // Top-level `bitrate_kbps` is measured throughput (may be 0 on static frames);
+  // `video_stream_stats[].bitrate_kbps` reports stream ceiling/target, so only
+  // fall back to `firstStream` when top-level `bitrate_kbps` is absent.
+  const topBitrate = parseProtoInt64(stats.bitrate_kbps);
+  const bitrateKbps = topBitrate !== null ? topBitrate : parseProtoInt64(firstStream?.bitrate_kbps);
   const frameRate = pickPositiveOrPresent(stats.frame_rate, firstStream?.frame_rate);
   const encodeTimeMs = pickPositiveOrPresent(stats.encode_time_cost, firstStream?.encode_time_cost);
   const transportDelayMs = pickPositiveOrPresent(

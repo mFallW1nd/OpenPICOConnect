@@ -86,28 +86,46 @@ class XTestInputBackend final : public IInputBackend {
     return true;
   }
 
-  bool InjectScroll(double dx, double dy, bool /*is_precise*/, int32_t /*phase*/,
+  bool InjectScroll(double dx, double dy, bool is_precise, int32_t phase,
                     uint32_t /*echo_tag*/) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (dpy_ == nullptr) return false;
-    if (dy != 0.0) {
-      const unsigned int btn = dy > 0.0 ? 4u : 5u;
+    if (phase == 4) {
+      scroll_acc_v_ = 0.0;
+      scroll_acc_h_ = 0.0;
+      return true;
+    }
+    const double scale = is_precise ? (1.0 / 20.0) : 1.0;
+    scroll_acc_v_ += dy * scale;
+    scroll_acc_h_ += dx * scale;
+    const int steps_v = static_cast<int>(std::trunc(scroll_acc_v_));
+    const int steps_h = static_cast<int>(std::trunc(scroll_acc_h_));
+    scroll_acc_v_ -= static_cast<double>(steps_v);
+    scroll_acc_h_ -= static_cast<double>(steps_h);
+
+    for (int i = 0; i < std::abs(steps_v); ++i) {
+      const unsigned int btn = steps_v > 0 ? 4u : 5u;
       XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
       XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
     }
-    if (dx != 0.0) {
-      const unsigned int btn = dx < 0.0 ? 6u : 7u;
+    for (int i = 0; i < std::abs(steps_h); ++i) {
+      const unsigned int btn = steps_h < 0 ? 6u : 7u;
       XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
       XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
     }
-    XFlush(dpy_);
+    if (steps_v != 0 || steps_h != 0) {
+      XFlush(dpy_);
+    }
     return true;
   }
 
-  bool InjectKey(uint16_t evdev_code, bool down, bool /*is_repeat*/,
+  bool InjectKey(uint16_t evdev_code, bool down, bool is_repeat,
                  uint32_t /*echo_tag*/) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (dpy_ == nullptr || evdev_code == 0 || evdev_code > 247u) return false;
+    // XKB auto-repeats held keys once KeyPress is injected; suppress synthetic repeats to avoid
+    // double-repeating characters on X11.
+    if (down && is_repeat) return true;
     // Standard X11 evdev keycode offset is +8.
     const unsigned int x_keycode = static_cast<unsigned int>(evdev_code) + 8u;
     XTestFakeKeyEvent(dpy_, x_keycode, down ? True : False, CurrentTime);
@@ -131,6 +149,8 @@ class XTestInputBackend final : public IInputBackend {
  private:
   mutable std::mutex mutex_;
   Display* dpy_ = nullptr;
+  double scroll_acc_v_ = 0.0;
+  double scroll_acc_h_ = 0.0;
   CapturedEventCallback on_event_;
   ShortcutCallback on_shortcut_;
 };

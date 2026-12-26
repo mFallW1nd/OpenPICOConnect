@@ -174,7 +174,7 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   bool SetPrivacyForDisplay(uint64_t display_id, int32_t state) override {
     std::lock_guard<std::mutex> lock(mu_);
     privacy_calls_.emplace_back(display_id, state);
-    return true;
+    return set_privacy_result_;
   }
   struct RecordedCaptureStart {
     uint64_t object_id = 0;
@@ -200,6 +200,11 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   void StartGpuMonitor(GPUInfo* /*out_info*/) override {}
   void StopGpuMonitor() override {}
   int64_t GetClipboardChangeCount() override { return 1; }
+  void SetClipboardSyncEnabled(bool enabled) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    clipboard_sync_enabled_ = enabled;
+    clipboard_sync_history_.push_back(enabled);
+  }
   void SendClipboardUpdate(std::string_view mime, std::string_view /*tag*/,
                            const uint8_t* /*data*/, size_t len) override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -245,6 +250,9 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   std::vector<RecordedCaptureStart> capture_starts_;
   std::vector<uint64_t> stopped_captures_;
   std::vector<std::pair<std::string, size_t>> clipboard_sends_;
+  bool clipboard_sync_enabled_ = false;
+  std::vector<bool> clipboard_sync_history_;
+  bool set_privacy_result_ = true;
 };
 
 class FakeServiceSupervisor final : public IServiceSupervisor {
@@ -292,6 +300,7 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   std::string GetCpuModel() override { return "AMD Ryzen Test CPU"; }
   int32_t GetTotalMemoryGb() override { return 32; }
   std::string GetHostname() override { return "linux-test-host"; }
+  bool HasDrmRenderNode() const override { return has_drm_render_node_; }
 
   LogExportResult ExportLogsArchive(const std::filesystem::path& destination_path,
                                     const std::filesystem::path& /*config_dir*/,
@@ -303,6 +312,7 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
 
   ServiceStatusSnapshot service_status_{0, false, true, true};
   bool steamvr_running_ = true;
+  bool has_drm_render_node_ = true;
   int32_t restart_calls_ = 0;
 };
 
@@ -321,6 +331,16 @@ class RecordingUiSink final : public IUiEventSink {
     tray_connected_ = connected;
     tray_is_usb_ = is_usb;
     tray_device_ = std::string(device_name);
+  }
+  void OnThemeBackgroundChanged(bool dark) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_dark_bg_ = dark;
+    theme_bg_events_.push_back(dark);
+  }
+  void OnLanguageChanged(std::string_view locale) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_language_ = std::string(locale);
+    language_events_.emplace_back(locale);
   }
   void OnWindowCommand(ShellWindowCommand command) override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -366,6 +386,10 @@ class RecordingUiSink final : public IUiEventSink {
   bool tray_connected_ = false;
   bool tray_is_usb_ = false;
   std::string tray_device_;
+  bool last_dark_bg_ = false;
+  std::vector<bool> theme_bg_events_;
+  std::string last_language_;
+  std::vector<std::string> language_events_;
   std::filesystem::path next_log_export_path_;
   std::filesystem::path next_steamvr_dir_;
 };
@@ -1637,6 +1661,185 @@ TEST_F(OrchestratorTest, ConcurrentAccessIsThreadSafe) {
   t_ipc.join();
   t_events.join();
   EXPECT_TRUE(stop.load(std::memory_order_acquire));
+}
+
+TEST_F(OrchestratorTest, Rsi2ClipboardPrivacyGateAndWireSync) {
+  // Default desktop.clipboard is false -> Start() must disable clipboard sync immediately.
+  EXPECT_FALSE(core_->clipboard_sync_enabled_);
+  ASSERT_FALSE(core_->clipboard_sync_history_.empty());
+  EXPECT_FALSE(core_->clipboard_sync_history_.back());
+
+  // Turning clipboard ON enables sync and pushes ChangeConfigEvent with clipboard=true.
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "desktop", json::array({"clipboard"}), true}));
+  EXPECT_TRUE(core_->clipboard_sync_enabled_);
+  ASSERT_EQ(core_->sent_events_.back().first, "ChangeConfigEvent");
+  {
+    const json outer = json::parse(core_->sent_events_.back().second);
+    const json inner = json::parse(outer["contents"].get<std::string>());
+    EXPECT_EQ(inner["desktop"]["clipboard"], true);
+  }
+
+  // Turning clipboard OFF immediately disables sync and pushes clipboard=false.
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "desktop", json::array({"clipboard"}), false}));
+  EXPECT_FALSE(core_->clipboard_sync_enabled_);
+  {
+    const json outer = json::parse(core_->sent_events_.back().second);
+    const json inner = json::parse(outer["contents"].get<std::string>());
+    EXPECT_EQ(inner["desktop"]["clipboard"], false);
+  }
+
+  // Incoming HMD clipboard callback while disabled does not echo or trigger outgoing sync.
+  const uint8_t payload[] = {'h', 'i'};
+  orch_->OnUpdateClipboard("text/plain", "hmd", payload, sizeof(payload));
+  EXPECT_TRUE(core_->clipboard_sends_.empty());
+
+  // Incoming ChangeConfigEvent toggles clipboard sync cleanly.
+  orch_->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"desktop", {{"clipboard", true}}}}.dump()}}.dump());
+  EXPECT_TRUE(core_->clipboard_sync_enabled_);
+  orch_->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"desktop", {{"clipboard", false}}}}.dump()}}.dump());
+  EXPECT_FALSE(core_->clipboard_sync_enabled_);
+}
+
+TEST_F(OrchestratorTest, Rsi2ThemePerfPanelAndLanguagePersistence) {
+  // Theme mutation persists to settings.json and notifies live WebKit background hook.
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "general", json::array({"theme"}), "dark"}));
+  EXPECT_EQ(orch_->CurrentSettings()["general"]["theme"], "dark");
+  EXPECT_TRUE(sink_.last_dark_bg_);
+
+  orch_->HandleSend("set-theme-background", json::array({"light"}));
+  EXPECT_FALSE(sink_.last_dark_bg_);
+  orch_->HandleSend("set-theme-background", json::array({"dark"}));
+  EXPECT_TRUE(sink_.last_dark_bg_);
+
+  // Perf panel mutation persists and hydrates across orchestrator restart.
+  orch_->HandleSend("update-perf-panel-state", json::array({true}));
+  EXPECT_EQ(orch_->HandleInvoke("get-perf-panel-state", json::array()).value, true);
+  EXPECT_EQ(orch_->CurrentSettings()["game"]["performancePanel"], true);
+
+  // Language change notifies tray localization hook.
+  orch_->HandleSend("change-language", json::array({"en-US"}));
+  EXPECT_EQ(sink_.last_language_, "en-US");
+
+  // Recreate a fresh orchestrator against the same config_dir -> hydrates theme, perf panel, lang.
+  orch_->Shutdown();
+  orch_.reset();
+  auto core2 = std::make_unique<FakeConnectCoreAdapter>();
+  auto sup2 = std::make_unique<FakeServiceSupervisor>();
+  RecordingUiSink sink2;
+  OrchestratorConfig cfg{};
+  cfg.config_dir = tmp_.Path() / "config";
+  cfg.log_dir = tmp_.Path() / "logs";
+  cfg.app_version = "20.6.7";
+  auto orch2 = std::make_unique<DesktopOrchestrator>(
+      std::make_unique<SettingsStore>(cfg.config_dir), std::move(core2), std::move(sup2), &sink2,
+      cfg);
+  ASSERT_TRUE(orch2->Start(2000));
+  EXPECT_EQ(orch2->CurrentSettings()["general"]["theme"], "dark");
+  EXPECT_EQ(orch2->HandleInvoke("get-perf-panel-state", json::array()).value, true);
+  EXPECT_TRUE(sink2.last_dark_bg_);
+  EXPECT_EQ(sink2.last_language_, "en-US");
+
+  // Incoming ChangeConfigEvent persists performancePanel=false and notifies renderer.
+  orch2->OnReceiveJsonEvent(
+      "ChangeConfigEvent",
+      json{{"contents", json{{"game", {{"performancePanel", false}}}}.dump()}}.dump());
+  EXPECT_EQ(orch2->HandleInvoke("get-perf-panel-state", json::array()).value, false);
+  EXPECT_EQ(orch2->CurrentSettings()["game"]["performancePanel"], false);
+  EXPECT_EQ(sink2.LastEventArgs("set-perf-panel-state")[0], false);
+  orch2->Shutdown();
+}
+
+TEST_F(OrchestratorTest, Rsi2SteamVrLaunchSnapshotAndRestartRefresh) {
+  // SteamVR is already running at Start() with default settings ("sd" / "avc").
+  const auto snap0 = orch_->HandleInvoke("detect-steamvr-process", json::array()).value;
+  ASSERT_EQ(snap0["processExists"], true);
+  EXPECT_EQ(snap0["defaultStreamingConfig"]["resolution"], "sd");
+  EXPECT_EQ(snap0["defaultStreamingConfig"]["codec"], "avc");
+
+  // Mutate game settings while SteamVR keeps running -> snapshot must remain the launch config.
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "game", json::array({"resolution"}), "ultra"}));
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "game", json::array({"codec", "bitDepth"}),
+                   json::array({"hevc", 10})}));
+  const auto snap1 = orch_->HandleInvoke("detect-steamvr-process", json::array()).value;
+  EXPECT_EQ(snap1["processExists"], true);
+  EXPECT_EQ(snap1["defaultStreamingConfig"]["resolution"], "sd");
+  EXPECT_EQ(snap1["defaultStreamingConfig"]["codec"], "avc");
+  EXPECT_EQ(snap1["defaultStreamingConfig"]["bitDepth"], 8);
+
+  // Restarting SteamVR refreshes the launch snapshot to current settings.
+  orch_->HandleSend("restart-steamvr", json::array());
+  const auto snap2 = orch_->HandleInvoke("detect-steamvr-process", json::array()).value;
+  EXPECT_EQ(snap2["defaultStreamingConfig"]["resolution"], "ultra");
+  EXPECT_EQ(snap2["defaultStreamingConfig"]["codec"], "hevc");
+  EXPECT_EQ(snap2["defaultStreamingConfig"]["bitDepth"], 10);
+
+  // Stopping SteamVR clears the snapshot; restarting captures the new live settings.
+  sup_->steamvr_running_ = false;
+  EXPECT_EQ(orch_->HandleInvoke("detect-steamvr-process", json::array()).value["processExists"],
+            false);
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "game", json::array({"resolution"}), "hd"}));
+  sup_->steamvr_running_ = true;
+  const auto snap3 = orch_->HandleInvoke("detect-steamvr-process", json::array()).value;
+  EXPECT_EQ(snap3["processExists"], true);
+  EXPECT_EQ(snap3["defaultStreamingConfig"]["resolution"], "hd");
+}
+
+TEST_F(OrchestratorTest, Rsi2PrivacyModeSyncAndWaylandDeclineAndDrmProbe) {
+  // Enable privacyMode before connecting -> ApproveHmdConnection re-applies SetPrivacyForDisplay.
+  EXPECT_EQ(orch_->HandleInvoke("linux:set-privacy-screen", json::array({true})).value, true);
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], true);
+  core_->privacy_calls_.clear();
+
+  const json usb_req = {
+      {"connection_type", 3},
+      {"hmd_device_info", {{"device_id", "hmd-priv"}, {"device_name", "PICO 4 Ultra"}}},
+      {"app_info", {{"app_version_name", "20.6.7"}}},
+  };
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", usb_req.dump());
+  ASSERT_FALSE(core_->privacy_calls_.empty());
+  EXPECT_EQ(core_->privacy_calls_.back(), std::make_pair(uint64_t{10}, int32_t{1}));
+
+  // Disconnecting restores physical displays and resets desktop.privacyMode + UI state.
+  core_->privacy_calls_.clear();
+  orch_->OnReceiveJsonEvent("DisconnectFromPeerDeviceRequest", "{}");
+  ASSERT_FALSE(core_->privacy_calls_.empty());
+  EXPECT_EQ(core_->privacy_calls_.back(), std::make_pair(uint64_t{10}, int32_t{0}));
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
+  EXPECT_EQ(sink_.LastEventArgs("set-settings-state")[0]["desktop"]["privacyMode"], false);
+
+  // Wayland backend declining privacy (returns false) must not lie to the UI.
+  core_->set_privacy_result_ = false;
+  EXPECT_EQ(orch_->HandleInvoke("linux:set-privacy-screen", json::array({true})).value, false);
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "desktop", json::array({"privacyMode"}), true}));
+  EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
+
+  // Absent DRM render node must not fabricate VA-API/HEVC10 support via hardcoded true.
+  sup_->has_drm_render_node_ = false;
+  core_->codec_report_ = {true, true, false, "generic"};
+  core_->gpus_ = {"AMD Radeon RX 7900 XTX"};
+  const auto diag = orch_->HandleInvoke("linux:get-diagnostics", json::array());
+  ASSERT_TRUE(diag.ok);
+  EXPECT_EQ(diag.value["encoders"]["av1"], false);
+  EXPECT_EQ(diag.value["encoders"]["hevc10"], false);
 }
 
 }  // namespace

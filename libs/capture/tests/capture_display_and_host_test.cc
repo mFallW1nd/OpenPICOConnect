@@ -33,8 +33,36 @@ bool RectsStrictlyOverlap(const DisplayOrigin& a, const DisplayOrigin& b) noexce
          (a.y + a.height > b.y + 1e-6) && (b.y + b.height > a.y + 1e-6);
 }
 
+class FakePrivacyVirtualDisplayBackend final : public IVirtualDisplayBackend {
+ public:
+  [[nodiscard]] std::string_view Name() const noexcept override { return "fake-privacy"; }
+  bool CreateVirtualDisplay(uint32_t slot_index, std::string_view, uint32_t,
+                            uint32_t* out_raw_id) override {
+    if (out_raw_id == nullptr || slot_index >= kMaxVirtualDisplays) return false;
+    *out_raw_id = 0x7200u + slot_index;
+    return true;
+  }
+  bool DestroyVirtualDisplay(uint32_t) override { return true; }
+  bool ApplyResolution(uint64_t, double w, double h, double s) override {
+    return w > 0.0 && h > 0.0 && s > 0.0;
+  }
+  bool ApplyOrigins(const std::vector<DisplayOrigin>& origins) override { return !origins.empty(); }
+  bool ApplyPrivacy(uint64_t, PrivacyState state) override {
+    return state == PrivacyState::kOff || state == PrivacyState::kBlank ||
+           state == PrivacyState::kCloseMirror;
+  }
+  void RestoreAllPrivacy() override {}
+};
+
 TEST(VirtualDisplayTest, MaxThreeVirtualDisplaysHiDpiModesAndPrivacy) {
-  VirtualDisplayManager mgr(CreateHeadlessVirtualDisplayBackend());
+  // Honest Wayland/headless privacy: turning blank/close-mirror ON must return false (kOff true).
+  auto headless = CreateHeadlessVirtualDisplayBackend();
+  ASSERT_NE(headless, nullptr);
+  EXPECT_FALSE(headless->ApplyPrivacy(1u, PrivacyState::kBlank));
+  EXPECT_FALSE(headless->ApplyPrivacy(1u, PrivacyState::kCloseMirror));
+  EXPECT_TRUE(headless->ApplyPrivacy(1u, PrivacyState::kOff));
+
+  VirtualDisplayManager mgr(std::make_unique<FakePrivacyVirtualDisplayBackend>());
 
   DisplayInfo phys{};
   phys.type = DisplayType::kPhysical;
@@ -504,6 +532,46 @@ TEST(CapturePipelineTest, PortalCursorModeEmbeddedPreferredZeroAllocResizeAndCur
   const size_t bg = (0u * 32u + 0u) * 4u;
   EXPECT_EQ(dst[bg + 0u], 0x20u);
   EXPECT_EQ(dst[bg + 2u], 0x20u);
+
+  // Portrait 4K (2160x3840) fits within kCaptureMaxDimension (5760).
+  EXPECT_GE(kCaptureMaxDimension, 3840u);
+}
+
+TEST(CapturePipelineTest, ValidateCursorBitmapMetaBoundsRejectsOobAndOverflow) {
+  constexpr size_t kCursorSz = 32u;
+  constexpr size_t kBmpSz = 24u;
+  constexpr uint32_t kW = 64u;
+  constexpr uint32_t kH = 64u;
+  constexpr int32_t kStride = 256;
+  constexpr size_t kPixels = static_cast<size_t>(kStride) * kH;
+  constexpr size_t kExactMeta = kCursorSz + kBmpSz + kPixels;
+
+  size_t out_bytes = 0;
+  EXPECT_TRUE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz, kBmpSz, kBmpSz, kW,
+                                             kH, kStride, &out_bytes));
+  EXPECT_EQ(out_bytes, kPixels);
+
+  // Truncated meta_size by 1 byte -> rejected.
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta - 1u, kCursorSz, kCursorSz, kBmpSz, kBmpSz,
+                                              kW, kH, kStride, &out_bytes));
+  // bitmap_offset overlapping cursor header or past meta_size -> rejected.
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz - 4u, kBmpSz, kBmpSz,
+                                              kW, kH, kStride, &out_bytes));
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, 0xFFFFFFFFu, kBmpSz, kBmpSz,
+                                              kW, kH, kStride, &out_bytes));
+  // bitmap_data_offset < bitmap struct size -> rejected.
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz, kBmpSz, kBmpSz - 1u,
+                                              kW, kH, kStride, &out_bytes));
+  // stride < width * 4 or negative -> rejected.
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz, kBmpSz, kBmpSz, kW,
+                                              kH, kStride - 4, &out_bytes));
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz, kBmpSz, kBmpSz, kW,
+                                              kH, -16, &out_bytes));
+  // Oversized dimensions (> 256) or 32-bit offset wrap -> rejected.
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta + 1024u * 1024u, kCursorSz, kCursorSz,
+                                              kBmpSz, kBmpSz, 257u, 16u, 257 * 4, &out_bytes));
+  EXPECT_FALSE(ValidateCursorBitmapMetaBounds(kExactMeta, kCursorSz, kCursorSz, kBmpSz, 0xFFFFFFF0u,
+                                              kW, kH, kStride, &out_bytes));
 }
 
 TEST(ClipboardTest, EchoSuppressionAnd1MiBCap) {

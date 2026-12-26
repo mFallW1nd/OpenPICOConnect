@@ -423,6 +423,19 @@ std::string MergeConfigJsonString(std::string_view base_json, std::string_view p
   if (patch.is_discarded() || !patch.is_object()) {
     return base.empty() ? std::string(patch_json) : base.dump();
   }
+  // When a desktop patch updates bitrate via one unit key, clear stale alias keys so the
+  // newly patched unit takes effect immediately (e.g. bitrateMbps overrides prior bitrateKbps).
+  if (auto p_it = patch.find("desktop"); p_it != patch.end() && p_it->is_object()) {
+    if (auto b_it = base.find("desktop"); b_it != base.end() && b_it->is_object()) {
+      const bool has_alias = p_it->contains("maxBitrateKbps") || p_it->contains("bitrateKbps") ||
+                             p_it->contains("bitrateMbps");
+      if (has_alias) {
+        b_it->erase("maxBitrateKbps");
+        b_it->erase("bitrateKbps");
+        b_it->erase("bitrateMbps");
+      }
+    }
+  }
   MergeJsonObjects(base, patch);
   return base.dump();
 }
@@ -2246,13 +2259,11 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
     auto parsed =
         protocol::ParseEventMessage<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>(
             event);
-    if (parsed.has_value() && parsed->gpu_device_type().empty() && session_runtime_) {
-      const std::string gpu = session_runtime_->ActiveEncoderDeviceName();
-      if (!gpu.empty()) {
-        parsed->set_gpu_device_type(gpu);
-        SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *parsed);
-        return;
-      }
+    if (parsed.has_value() && session_runtime_) {
+      session_runtime_->RecordHmdDesktopStreamingStats(*parsed);
+      session_runtime_->EnrichHmdDesktopStreamingStats(&(*parsed));
+      SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *parsed);
+      return;
     }
     SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
     return;
@@ -2330,6 +2341,7 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
       (void)peer_manager_->UpdateConnectConfig(merged_json);
       if (session_runtime_) {
         (void)session_runtime_->ApplyAudioConfigJson(parsed->contents());
+        session_runtime_->UpdateLiveVideoConfig(merged_json);
       }
       const std::string active_peer = peer_manager_->ActiveTargetConnectionId();
       if (!active_peer.empty()) {

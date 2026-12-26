@@ -71,7 +71,7 @@ struct VideoEncoderParams {
   bool low_latency = true;       // Enforces B-frames=0, closed GOP, disableCRA=1, repeat headers
   bool full_range = false;       // VUI video_full_range_flag (0 = limited, 1 = full)
   EncoderBackendType preferred_backend = EncoderBackendType::kNvenc;
-  bool allow_software_fallback = true;
+  bool allow_software_fallback = false;
 
   [[nodiscard]] uint32_t EffectiveMinKbps() const noexcept {
     return min_kbps > 0U ? min_kbps : (target_kbps * 95U) / 100U;

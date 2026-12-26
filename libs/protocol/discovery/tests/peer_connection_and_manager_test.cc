@@ -1525,5 +1525,246 @@ TEST(PeerServiceManagerTest, ResetConnectClientClearsInitAndRejectsUntilReinit) 
   tq->Stop();
 }
 
+TEST(PeerServiceManagerTest, UsbConnectRequestPropagatesAuthoritativeConnectionType) {
+  auto tq = std::make_shared<base::TaskQueue>("usb-conn-type-test");
+  tq->Start();
+
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-USB-TYPE-01";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_usbtype1";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.enable_tcp_server = false;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto pc_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(pc_obs);
+  ASSERT_TRUE(pc_mgr->Start());
+
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  ASSERT_TRUE(
+      pc_mgr->InitializeConnectClient(app_info, R"({"connect":{"verification":false}})").ok());
+
+  PeerServiceConnectionConfig hmd_cfg{};
+  hmd_cfg.local_device_info.device_id = "HMD-USB-TYPE-01";
+  hmd_cfg.local_device_info.device_os_type = "Android";
+  hmd_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_cfg.local_service_info.service_id = "hmd_usbtype1";
+  hmd_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_cfg.keepalive_interval_ms = 50U;
+  hmd_cfg.auto_start_clock_sync = false;
+
+  // 1. USB peer omits connection_type (kConnectionUndef) -> filled MUST carry kConnectionUsb!
+  auto [pc_usb, hmd_usb] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+  auto hmd_usb_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto hmd_usb_conn = std::make_shared<PeerServiceConnection>(hmd_usb, hmd_cfg, tq);
+  auto pc_usb_conn = pc_mgr->AttachTransportSession(pc_usb, false, "hmd_usbtype1");
+  ASSERT_NE(pc_usb_conn, nullptr);
+  ASSERT_TRUE(hmd_usb_conn->Start(hmd_usb_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 2s));
+
+  ps_rpc::pico_connect::ConnectToExternalDeviceRequest usb_req;
+  usb_req.mutable_hmd_device_info()->set_device_id("HMD-USB-TYPE-01");
+  ASSERT_EQ(usb_req.connection_type(), ps_rpc::kConnectionUndef);
+  ASSERT_TRUE(
+      pc_mgr->HandleConnectToExternalDeviceRequest(pc_usb_conn->ConnectionId(), usb_req).ok());
+  ASSERT_TRUE(pc_obs->WaitConfirmRequestCount(1U, 2s));
+  EXPECT_EQ(pc_obs->ConfirmRequestsSnapshot().back().second.connection_type(),
+            ps_rpc::kConnectionUsb);
+
+  (void)pc_mgr->RespondConnectToExternalDevice(pc_usb_conn->ConnectionId(),
+                                               common::errors::service::kAccessDenied.ToResult());
+  EXPECT_EQ(pc_mgr->ConnectState(), ps_rpc::pico_connect::kPICOConnectStateIdle);
+
+  // 2. TCP peer spoofing kConnectionUsb -> filled MUST carry authoritative kConnectionTcp!
+  PeerServiceConnectionConfig hmd_tcp_cfg = hmd_cfg;
+  hmd_tcp_cfg.local_device_info.device_id = "HMD-TCP-TYPE-02";
+  hmd_tcp_cfg.local_service_info.service_id = "hmd_tcptype2";
+  auto [pc_tcp, hmd_tcp] = FakeTransportSession::CreatePair(
+      base::TransportType::kTcp, tq,
+      base::NetworkEndpoint{.host = "192.168.1.5", .port = 42037U},
+      base::NetworkEndpoint{.host = "192.168.1.9", .port = 32913U});
+  auto hmd_tcp_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto hmd_tcp_conn = std::make_shared<PeerServiceConnection>(hmd_tcp, hmd_tcp_cfg, tq);
+  auto pc_tcp_conn = pc_mgr->AttachTransportSession(pc_tcp, true, "hmd_tcptype2");
+  ASSERT_NE(pc_tcp_conn, nullptr);
+  ASSERT_TRUE(hmd_tcp_conn->Start(hmd_tcp_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(2U, 2s));
+
+  ps_rpc::pico_connect::ConnectToExternalDeviceRequest spoof_req;
+  spoof_req.set_connection_type(ps_rpc::kConnectionUsb);
+  spoof_req.mutable_hmd_device_info()->set_device_id("HMD-TCP-TYPE-02");
+  ASSERT_TRUE(
+      pc_mgr->HandleConnectToExternalDeviceRequest(pc_tcp_conn->ConnectionId(), spoof_req).ok());
+  ASSERT_TRUE(pc_obs->WaitConfirmRequestCount(2U, 2s));
+  const auto tcp_filled = pc_obs->ConfirmRequestsSnapshot().back().second;
+  EXPECT_EQ(tcp_filled.connection_type(), ps_rpc::kConnectionTcp);
+  EXPECT_EQ(tcp_filled.local_address(), "192.168.1.5:42037");
+  EXPECT_EQ(tcp_filled.peer_address(), "192.168.1.9:32913");
+
+  hmd_usb_conn->Stop();
+  hmd_tcp_conn->Stop();
+  pc_mgr->Stop();
+  tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, DiscoveryModeParsingAndPrivateWifiEnforcementWithUsbBypass) {
+  auto tq = std::make_shared<base::TaskQueue>("discovery-mode-test");
+  tq->Start();
+
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-DISC-MODE-01";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_disc0001";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.enable_tcp_server = false;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto pc_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(pc_obs);
+  ASSERT_TRUE(pc_mgr->Start());
+
+  // Attach one TCP peer and one USB peer.
+  auto hmd_tcp_switch =
+      std::make_shared<SwitchConnectionManager>(std::string(switch_types::kPicoConnect));
+  std::mutex sw_mu;
+  std::condition_variable sw_cv;
+  std::vector<ps_rpc::EventMessage> hmd_tcp_events;
+  hmd_tcp_switch->SetPeerEventCallback(
+      [&](const std::string& /*pid*/, const ps_rpc::EventMessage& evt) {
+        std::lock_guard<std::mutex> lk(sw_mu);
+        hmd_tcp_events.push_back(evt);
+        sw_cv.notify_all();
+      });
+
+  PeerServiceConnectionConfig hmd_tcp_cfg{};
+  hmd_tcp_cfg.local_device_info.device_id = "HMD-DISC-TCP";
+  hmd_tcp_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_tcp_cfg.local_service_info.service_id = "hmd_disctcp1";
+  hmd_tcp_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_tcp_cfg.keepalive_interval_ms = 50U;
+  hmd_tcp_cfg.auto_start_clock_sync = false;
+
+  auto [pc_tcp, hmd_tcp] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  auto hmd_tcp_obs = std::make_shared<RecordingPeerConnObserver>();
+  hmd_tcp_obs->AttachSwitch(hmd_tcp_switch);
+  auto hmd_tcp_conn = std::make_shared<PeerServiceConnection>(hmd_tcp, hmd_tcp_cfg, tq);
+  auto pc_tcp_conn = pc_mgr->AttachTransportSession(pc_tcp, true, "hmd_disctcp1");
+  ASSERT_NE(pc_tcp_conn, nullptr);
+  ASSERT_TRUE(hmd_tcp_conn->Start(hmd_tcp_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 2s));
+
+  PeerServiceConnectionConfig hmd_usb_cfg = hmd_tcp_cfg;
+  hmd_usb_cfg.local_device_info.device_id = "HMD-DISC-USB";
+  hmd_usb_cfg.local_service_info.service_id = "hmd_discusb1";
+  auto [pc_usb, hmd_usb] = FakeTransportSession::CreatePair(base::TransportType::kUsb, tq);
+  auto hmd_usb_obs = std::make_shared<RecordingPeerConnObserver>();
+  auto hmd_usb_conn = std::make_shared<PeerServiceConnection>(hmd_usb, hmd_usb_cfg, tq);
+  auto pc_usb_conn = pc_mgr->AttachTransportSession(pc_usb, false, "hmd_discusb1");
+  ASSERT_NE(pc_usb_conn, nullptr);
+  ASSERT_TRUE(hmd_usb_conn->Start(hmd_usb_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(2U, 2s));
+
+  const std::string tcp_id = pc_tcp_conn->ConnectionId();
+  const std::string usb_id = pc_usb_conn->ConnectionId();
+  const auto sw_deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < sw_deadline) {
+    const auto st = pc_mgr->PicoConnectSwitch()->GetPeerState(tcp_id);
+    if (st.has_value() && st->IsPrepared()) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(pc_mgr->PicoConnectSwitch()->GetPeerState(tcp_id)->IsPrepared());
+
+  // 1. Default / explicit "public" -> Wi-Fi allowed without token.
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  ASSERT_TRUE(
+      pc_mgr
+          ->InitializeConnectClient(
+              app_info, R"({"connect":{"verification":false,"discoveryMode":"public"}})")
+          .ok());
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "public");
+
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_tcp_events.empty(); }));
+    hmd_tcp_events.clear();
+  }
+
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest tcp_req;
+  tcp_req.set_connection_type(ps_rpc::kConnectionTcp);
+  EXPECT_EQ(pc_mgr->HandleApplyConnectPermissionRequest(tcp_id, tcp_req).result().result_code(), 0);
+
+  // 2. Nested "general"."discoveryMode": "PRIVATE" (case-insensitive, no "connect" key) ->
+  //    broadcasts ResetConnectPermissionEvent(kConnectPermissionReset), denies unauthenticated
+  //    Wi-Fi, but still allows USB!
+  ASSERT_TRUE(pc_mgr->UpdateConnectConfig(R"({"general":{"discoveryMode":"PRIVATE"}})").ok());
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "private");
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() {
+      for (const auto& ev : hmd_tcp_events) {
+        if (ev.event_type() == "ResetConnectPermissionEvent") {
+          return true;
+        }
+      }
+      return false;
+    }));
+    hmd_tcp_events.clear();
+  }
+  const auto denied_no_token = pc_mgr->HandleApplyConnectPermissionRequest(tcp_id, tcp_req);
+  EXPECT_EQ(static_cast<uint32_t>(denied_no_token.result().result_code()),
+            common::errors::service::kAccessDenied.Packed());
+
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest usb_req;
+  usb_req.set_connection_type(ps_rpc::kConnectionUsb);
+  EXPECT_EQ(pc_mgr->HandleApplyConnectPermissionRequest(usb_id, usb_req).result().result_code(), 0);
+
+  // 3. Private mode with paired token -> matching token allowed, wrong token denied.
+  ASSERT_TRUE(
+      pc_mgr
+          ->UpdateConnectConfig(
+              R"({"connect":{"verification":false,"token":"pair42","discoveryMode":"private"}})")
+          .ok());
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "private");
+  tcp_req.set_token("wrong");
+  const auto denied_wrong_token = pc_mgr->HandleApplyConnectPermissionRequest(tcp_id, tcp_req);
+  EXPECT_EQ(static_cast<uint32_t>(denied_wrong_token.result().result_code()),
+            common::errors::service::kAccessDenied.Packed());
+  tcp_req.set_token("pair42");
+  EXPECT_EQ(pc_mgr->HandleApplyConnectPermissionRequest(tcp_id, tcp_req).result().result_code(), 0);
+
+  // 4. Top-level "discoveryMode": "public" restores open Wi-Fi; unknown value defaults to "public".
+  ASSERT_TRUE(pc_mgr->UpdateConnectConfig(R"({"discoveryMode":"public"})").ok());
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "public");
+  tcp_req.clear_token();
+  EXPECT_EQ(pc_mgr->HandleApplyConnectPermissionRequest(tcp_id, tcp_req).result().result_code(), 0);
+
+  ASSERT_TRUE(pc_mgr->UpdateConnectConfig(R"({"discoveryMode":"bogus_value"})").ok());
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "public");
+
+  pc_mgr->ResetConnectClient();
+  EXPECT_EQ(pc_mgr->DiscoveryMode(), "public");
+
+  hmd_tcp_switch->RemovePeerConnection(tcp_id);
+  hmd_tcp_conn->Stop();
+  hmd_usb_conn->Stop();
+  pc_mgr->Stop();
+  tq->Stop();
+}
+
 }  // namespace
 }  // namespace openpico::protocol

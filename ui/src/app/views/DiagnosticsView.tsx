@@ -42,6 +42,10 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
   const serviceOk =
     props.serviceState.serviceStatus === 0 && !props.serviceState.serviceUpdateRequired;
 
+  const hasPrimaryHwEncoder = Boolean(
+    props.linuxReport?.encoders.nvenc || props.linuxReport?.encoders.vaapi,
+  );
+
   const encoderRows = props.linuxReport
     ? [
         { id: 'nvenc', label: 'NVENC', ok: props.linuxReport.encoders.nvenc },
@@ -84,17 +88,20 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
           <div>
             <div className="diag-section-heading">{t('diagnostics.encodersSection')}</div>
             <div className="diag-encoder-strip">
-              {encoderRows.map((enc) => (
-                <div key={enc.id} className="diag-encoder-cell">
-                  <span className="diag-encoder-name">{enc.label}</span>
-                  <span className="diag-status-cell" style={{ fontSize: 12 }}>
-                    <span className={`status-dot ${enc.ok ? 'ok' : 'warn'}`} />
-                    <span>
-                      {enc.ok ? t('diagnostics.available') : t('diagnostics.unavailable')}
+              {encoderRows.map((enc) => {
+                const encDotClass = enc.ok ? 'ok' : hasPrimaryHwEncoder ? 'muted' : 'warn';
+                return (
+                  <div key={enc.id} className="diag-encoder-cell">
+                    <span className="diag-encoder-name">{enc.label}</span>
+                    <span className="diag-status-cell" style={{ fontSize: 12 }}>
+                      <span className={`status-dot ${encDotClass}`} />
+                      <span>
+                        {enc.ok ? t('diagnostics.available') : t('diagnostics.unavailable')}
+                      </span>
                     </span>
-                  </span>
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
             <div className="settings-group">
               {props.linuxReport.capabilities.map((cap) => (

@@ -157,9 +157,11 @@ class SettingsStore {
   [[nodiscard]] static nlohmann::json BuildAudioConfigWire(const nlohmann::json& settings);
 
   // WP-8 §6.1 `lc()` — FLAT `connect` payload (`verification: bool`, `token: string`).
-  [[nodiscard]] static nlohmann::json BuildConnectConfigWire(const nlohmann::json& settings,
-                                                             bool guest_mode,
-                                                             std::string_view token = "");
+  [[nodiscard]] static nlohmann::json BuildConnectConfigWire(
+      const nlohmann::json& settings,
+      bool guest_mode,
+      std::string_view token = "",
+      std::string_view discovery_mode = "public");
 
   // WP-8 §8.3 `pp()` — serializes 14-element `{jointType, enableFlag}` array.
   [[nodiscard]] static nlohmann::json BuildBodyTrackerWire(const nlohmann::json& bones);
@@ -174,7 +176,8 @@ class SettingsStore {
       std::string_view os_version,
       std::string_view cpu_model,
       int32_t memory_gb,
-      std::string_view gpu_model);
+      std::string_view gpu_model,
+      std::string_view discovery_mode = "public");
 
  private:
   [[nodiscard]] std::optional<std::string> ReadFileString(const std::filesystem::path& path) const;

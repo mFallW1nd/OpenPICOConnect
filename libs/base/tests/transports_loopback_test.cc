@@ -919,5 +919,126 @@ TEST(TransportTeardownTest, RapidCloseAndImmediateDropStressDoesNotCrash) {
   srv_tq->Stop();
 }
 
+TEST(Usb2BackpressureTest, QueuedBytesAccountingAndFiniteOutTimeout) {
+  TransportSessionConfig cfg{};
+  EXPECT_EQ(cfg.usb_send_timeout_ms, kUsbBulkOutTimeoutMs);
+
+  // Even when usb_send_timeout_ms is explicitly set to 0, USB2 enforces a finite timeout.
+  cfg.usb_send_timeout_ms = 0U;
+  cfg.framing = {.enable_packet = true, .enable_channel = true};
+
+  testing::Usb2SessionTestHarness harness(cfg);
+  auto session = harness.Session();
+  ASSERT_NE(session, nullptr);
+  auto obs = std::make_shared<RecordingSessionObserver>();
+  session->SetObserver(obs);
+  ASSERT_TRUE(session->Start());
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->InflightTransfers(), 1);  // Bulk IN only
+
+  ASSERT_TRUE(session->SendData(1U, std::vector<std::byte>(100U, std::byte{0x11})));
+  ASSERT_TRUE(session->SendData(2U, std::vector<std::byte>(250U, std::byte{0x22})));
+  ASSERT_TRUE(session->SendData(3U, std::vector<std::byte>(50U, std::byte{0x33})));
+
+  // Packet+channel framing adds 5 header bytes per frame.
+  const std::size_t expected_total = (100U + 5U) + (250U + 5U) + (50U + 5U);
+  EXPECT_EQ(session->QueuedBytes(), expected_total);
+  EXPECT_EQ(session->InflightTransfers(), 4);
+
+  const auto pending = harness.PendingOutTransfers();
+  ASSERT_EQ(pending.size(), 3U);
+  for (const auto& xfer : pending) {
+    EXPECT_EQ(xfer.timeout_ms, kUsbBulkOutTimeoutMs);
+  }
+  EXPECT_EQ(pending[0].length, 105U);
+  EXPECT_EQ(pending[1].length, 255U);
+  EXPECT_EQ(pending[2].length, 55U);
+
+  // Normal completion (status=0) decrements exact frame length.
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[0].transfer, /*COMPLETED=*/0));
+  EXPECT_EQ(session->QueuedBytes(), 255U + 55U);
+
+  // Timeout completion (status=2) decrements bytes and is non-fatal.
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[1].transfer, /*TIMED_OUT=*/2));
+  EXPECT_EQ(session->QueuedBytes(), 55U);
+  EXPECT_FALSE(obs->WaitForClosed(std::chrono::milliseconds(0)));
+
+  // Non-fatal transfer error (status=1) decrements bytes to 0.
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[2].transfer, /*ERROR=*/1));
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->InflightTransfers(), 1);
+  EXPECT_FALSE(obs->WaitForClosed(std::chrono::milliseconds(0)));
+
+  // Submit error rolls back QueuedBytes and inflight transfer counter cleanly.
+  harness.SetNextSubmitOutError(/*LIBUSB_ERROR_IO=*/-1);
+  EXPECT_FALSE(session->SendData(4U, std::vector<std::byte>(128U, std::byte{0x44})));
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->InflightTransfers(), 1);
+
+  session->Close();
+  ASSERT_TRUE(harness.CompletePendingIn(/*CANCELLED=*/3));
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->InflightTransfers(), 0);
+  EXPECT_TRUE(obs->WaitForClosed(std::chrono::milliseconds(100)));
+}
+
+TEST(Usb2BackpressureTest, EnforcesEightMiBInflightCapAndRecoversAfterCompletion) {
+  TransportSessionConfig cfg{};
+  cfg.framing = {.enable_packet = false, .enable_channel = false};
+  cfg.usb_max_inflight_out_bytes = 0U;  // Default 8 MiB (kMaxUsbInflightOutBytes)
+
+  testing::Usb2SessionTestHarness harness(cfg);
+  auto session = harness.Session();
+  ASSERT_NE(session, nullptr);
+  auto obs = std::make_shared<RecordingSessionObserver>();
+  session->SetObserver(obs);
+  ASSERT_TRUE(session->Start());
+
+  // Oversized single frame above 8 MiB is rejected immediately.
+  EXPECT_FALSE(session->SendData(
+      0U, std::vector<std::byte>(kMaxUsbInflightOutBytes + 1U, std::byte{0xAA})));
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->BulkOutDropCount(), 1U);
+  EXPECT_EQ(harness.SubmittedOutCount(), 0U);
+
+  // Fill exactly 8 MiB across 8 x 1 MiB transfers.
+  constexpr std::size_t kOneMiB = 1024U * 1024U;
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(session->SendData(0U, std::vector<std::byte>(kOneMiB, std::byte{0x55})));
+  }
+  EXPECT_EQ(session->QueuedBytes(), kMaxUsbInflightOutBytes);
+  EXPECT_EQ(harness.SubmittedOutCount(), 8U);
+
+  // Any further write exceeding 8 MiB is dropped without submitting to libusb.
+  TransportMediaMetadata video_meta{
+      .media_type = 2U, .frame_index = 99U, .droppable = true, .is_closed_rap = false};
+  EXPECT_FALSE(session->SendData(0U, std::vector<std::byte>(1U, std::byte{0x01}), video_meta));
+  EXPECT_FALSE(
+      session->SendData(0U, std::vector<std::byte>(256U * 1024U, std::byte{0x02}), video_meta));
+  EXPECT_EQ(session->QueuedBytes(), kMaxUsbInflightOutBytes);
+  EXPECT_EQ(session->BulkOutDropCount(), 3U);
+  EXPECT_EQ(harness.SubmittedOutCount(), 8U);
+
+  // Completing 2 transfers frees 2 MiB and lets subsequent writes proceed.
+  const auto pending = harness.PendingOutTransfers();
+  ASSERT_EQ(pending.size(), 8U);
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[0].transfer, /*COMPLETED=*/0));
+  ASSERT_TRUE(harness.CompleteOutTransfer(pending[1].transfer, /*COMPLETED=*/0));
+  EXPECT_EQ(session->QueuedBytes(), 6U * kOneMiB);
+
+  ASSERT_TRUE(session->SendData(0U, std::vector<std::byte>(kOneMiB, std::byte{0x77})));
+  EXPECT_EQ(session->QueuedBytes(), 7U * kOneMiB);
+  EXPECT_EQ(harness.SubmittedOutCount(), 9U);
+
+  // Close cancels all 7 pending OUT transfers; once cancelled callbacks finish, QueuedBytes == 0.
+  session->Close();
+  EXPECT_EQ(harness.CancelledOutCount(), 7U);
+  harness.CompleteAllPendingOut(/*CANCELLED=*/3);
+  ASSERT_TRUE(harness.CompletePendingIn(/*CANCELLED=*/3));
+  EXPECT_EQ(session->QueuedBytes(), 0U);
+  EXPECT_EQ(session->InflightTransfers(), 0);
+  EXPECT_TRUE(obs->WaitForClosed(std::chrono::milliseconds(100)));
+}
+
 }  // namespace
 }  // namespace openpico::base

@@ -6,6 +6,8 @@
 
 #include <utility>
 
+#include "openpico/shell/tray_strings.h"
+
 namespace openpico::shell {
 
 namespace {
@@ -17,8 +19,25 @@ struct TrayStateTask {
   std::string device_name;
 };
 
+struct TrayLanguageTask {
+  std::shared_ptr<TrayIcon::SharedState> state;
+  std::string locale;
+};
+
 void DestroyTrayTask(gpointer user_data) {
   std::unique_ptr<TrayStateTask> owned(static_cast<TrayStateTask*>(user_data));
+}
+
+void DestroyTrayLanguageTask(gpointer user_data) {
+  std::unique_ptr<TrayLanguageTask> owned(static_cast<TrayLanguageTask*>(user_data));
+}
+
+const char* SelectTrayIconName() {
+  GtkIconTheme* theme = gtk_icon_theme_get_default();
+  if (theme != nullptr && gtk_icon_theme_has_icon(theme, "openpico-connect") != FALSE) {
+    return "openpico-connect";
+  }
+  return "video-display";
 }
 
 }  // namespace
@@ -34,11 +53,12 @@ TrayIcon::~TrayIcon() {
 }
 
 bool TrayIcon::Initialize() {
+  const char* icon_name = SelectTrayIconName();
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-  indicator_ = app_indicator_new("openpico-connect", "video-display",
+  indicator_ = app_indicator_new("openpico-connect", icon_name,
                                  APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -47,7 +67,7 @@ bool TrayIcon::Initialize() {
     return false;
   }
 
-  app_indicator_set_icon_full(indicator_, "video-display", "OpenPICOConnect");
+  app_indicator_set_icon_full(indicator_, icon_name, "OpenPICOConnect");
   app_indicator_set_title(indicator_, "OpenPICOConnect");
   app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_ACTIVE);
 
@@ -61,23 +81,25 @@ bool TrayIcon::Initialize() {
   // g_object_ref_sink), so g_object_unref(indicator_) never frees menu_ out from under us.
   g_object_ref_sink(menu_);
 
-  show_item_ = gtk_menu_item_new_with_label("Show / Hide OpenPICOConnect");
+  const TrayMenuStrings labels = FormatTrayMenuStrings(locale_, connected_, is_usb_, device_name_);
+
+  show_item_ = gtk_menu_item_new_with_label(labels.show_hide.c_str());
   g_signal_connect(show_item_, "activate", G_CALLBACK(&TrayIcon::OnToggleActivated), this);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), show_item_);
 
-  status_item_ = gtk_menu_item_new_with_label("Status: Disconnected");
+  status_item_ = gtk_menu_item_new_with_label(labels.status.c_str());
   gtk_widget_set_sensitive(status_item_, FALSE);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), status_item_);
 
-  disconnect_item_ = gtk_menu_item_new_with_label("Disconnect Headset");
-  gtk_widget_set_sensitive(disconnect_item_, FALSE);
+  disconnect_item_ = gtk_menu_item_new_with_label(labels.disconnect.c_str());
+  gtk_widget_set_sensitive(disconnect_item_, connected_ ? TRUE : FALSE);
   g_signal_connect(disconnect_item_, "activate", G_CALLBACK(&TrayIcon::OnDisconnectActivated),
                    this);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), disconnect_item_);
 
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), gtk_separator_menu_item_new());
 
-  quit_item_ = gtk_menu_item_new_with_label("Quit");
+  quit_item_ = gtk_menu_item_new_with_label(labels.quit.c_str());
   g_signal_connect(quit_item_, "activate", G_CALLBACK(&TrayIcon::OnQuitActivated), this);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), quit_item_);
 
@@ -122,20 +144,62 @@ void TrayIcon::UpdateConnectionState(bool connected, bool is_usb, std::string_vi
       task.release(), &DestroyTrayTask);
 }
 
+void TrayIcon::SetLanguage(std::string_view locale) {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->alive || !state_->initialized) {
+      return;
+    }
+  }
+  auto task = std::make_unique<TrayLanguageTask>(TrayLanguageTask{state_, std::string(locale)});
+  g_idle_add_full(
+      G_PRIORITY_DEFAULT_IDLE,
+      [](gpointer data) -> gboolean {
+        auto* t = static_cast<TrayLanguageTask*>(data);
+        if (t != nullptr && t->state) {
+          TrayIcon* tray = nullptr;
+          {
+            std::lock_guard<std::mutex> lock(t->state->mutex);
+            if (t->state->alive && t->state->initialized) {
+              tray = t->state->tray;
+            }
+          }
+          if (tray != nullptr) {
+            tray->ApplyLanguageOnMainThread(t->locale);
+          }
+        }
+        return G_SOURCE_REMOVE;
+      },
+      task.release(), &DestroyTrayLanguageTask);
+}
+
 void TrayIcon::ApplyConnectionStateOnMainThread(bool connected, bool is_usb,
                                                 const std::string& device_name) {
+  connected_ = connected;
+  is_usb_ = is_usb;
+  device_name_ = device_name;
+  ApplyMenuLabelsOnMainThread();
+}
+
+void TrayIcon::ApplyLanguageOnMainThread(const std::string& locale) {
+  locale_ = locale;
+  ApplyMenuLabelsOnMainThread();
+}
+
+void TrayIcon::ApplyMenuLabelsOnMainThread() {
+  const TrayMenuStrings labels = FormatTrayMenuStrings(locale_, connected_, is_usb_, device_name_);
+  if (show_item_ != nullptr) {
+    gtk_menu_item_set_label(GTK_MENU_ITEM(show_item_), labels.show_hide.c_str());
+  }
   if (status_item_ != nullptr) {
-    std::string label = "Status: Disconnected";
-    if (connected) {
-      label = std::string("Status: Connected (") + (is_usb ? "USB" : "Wi-Fi") + ")";
-      if (!device_name.empty()) {
-        label += " - " + device_name;
-      }
-    }
-    gtk_menu_item_set_label(GTK_MENU_ITEM(status_item_), label.c_str());
+    gtk_menu_item_set_label(GTK_MENU_ITEM(status_item_), labels.status.c_str());
   }
   if (disconnect_item_ != nullptr) {
-    gtk_widget_set_sensitive(disconnect_item_, connected ? TRUE : FALSE);
+    gtk_menu_item_set_label(GTK_MENU_ITEM(disconnect_item_), labels.disconnect.c_str());
+    gtk_widget_set_sensitive(disconnect_item_, connected_ ? TRUE : FALSE);
+  }
+  if (quit_item_ != nullptr) {
+    gtk_menu_item_set_label(GTK_MENU_ITEM(quit_item_), labels.quit.c_str());
   }
 }
 

@@ -77,7 +77,7 @@ ps_rpc::pico_connect::PICOConnectAppInfo MakeHostAppInfo() {
 }
 
 server::StreamingServiceDaemonConfig MakeE2eDaemonConfig(
-    const std::string& pipe_path, std::shared_ptr<media::audio::NullTestAudioBackend> audio_backend,
+    const std::string& pipe_path, std::shared_ptr<media::audio::IAudioBackend> audio_backend,
     std::shared_ptr<std::atomic<int64_t>> audio_clock_ms, bool enable_manual,
     bool enable_udp_probe) {
   server::StreamingServiceDaemonConfig cfg{};
@@ -2140,6 +2140,350 @@ TEST(MockPICOHeadsetE2E, TwoProcessOpenPicoServerDesktopStreamingAndFfmpegPixelD
   hmd.Stop();
   std::error_code ec;
   std::filesystem::remove_all(iso_dir, ec);
+}
+
+// -----------------------------------------------------------------------------
+// E2E Test 8: RSI-2 Mid-Stream Audio Output Route Switching, Live Telemetry
+// Decode-Delay Merge + Bitrate vs Limit, HMD Sleep/Wake Skip-Encode & Instant
+// IDR Wake, and Live ChangeConfigEvent ABR / Bitrate Updates (#300)
+// -----------------------------------------------------------------------------
+
+// Thread-safe IAudioBackend wrapper around NullTestAudioBackend for cross-thread TSan polling.
+class ThreadSafeTestAudioBackend final : public media::audio::IAudioBackend {
+ public:
+  common::Result Initialize() override {
+    auto r = inner_.Initialize();
+    if (r.ok()) {
+      initialized_.store(true, std::memory_order_release);
+    }
+    return r;
+  }
+  void Shutdown() override {
+    inner_.Shutdown();
+    initialized_.store(false, std::memory_order_release);
+    capturing_.store(false, std::memory_order_release);
+    rendering_.store(false, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsInitialized() const noexcept override {
+    return initialized_.load(std::memory_order_acquire);
+  }
+
+  common::Result StartSpeakerCapture(media::audio::AudioOutputRoute route,
+                                     media::audio::AudioCaptureCallback cb) override {
+    auto r = inner_.StartSpeakerCapture(route, std::move(cb));
+    if (r.ok()) {
+      active_route_.store(static_cast<uint32_t>(route), std::memory_order_release);
+      capturing_.store(route != media::audio::AudioOutputRoute::kPc, std::memory_order_release);
+      start_speaker_calls_.fetch_add(1U, std::memory_order_release);
+    }
+    return r;
+  }
+  void StopSpeakerCapture() override {
+    inner_.StopSpeakerCapture();
+    capturing_.store(false, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsCapturing() const noexcept override {
+    return capturing_.load(std::memory_order_acquire);
+  }
+
+  common::Result StartVirtualMicrophone(bool set_as_default,
+                                        media::audio::AudioRenderCallback cb) override {
+    auto r = inner_.StartVirtualMicrophone(set_as_default, std::move(cb));
+    if (r.ok()) {
+      rendering_.store(true, std::memory_order_release);
+    }
+    return r;
+  }
+  void StopVirtualMicrophone() override {
+    inner_.StopVirtualMicrophone();
+    rendering_.store(false, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsRendering() const noexcept override {
+    return rendering_.load(std::memory_order_acquire);
+  }
+
+  void SetMicMute(bool muted) override { inner_.SetMicMute(muted); }
+  void SetMicVolume(float volume_0_to_1) override { inner_.SetMicVolume(volume_0_to_1); }
+
+  [[nodiscard]] std::vector<media::audio::AudioDeviceInfo> GetSpeakers() const override {
+    return inner_.GetSpeakers();
+  }
+  [[nodiscard]] std::vector<media::audio::AudioDeviceInfo> GetMicrophones() const override {
+    return inner_.GetMicrophones();
+  }
+  [[nodiscard]] std::string GetDefaultSpeakerId() const override {
+    return inner_.GetDefaultSpeakerId();
+  }
+  [[nodiscard]] std::string GetDefaultMicrophoneId() const override {
+    return inner_.GetDefaultMicrophoneId();
+  }
+  common::Result SetDefaultSpeaker(std::string_view device_id) override {
+    return inner_.SetDefaultSpeaker(device_id);
+  }
+  common::Result SetDefaultMicrophone(std::string_view device_id) override {
+    return inner_.SetDefaultMicrophone(device_id);
+  }
+
+  void InjectCapturedSamples(std::span<const int16_t> samples) {
+    inner_.InjectCapturedSamples(samples);
+  }
+
+  [[nodiscard]] media::audio::AudioOutputRoute ActiveCaptureRoute() const noexcept {
+    return static_cast<media::audio::AudioOutputRoute>(
+        active_route_.load(std::memory_order_acquire));
+  }
+  [[nodiscard]] uint32_t StartSpeakerCallCount() const noexcept {
+    return start_speaker_calls_.load(std::memory_order_acquire);
+  }
+
+ private:
+  media::audio::NullTestAudioBackend inner_;
+  std::atomic<bool> initialized_{false};
+  std::atomic<bool> capturing_{false};
+  std::atomic<bool> rendering_{false};
+  std::atomic<uint32_t> active_route_{static_cast<uint32_t>(media::audio::AudioOutputRoute::kHmd)};
+  std::atomic<uint32_t> start_speaker_calls_{0U};
+};
+
+TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveConfig) {
+  const std::string pipe_path = UniqueTempPath("openpico_e2e_rsi2", ".sock");
+  auto audio_backend = std::make_shared<ThreadSafeTestAudioBackend>();
+  auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
+                                 /*enable_manual=*/true, /*enable_udp_probe=*/false);
+  cfg.desktop_stats_interval_ms = 100U;
+
+  server::StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  std::vector<std::pair<std::string, std::string>> json_events;
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+  ext_cbs.on_json_event = [&](std::string_view event_type, std::string_view payload_json) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    json_events.emplace_back(std::string(event_type), std::string(payload_json));
+  };
+
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+  const std::string init_cfg =
+      R"({"connect":{"verification":false},"game":{"autoBitrate":true},)"
+      R"("audio":{"output":"hmd","mic":true,"micVolume":100}})";
+  ASSERT_TRUE(app->InitializeAppInfo(MakeHostAppInfo(), init_cfg).ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  MockPICOHeadset hmd;
+  ASSERT_TRUE(hmd.Start());
+  ASSERT_TRUE(hmd.SendManualTcpAnnouncement("127.0.0.1", daemon.ManualDetectPort()));
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto peers = daemon.PeerManager()->ConnectedPeers();
+    if (peers.empty()) return false;
+    auto sw =
+        daemon.PeerManager()->PicoConnectSwitch()->GetPeerState(peers.front()->ConnectionId());
+    return sw.has_value() && sw->IsPrepared();
+  }));
+
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return !hmd.ApplyPermissionResponses().empty(); }));
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(cfg.peer_config.local_device_info).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return !hmd.ConnectExternalResponses().empty(); }));
+
+  // Start streaming with 204800 kbps on Wi-Fi -> capped to 80000 kbps with ABR active.
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse resp;
+    resp.set_request_id("req_rsi2_start");
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    auto* d = resp.add_streaming_params();
+    d->set_display_id("281474976710657");
+    d->mutable_resolution()->set_width(640.0F);
+    d->mutable_resolution()->set_height(360.0F);
+    d->set_frame_rate(60);
+    d->set_bitrate_kbps(204800);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(resp).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    return hmd.SessionParamNegotiated() && daemon.SessionRuntime()->IsMediaReady();
+  }));
+  ASSERT_TRUE(audio_backend->IsCapturing());
+  EXPECT_EQ(audio_backend->ActiveCaptureRoute(), media::audio::AudioOutputRoute::kHmd);
+
+  // 1. Mid-stream audio output route switching: hmd -> pc (stops capture) -> both (resumes &
+  //    delivers PCM to HMD without silence!) -> hmd.
+  ASSERT_TRUE(app->SetConnectConfig(R"({"audio":{"output":"pc"}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return !audio_backend->IsCapturing() &&
+           audio_backend->ActiveCaptureRoute() == media::audio::AudioOutputRoute::kPc;
+  }));
+
+  ASSERT_TRUE(app->SetConnectConfig(R"({"audio":{"output":"both"}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return audio_backend->IsCapturing() &&
+           audio_backend->ActiveCaptureRoute() == media::audio::AudioOutputRoute::kBoth;
+  }));
+  {
+    const size_t before_audio = hmd.ReceivedAudioPayloads().size();
+    std::vector<int16_t> pcm(media::audio::kChunkSamples10Ms, 1234);
+    audio_backend->InjectCapturedSamples(pcm);
+    ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedAudioPayloads().size() > before_audio; }));
+  }
+
+  ASSERT_TRUE(app->SetConnectConfig(R"({"audio":{"output":"hmd"}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return audio_backend->IsCapturing() &&
+           audio_backend->ActiveCaptureRoute() == media::audio::AudioOutputRoute::kHmd;
+  }));
+  {
+    const size_t before_audio = hmd.ReceivedAudioPayloads().size();
+    std::vector<int16_t> pcm(media::audio::kChunkSamples10Ms, 2345);
+    audio_backend->InjectCapturedSamples(pcm);
+    ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedAudioPayloads().size() > before_audio; }));
+  }
+
+  // 2. Live telemetry accuracy: HMD decode_time_cost cached & preserved across PC 100ms timer
+  //    ticks, plus video_stream_stats[].bitrate_kbps carries configured ceiling (80000).
+  std::vector<uint8_t> bgra(640U * 360U * 4U, 0x55U);
+  auto submit_video = [&](uint32_t idx) {
+    media::video::RawVideoSurface surf{};
+    surf.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+    surf.plane_data[0] = bgra.data();
+    surf.stride[0] = 640U * 4U;
+    surf.width = 640U;
+    surf.height = 360U;
+    surf.timestamp_ns = base::TimestampMs() * 1'000'000LL;
+    surf.frame_index = idx;
+    return daemon.SessionRuntime()->SubmitVideoFrame("281474976710657", surf);
+  };
+  ASSERT_TRUE(submit_video(0U).ok());
+  ASSERT_TRUE(submit_video(1U).ok());
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedVideoFrames().size() >= 2U; }));
+
+  const size_t ev_before_hmd_stats = [&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return json_events.size();
+  }();
+  {
+    ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent hmd_stats;
+    hmd_stats.set_decode_time_cost(7);
+    ASSERT_TRUE(hmd.SendSwitchProto(hmd_stats).ok());
+  }
+  // Expect at least 2 UpdateDesktopStreamingStatisticsEvents (enriched HMD event + subsequent
+  // periodic PC timer tick), BOTH preserving decode_time_cost == 7 & ceiling == 80000!
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    int matched = 0;
+    for (size_t i = ev_before_hmd_stats; i < json_events.size(); ++i) {
+      if (json_events[i].first == "UpdateDesktopStreamingStatisticsEvent") {
+        const auto j = nlohmann::json::parse(json_events[i].second, nullptr, false);
+        if (!j.is_discarded() && j.value("decode_time_cost", "") == "7" &&
+            !j.value("gpu_device_type", "").empty() && j.contains("video_stream_stats") &&
+            j["video_stream_stats"].is_array() && !j["video_stream_stats"].empty() &&
+            j["video_stream_stats"][0].value("bitrate_kbps", "") == "80000") {
+          ++matched;
+        }
+      }
+    }
+    return matched >= 2;
+  }));
+  // Stale decode_time_cost expires cleanly past kHmdDecodeStatsStaleMs.
+  {
+    const auto stale_proto = daemon.SessionRuntime()->BuildDesktopStreamingStatsProto(
+        base::TimestampMs() + server::kHmdDecodeStatsStaleMs + 1000);
+    ASSERT_TRUE(stale_proto.has_value());
+    EXPECT_EQ(stale_proto->decode_time_cost(), 0);
+    ASSERT_EQ(stale_proto->video_stream_stats_size(), 1);
+    EXPECT_EQ(stale_proto->video_stream_stats(0).bitrate_kbps(), 80000);
+  }
+
+  // 3. HMD sleep/wake: screen OFF pauses video encode (even across ABR ticks); screen ON
+  //    resumes and emits an immediate closed-RAP IDR keyframe!
+  {
+    ps_rpc::pico_connect::ChangeAudioPauseStateEvent sleep_ev;
+    sleep_ev.set_pause_flag(true);
+    ASSERT_TRUE(hmd.SendSwitchProto(sleep_ev).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto c = daemon.SessionRuntime()->VideoCounters("281474976710657");
+      return c.has_value() && c->skip_encode;
+    }));
+    // Wait > 1 ABR tick (50 ms) to verify RunAbrTick does NOT un-pause sleeping HMD!
+    std::this_thread::sleep_for(120ms);
+    const auto c_still_asleep = daemon.SessionRuntime()->VideoCounters("281474976710657");
+    ASSERT_TRUE(c_still_asleep.has_value());
+    EXPECT_TRUE(c_still_asleep->skip_encode);
+
+    const size_t rx_before_sleep_frame = hmd.ReceivedVideoFrames().size();
+    const uint64_t dropped_before = c_still_asleep->dropped_skip_encode;
+    ASSERT_TRUE(submit_video(2U).ok());
+    const auto c_after_drop = daemon.SessionRuntime()->VideoCounters("281474976710657");
+    ASSERT_TRUE(c_after_drop.has_value());
+    EXPECT_GT(c_after_drop->dropped_skip_encode, dropped_before);
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(hmd.ReceivedVideoFrames().size(), rx_before_sleep_frame);
+
+    ps_rpc::pico_connect::ChangeAudioPauseStateEvent wake_ev;
+    wake_ev.set_pause_flag(false);
+    ASSERT_TRUE(hmd.SendSwitchProto(wake_ev).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto c = daemon.SessionRuntime()->VideoCounters("281474976710657");
+      return c.has_value() && !c->skip_encode;
+    }));
+    ASSERT_TRUE(submit_video(3U).ok());
+    ASSERT_TRUE(
+        WaitUntil([&]() { return hmd.ReceivedVideoFrames().size() > rx_before_sleep_frame; }));
+    const auto wake_frames = hmd.ReceivedVideoFrames();
+    EXPECT_TRUE(wake_frames.back().is_keyframe);
+    EXPECT_TRUE(wake_frames.back().is_closed_rap);
+  }
+
+  // 4. Live ChangeConfigEvent updates desktop bitrate cap & ABR enable/disable mid-stream.
+  ASSERT_TRUE(app->SetConnectConfig(R"({"desktop":{"bitrateKbps":45000}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.SessionRuntime()->AbrCeilingKbps() == 45000; }));
+  EXPECT_EQ(daemon.SessionRuntime()->LocalSessionParam().video_streams[0].video_codec_config
+                .bitrate_kbps,
+            45000);
+  {
+    const auto c = daemon.SessionRuntime()->VideoCounters("281474976710657");
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(c->current_target_kbps, 45000U);
+  }
+
+  ASSERT_TRUE(app->SetConnectConfig(R"({"desktop":{"autoBitrate":false}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return !daemon.SessionRuntime()->IsAbrEnabled(); }));
+
+  ASSERT_TRUE(app->SetConnectConfig(R"({"desktop":{"autoBitrate":true,"bitrateMbps":60}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.SessionRuntime()->IsAbrEnabled() &&
+           daemon.SessionRuntime()->AbrCeilingKbps() == 60000;
+  }));
+
+  app.reset();
+  daemon.Stop();
+  hmd.Stop();
+
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
 }
 
 }  // namespace

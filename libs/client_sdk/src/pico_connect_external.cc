@@ -629,6 +629,83 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
     return true;
   }
 
+  if (type == "MultiMotionEvent") {
+    ps_rpc::pico_connect::MultiMotionEvent proto;
+    if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
+      return true;
+    }
+    if (proto.pointers_size() <= 0 ||
+        proto.action_masked() == ps_rpc::pico_connect::kMultiMotionActionUndef) {
+      return true;
+    }
+    int idx = proto.action_index();
+    if (idx < 0 || idx >= proto.pointers_size()) {
+      idx = 0;
+    }
+    const auto& ptr = proto.pointers(idx);
+    MotionEventData data{
+        .timestamp_ms = proto.timestamp_ms(),
+        .display_id = proto.display_id(),
+        .device_id = ptr.pointer_id(),
+        .action_event = static_cast<int32_t>(proto.action_masked()),
+        .normalized_x = ptr.x_norm(),
+        .normalized_y = ptr.y_norm(),
+        .axis_type = 0,
+        .axis_value = proto.has_buttons() ? proto.buttons() : 0,
+    };
+    std::function<void(const MotionEventData&)> cb;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->destroyed) return true;
+      cb = state->callbacks.on_motion_event;
+    }
+    if (cb) {
+      cb(data);
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
+    return true;
+  }
+
+  if (type == "MultipleTouchEvent") {
+    ps_rpc::pico_connect::MultipleTouchEvent proto;
+    if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
+      return true;
+    }
+    if (proto.events_size() <= 0) {
+      return true;
+    }
+    std::function<void(const MotionEventData&)> cb;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->destroyed) return true;
+      cb = state->callbacks.on_motion_event;
+    }
+    if (!cb) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+      return true;
+    }
+    for (const auto& te : proto.events()) {
+      if (te.event_type() == ps_rpc::pico_connect::kTouchEventTypeUndef) {
+        continue;
+      }
+      MotionEventData data{
+          .timestamp_ms = static_cast<int64_t>(te.timestamp()),
+          .display_id = proto.display_id(),
+          .device_id = 0,
+          .action_event = static_cast<int32_t>(te.event_type()),
+          .normalized_x = te.pos_x(),
+          .normalized_y = te.pos_y(),
+          .axis_type = 0,
+          .axis_value = 0,
+      };
+      cb(data);
+    }
+    return true;
+  }
+
   if (type == "XRShellInputButtonEvent") {
     ps_rpc::pico_connect::XRShellInputButtonEvent proto;
     if (!proto.ParseFromString(event.contents())) {

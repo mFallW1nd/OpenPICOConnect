@@ -121,6 +121,7 @@ struct CliRuntimeConfig {
   std::string udev_rules_override;    // Optional override path for tests
   std::string control_shim_override;  // Optional ControlShimServer socket override for tests
   std::string frame_socket_override;  // Optional frames.sock override for tests
+  std::string journalctl_override;    // Optional journalctl binary override for tests
 };
 
 }  // namespace openpico::cli

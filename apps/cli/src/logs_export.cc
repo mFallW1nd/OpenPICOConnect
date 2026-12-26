@@ -1,9 +1,12 @@
 #include "openpico/cli/logs_export.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -14,10 +17,12 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "openpico/base/unique_handle.h"
 #include "openpico/capture/system_info.h"
 
 namespace openpico::cli {
@@ -47,7 +52,8 @@ void RedactJsonSecrets(nlohmann::json* node) {
     for (auto it = node->begin(); it != node->end(); ++it) {
       const std::string& key = it.key();
       if (key == "token" || key == "password" || key == "session_key" ||
-          key == "encryptedUserToken") {
+          key == "encryptedUserToken" || key == "secret" || key == "verify_code" ||
+          key == "authorization" || key == "cookie" || key == "access_token") {
         if (it->is_string() && !it->get_ref<const std::string&>().empty()) {
           *it = "<REDACTED>";
         }
@@ -172,9 +178,138 @@ bool CreateTarGz(const std::filesystem::path& staging_dir,
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+bool CaptureSystemdUserJournal(std::string_view journalctl_cmd, std::string_view unit_name,
+                               const std::filesystem::path& dst_file, uint64_t* out_bytes) {
+  constexpr size_t kMaxJournalBytes = 2U * 1024U * 1024U;
+  int out_pipe[2] = {-1, -1};
+  if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+    return false;
+  }
+
+  // Construct argv strings strictly BEFORE fork() (async-signal safety, PIT-IMPL-11).
+  std::string cmd(journalctl_cmd.empty() ? "journalctl" : journalctl_cmd);
+  std::string arg_user = "--user";
+  std::string arg_unit_flag = "-u";
+  std::string arg_unit(unit_name);
+  std::string arg_lines_flag = "-n";
+  std::string arg_lines = "2000";
+  std::string arg_no_pager = "--no-pager";
+  std::array<char*, 8> exec_argv = {
+      cmd.data(),
+      arg_user.data(),
+      arg_unit_flag.data(),
+      arg_unit.data(),
+      arg_lines_flag.data(),
+      arg_lines.data(),
+      arg_no_pager.data(),
+      nullptr,
+  };
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    (void)::close(out_pipe[0]);
+    (void)::close(out_pipe[1]);
+    return false;
+  }
+  if (pid == 0) {
+    (void)::dup2(out_pipe[1], STDOUT_FILENO);
+    const int dev_null = ::open("/dev/null", O_WRONLY);
+    if (dev_null >= 0) {
+      (void)::dup2(dev_null, STDERR_FILENO);
+      if (dev_null > STDERR_FILENO) {
+        (void)::close(dev_null);
+      }
+    }
+    (void)::close(out_pipe[0]);
+    (void)::close(out_pipe[1]);
+    ::execvp(exec_argv[0], exec_argv.data());
+    ::_exit(127);
+  }
+
+  (void)::close(out_pipe[1]);
+  base::UniqueFd read_fd(out_pipe[0]);
+  const int fl = ::fcntl(read_fd.Get(), F_GETFL, 0);
+  if (fl >= 0) {
+    (void)::fcntl(read_fd.Get(), F_SETFL, fl | O_NONBLOCK);
+  }
+
+  std::string captured;
+  std::array<char, 8192> buf{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  bool timed_out = false;
+
+  while (read_fd.Valid()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int rem_ms = static_cast<int>(std::clamp<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count(), 1, 3000));
+    pollfd pfd{};
+    pfd.fd = read_fd.Get();
+    pfd.events = POLLIN;
+    const int rc = ::poll(&pfd, 1, rem_ms);
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (rc == 0) {
+      timed_out = true;
+      break;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      const ssize_t n = ::read(read_fd.Get(), buf.data(), buf.size());
+      if (n > 0) {
+        if (captured.size() < kMaxJournalBytes) {
+          const size_t take =
+              std::min(static_cast<size_t>(n), kMaxJournalBytes - captured.size());
+          captured.append(buf.data(), take);
+        }
+      } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        read_fd.Reset();
+      }
+    }
+  }
+  read_fd.Reset();
+
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+  if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || captured.empty()) {
+    return false;
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(dst_file.parent_path(), ec);
+  if (ec) {
+    return false;
+  }
+  std::ofstream out(dst_file, std::ios::binary);
+  if (!out.is_open()) {
+    return false;
+  }
+  out.write(captured.data(), static_cast<std::streamsize>(captured.size()));
+  if (!out.good()) {
+    return false;
+  }
+  if (out_bytes != nullptr) {
+    *out_bytes = captured.size();
+  }
+  return true;
+}
+
 }  // namespace
 
-CommandResult RunLogsExportCommand(const CliOptions& opts) {
+CommandResult RunLogsExportCommand(const CliOptions& opts, const CliRuntimeConfig& runtime) {
   const std::filesystem::path out_path(opts.logs_out_path);
   const bool want_archive =
       EndsWith(opts.logs_out_path, ".tar.gz") || EndsWith(opts.logs_out_path, ".tgz");
@@ -272,6 +407,29 @@ CommandResult RunLogsExportCommand(const CliOptions& opts) {
       it.increment(ec);
     }
     ec.clear();
+  }
+
+  // Capture bounded systemd user-unit journals (where openpico-server & openpico-connect-gui log).
+  struct JournalUnitTarget {
+    std::string_view unit;
+    std::string_view rel_path;
+  };
+  constexpr std::array<JournalUnitTarget, 2> kJournalUnits = {{
+      {"openpico-server.service", "logs/openpico-server.journal.log"},
+      {"openpico-connect-gui.service", "logs/openpico-connect-gui.journal.log"},
+  }};
+  for (const auto& target : kJournalUnits) {
+    const std::filesystem::path dst = staging_dir / target.rel_path;
+    uint64_t captured_bytes = 0U;
+    if (CaptureSystemdUserJournal(runtime.journalctl_override, target.unit, dst,
+                                  &captured_bytes)) {
+      summary.exported_files += 1U;
+      summary.total_bytes += captured_bytes;
+      summary.files.emplace_back(target.rel_path);
+    } else {
+      summary.notes.push_back("No systemd journal entries captured for " +
+                              std::string(target.unit));
+    }
   }
 
   // Always emit manifest.json describing the diagnostic bundle.

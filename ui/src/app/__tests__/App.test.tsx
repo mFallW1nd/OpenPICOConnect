@@ -426,5 +426,84 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(await screen.findByTestId('connected-device-name')).toHaveTextContent('PICO Space Pro');
     expect(screen.getByTestId('battery-hmd')).toHaveTextContent('—');
     expect(screen.queryByTestId('desktop-perf-panel')).not.toBeInTheDocument();
+
+    // USB session with missing delay telemetry MUST render '—' under Total Latency (never ABR On/Off)
+    // and show Auto Bitrate status in place of N/A wireless speed
+    act(() => {
+      bridge.emit('update-desktop-streaming-statistics', {
+        bitrate_kbps: '0',
+        frame_rate: '90',
+        content_type: 'kStreamingContentDesktop',
+        gpu_device_type: 'NVIDIA GeForce RTX 3060',
+        video_stream_stats: [{ description: '1001', bitrate_kbps: '61440', frame_rate: '90' }],
+      });
+    });
+    expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('0 Kbps');
+    expect(screen.getByTestId('perf-bitrate-limit')).toHaveTextContent('60 Mbps');
+    expect(screen.getByTestId('perf-total-latency')).toHaveTextContent('—');
+    expect(screen.getByTestId('perf-secondary-link')).toHaveTextContent('On');
+  });
+
+  it('persists general.theme + syncs native background, closes dismissible PicoModal on backdrop click, shows no-LAN-IP fallback, and re-probes diagnostics on restart', async () => {
+    const diagSpy = vi.fn().mockResolvedValue({
+      sessionType: 'wayland',
+      compositor: 'GNOME Shell',
+      gpuName: 'NVIDIA RTX 3060',
+      renderNode: '/dev/dri/renderD128',
+      encoders: {
+        nvenc: true,
+        vaapi: false,
+        vulkanVideo: false,
+        software: true,
+        av1: false,
+        hevc10: true,
+      },
+      capabilities: [],
+      daemonUnit: 'openpico-server.service',
+      pipePath: '/run/user/1000/openpicoconnect/control.sock',
+    });
+    bridge.linux.getLinuxDiagnostics = diagSpy;
+
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
+
+    // Clear LAN IPs, open View IP modal -> shows calm muted fallback & closes on backdrop click
+    act(() => {
+      bridge.emit('update-network-interface', '', []);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'View IP' }));
+    expect(screen.getByTestId('wifi-no-lan-ip')).toHaveTextContent('No LAN IP detected');
+    const backdrop = document.querySelector('.pico-modal-backdrop');
+    expect(backdrop).not.toBeNull();
+    if (backdrop) {
+      fireEvent.click(backdrop);
+    }
+    expect(screen.queryByTestId('wifi-no-lan-ip')).not.toBeInTheDocument();
+
+    // Switch Appearance -> Dark persists general.theme and emits set-theme-background
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'General' }));
+    selectPicoDropdownOption('Appearance', 'Dark');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(bridge.getSettings().general.theme).toBe('dark');
+    expect(
+      bridge
+        .getSentLog()
+        .some((entry) => entry.channel === 'set-theme-background' && entry.args[0] === 'dark'),
+    ).toBe(true);
+
+    // Diagnostics: optional unsupported encoders use calm .muted dot when NVENC is available,
+    // and Restart Service shows toast + re-probes getLinuxDiagnostics()
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    expect(await screen.findByText('Vulkan Video')).toBeInTheDocument();
+    expect(document.querySelectorAll('.diag-encoder-strip .status-dot.muted').length).toBe(3);
+    expect(document.querySelectorAll('.diag-encoder-strip .status-dot.warn').length).toBe(0);
+
+    const callsBeforeRestart = diagSpy.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Restart Service' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('app-toast')).toHaveTextContent('Streaming service restarted');
+      expect(diagSpy.mock.calls.length).toBeGreaterThan(callsBeforeRestart);
+    });
   });
 });

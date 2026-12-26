@@ -1,6 +1,7 @@
 #include "openpico/protocol/peer_service_manager.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <utility>
 
@@ -477,6 +478,8 @@ std::shared_ptr<PeerServiceConnection> PeerServiceManager::TryRecoverUsbSession(
 
 common::Result PeerServiceManager::InitializeConnectClient(
     const ps_rpc::pico_connect::PICOConnectAppInfo& app_info, std::string_view config_json_string) {
+  std::string discovery_mode;
+  bool verification = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     connect_client_inited_ = true;
@@ -484,8 +487,12 @@ common::Result PeerServiceManager::InitializeConnectClient(
     local_app_info_ = app_info;
     config_json_string_ = config_json_string.empty() ? "{}" : std::string(config_json_string);
     connect_config_ = ParseConnectConfigFields(config_json_string_);
+    discovery_mode = connect_config_.discovery_mode;
+    verification = connect_config_.verification;
   }
 
+  OPENPICO_LOG_INFO("PeerServiceManager connect client initialized (verification={}, discovery={})",
+                    verification, discovery_mode);
   BroadcastResetConnectPermission(common::errors::service::kConnectPermissionInited.ToResult());
   return common::Result::Ok();
 }
@@ -493,20 +500,30 @@ common::Result PeerServiceManager::InitializeConnectClient(
 common::Result PeerServiceManager::UpdateConnectConfig(std::string_view config_json_string) {
   bool reset_permission = false;
   bool broadcast_state = false;
+  std::string prev_discovery_mode;
+  std::string next_discovery_mode;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const ConnectConfigFields next = ParseConnectConfigFields(config_json_string);
     const bool verif_changed = (next.verification != connect_config_.verification);
     const bool token_changed = (next.token != connect_config_.token);
-    reset_permission = verif_changed || (next.verification && token_changed);
-    broadcast_state = (next.auto_connect != connect_config_.auto_connect) ||
+    const bool discovery_changed = (next.discovery_mode != connect_config_.discovery_mode);
+    reset_permission = verif_changed || discovery_changed ||
+                       ((next.verification || next.discovery_mode == "private") && token_changed);
+    broadcast_state = discovery_changed || (next.auto_connect != connect_config_.auto_connect) ||
                       (next.confirm_wireless_connect != connect_config_.confirm_wireless_connect) ||
                       (next.auto_km_reverse_control != connect_config_.auto_km_reverse_control);
 
+    prev_discovery_mode = connect_config_.discovery_mode;
+    next_discovery_mode = next.discovery_mode;
     config_json_string_ = config_json_string.empty() ? "{}" : std::string(config_json_string);
     connect_config_ = next;
   }
 
+  if (prev_discovery_mode != next_discovery_mode) {
+    OPENPICO_LOG_INFO("PeerServiceManager discoveryMode changed: {} -> {}", prev_discovery_mode,
+                      next_discovery_mode);
+  }
   if (reset_permission) {
     BroadcastResetConnectPermission(common::errors::service::kConnectPermissionReset.ToResult());
   }
@@ -563,7 +580,11 @@ PeerServiceManager::HandleApplyConnectPermissionRequest(
   }
 
   const bool is_usb = (authoritative_type == ps_rpc::kConnectionUsb);
-  if (!is_usb && connect_config_.verification && req.token() != connect_config_.token) {
+  const bool is_private_discovery = (connect_config_.discovery_mode == "private");
+  const bool require_token = connect_config_.verification || is_private_discovery;
+  const bool missing_private_token = is_private_discovery && connect_config_.token.empty();
+  if (!is_usb && require_token &&
+      (missing_private_token || req.token() != connect_config_.token)) {
     common::cvt::ToProto(common::errors::service::kAccessDenied.ToResult(), resp.mutable_result());
     return resp;
   }
@@ -596,7 +617,9 @@ common::Result PeerServiceManager::HandleConnectToExternalDeviceRequest(
     auto conn_it = active_connections_.find(connection_id);
     if (conn_it != active_connections_.end() && conn_it->second.connection != nullptr) {
       const auto& conn = conn_it->second.connection;
-      if (conn->ConnectionType() == common::ConnectionType::kTcp) {
+      const common::ConnectionType authoritative_type = conn->ConnectionType();
+      filled.set_connection_type(common::cvt::ToProto(authoritative_type));
+      if (authoritative_type == common::ConnectionType::kTcp) {
         if (filled.local_address().empty()) {
           filled.set_local_address(FormatEndpoint(conn->LocalEndpoint()));
         }
@@ -604,7 +627,7 @@ common::Result PeerServiceManager::HandleConnectToExternalDeviceRequest(
           filled.set_peer_address(FormatEndpoint(conn->RemoteEndpoint()));
         }
       }
-      target_connection_type_ = conn->ConnectionType();
+      target_connection_type_ = authoritative_type;
     } else {
       target_connection_type_ = common::cvt::FromProto(req.connection_type());
     }
@@ -790,6 +813,11 @@ bool PeerServiceManager::IsConnectClientInitialized() const noexcept {
   return connect_client_inited_;
 }
 
+std::string PeerServiceManager::DiscoveryMode() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return connect_config_.discovery_mode;
+}
+
 std::string PeerServiceManager::ActiveTargetConnectionId() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return target_connection_id_;
@@ -877,25 +905,55 @@ PeerServiceManager::ConnectConfigFields PeerServiceManager::ParseConnectConfigFi
   if (j.is_discarded() || !j.is_object()) {
     return out;
   }
-  const auto connect_it = j.find("connect");
-  if (connect_it == j.end() || !connect_it->is_object()) {
-    return out;
+
+  auto extract_discovery_mode = [](const nlohmann::json& obj, std::string& dst) -> bool {
+    if (!obj.is_object()) {
+      return false;
+    }
+    auto it = obj.find("discoveryMode");
+    if (it == obj.end() || !it->is_string()) {
+      return false;
+    }
+    std::string normalized = it->get<std::string>();
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (normalized == "private" || normalized == "public") {
+      dst = std::move(normalized);
+      return true;
+    }
+    return false;
+  };
+
+  bool got_discovery_mode = false;
+  if (const auto connect_it = j.find("connect");
+      connect_it != j.end() && connect_it->is_object()) {
+    const auto& c = *connect_it;
+    if (auto it = c.find("verification"); it != c.end() && it->is_boolean()) {
+      out.verification = it->get<bool>();
+    }
+    if (auto it = c.find("token"); it != c.end() && it->is_string()) {
+      out.token = it->get<std::string>();
+    }
+    if (auto it = c.find("autoConnect"); it != c.end() && it->is_boolean()) {
+      out.auto_connect = it->get<bool>();
+    }
+    if (auto it = c.find("confirmWirelessConnect"); it != c.end() && it->is_boolean()) {
+      out.confirm_wireless_connect = it->get<bool>();
+    }
+    if (auto it = c.find("autoKmReverseControl"); it != c.end() && it->is_boolean()) {
+      out.auto_km_reverse_control = it->get<bool>();
+    }
+    got_discovery_mode = extract_discovery_mode(c, out.discovery_mode);
   }
-  const auto& c = *connect_it;
-  if (auto it = c.find("verification"); it != c.end() && it->is_boolean()) {
-    out.verification = it->get<bool>();
+
+  if (!got_discovery_mode) {
+    if (const auto general_it = j.find("general");
+        general_it != j.end() && general_it->is_object()) {
+      got_discovery_mode = extract_discovery_mode(*general_it, out.discovery_mode);
+    }
   }
-  if (auto it = c.find("token"); it != c.end() && it->is_string()) {
-    out.token = it->get<std::string>();
-  }
-  if (auto it = c.find("autoConnect"); it != c.end() && it->is_boolean()) {
-    out.auto_connect = it->get<bool>();
-  }
-  if (auto it = c.find("confirmWirelessConnect"); it != c.end() && it->is_boolean()) {
-    out.confirm_wireless_connect = it->get<bool>();
-  }
-  if (auto it = c.find("autoKmReverseControl"); it != c.end() && it->is_boolean()) {
-    out.auto_km_reverse_control = it->get<bool>();
+  if (!got_discovery_mode) {
+    (void)extract_discovery_mode(j, out.discovery_mode);
   }
   return out;
 }

@@ -759,6 +759,7 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       return Promise.resolve(enabled);
     },
     getLinuxDiagnostics: () => Promise.resolve(buildLinuxDiagnostics()),
+    setThemeBackground: (theme) => recordSend('set-theme-background', [theme]),
     onDevicesUpdated: (cb) => {
       deviceListeners.add(cb);
       return () => {

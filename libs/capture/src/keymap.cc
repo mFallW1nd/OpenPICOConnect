@@ -390,6 +390,22 @@ std::optional<uint16_t> AndroidKeyToMacVk(int32_t android_keycode,
 
 uint16_t AndroidKeyToEvdev(int32_t android_keycode, KeyboardLayoutKind layout) noexcept {
   if (android_keycode < 0) return kUnmappedEvdev;
+  // Direct Linux evdev overrides fixing macOS-VK intermediary mismatches (Insert/ScrollLock/
+  // Break/SysRq/Menu).
+  switch (android_keycode) {
+    case 82:   // AKEYCODE_MENU -> KEY_COMPOSE
+      return 127;
+    case 116:  // AKEYCODE_SCROLL_LOCK -> KEY_SCROLLLOCK
+      return 70;
+    case 120:  // AKEYCODE_SYSRQ -> KEY_SYSRQ
+      return 99;
+    case 121:  // AKEYCODE_BREAK -> KEY_PAUSE
+      return 119;
+    case 124:  // AKEYCODE_INSERT -> KEY_INSERT
+      return 110;
+    default:
+      break;
+  }
   if (layout == KeyboardLayoutKind::kDefault) {
     const auto idx = static_cast<size_t>(android_keycode);
     return idx < kAndroidKeyTableSize ? kAndroidToEvdev[idx] : kUnmappedEvdev;
@@ -397,6 +413,26 @@ uint16_t AndroidKeyToEvdev(int32_t android_keycode, KeyboardLayoutKind layout) n
   const auto mac_vk = AndroidKeyToMacVk(android_keycode, layout);
   if (!mac_vk.has_value()) return kUnmappedEvdev;
   return MacVkToEvdev(*mac_vk);
+}
+
+EvdevKeyAction AndroidKeyToLinuxEvdevAction(int32_t android_keycode,
+                                            KeyboardLayoutKind layout) noexcept {
+  if (android_keycode < 0) return {};
+  // Shifted ASCII punctuation synthesis on US default layout (avoids macOS JIS quirks where
+  // AKEYCODE_AT/POUND/PLUS mapped to '[', '\', '=').
+  if (layout == KeyboardLayoutKind::kDefault) {
+    switch (android_keycode) {
+      case 77:  // AKEYCODE_AT ('@') -> Shift + KEY_2 (3)
+        return EvdevKeyAction{3u, true};
+      case 18:  // AKEYCODE_POUND ('#') -> Shift + KEY_3 (4)
+        return EvdevKeyAction{4u, true};
+      case 81:  // AKEYCODE_PLUS ('+') -> Shift + KEY_EQUAL (13)
+        return EvdevKeyAction{13u, true};
+      default:
+        break;
+    }
+  }
+  return EvdevKeyAction{AndroidKeyToEvdev(android_keycode, layout), false};
 }
 
 bool IsAndroidMediaKey(int32_t android_keycode) noexcept {
@@ -420,6 +456,14 @@ uint16_t AndroidMediaKeyToEvdev(int32_t android_keycode) noexcept {
       return 163;  // KEY_NEXTSONG
     case 88:
       return 165;  // KEY_PREVIOUSSONG
+    case 89:
+      return 168;  // KEY_REWIND
+    case 90:
+      return 208;  // KEY_FASTFORWARD
+    case 126:
+      return 207;  // KEY_PLAY
+    case 127:
+      return 201;  // KEY_PAUSECD
     case 164:
       return 113;  // KEY_MUTE
     case 220:

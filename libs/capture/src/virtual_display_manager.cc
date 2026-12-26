@@ -74,9 +74,16 @@ class HeadlessVirtualDisplayBackend final : public IVirtualDisplayBackend {
 
   bool ApplyOrigins(const std::vector<DisplayOrigin>& origins) override { return !origins.empty(); }
 
-  bool ApplyPrivacy(uint64_t /*display_id*/, PrivacyState state) override {
-    return state == PrivacyState::kOff || state == PrivacyState::kBlank ||
-           state == PrivacyState::kCloseMirror;
+  bool ApplyPrivacy(uint64_t display_id, PrivacyState state) override {
+    if (state == PrivacyState::kOff) {
+      return true;
+    }
+    // OPENPICO_OPTIONAL_BACKEND: Wayland compositors do not expose physical monitor blanking.
+    OPENPICO_LOG_WARN(
+        "HeadlessVirtualDisplayBackend: screen privacy (state={}) is unsupported on "
+        "Wayland/headless display {}",
+        static_cast<int32_t>(state), display_id);
+    return false;
   }
 
   void RestoreAllPrivacy() override {}

@@ -43,6 +43,7 @@ inline constexpr uint32_t kDefaultDesktopBitrateKbps = 30000U;
 inline constexpr uint32_t kMinDesktopBitrateKbps = 5000U;
 inline constexpr uint32_t kMaxWifiDesktopBitrateKbps = 80000U;
 inline constexpr uint32_t kMaxUsbDesktopBitrateKbps = 204800U;
+inline constexpr int64_t kHmdDecodeStatsStaleMs = 5000;
 
 // Normalizes desktop frame rate: converts millihertz (> 1000, e.g. 90000 -> 90) and
 // clamps into [kMinDesktopFps, kMaxDesktopFps] (defaulting to 60 when <= 0).
@@ -158,10 +159,17 @@ class StreamingSessionRuntime {
   // Triggers an immediate keyframe on all active video streams.
   void RequestAllKeyframes(bool arm_idr_gate = false);
 
-  // Audio config & DynamicCommandEvent hooks (WP-4 §4.2.2 & WP-6 §3.2).
+  // Audio config, live video config & DynamicCommandEvent hooks (WP-4 §4.2.2 & WP-6 §3.2).
   [[nodiscard]] common::Result ApplyAudioConfigJson(std::string_view json_text);
+  void UpdateLiveVideoConfig(std::string_view merged_config_json);
   void HandleHmdScreenState(bool screen_on);
   void ProcessStreamingQosSample(std::string_view raw_json);
+  void RecordHmdDesktopStreamingStats(
+      const ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent& hmd_stats,
+      int64_t now_ms = 0);
+  void EnrichHmdDesktopStreamingStats(
+      ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent* hmd_stats,
+      int64_t now_ms = 0) const;
 
   // EventStream (0x20C9) send helpers.
   [[nodiscard]] common::Result SendEventStreamNotify(const ps_rpc::EventMessage& event);
@@ -180,7 +188,7 @@ class StreamingSessionRuntime {
   [[nodiscard]] int32_t AbrTargetKbps() const noexcept;
   [[nodiscard]] int32_t AbrCeilingKbps() const noexcept;
   [[nodiscard]] std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
-  BuildDesktopStreamingStatsProto() const;
+  BuildDesktopStreamingStatsProto(int64_t now_ms = 0) const;
   [[nodiscard]] std::optional<media::video::VideoSendStreamCounters> VideoCounters(
       std::string_view stream_or_display_id = {}) const;
 
@@ -201,6 +209,7 @@ class StreamingSessionRuntime {
     std::string display_id;
     common::VideoCodecType codec = common::VideoCodecType::kH264;
     media::video::EncoderBackendType backend = media::video::EncoderBackendType::kSoftware;
+    uint32_t requested_kbps = 0U;
     int32_t ceiling_kbps = 0;
     uint32_t render_width = 0U;
     uint32_t render_height = 0U;
@@ -251,8 +260,12 @@ class StreamingSessionRuntime {
     media::video::AbrState last_logged_abr_state = media::video::AbrState::kNormal;
     bool last_logged_skip_encode = false;
     bool abr_timer_running = false;
+    bool hmd_screen_on = true;
     int32_t latest_qos_rx_kbps = 0;
     int64_t latest_qos_ts_ms = -1;
+    int64_t latest_hmd_decode_ms = 0;
+    int64_t latest_hmd_decode_ts_ms = -1;
+    std::unordered_map<std::string, int64_t> latest_hmd_stream_decode_ms;
     base::TaskQueue::TimerHandle abr_timer;
 
     EventStreamNotifyCallback event_stream_notify_cb;

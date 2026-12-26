@@ -22,12 +22,9 @@ namespace {
 
 constexpr int32_t kUinputAbsMax = 65535;
 constexpr int32_t kHiResUnitsPerDetent = 120;
-// Discrete wheel events from InputProcessor are pre-scaled by kDiscreteScrollScale (32.0).
-// Mapping 32.0 -> 120 hi-res units yields exactly 1 wheel detent per discrete click while
-// keeping controller/motion fractional scroll smooth and responsive.
-constexpr double kDiscreteToHiResScale =
-    static_cast<double>(kHiResUnitsPerDetent) /
-    static_cast<double>(InputProcessor::kDiscreteScrollScale);
+// Normalized InjectScroll contract: !is_precise passes wheel detents directly (1.0 = 1 detent =
+// 120 Linux REL_WHEEL_HI_RES units); is_precise passes continuous trackpad pixel deltas.
+constexpr double kDiscreteToHiResScale = static_cast<double>(kHiResUnitsPerDetent);
 constexpr double kPreciseToHiResScale = 6.0;
 
 uint32_t MaskToEvdevBtn(uint32_t mask) noexcept {

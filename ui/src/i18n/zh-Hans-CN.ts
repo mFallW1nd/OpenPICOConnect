@@ -36,6 +36,7 @@ export const zhHansCN = {
     manualConnect: '手动连接',
     wifiModalTitle: 'Wi-Fi 连接',
     ipListLabel: '本机局域网地址',
+    noLanIp: '未检测到局域网 IP',
     manualIpLabel: '手动输入一体机 IP',
     manualIpPlaceholder: '例如 192.168.50.142',
     manualIpAction: '连接',
@@ -309,6 +310,8 @@ export const zhHansCN = {
     serviceHealthy: '运行中',
     selectPath: '选择目录',
     restartService: '重启服务',
+    serviceRestarted: '跨端服务已重启',
+    serviceRestartFailed: '重启跨端服务失败',
     recommendedTitle: '推荐配置',
     recommendedList: [
       '显卡：NVIDIA GTX 1070 / RTX 2070+ 或 AMD RX 5700-XT+',

@@ -226,10 +226,49 @@ stage_cpack_verify() {
     return 1
   fi
 
-  printf 'Verified DEB (%s, %s) & TGZ (%s, %s) with %d required payload entries.\n' \
+  local deb_info deb_ctrl ctrl_missing=0
+  deb_info="$(LC_ALL=C dpkg-deb -I "${deb_file}")"
+  deb_ctrl="$(dpkg-deb --ctrl-tarfile "${deb_file}" | tar -t)"
+
+  local field
+  for field in \
+    "Package: openpicoconnect" \
+    "Version:" \
+    "Architecture:" \
+    "Depends:" \
+    "Recommends:"; do
+    if ! grep -Fq "${field}" <<<"${deb_info}"; then
+      echo "ERROR: DEB control metadata missing '${field}' in ${deb_file}" >&2
+      ctrl_missing=1
+    fi
+  done
+
+  local ctrl_file
+  for ctrl_file in "control" "postinst" "postrm"; do
+    if ! grep -Eq "(^|/)${ctrl_file}$" <<<"${deb_ctrl}"; then
+      echo "ERROR: DEB control archive missing '${ctrl_file}' in ${deb_file}" >&2
+      ctrl_missing=1
+    fi
+  done
+
+  if [[ "${ctrl_missing}" -ne 0 ]]; then
+    return 1
+  fi
+
+  printf 'Verified DEB (%s, %s, control+postinst+postrm ok) & TGZ (%s, %s) with %d required payload entries.\n' \
     "$(basename "${deb_file}")" "$(du -h "${deb_file}" | awk '{print $1}')" \
     "$(basename "${tgz_file}")" "$(du -h "${tgz_file}" | awk '{print $1}')" \
     "${#required_entries[@]}"
+}
+
+stage_desktop_smoke_test() {
+  local bdir="$1"
+  local bin="${bdir}/apps/desktop_shell/openpico-connect"
+  if [[ ! -x "${bin}" ]]; then
+    echo "ERROR: openpico-connect binary not found at ${bin}" >&2
+    return 1
+  fi
+  "${bin}" --smoke-test --ui-dir "${REPO_ROOT}/ui/dist"
 }
 
 run_ui_cmd() {
@@ -278,8 +317,15 @@ else
   run_stage "ui-build" "pnpm --dir ui build" run_ui_cmd "build"
 
   REL_DIR="${BUILD_PREFIX}/release"
+  if [[ -x "${REL_DIR}/apps/desktop_shell/openpico-connect" && -f "${REPO_ROOT}/ui/dist/index.html" ]]; then
+    run_stage "desktop-smoke-test" "openpico-connect --smoke-test --ui-dir ui/dist" \
+      stage_desktop_smoke_test "${REL_DIR}"
+  else
+    record_stage "desktop-smoke-test" "SKIP" "0" "openpico-connect or ui/dist missing"
+  fi
+
   if [[ -d "${REL_DIR}" && -f "${REPO_ROOT}/ui/dist/index.html" ]]; then
-    run_stage "cpack-deb-tgz" "CPack DEB & TGZ payload check" \
+    run_stage "cpack-deb-tgz" "CPack DEB/TGZ payload & dpkg-deb -I control check" \
       stage_cpack_verify "${REL_DIR}"
   else
     record_stage "cpack-deb-tgz" "SKIP" "0" "release build or ui/dist missing"

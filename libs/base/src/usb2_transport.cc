@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -464,7 +465,7 @@ void TransportSessionUsb2::Close() {
 }
 
 bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> payload,
-                                    const TransportMediaMetadata& /*meta*/) {
+                                    const TransportMediaMetadata& meta) {
   if (!running_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire) ||
       api_ == nullptr || device_ == nullptr || device_->handle == nullptr) {
     return false;
@@ -474,11 +475,32 @@ bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> p
   if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
     return false;
   }
+  const std::size_t wire_len = framed.size();
+  if (wire_len > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
 
   int32_t fatal_fault = 0;
   {
     std::lock_guard<std::mutex> lock(io_mutex_);
     if (closing_.load(std::memory_order_acquire) || device_->handle == nullptr) {
+      return false;
+    }
+
+    const std::size_t max_inflight = config_.usb_max_inflight_out_bytes > 0U
+                                         ? config_.usb_max_inflight_out_bytes
+                                         : kMaxUsbInflightOutBytes;
+    const std::size_t current_queued = queued_out_bytes_.load(std::memory_order_acquire);
+    if (wire_len > max_inflight || current_queued > max_inflight - wire_len) {
+      const uint64_t drop_n =
+          bulk_out_drop_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+      if (ShouldLogRateLimited(drop_n)) {
+        OPENPICO_LOG_WARN(
+            "USB2 bulk OUT backpressure drop (port=0x{:04x}, ch={}, queued={}B, "
+            "frame={}B, cap={}B, droppable={}, closed_rap={}, drops={})",
+            device_->port_key, static_cast<unsigned>(channel_id), current_queued, wire_len,
+            max_inflight, meta.droppable, meta.is_closed_rap, drop_n);
+      }
       return false;
     }
 
@@ -492,21 +514,29 @@ bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> p
         .wire_bytes = std::move(framed),
     });
 
+    const uint32_t out_timeout_ms =
+        config_.usb_send_timeout_ms > 0U ? config_.usb_send_timeout_ms : kUsbBulkOutTimeoutMs;
+
     xfer->dev_handle = device_->handle;
     xfer->flags = 0;
     xfer->endpoint = device_->ep_out;
     xfer->type = kLibusbTransferTypeBulk;
-    xfer->timeout = config_.usb_send_timeout_ms;
-    xfer->length = static_cast<int>(ctx->wire_bytes.size());
+    xfer->timeout = out_timeout_ms;
+    xfer->length = static_cast<int>(wire_len);
     xfer->callback = &OnLibusbBulkOutComplete;
     xfer->buffer = reinterpret_cast<unsigned char*>(ctx->wire_bytes.data());
     xfer->user_data = ctx.release();
 
-    active_bulk_out_transfers_.insert(xfer);
+    active_bulk_out_transfers_.emplace(xfer, wire_len);
+    queued_out_bytes_.fetch_add(wire_len, std::memory_order_acq_rel);
     inflight_transfers_.fetch_add(1, std::memory_order_acq_rel);
     const int rc = api_->submit_transfer(xfer);
     if (rc != 0) {
-      active_bulk_out_transfers_.erase(xfer);
+      auto it = active_bulk_out_transfers_.find(xfer);
+      if (it != active_bulk_out_transfers_.end()) {
+        queued_out_bytes_.fetch_sub(it->second, std::memory_order_acq_rel);
+        active_bulk_out_transfers_.erase(it);
+      }
       inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
       std::unique_ptr<BulkOutCallbackCtx> reclaim(
           static_cast<BulkOutCallbackCtx*>(xfer->user_data));
@@ -678,7 +708,11 @@ void TransportSessionUsb2::HandleBulkOutComplete(int status, void* transfer_ptr)
   {
     std::lock_guard<std::mutex> lock(io_mutex_);
     if (transfer_ptr != nullptr) {
-      active_bulk_out_transfers_.erase(transfer_ptr);
+      auto it = active_bulk_out_transfers_.find(transfer_ptr);
+      if (it != active_bulk_out_transfers_.end()) {
+        queued_out_bytes_.fetch_sub(it->second, std::memory_order_acq_rel);
+        active_bulk_out_transfers_.erase(it);
+      }
       if (api_ != nullptr) {
         api_->free_transfer(static_cast<LibusbTransfer*>(transfer_ptr));
       }
@@ -726,7 +760,8 @@ void TransportSessionUsb2::BeginClose(int32_t fault_code, std::string_view reaso
       if (bulk_in_transfer_ != nullptr && bulk_in_inflight_) {
         (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
       }
-      for (void* out_xfer : active_bulk_out_transfers_) {
+      for (const auto& [out_xfer, out_bytes] : active_bulk_out_transfers_) {
+        (void)out_bytes;
         if (out_xfer != nullptr) {
           (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(out_xfer));
         }
@@ -1076,6 +1111,8 @@ void TransportServerUsb2::ScanDevices() {
     TransportSessionConfig sess_cfg{};
     sess_cfg.type = TransportType::kUsb;
     sess_cfg.framing = config_.session_framing;
+    sess_cfg.usb_send_timeout_ms = kUsbBulkOutTimeoutMs;
+    sess_cfg.usb_max_inflight_out_bytes = kMaxUsbInflightOutBytes;
 
     // Owning aliasing shared_ptr + ctx_holder keep libusb_context & libusb-1.0.so.0 alive
     // until every session closes its device handle, even if a session outlives the server.
@@ -1120,5 +1157,298 @@ void TransportServerUsb2::OnSessionRemoved(uint16_t port_key) {
   std::lock_guard<std::mutex> lock(sessions_mutex_);
   active_sessions_.erase(port_key);
 }
+
+// -----------------------------------------------------------------------------
+// Deterministic Fake-Libusb Test Harness
+// -----------------------------------------------------------------------------
+
+namespace testing {
+
+struct Usb2SessionTestHarnessImpl {
+  LibusbDeviceHandle* fake_handle = nullptr;
+  std::shared_ptr<TransportSessionUsb2> session;
+  LibusbTransfer* pending_in = nullptr;
+  std::vector<LibusbTransfer*> pending_out;
+  int next_submit_out_error = 0;
+  std::size_t submitted_out_count = 0;
+  std::size_t cancelled_out_count = 0;
+  std::size_t freed_transfer_count = 0;
+};
+
+namespace {
+
+struct MockUsbRegistry {
+  std::mutex mutex;
+  std::unordered_map<LibusbDeviceHandle*, std::weak_ptr<Usb2SessionTestHarnessImpl>> by_handle;
+  std::unordered_map<LibusbTransfer*, std::unique_ptr<LibusbTransfer>> transfers;
+  std::unordered_map<LibusbTransfer*, std::weak_ptr<Usb2SessionTestHarnessImpl>> owner_by_xfer;
+};
+
+MockUsbRegistry& GetMockUsbRegistry() {
+  static MockUsbRegistry registry;
+  return registry;
+}
+
+LibusbTransfer* MockAllocTransfer(int /*iso_packets*/) {
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto xfer = std::make_unique<LibusbTransfer>();
+  LibusbTransfer* raw = xfer.get();
+  reg.transfers.emplace(raw, std::move(xfer));
+  return raw;
+}
+
+void MockFreeTransfer(LibusbTransfer* xfer) {
+  if (xfer == nullptr) {
+    return;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto owner_it = reg.owner_by_xfer.find(xfer);
+  if (owner_it != reg.owner_by_xfer.end()) {
+    if (auto impl = owner_it->second.lock()) {
+      impl->freed_transfer_count += 1U;
+    }
+    reg.owner_by_xfer.erase(owner_it);
+  }
+  reg.transfers.erase(xfer);
+}
+
+int MockSubmitTransfer(LibusbTransfer* xfer) {
+  if (xfer == nullptr) {
+    return -2;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto it = reg.by_handle.find(xfer->dev_handle);
+  if (it == reg.by_handle.end()) {
+    return -4;
+  }
+  auto impl = it->second.lock();
+  if (impl == nullptr) {
+    return -4;
+  }
+  reg.owner_by_xfer[xfer] = impl;
+  const bool is_in = (xfer->endpoint & kLibusbEndpointDirMask) == kLibusbEndpointIn;
+  if (is_in) {
+    impl->pending_in = xfer;
+    return 0;
+  }
+  if (impl->next_submit_out_error != 0) {
+    const int err = impl->next_submit_out_error;
+    impl->next_submit_out_error = 0;
+    return err;
+  }
+  impl->submitted_out_count += 1U;
+  impl->pending_out.push_back(xfer);
+  return 0;
+}
+
+int MockCancelTransfer(LibusbTransfer* xfer) {
+  if (xfer == nullptr) {
+    return -2;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto it = reg.by_handle.find(xfer->dev_handle);
+  if (it == reg.by_handle.end()) {
+    return -4;
+  }
+  auto impl = it->second.lock();
+  if (impl == nullptr) {
+    return -4;
+  }
+  if ((xfer->endpoint & kLibusbEndpointDirMask) != kLibusbEndpointIn) {
+    impl->cancelled_out_count += 1U;
+  }
+  return 0;
+}
+
+int MockClearHalt(LibusbDeviceHandle* /*handle*/, unsigned char /*ep*/) {
+  return 0;
+}
+
+int MockReleaseInterface(LibusbDeviceHandle* /*handle*/, int /*iface*/) {
+  return 0;
+}
+
+void MockClose(LibusbDeviceHandle* /*handle*/) {}
+
+}  // namespace
+
+Usb2SessionTestHarness::Usb2SessionTestHarness(const TransportSessionConfig& config)
+    : impl_(std::make_shared<Usb2SessionTestHarnessImpl>()) {
+  auto api = std::make_shared<LibusbApi>();
+  api->alloc_transfer = &MockAllocTransfer;
+  api->free_transfer = &MockFreeTransfer;
+  api->submit_transfer = &MockSubmitTransfer;
+  api->cancel_transfer = &MockCancelTransfer;
+  api->clear_halt = &MockClearHalt;
+  api->release_interface = &MockReleaseInterface;
+  api->close = &MockClose;
+
+  impl_->fake_handle = reinterpret_cast<LibusbDeviceHandle*>(impl_.get());
+  {
+    auto& reg = GetMockUsbRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.by_handle[impl_->fake_handle] = impl_;
+  }
+
+  auto dev = std::make_shared<TransportSessionUsb2::DeviceState>();
+  dev->handle = impl_->fake_handle;
+  dev->port_key = 0x0102U;
+  dev->vendor_id = 0x2d40U;
+  dev->product_id = 0x00c0U;
+  dev->interface_number = 0U;
+  dev->ep_out = 0x01U;
+  dev->ep_in = 0x81U;
+  dev->max_packet_size = 512U;
+  dev->product_string = "PICO_Swan_Mock";
+
+  TransportSessionConfig sess_cfg = config;
+  sess_cfg.type = TransportType::kUsb;
+
+  impl_->session = std::make_shared<TransportSessionUsb2>(
+      std::move(api), nullptr, std::move(dev), sess_cfg, [](uint16_t) {});
+}
+
+Usb2SessionTestHarness::~Usb2SessionTestHarness() {
+  if (impl_ != nullptr) {
+    if (impl_->session != nullptr) {
+      impl_->session->Close();
+    }
+    CompleteAllPendingOut(kLibusbTransferCancelled);
+    (void)CompletePendingIn(kLibusbTransferCancelled);
+    auto& reg = GetMockUsbRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.by_handle.erase(impl_->fake_handle);
+  }
+}
+
+std::shared_ptr<TransportSessionUsb2> Usb2SessionTestHarness::Session() const noexcept {
+  return impl_ != nullptr ? impl_->session : nullptr;
+}
+
+void Usb2SessionTestHarness::SetNextSubmitOutError(int libusb_error) noexcept {
+  if (impl_ == nullptr) {
+    return;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  impl_->next_submit_out_error = libusb_error;
+}
+
+std::vector<RecordedUsbOutTransfer> Usb2SessionTestHarness::PendingOutTransfers() const {
+  std::vector<RecordedUsbOutTransfer> out;
+  if (impl_ == nullptr) {
+    return out;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  out.reserve(impl_->pending_out.size());
+  for (LibusbTransfer* xfer : impl_->pending_out) {
+    if (xfer != nullptr) {
+      out.push_back(RecordedUsbOutTransfer{
+          .transfer = xfer,
+          .endpoint = xfer->endpoint,
+          .timeout_ms = xfer->timeout,
+          .length = static_cast<std::size_t>(std::max(0, xfer->length)),
+      });
+    }
+  }
+  return out;
+}
+
+std::size_t Usb2SessionTestHarness::SubmittedOutCount() const noexcept {
+  if (impl_ == nullptr) {
+    return 0U;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  return impl_->submitted_out_count;
+}
+
+std::size_t Usb2SessionTestHarness::CancelledOutCount() const noexcept {
+  if (impl_ == nullptr) {
+    return 0U;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  return impl_->cancelled_out_count;
+}
+
+std::size_t Usb2SessionTestHarness::FreedTransferCount() const noexcept {
+  if (impl_ == nullptr) {
+    return 0U;
+  }
+  auto& reg = GetMockUsbRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  return impl_->freed_transfer_count;
+}
+
+bool Usb2SessionTestHarness::CompleteOutTransfer(void* transfer, int libusb_status) {
+  if (impl_ == nullptr || transfer == nullptr) {
+    return false;
+  }
+  LibusbTransfer* target = nullptr;
+  {
+    auto& reg = GetMockUsbRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto it = std::find(impl_->pending_out.begin(), impl_->pending_out.end(),
+                        static_cast<LibusbTransfer*>(transfer));
+    if (it == impl_->pending_out.end()) {
+      return false;
+    }
+    target = *it;
+    impl_->pending_out.erase(it);
+    target->status = libusb_status;
+  }
+  OnLibusbBulkOutComplete(target);
+  return true;
+}
+
+void Usb2SessionTestHarness::CompleteAllPendingOut(int libusb_status) {
+  if (impl_ == nullptr) {
+    return;
+  }
+  std::vector<LibusbTransfer*> batch;
+  {
+    auto& reg = GetMockUsbRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    batch.swap(impl_->pending_out);
+    for (LibusbTransfer* xfer : batch) {
+      if (xfer != nullptr) {
+        xfer->status = libusb_status;
+      }
+    }
+  }
+  for (LibusbTransfer* xfer : batch) {
+    if (xfer != nullptr) {
+      OnLibusbBulkOutComplete(xfer);
+    }
+  }
+}
+
+bool Usb2SessionTestHarness::CompletePendingIn(int libusb_status) {
+  if (impl_ == nullptr) {
+    return false;
+  }
+  LibusbTransfer* target = nullptr;
+  {
+    auto& reg = GetMockUsbRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (impl_->pending_in == nullptr) {
+      return false;
+    }
+    target = impl_->pending_in;
+    impl_->pending_in = nullptr;
+    target->status = libusb_status;
+    target->actual_length = 0;
+  }
+  OnLibusbBulkInComplete(target);
+  return true;
+}
+
+}  // namespace testing
 
 }  // namespace openpico::base

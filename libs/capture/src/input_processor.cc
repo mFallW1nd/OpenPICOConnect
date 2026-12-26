@@ -15,6 +15,8 @@ constexpr uint16_t kEvdevKeyQ = 16;
 constexpr uint16_t kEvdevKeyK = 37;
 constexpr uint16_t kEvdevKeyLeftCtrl = 29;
 constexpr uint16_t kEvdevKeyRightCtrl = 97;
+constexpr uint16_t kEvdevKeyLeftShift = 42;
+constexpr uint16_t kEvdevKeyRightShift = 54;
 constexpr uint16_t kEvdevKeyLeftMeta = 125;
 constexpr uint16_t kEvdevKeyRightMeta = 126;
 constexpr uint16_t kEvdevKeyFn = 464;
@@ -38,9 +40,11 @@ constexpr int32_t kTouchpadPhaseEnded = 8;
 constexpr int32_t kTouchpadPhaseCancelled = 16;
 
 bool IsAutoRepeatableEvdev(uint16_t evdev_code) noexcept {
-  // Matches macOS vk <= 0x33 printable/editing keys (alphanumeric, punctuation, space, tab,
-  // enter, backspace).
-  return (evdev_code >= 2 && evdev_code <= 53) || evdev_code == 57;
+  // Printable/editing keys (excluding modifiers LeftCtrl=29 and LeftShift=42) plus Space(57),
+  // Navigation/Arrows(102..109: Home/Up/PgUp/Left/Right/End/Down/PgDn), and Delete(111).
+  if (evdev_code == kEvdevKeyLeftCtrl || evdev_code == kEvdevKeyLeftShift) return false;
+  return (evdev_code >= 2u && evdev_code <= 53u) || evdev_code == 57u ||
+         (evdev_code >= 102u && evdev_code <= 109u) || evdev_code == 111u;
 }
 
 }  // namespace
@@ -312,14 +316,8 @@ void InputProcessor::ProcessInputDeviceEvent(const common::InputDeviceEvent& eve
   std::lock_guard<std::mutex> lock(mutex_);
   switch (event.DeviceTypeEnum()) {
     case common::InputDeviceType::kNone: {
-      // type == 0: ResetKeyboard (clears remote HMD modifier state only; preserves host modifiers).
-      remote_meta_left_down_ = false;
-      remote_meta_right_down_ = false;
-      remote_ctrl_left_down_ = false;
-      remote_ctrl_right_down_ = false;
-      remote_fn_down_ = false;
-      suppressed_cmd_q_ = false;
-      held_repeat_key_ = 0;
+      // type == 0: ResetKeyboard (releases all held remote keys/buttons; preserves host modifiers).
+      ReleaseAllRemoteInputsLocked();
       break;
     }
     case common::InputDeviceType::kMouse:
@@ -337,11 +335,32 @@ void InputProcessor::ProcessInputDeviceEvent(const common::InputDeviceEvent& eve
     }
     case common::InputDeviceType::kKeyboardAndroid: {
       const bool is_media = IsAndroidMediaKey(event.keycode);
-      const uint16_t evdev = is_media ? AndroidMediaKeyToEvdev(event.keycode)
-                                      : AndroidKeyToEvdev(event.keycode, layout_);
-      if (evdev != kUnmappedEvdev) {
-        ProcessKeyboardEventLocked(evdev, event.IsDown(), /*is_android=*/true, is_media,
-                                   event.keycode, now_ms);
+      if (is_media) {
+        const uint16_t evdev = AndroidMediaKeyToEvdev(event.keycode);
+        if (evdev != kUnmappedEvdev) {
+          ProcessKeyboardEventLocked(evdev, event.IsDown(), /*is_android=*/true, /*is_media=*/true,
+                                     event.keycode, now_ms);
+        }
+        break;
+      }
+      const EvdevKeyAction action = AndroidKeyToLinuxEvdevAction(event.keycode, layout_);
+      if (action.evdev_code != kUnmappedEvdev) {
+        const bool down = event.IsDown();
+        const bool shift_held =
+            remote_keys_down_[kEvdevKeyLeftShift] || remote_keys_down_[kEvdevKeyRightShift];
+        if (action.needs_shift && down && !shift_held && !synthetic_shift_active_ &&
+            backend_ != nullptr) {
+          backend_->InjectKey(kEvdevKeyLeftShift, true, false, kAntiEchoTag);
+          synthetic_shift_active_ = true;
+        }
+        ProcessKeyboardEventLocked(action.evdev_code, down, /*is_android=*/true,
+                                   /*is_media=*/false, event.keycode, now_ms);
+        if (action.needs_shift && !down && synthetic_shift_active_) {
+          synthetic_shift_active_ = false;
+          if (!shift_held && backend_ != nullptr) {
+            backend_->InjectKey(kEvdevKeyLeftShift, false, false, kAntiEchoTag);
+          }
+        }
       }
       break;
     }
@@ -368,14 +387,13 @@ void InputProcessor::ProcessMouseEventLocked(const common::InputDeviceEvent& eve
 
   if (event.keycode == 0) {
     // Scroll event (WP-7 §6.2): rel_z == is_precise, abs_x == dh, abs_y == dv, abs_z == phase.
+    // Normalized backend contract: !is_precise carries wheel detents (1.0 = 1 detent), while
+    // is_precise carries continuous trackpad pixel deltas.
     const bool is_precise = static_cast<int32_t>(event.rel_z) == 1;
-    double dh = static_cast<double>(event.abs_x);
-    double dv = static_cast<double>(event.abs_y);
+    const double dh = static_cast<double>(event.abs_x);
+    const double dv = static_cast<double>(event.abs_y);
     int32_t mapped_phase = 0;
-    if (!is_precise) {
-      dh *= static_cast<double>(kDiscreteScrollScale);
-      dv *= static_cast<double>(kDiscreteScrollScale);
-    } else {
+    if (is_precise) {
       const auto raw_phase = static_cast<int32_t>(event.abs_z);
       if (raw_phase == 1) {
         mapped_phase = 1;  // Began
@@ -398,8 +416,13 @@ void InputProcessor::ProcessMouseEventLocked(const common::InputDeviceEvent& eve
     right_button_down_ = event.IsDown();
     backend_->InjectPointerButton(2u, event.IsDown(), 1u, kAntiEchoTag);
   } else if (event.keycode == 4 || event.keycode == 8 || event.keycode == 16) {
-    backend_->InjectPointerButton(static_cast<uint32_t>(event.keycode), event.IsDown(), 1u,
-                                  kAntiEchoTag);
+    const auto mask = static_cast<uint32_t>(event.keycode);
+    if (event.IsDown()) {
+      remote_other_buttons_down_mask_ |= mask;
+    } else {
+      remote_other_buttons_down_mask_ &= ~mask;
+    }
+    backend_->InjectPointerButton(mask, event.IsDown(), 1u, kAntiEchoTag);
   }
 }
 
@@ -468,7 +491,68 @@ void InputProcessor::ProcessKeyboardEventLocked(uint16_t evdev_code, bool down, 
     held_repeat_key_ = 0;
   }
 
+  if (mapped < remote_keys_down_.size()) {
+    remote_keys_down_[mapped] = down;
+  }
   backend_->InjectKey(mapped, down, /*is_repeat=*/false, kAntiEchoTag);
+}
+
+void InputProcessor::ReleaseAllRemoteInputsLocked() {
+  if (backend_ != nullptr) {
+    for (size_t k = 1; k < remote_keys_down_.size(); ++k) {
+      if (remote_keys_down_[k]) {
+        remote_keys_down_[k] = false;
+        backend_->InjectKey(static_cast<uint16_t>(k), /*down=*/false, /*is_repeat=*/false,
+                            kAntiEchoTag);
+      }
+    }
+    if (synthetic_shift_active_) {
+      synthetic_shift_active_ = false;
+      backend_->InjectKey(kEvdevKeyLeftShift, /*down=*/false, /*is_repeat=*/false, kAntiEchoTag);
+    }
+    if (left_button_down_) {
+      left_button_down_ = false;
+      dragged_since_left_down_ = false;
+      backend_->InjectPointerButton(1u, /*down=*/false, 0u, kAntiEchoTag);
+    }
+    if (right_button_down_ || ctrl_right_btn_down_) {
+      right_button_down_ = false;
+      ctrl_right_btn_down_ = false;
+      backend_->InjectPointerButton(2u, /*down=*/false, 1u, kAntiEchoTag);
+    }
+    if (ctrl_middle_btn_down_ || (remote_other_buttons_down_mask_ & 4u) != 0u) {
+      ctrl_middle_btn_down_ = false;
+      remote_other_buttons_down_mask_ &= ~4u;
+      backend_->InjectPointerButton(4u, /*down=*/false, 1u, kAntiEchoTag);
+    }
+    if ((remote_other_buttons_down_mask_ & 8u) != 0u) {
+      remote_other_buttons_down_mask_ &= ~8u;
+      backend_->InjectPointerButton(8u, /*down=*/false, 1u, kAntiEchoTag);
+    }
+    if ((remote_other_buttons_down_mask_ & 16u) != 0u) {
+      remote_other_buttons_down_mask_ &= ~16u;
+      backend_->InjectPointerButton(16u, /*down=*/false, 1u, kAntiEchoTag);
+    }
+  } else {
+    remote_keys_down_.fill(false);
+    synthetic_shift_active_ = false;
+    left_button_down_ = false;
+    dragged_since_left_down_ = false;
+    right_button_down_ = false;
+    ctrl_right_btn_down_ = false;
+    ctrl_middle_btn_down_ = false;
+    remote_other_buttons_down_mask_ = 0u;
+  }
+
+  remote_meta_left_down_ = false;
+  remote_meta_right_down_ = false;
+  remote_ctrl_left_down_ = false;
+  remote_ctrl_right_down_ = false;
+  remote_fn_down_ = false;
+  suppressed_cmd_q_ = false;
+  held_repeat_key_ = 0;
+  left_stick_x_dir_ = 0;
+  left_stick_y_dir_ = 0;
 }
 
 void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t now_ms) {
@@ -571,33 +655,63 @@ void InputProcessor::ProcessControllerButtonEvent(const common::ControllerButton
   }
 
   if (event.side_type == common::SideType::kLeft && in_display_region_) {
-    // Left joystick -> directional arrow key pulses (WP-7 §6.2).
-    auto pulse_arrow = [&](uint16_t evdev) {
-      backend_->InjectKey(kEvdevKeyLeftCtrl, true, false, kAntiEchoTag);
+    // Left joystick -> edge-triggered directional arrow taps with hysteresis (no 90 Hz spam).
+    auto tap_arrow = [&](uint16_t evdev) {
       backend_->InjectKey(evdev, true, false, kAntiEchoTag);
       backend_->InjectKey(evdev, false, false, kAntiEchoTag);
-      backend_->InjectKey(kEvdevKeyLeftCtrl, false, false, kAntiEchoTag);
     };
+    int next_x_dir = left_stick_x_dir_;
     if (event.joystick_x > kLeftStickArrowThreshold) {
-      pulse_arrow(kEvdevKeyUp);
+      next_x_dir = 1;
     } else if (event.joystick_x < -kLeftStickArrowThreshold) {
-      pulse_arrow(kEvdevKeyDown);
+      next_x_dir = -1;
+    } else if (std::abs(event.joystick_x) < kLeftStickArrowReleaseThreshold) {
+      next_x_dir = 0;
     }
+    if (next_x_dir != left_stick_x_dir_) {
+      left_stick_x_dir_ = next_x_dir;
+      if (next_x_dir > 0) {
+        tap_arrow(kEvdevKeyRight);
+      } else if (next_x_dir < 0) {
+        tap_arrow(kEvdevKeyLeft);
+      }
+    }
+
+    int next_y_dir = left_stick_y_dir_;
     if (event.joystick_y > kLeftStickArrowThreshold) {
-      pulse_arrow(kEvdevKeyRight);
+      next_y_dir = 1;
     } else if (event.joystick_y < -kLeftStickArrowThreshold) {
-      pulse_arrow(kEvdevKeyLeft);
+      next_y_dir = -1;
+    } else if (std::abs(event.joystick_y) < kLeftStickArrowReleaseThreshold) {
+      next_y_dir = 0;
+    }
+    if (next_y_dir != left_stick_y_dir_) {
+      left_stick_y_dir_ = next_y_dir;
+      if (next_y_dir > 0) {
+        tap_arrow(kEvdevKeyUp);
+      } else if (next_y_dir < 0) {
+        tap_arrow(kEvdevKeyDown);
+      }
     }
   } else if (event.side_type == common::SideType::kRight) {
-    // Right controller: state & 0x20 -> middle button; joystick -> scroll wheel.
+    // Right controller: state & 0x20 -> middle button; joystick -> normalized wheel detents.
     const bool middle_btn = (event.state & 0x20u) != 0u;
     if (middle_btn != ctrl_middle_btn_down_) {
       ctrl_middle_btn_down_ = middle_btn;
+      if (middle_btn) {
+        remote_other_buttons_down_mask_ |= 4u;
+      } else {
+        remote_other_buttons_down_mask_ &= ~4u;
+      }
       backend_->InjectPointerButton(4u, middle_btn, 1u, kAntiEchoTag);
     }
-    if (event.joystick_x != 0.0F || event.joystick_y != 0.0F) {
-      const double dh = static_cast<double>(event.joystick_x) / kControllerScrollDivisor;
-      const double dv = static_cast<double>(-event.joystick_y) / kControllerScrollDivisor;
+    const float jx =
+        std::abs(event.joystick_x) >= kControllerScrollDeadzone ? event.joystick_x : 0.0F;
+    const float jy =
+        std::abs(event.joystick_y) >= kControllerScrollDeadzone ? event.joystick_y : 0.0F;
+    if (jx != 0.0F || jy != 0.0F) {
+      const double dh = static_cast<double>(jx) * kControllerScrollDetentScale;
+      const double dv = static_cast<double>(jy) * kControllerScrollDetentScale;
       backend_->InjectScroll(dh, dv, /*is_precise=*/false, 0, kAntiEchoTag);
     }
   }
@@ -668,6 +782,7 @@ void InputProcessor::TickMouseLostCheck(int64_t now_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (hmd_control_active_ || cursor_visible_ || last_hmd_motion_ms_ <= 0) return;
     if ((now_ms - last_hmd_motion_ms_) > kDetectMouseLostMs) {
+      ReleaseAllRemoteInputsLocked();
       cursor_visible_ = true;
       cb = on_show_cursor_;
     }
@@ -677,13 +792,12 @@ void InputProcessor::TickMouseLostCheck(int64_t now_ms) {
 
 void InputProcessor::ResetKeyboard() {
   std::lock_guard<std::mutex> lock(mutex_);
-  remote_meta_left_down_ = false;
-  remote_meta_right_down_ = false;
-  remote_ctrl_left_down_ = false;
-  remote_ctrl_right_down_ = false;
-  remote_fn_down_ = false;
-  suppressed_cmd_q_ = false;
-  held_repeat_key_ = 0;
+  ReleaseAllRemoteInputsLocked();
+}
+
+void InputProcessor::ReleaseAllRemoteInputs() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ReleaseAllRemoteInputsLocked();
 }
 
 void InputProcessor::ActivateHmdControl(std::span<const uint16_t> currently_held_local_keys) {
@@ -773,6 +887,9 @@ void InputProcessor::SetKeyboardForwardEnabled(
 void InputProcessor::SetPeerDisconnecting(bool disconnecting) {
   std::lock_guard<std::mutex> lock(mutex_);
   peer_disconnecting_ = disconnecting;
+  if (disconnecting) {
+    ReleaseAllRemoteInputsLocked();
+  }
   if (backend_ != nullptr) {
     backend_->SetPeerDisconnecting(disconnecting);
   }

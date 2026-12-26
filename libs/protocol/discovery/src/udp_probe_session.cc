@@ -187,18 +187,12 @@ bool UdpProbeSession::Start(uint64_t nonce, bool is_initiator, std::string bind_
     udp_cfg.broadcast_flag = false;
     udp_cfg.local_addr = base::NetworkEndpoint{.host = bind_host, .port = bind_port};
 
-    // Dedicated TaskQueue isolates libs/base TransportSessionUdp2's destructor (which always
-    // calls task_queue_->Stop()) from our caller's TaskQueue and lets Stop() join the worker
-    // thread before ~TransportSessionUdp2() runs.
-    auto udp_tq = std::make_shared<base::TaskQueue>("udp-probe-sock");
-    udp_tq->Start();
-    auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, udp_tq);
+    auto session = std::make_shared<base::TransportSessionUdp2>(udp_cfg, task_queue_);
     session->SetObserver(weak_from_this());
     if (session->Start()) {
       const uint16_t bound_port = session->LocalEndpoint().port;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        udp_io_queue_ = std::move(udp_tq);
         udp_session_ = std::move(session);
       }
       local_port_.store(bound_port, std::memory_order_release);
@@ -206,9 +200,7 @@ bool UdpProbeSession::Start(uint64_t nonce, bool is_initiator, std::string bind_
       break;
     }
     session->Close();
-    udp_tq->Stop();
     session.reset();
-    udp_tq.reset();
   }
 
   if (!bound) {
@@ -234,31 +226,17 @@ void UdpProbeSession::Stop() {
     return;
   }
 
-  std::shared_ptr<base::TaskQueue> udp_tq;
   std::shared_ptr<base::TransportSessionUdp2> sess;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     tick_timer_.Cancel();
     sess = std::move(udp_session_);
-    udp_tq = std::move(udp_io_queue_);
   }
 
   if (sess != nullptr) {
     sess->Close();
   }
-  if (udp_tq != nullptr) {
-    if (!udp_tq->IsCurrentThread()) {
-      udp_tq->Stop();
-    } else if (task_queue_ != nullptr && task_queue_->IsRunning()) {
-      task_queue_->Post([udp_tq = std::move(udp_tq), sess = std::move(sess)]() mutable {
-        udp_tq->Stop();
-        sess.reset();
-        udp_tq.reset();
-      });
-    }
-  }
   sess.reset();
-  udp_tq.reset();
   local_port_.store(0U, std::memory_order_release);
 
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {

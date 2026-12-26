@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <future>
 #include <sstream>
@@ -31,7 +32,11 @@ constexpr auto kControlReadTimeout = std::chrono::milliseconds(1000);
 bool SafeUnlinkSocketIfStale(const std::string& path) {
   struct stat st {};
   if (::lstat(path.c_str(), &st) != 0) {
-    return true;  // Does not exist
+    if (errno == ENOENT) {
+      return true;  // Does not exist
+    }
+    OPENPICO_LOG_ERROR("ControlShimServer failed to lstat '{}': errno={}", path, errno);
+    return false;
   }
   if (!S_ISSOCK(st.st_mode)) {
     OPENPICO_LOG_ERROR("ControlShimServer refusing to unlink non-socket path '{}'", path);
@@ -159,6 +164,7 @@ bool ControlShimServer::Start() {
   const boost::asio::local::stream_protocol::endpoint ep(state_->socket_path);
   state_->acceptor.open(ep.protocol(), ec);
   if (!ec) {
+    (void)::fchmod(state_->acceptor.native_handle(), 0600);
     state_->acceptor.bind(ep, ec);
   }
   if (!ec) {

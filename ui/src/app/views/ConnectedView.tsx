@@ -255,8 +255,16 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
                     </span>
                   </div>
                   <div className="perf-kv-row">
-                    <span className="perf-kv-label">{t('connected.wirelessBandwidth')}</span>
-                    <span className="perf-kv-value">{props.hmdEvent?.wireless_speed || 'N/A'}</span>
+                    <span className="perf-kv-label">
+                      {isUsb ? t('connected.abrStatus') : t('connected.wirelessBandwidth')}
+                    </span>
+                    <span className="perf-kv-value" data-testid="perf-secondary-link">
+                      {isUsb
+                        ? props.autoBitrate
+                          ? t('connected.abrOn')
+                          : t('connected.abrOff')
+                        : props.hmdEvent?.wireless_speed || 'N/A'}
+                    </span>
                   </div>
                   <div className="perf-kv-row">
                     <span className="perf-kv-label">{t('connected.latencyBreakdown')}</span>
@@ -290,11 +298,7 @@ export function ConnectedView(props: ConnectedViewProps): ReactElement {
                   <div className="perf-kv-row">
                     <span className="perf-kv-label">{t('connected.totalLatency')}</span>
                     <span className="perf-kv-value" data-testid="perf-total-latency">
-                      {telemetry.totalDelayMs !== null
-                        ? `${telemetry.totalDelayMs} ms`
-                        : props.autoBitrate
-                          ? t('connected.abrOn')
-                          : t('connected.abrOff')}
+                      {telemetry.totalDelayMs !== null ? `${telemetry.totalDelayMs} ms` : '—'}
                     </span>
                   </div>
                 </div>

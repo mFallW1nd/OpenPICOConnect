@@ -18,7 +18,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wnon-virtual-dtor
     -Woverloaded-virtual
     -Wformat=2
-    -Wnull-dereference
     -Wdouble-promotion
     -fno-omit-frame-pointer
   )
@@ -27,9 +26,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
   target_compile_options(openpico_warnings INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:${_openpico_warn_flags}>
-    # GCC 15 -O2/-O3 triggers a false-positive -Wnull-dereference inside system header
-    # boost/asio/detail/impl/scheduler.ipp:339 when inlining epoll_reactor cleanup.
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-Wno-null-dereference>
   )
 endif()
 
@@ -52,8 +48,50 @@ elseif(OPENPICO_ENABLE_TSAN)
   endif()
 endif()
 
+# GCC 15 -O2/-O3 triggers false-positive -Wnull-dereference inside third-party/libstdc++ headers:
+#   - Boost 1.90 Asio (boost/asio/io_context.hpp:872, detail/impl/scheduler.ipp:339)
+#   - nlohmann::json (nlohmann/json.hpp:1400,1475 basic_json::is_string/get_ptr)
+#   - libstdc++ std::vector copy-ctor in packetizer_and_bitstream_test.cc:347
+# Scope omission strictly to those targets on non-Debug GCC so all other libraries (common,
+# capture, media_audio, media_video, cli/connect/server executables) keep strict -Wnull-dereference.
+function(openpico_apply_null_deref_warning target_name omit_on_gcc_opt)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(omit_on_gcc_opt)
+      target_compile_options(${target_name} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<NOT:$<CXX_COMPILER_ID:GNU>>,$<CONFIG:Debug>>>:-Wnull-dereference>
+      )
+    else()
+      target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wnull-dereference>
+      )
+    endif()
+  endif()
+endfunction()
+
 function(openpico_configure_target target_name)
   target_link_libraries(${target_name} PRIVATE openpico::warnings openpico::sanitizers)
+  set(_gcc_opt_null_deref_exempt_targets
+    openpico_base
+    openpico_base_test
+    openpico_protocol_rpc
+    openpico_protocol_rpc_test
+    openpico_protocol_discovery
+    openpico_protocol_discovery_test
+    openpico_client_sdk
+    openpico_client_sdk_test
+    openpico_server_core
+    openpico_server_test
+    openpico_e2e_test
+    proto_smoke_test
+    openpico_media_video_test
+    openpico_desktop_orchestrator
+    openpico_cli_lib
+  )
+  if(target_name IN_LIST _gcc_opt_null_deref_exempt_targets)
+    openpico_apply_null_deref_warning(${target_name} TRUE)
+  else()
+    openpico_apply_null_deref_warning(${target_name} FALSE)
+  endif()
 endfunction()
 
 # Standardized GoogleTest discovery helper for Phase 4+ tests.

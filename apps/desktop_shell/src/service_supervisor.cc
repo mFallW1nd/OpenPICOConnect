@@ -1,6 +1,8 @@
 #include "openpico/shell/service_supervisor.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -58,6 +60,233 @@ int RunCommandNoShell(const std::vector<std::string>& argv) {
     return WEXITSTATUS(status);
   }
   return -1;
+}
+
+struct CommandCaptureResult {
+  bool ok = false;
+  std::string output;
+};
+
+CommandCaptureResult CaptureCommandStdoutNoShell(const std::vector<std::string>& argv,
+                                                 size_t max_bytes,
+                                                 int timeout_ms) {
+  CommandCaptureResult res;
+  if (argv.empty()) {
+    return res;
+  }
+  int pipefd[2] = {-1, -1};
+  if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+    return res;
+  }
+  const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
+  if (flags >= 0) {
+    (void)::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+  }
+
+  std::vector<char*> c_argv;
+  c_argv.reserve(argv.size() + 1);
+  for (const auto& arg : argv) {
+    c_argv.push_back(const_cast<char*>(arg.c_str()));
+  }
+  c_argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return res;
+  }
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) {
+        ::close(devnull);
+      }
+    }
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    if (pipefd[1] > STDERR_FILENO) {
+      ::close(pipefd[1]);
+    }
+    ::execvp(c_argv[0], c_argv.data());
+    ::_exit(127);
+  }
+
+  ::close(pipefd[1]);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+  bool eof = false;
+  bool capped = false;
+  std::array<char, 8192> buf{};
+
+  while (!eof && !capped) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      break;
+    }
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    pollfd pfd{};
+    pfd.fd = pipefd[0];
+    pfd.events = POLLIN;
+    const int prc = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 500)));
+    if (prc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (prc == 0) {
+      continue;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
+        if (n > 0) {
+          const size_t avail =
+              (res.output.size() < max_bytes) ? (max_bytes - res.output.size()) : 0;
+          const size_t take = std::min<size_t>(static_cast<size_t>(n), avail);
+          if (take > 0) {
+            res.output.append(buf.data(), take);
+          }
+          if (res.output.size() >= max_bytes) {
+            capped = true;
+            break;
+          }
+        } else if (n == 0) {
+          eof = true;
+          break;
+        } else {
+          if (errno == EINTR) {
+            continue;
+          }
+          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+          }
+          eof = true;
+          break;
+        }
+      }
+    }
+  }
+  ::close(pipefd[0]);
+
+  int status = 0;
+  if (!eof) {
+    if (::waitpid(pid, &status, WNOHANG) == 0) {
+      (void)::kill(pid, SIGKILL);
+      while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+          break;
+        }
+      }
+    }
+    res.ok = capped && !res.output.empty();
+    return res;
+  }
+
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return res;
+    }
+  }
+  res.ok = WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+  return res;
+}
+
+std::string LowerAsciiCopy(std::string_view sv) {
+  std::string out(sv);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+bool IsSensitiveKeyName(std::string_view key) {
+  const std::string lower = LowerAsciiCopy(key);
+  static constexpr std::array<std::string_view, 14> kSensitiveNeedles = {
+      "token",        "secret",       "password",   "passwd",
+      "verify_code",  "verifycode",   "authorization", "cookie",
+      "access_token", "refresh_token", "api_key",   "apikey",
+      "private_key",  "credential",
+  };
+  for (std::string_view needle : kSensitiveNeedles) {
+    if (lower.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void RedactJsonRecursive(nlohmann::json& node) {
+  if (node.is_object()) {
+    for (auto it = node.begin(); it != node.end(); ++it) {
+      if (IsSensitiveKeyName(it.key())) {
+        it.value() = "[REDACTED]";
+      } else {
+        RedactJsonRecursive(it.value());
+      }
+    }
+  } else if (node.is_array()) {
+    for (auto& elem : node) {
+      RedactJsonRecursive(elem);
+    }
+  }
+}
+
+std::string RedactKeyValueLines(std::string_view content) {
+  std::string out;
+  out.reserve(content.size());
+  size_t pos = 0;
+  while (pos < content.size()) {
+    const size_t nl = content.find('\n', pos);
+    const size_t line_end = (nl == std::string_view::npos) ? content.size() : nl;
+    std::string_view line = content.substr(pos, line_end - pos);
+    const bool has_cr = !line.empty() && line.back() == '\r';
+    if (has_cr) {
+      line.remove_suffix(1);
+    }
+
+    size_t lead = 0;
+    while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) {
+      ++lead;
+    }
+    bool redacted_line = false;
+    if (lead < line.size() && line[lead] != '#' && line[lead] != ';' && line[lead] != '[') {
+      const size_t eq = line.find('=', lead);
+      const size_t colon = line.find(':', lead);
+      const size_t sep = std::min(eq, colon);
+      if (sep != std::string_view::npos && sep > lead) {
+        size_t key_end = sep;
+        while (key_end > lead && (line[key_end - 1] == ' ' || line[key_end - 1] == '\t')) {
+          --key_end;
+        }
+        const std::string_view key = line.substr(lead, key_end - lead);
+        if (IsSensitiveKeyName(key)) {
+          out.append(line.substr(0, sep + 1));
+          if (line[sep] == ':' || (sep + 1 < line.size() && line[sep + 1] == ' ')) {
+            out.push_back(' ');
+          }
+          out.append("[REDACTED]");
+          redacted_line = true;
+        }
+      }
+    }
+    if (!redacted_line) {
+      out.append(line);
+    }
+    if (has_cr) {
+      out.push_back('\r');
+    }
+    if (nl != std::string_view::npos) {
+      out.push_back('\n');
+      pos = nl + 1;
+    } else {
+      break;
+    }
+  }
+  return out;
 }
 
 bool SpawnDetachedNoShell(const std::filesystem::path& exe_path,
@@ -302,6 +531,7 @@ void BuildTarBytes(const std::vector<std::pair<std::string, std::string>>& entri
 
 void CollectDirectoryFiles(const std::filesystem::path& root,
                            const std::string& archive_prefix,
+                           bool redact_sensitive,
                            std::vector<std::pair<std::string, std::string>>* out_entries,
                            size_t* copied,
                            size_t* failed) {
@@ -333,6 +563,10 @@ void CollectDirectoryFiles(const std::filesystem::path& root,
     if (!content.empty()) {
       ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
       content.resize(static_cast<size_t>(ifs.gcount()));
+    }
+    if (redact_sensitive) {
+      content = LinuxServiceSupervisor::RedactSensitiveConfigContent(
+          entry.path().filename().string(), content);
     }
     auto rel = std::filesystem::relative(entry.path(), root, entry_ec);
     const std::string arc_name =
@@ -481,6 +715,49 @@ std::string LinuxServiceSupervisor::GetHostname() {
   return "openpico-linux";
 }
 
+bool LinuxServiceSupervisor::HasAnyDrmRenderNode() {
+  std::error_code ec;
+  const std::filesystem::path drm_dir("/dev/dri");
+  if (!std::filesystem::is_directory(drm_dir, ec)) {
+    return false;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(drm_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    if (entry.path().filename().string().starts_with("renderD")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LinuxServiceSupervisor::HasDrmRenderNode() const {
+  return HasAnyDrmRenderNode();
+}
+
+std::string LinuxServiceSupervisor::RedactSensitiveConfigContent(
+    std::string_view filename, std::string_view content) {
+  size_t first = 0;
+  while (first < content.size() &&
+         (content[first] == ' ' || content[first] == '\t' || content[first] == '\r' ||
+          content[first] == '\n')) {
+    ++first;
+  }
+  const std::string lower_name = LowerAsciiCopy(filename);
+  const bool looks_json = lower_name.ends_with(".json") ||
+                          (first < content.size() &&
+                           (content[first] == '{' || content[first] == '['));
+  if (looks_json) {
+    nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+    if (!parsed.is_discarded()) {
+      RedactJsonRecursive(parsed);
+      return parsed.dump(2) + "\n";
+    }
+  }
+  return RedactKeyValueLines(content);
+}
+
 nlohmann::json LinuxServiceSupervisor::ProbeHardwareDetect() {
   const auto gpus = capture::SystemInfo::GetGpus();
   const std::string gpu_desc = gpus.empty() ? "Unknown Linux GPU" : gpus.front();
@@ -603,7 +880,7 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
   const bool libei_ok = LibeiSocketPresent();
   const bool udev_ok = UdevRulesPresent();
   const bool wayland = (session_type == "wayland");
-  const bool render_exists = std::filesystem::exists(render_node);
+  const bool render_exists = HasAnyDrmRenderNode();
   const EncoderCapabilityFlags enc =
       EvaluateEncoderCapabilities(codecs, gpu_name, render_exists);
 
@@ -770,6 +1047,20 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchive(
     const std::filesystem::path& destination_path,
     const std::filesystem::path& config_dir,
     const std::filesystem::path& log_dir) {
+  if (destination_path.empty()) {
+    LogExportResult res;
+    res.status = "cancelled";
+    return res;
+  }
+  return ExportLogsArchiveWithDiagnostics(destination_path, config_dir, log_dir,
+                                          ProbeLinuxDiagnostics());
+}
+
+LogExportResult LinuxServiceSupervisor::ExportLogsArchiveWithDiagnostics(
+    const std::filesystem::path& destination_path,
+    const std::filesystem::path& config_dir,
+    const std::filesystem::path& log_dir,
+    const nlohmann::json& diagnostics) const {
   LogExportResult res;
   res.path = destination_path.string();
   if (destination_path.empty()) {
@@ -780,16 +1071,38 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchive(
   std::vector<std::pair<std::string, std::string>> entries;
   size_t copied = 0;
   size_t failed = 0;
+  nlohmann::json issues = nlohmann::json::array();
 
-  CollectDirectoryFiles(log_dir, "PICO_Connect_logs/logs", &entries, &copied, &failed);
-  CollectDirectoryFiles(config_dir, "PICO_Connect_logs/config", &entries, &copied, &failed);
+  CollectDirectoryFiles(log_dir, "PICO_Connect_logs/logs", /*redact_sensitive=*/false, &entries,
+                        &copied, &failed);
+  CollectDirectoryFiles(config_dir, "PICO_Connect_logs/config", /*redact_sensitive=*/true,
+                        &entries, &copied, &failed);
+
+  constexpr size_t kMaxJournalBytes = 2U * 1024U * 1024U;
+  constexpr int kJournalTimeoutMs = 2000;
+  const std::string server_unit =
+      daemon_unit_.empty() ? std::string("openpico-server.service") : daemon_unit_;
+  const std::array<std::pair<std::string, std::string>, 2> journal_targets = {{
+      {server_unit, "PICO_Connect_logs/logs/openpico-server.journal.log"},
+      {"openpico-connect-gui.service", "PICO_Connect_logs/logs/openpico-connect-gui.journal.log"},
+  }};
+  for (const auto& [unit, arc_path] : journal_targets) {
+    const auto cap = CaptureCommandStdoutNoShell(
+        {"journalctl", "--user", "-u", unit, "-n", "2000", "--no-pager"}, kMaxJournalBytes,
+        kJournalTimeoutMs);
+    if (cap.ok && !cap.output.empty()) {
+      entries.emplace_back(arc_path, cap.output);
+      ++copied;
+    } else {
+      issues.push_back("journalctl unavailable or empty for " + unit);
+    }
+  }
 
   nlohmann::json file_list = nlohmann::json::array();
   for (const auto& [name, _] : entries) {
     file_list.push_back(name);
   }
 
-  nlohmann::json diagnostics = ProbeLinuxDiagnostics();
   const std::string sysinfo_entry = "PICO_Connect_logs/diagnostics/system_info.json";
   entries.emplace_back(sysinfo_entry, diagnostics.dump(2) + "\n");
   file_list.push_back(sysinfo_entry);
@@ -803,7 +1116,7 @@ LogExportResult LinuxServiceSupervisor::ExportLogsArchive(
       {"platform", "linux"},
       {"arch", arch},
       {"files", file_list},
-      {"issues", nlohmann::json::array()},
+      {"issues", std::move(issues)},
   };
   entries.emplace_back("PICO_Connect_logs/manifest.json", manifest.dump(2) + "\n");
   ++copied;

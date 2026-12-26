@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#ifdef OPENPICO_HAS_ZLIB
+#include <zlib.h>
+#endif
+
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +18,7 @@
 #include "openpico/shell/preload_script.h"
 #include "openpico/shell/service_supervisor.h"
 #include "openpico/shell/settings_store.h"
+#include "openpico/shell/tray_strings.h"
 #include "openpico/shell/virtual_display_queue.h"
 
 namespace openpico::shell {
@@ -422,6 +427,10 @@ TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
   EXPECT_NE(js_custom.find("hasCustomTitlebar: HAS_CUSTOM_TITLEBAR"), std::string::npos);
   EXPECT_NE(js_custom.find("startWindowDrag: () => { sendNative('window-start-drag', []); }"),
             std::string::npos);
+  EXPECT_NE(
+      js_custom.find(
+          "setThemeBackground: (theme) => { sendNative('set-theme-background', [theme]); }"),
+      std::string::npos);
   EXPECT_NE(js_custom.find("ipcRendererSend: (channel, ...args) => { sendNative(channel, args); }"),
             std::string::npos);
 
@@ -536,6 +545,162 @@ TEST(ServiceSupervisorTest, FiltersVirtualAndFakeIpsAndEvaluatesEncodersHonestly
   EXPECT_TRUE(amd_enc.vaapi);
   EXPECT_TRUE(amd_enc.hevc10);
   EXPECT_TRUE(amd_enc.av1);
+}
+
+TEST(SettingsStoreTest, ThemePersistenceAndCompleteWireConfigs) {
+  ScopedTempDir tmp;
+  SettingsStore store(tmp.Path());
+
+  const json defaults = store.LoadSettings();
+  EXPECT_EQ(defaults["general"]["theme"], "light");
+
+  json updated = SettingsStore::ApplyMutation(defaults, "general", {"theme"}, "dark");
+  updated = SettingsStore::ApplyMutation(updated, "audio", {"latency"}, 45);
+  updated = SettingsStore::ApplyMutation(updated, "game", {"refreshRate"}, 90);
+  updated = SettingsStore::ApplyMutation(updated, "game", {"performancePanel"}, true);
+  updated = SettingsStore::ApplyMutation(updated, "lab", {"quic"}, true);
+  updated = SettingsStore::ApplyMutation(updated, "lab", {"bodyTracking"}, true);
+  updated = SettingsStore::ApplyMutation(updated, "lab", {"runtime"}, "openxr");
+  ASSERT_TRUE(store.SaveSettings(updated));
+
+  const json reloaded = store.LoadSettings();
+  EXPECT_EQ(reloaded["general"]["theme"], "dark");
+  EXPECT_EQ(reloaded["game"]["performancePanel"], true);
+
+  // Invalid theme normalizes cleanly back to "light".
+  const json bogus = SettingsStore::ApplyMutation(reloaded, "general", {"theme"}, "neon");
+  EXPECT_EQ(bogus["general"]["theme"], "light");
+
+  // Complete wire configs include all required fields.
+  const json audio_wire = SettingsStore::BuildAudioConfigWire(reloaded);
+  EXPECT_EQ(audio_wire["latency"], 45);
+
+  const json game_wire = SettingsStore::BuildGameConfigWire(reloaded, true);
+  EXPECT_EQ(game_wire["refreshRate"], 90);
+  EXPECT_EQ(game_wire["quic"], true);
+  EXPECT_EQ(game_wire["bodyTracking"], true);
+  EXPECT_EQ(game_wire["runtime"], "openxr");
+  EXPECT_EQ(game_wire["performancePanel"], true);
+
+  const json conn_pub = SettingsStore::BuildConnectConfigWire(reloaded, true, "", "public");
+  EXPECT_EQ(conn_pub["discoveryMode"], "public");
+  const json conn_priv = SettingsStore::BuildConnectConfigWire(reloaded, true, "", "private");
+  EXPECT_EQ(conn_priv["discoveryMode"], "private");
+
+  const json init_evt = SettingsStore::BuildInitializeInfoEvent(
+      reloaded, SettingsStore::DefaultBoneSettings(), {}, true, "", "Linux", "CPU", 32, "GPU",
+      "private");
+  const json cfg = json::parse(init_evt["config_json_string"].get<std::string>());
+  EXPECT_EQ(cfg["connect"]["discoveryMode"], "private");
+  EXPECT_EQ(cfg["audio"]["latency"], 45);
+  EXPECT_EQ(cfg["game"]["refreshRate"], 90);
+  EXPECT_EQ(cfg["game"]["quic"], true);
+  EXPECT_EQ(cfg["game"]["bodyTracking"], true);
+  EXPECT_EQ(cfg["game"]["runtime"], "openxr");
+}
+
+TEST(ServiceSupervisorTest, RedactsSensitiveConfigAndExportsArchive) {
+  const json sensitive_cfg = {
+      {"guestMode", false},
+      {"token", "super-secret-token-value"},
+      {"access_token", "acc-999"},
+      {"verify_code", "123456"},
+      {"nested",
+       {{"password", "hunter2"},
+        {"clientSecret", "shhh"},
+        {"Authorization", "Bearer top-secret"},
+        {"sessionCookie", "sid=abcd"},
+        {"safeFlag", true}}},
+  };
+  const std::string redacted_json_str = LinuxServiceSupervisor::RedactSensitiveConfigContent(
+      "security.json", sensitive_cfg.dump(2));
+  const json redacted_json = json::parse(redacted_json_str);
+  EXPECT_EQ(redacted_json["guestMode"], false);
+  EXPECT_EQ(redacted_json["token"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["access_token"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["verify_code"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["nested"]["password"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["nested"]["clientSecret"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["nested"]["Authorization"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["nested"]["sessionCookie"], "[REDACTED]");
+  EXPECT_EQ(redacted_json["nested"]["safeFlag"], true);
+
+  const std::string kv_raw =
+      "[auth]\n"
+      "token=raw_tok_123\n"
+      "Authorization: Bearer abcdef\n"
+      "verify_code=8888\n"
+      "Waist=1\n";
+  const std::string kv_redacted =
+      LinuxServiceSupervisor::RedactSensitiveConfigContent("auth.ini", kv_raw);
+  EXPECT_EQ(kv_redacted.find("raw_tok_123"), std::string::npos);
+  EXPECT_EQ(kv_redacted.find("abcdef"), std::string::npos);
+  EXPECT_EQ(kv_redacted.find("8888"), std::string::npos);
+  EXPECT_NE(kv_redacted.find("[REDACTED]"), std::string::npos);
+  EXPECT_NE(kv_redacted.find("Waist=1"), std::string::npos);
+
+  // End-to-end ExportLogsArchive writes a valid archive with redacted config files.
+  ScopedTempDir tmp;
+  const auto cfg_dir = tmp.Path() / "cfg";
+  const auto log_dir = tmp.Path() / "logs";
+  std::filesystem::create_directories(cfg_dir);
+  std::filesystem::create_directories(log_dir);
+  ASSERT_TRUE(SettingsStore::WriteFileAtomic(cfg_dir / "security.json", sensitive_cfg.dump(2)));
+  ASSERT_TRUE(SettingsStore::WriteFileAtomic(log_dir / "app.log", "sample-log-line\n"));
+
+  LinuxServiceSupervisor supervisor("/tmp/nonexistent-openpico-test.sock",
+                                    "openpico-server.service");
+  const auto archive_path = tmp.Path() / "export.tar.gz";
+#if defined(__SANITIZE_THREAD__)
+  // Avoid dlopen'ing uninstrumented system Mesa radeonsi_drv_video.so under TSan.
+  const LogExportResult res = supervisor.ExportLogsArchiveWithDiagnostics(
+      archive_path, cfg_dir, log_dir, json{{"sessionType", "wayland"}, {"gpuName", "Test GPU"}});
+#else
+  const LogExportResult res = supervisor.ExportLogsArchive(archive_path, cfg_dir, log_dir);
+#endif
+  EXPECT_EQ(res.status, "success");
+  ASSERT_TRUE(std::filesystem::exists(archive_path));
+
+  std::string raw_tar;
+#ifdef OPENPICO_HAS_ZLIB
+  gzFile gz = ::gzopen(archive_path.c_str(), "rb");
+  ASSERT_NE(gz, nullptr);
+  char buf[4096];
+  int n = 0;
+  while ((n = ::gzread(gz, buf, sizeof(buf))) > 0) {
+    raw_tar.append(buf, static_cast<size_t>(n));
+  }
+  EXPECT_EQ(::gzclose(gz), Z_OK);
+#else
+  std::ifstream ifs(archive_path, std::ios::binary);
+  raw_tar.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+#endif
+  EXPECT_NE(raw_tar.find("PICO_Connect_logs/manifest.json"), std::string::npos);
+  EXPECT_NE(raw_tar.find("PICO_Connect_logs/config/security.json"), std::string::npos);
+  EXPECT_NE(raw_tar.find("PICO_Connect_logs/logs/app.log"), std::string::npos);
+  EXPECT_NE(raw_tar.find("[REDACTED]"), std::string::npos);
+  EXPECT_EQ(raw_tar.find("super-secret-token-value"), std::string::npos);
+  EXPECT_EQ(raw_tar.find("hunter2"), std::string::npos);
+}
+
+TEST(TrayStringsTest, LocalizesChineseAndEnglishLabels) {
+  const auto zh_idle = FormatTrayMenuStrings("zh-Hans-CN", false, false, "");
+  EXPECT_EQ(zh_idle.show_hide, "显示 / 隐藏 OpenPICOConnect");
+  EXPECT_EQ(zh_idle.status, "状态：未连接");
+  EXPECT_EQ(zh_idle.disconnect, "断开一体机连接");
+  EXPECT_EQ(zh_idle.quit, "退出");
+
+  const auto zh_usb = FormatTrayMenuStrings("zh-Hans-CN", true, true, "PICO 4 Ultra");
+  EXPECT_EQ(zh_usb.status, "状态：已连接（USB） - PICO 4 Ultra");
+
+  const auto en_idle = FormatTrayMenuStrings("en-US", false, false, "");
+  EXPECT_EQ(en_idle.show_hide, "Show / Hide OpenPICOConnect");
+  EXPECT_EQ(en_idle.status, "Status: Disconnected");
+  EXPECT_EQ(en_idle.disconnect, "Disconnect Headset");
+  EXPECT_EQ(en_idle.quit, "Quit");
+
+  const auto en_wifi = FormatTrayMenuStrings("en-US", true, false, "PICO 4");
+  EXPECT_EQ(en_wifi.status, "Status: Connected (Wi-Fi) - PICO 4");
 }
 
 }  // namespace

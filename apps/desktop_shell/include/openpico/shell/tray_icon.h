@@ -32,6 +32,9 @@ class TrayIcon {
   // Thread-safe status update reflecting HMD connection state.
   void UpdateConnectionState(bool connected, bool is_usb, std::string_view device_name);
 
+  // Thread-safe tray menu language update (e.g. "zh-Hans-CN", "en-US").
+  void SetLanguage(std::string_view locale);
+
   void Dispose();
 
   struct SharedState {
@@ -44,6 +47,8 @@ class TrayIcon {
  private:
   void ApplyConnectionStateOnMainThread(bool connected, bool is_usb,
                                         const std::string& device_name);
+  void ApplyLanguageOnMainThread(const std::string& locale);
+  void ApplyMenuLabelsOnMainThread();
 
   static void OnToggleActivated(GtkWidget* item, void* user_data);
   static void OnDisconnectActivated(GtkWidget* item, void* user_data);
@@ -56,6 +61,10 @@ class TrayIcon {
   GtkWidget* status_item_ = nullptr;
   GtkWidget* disconnect_item_ = nullptr;
   GtkWidget* quit_item_ = nullptr;
+  bool connected_ = false;
+  bool is_usb_ = false;
+  std::string device_name_;
+  std::string locale_ = "zh-Hans-CN";
   std::shared_ptr<SharedState> state_;
 };
 

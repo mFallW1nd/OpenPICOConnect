@@ -183,6 +183,28 @@ TEST(SoftwareEncoderTest, EncodesAllCodecsAndBitDepthsWithHotBitrateUpdate) {
   }
 }
 
+TEST(SoftwareEncoderTest, DefaultParamsDisallowSoftwareFallback) {
+  const VideoEncoderParams defaults{};
+  EXPECT_FALSE(defaults.allow_software_fallback);
+
+  // Even when kSoftware is requested as preferred_backend, allow_software_fallback == false
+  // must never silently construct SoftwareFallbackEncoder when no HW encoder supports the codec.
+  VideoEncoderParams params{};
+  params.codec = common::VideoCodecType::kUndefined;
+  params.preferred_backend = EncoderBackendType::kSoftware;
+  EXPECT_EQ(CreateBestEncoder(params), nullptr);
+
+  VideoEncoderParams opt_in{};
+  opt_in.codec = common::VideoCodecType::kH264;
+  opt_in.width = 256U;
+  opt_in.height = 256U;
+  opt_in.preferred_backend = EncoderBackendType::kSoftware;
+  opt_in.allow_software_fallback = true;
+  auto enc = CreateBestEncoder(opt_in);
+  ASSERT_NE(enc, nullptr);
+  EXPECT_EQ(enc->BackendType(), EncoderBackendType::kSoftware);
+}
+
 TEST(HardwareEncoderLiveTest, NvencLiveEncodeAndHotReconfigure) {
   if (kSanitizerBuild) GTEST_SKIP() << "Skipping live libcuda.so hardware encode under sanitizer";
 
@@ -285,16 +307,22 @@ TEST(HardwareEncoderLiveTest, NvencLiveEncodeAndHotReconfigure) {
     EXPECT_FALSE(enc->Encode(zero_dim, false).has_value());
   }
 
-  // If GPU does not support AV1 (e.g. RTX 3060 Ampere), NVENC must cleanly return kNotSupported
-  // and CreateBestEncoder must fall back to SoftwareFallbackEncoder.
+  // If GPU does not support AV1 (e.g. RTX 3060 Ampere), NVENC must cleanly return kNotSupported;
+  // CreateBestEncoder must return nullptr by default and only fall back when explicitly enabled.
   if (!nv_cap->supports_av1) {
     auto nv = CreateNvencEncoder();
     VideoEncoderParams av1_params{};
     av1_params.codec = common::VideoCodecType::kAv1;
     av1_params.width = 256U;
     av1_params.height = 256U;
+    EXPECT_FALSE(av1_params.allow_software_fallback);
     EXPECT_EQ(nv->Initialize(av1_params), common::errors::engine::kNotSupported);
 
+    // Default allow_software_fallback == false refuses silent stub fallback.
+    EXPECT_EQ(CreateBestEncoder(av1_params), nullptr);
+
+    // Opt-in allow_software_fallback == true selects SoftwareFallbackEncoder.
+    av1_params.allow_software_fallback = true;
     auto best = CreateBestEncoder(av1_params);
     ASSERT_NE(best, nullptr);
     EXPECT_EQ(best->BackendType(), EncoderBackendType::kSoftware);

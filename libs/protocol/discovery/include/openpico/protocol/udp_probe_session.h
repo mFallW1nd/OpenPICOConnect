@@ -146,7 +146,6 @@ class UdpProbeSession : public base::ITransportSessionObserver,
 
   bool owns_task_queue_ = false;
   std::shared_ptr<base::TaskQueue> task_queue_;
-  std::shared_ptr<base::TaskQueue> udp_io_queue_;
   std::shared_ptr<base::TransportSessionUdp2> udp_session_;
 
   mutable std::mutex mutex_;

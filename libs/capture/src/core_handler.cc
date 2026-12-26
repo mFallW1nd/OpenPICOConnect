@@ -234,9 +234,11 @@ int32_t CoreHandler::Initialize() {
     has_pending_deps_ = false;
   }
   codec_probe_override_ = std::move(deps.codec_probe_override);
-  // Enable background OS clipboard polling automatically in production (non-injected) sessions.
+  // Privacy-safe default: clipboard sync stays disabled until explicitly enabled via
+  // SetClipboardSyncEnabled(true), ChangeConfigEvent({"clipboard": true}), or test injection.
   enable_background_clipboard_poll_ =
-      has_injected_deps ? deps.enable_background_clipboard_poll : true;
+      has_injected_deps ? deps.enable_background_clipboard_poll : false;
+  clipboard_sync_enabled_.store(enable_background_clipboard_poll_, std::memory_order_release);
   enable_maintenance_timer_ = deps.enable_maintenance_timer;
   maintenance_tick_interval_ms_ =
       deps.maintenance_tick_interval_ms > 0 ? deps.maintenance_tick_interval_ms : 50;
@@ -424,6 +426,7 @@ int32_t CoreHandler::Initialize() {
   if (enable_background_clipboard_poll_) {
     clipboard_monitor_->Start([this](std::string_view mime, std::string_view tag,
                                      std::span<const uint8_t> data) {
+      if (!clipboard_sync_enabled_.load(std::memory_order_acquire)) return;
       std::shared_ptr<ICoreServiceBridge> bridge;
       {
         std::lock_guard<std::mutex> l(state_mutex_);
@@ -494,6 +497,7 @@ int32_t CoreHandler::Finalize() {
       return 0;
     }
     initialized_ = false;
+    clipboard_sync_enabled_.store(false, std::memory_order_release);
     cached_client_id_.clear();
     hmd_wearing_ = false;
     steamvr_streaming_ = false;
@@ -538,6 +542,7 @@ int32_t CoreHandler::Finalize() {
   // 3. Tear down input backend & virtual displays.
   if (in_proc != nullptr) {
     in_proc->SetCallbacks(nullptr, nullptr, nullptr, nullptr);
+    in_proc->ReleaseAllRemoteInputs();
     in_proc->DeactivateHmdControl();
   }
   if (in_backend != nullptr) {
@@ -589,6 +594,7 @@ int32_t CoreHandler::ConnectToService() {
 
 int32_t CoreHandler::DisconnectFromService() {
   std::shared_ptr<ICoreServiceBridge> bridge;
+  std::shared_ptr<InputProcessor> in_proc;
   HmdControlTransition transition{};
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -598,7 +604,9 @@ int32_t CoreHandler::DisconnectFromService() {
     peer_disconnecting_ = false;
     transition = ComputeHmdControlTransitionLocked();
     bridge = service_bridge_;
+    in_proc = input_processor_;
   }
+  if (in_proc != nullptr) in_proc->ReleaseAllRemoteInputs();
   ApplyHmdControlTransition(std::move(transition));
   return bridge->Disconnect();
 }
@@ -643,6 +651,9 @@ int32_t CoreHandler::SendJsonEvent(const char* type, size_t type_len, const char
                json_sv.find("Success") != std::string_view::npos) {
       post_auto_enter = ParseAutoEnterDesktopStreaming(json_sv);
     }
+  }
+  if (type_sv == "ChangeConfigEvent") {
+    ApplyClipboardSettingFromJson(json_sv);
   }
   if (set_peer_disconnecting && in_proc != nullptr) {
     in_proc->SetPeerDisconnecting(true);
@@ -1008,6 +1019,79 @@ void CoreHandler::SendClipboardUpdate(const char* mime, const char* tag, const u
   }
 }
 
+void CoreHandler::SetClipboardSyncEnabled(bool enabled) {
+  const bool prev = clipboard_sync_enabled_.exchange(enabled, std::memory_order_acq_rel);
+  std::shared_ptr<ClipboardMonitor> clip;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    enable_background_clipboard_poll_ = enabled;
+    if (!initialized_) return;
+    clip = clipboard_monitor_;
+  }
+  if (clip == nullptr) return;
+  if (enabled) {
+    if (!prev) {
+      OPENPICO_LOG_INFO("CoreHandler: clipboard sync enabled (starting ClipboardMonitor)");
+      clip->Start([this](std::string_view mime, std::string_view tag,
+                         std::span<const uint8_t> data) {
+        if (!clipboard_sync_enabled_.load(std::memory_order_acquire)) return;
+        std::shared_ptr<ICoreServiceBridge> bridge;
+        {
+          std::lock_guard<std::mutex> l(state_mutex_);
+          if (!initialized_) return;
+          bridge = service_bridge_;
+        }
+        if (bridge != nullptr) {
+          (void)bridge->SendClipboardUpdate(mime, tag, data);
+        }
+      });
+    }
+  } else {
+    if (prev) {
+      OPENPICO_LOG_INFO("CoreHandler: clipboard sync disabled (stopping ClipboardMonitor)");
+    }
+    clip->Stop();
+  }
+}
+
+bool CoreHandler::IsClipboardSyncEnabled() const noexcept {
+  return clipboard_sync_enabled_.load(std::memory_order_acquire);
+}
+
+void CoreHandler::ApplyClipboardSettingFromJson(std::string_view json) {
+  if (json.empty()) return;
+  auto extract_clipboard = [](const nlohmann::json& obj) -> std::optional<bool> {
+    if (!obj.is_object()) return std::nullopt;
+    if (obj.contains("clipboard") && obj["clipboard"].is_boolean()) {
+      return obj["clipboard"].get<bool>();
+    }
+    if (obj.contains("desktop") && obj["desktop"].is_object() &&
+        obj["desktop"].contains("clipboard") && obj["desktop"]["clipboard"].is_boolean()) {
+      return obj["desktop"]["clipboard"].get<bool>();
+    }
+    return std::nullopt;
+  };
+  try {
+    const auto parsed = nlohmann::json::parse(json);
+    if (!parsed.is_object()) return;
+    if (const auto direct = extract_clipboard(parsed); direct.has_value()) {
+      SetClipboardSyncEnabled(*direct);
+      return;
+    }
+    for (const char* nested_key : {"contents", "config"}) {
+      if (parsed.contains(nested_key) && parsed[nested_key].is_string()) {
+        const auto inner = nlohmann::json::parse(parsed[nested_key].get<std::string>());
+        if (const auto nested = extract_clipboard(inner); nested.has_value()) {
+          SetClipboardSyncEnabled(*nested);
+          return;
+        }
+      }
+    }
+  } catch (...) {
+    // Non-JSON or partial ChangeConfigEvent payload: keep existing clipboard setting.
+  }
+}
+
 void CoreHandler::OnShortcutTriggered(std::string_view shortcut) {
   std::shared_ptr<base::TaskQueue> center_q;
   {
@@ -1113,6 +1197,7 @@ void CoreHandler::OnDisconnectFromService(int32_t err) {
   if (center_q != nullptr) {
     center_q->Post([this, err]() {
       DisconnectFromServiceCallbackFn cb = nullptr;
+      std::shared_ptr<InputProcessor> in_proc;
       HmdControlTransition transition{};
       {
         std::lock_guard<std::mutex> l(state_mutex_);
@@ -1120,9 +1205,11 @@ void CoreHandler::OnDisconnectFromService(int32_t err) {
         steamvr_streaming_ = false;
         hmd_wearing_ = false;
         peer_disconnecting_ = false;
+        in_proc = input_processor_;
         transition = ComputeHmdControlTransitionLocked();
         cb = callbacks_.disconnect_from_service;
       }
+      if (in_proc != nullptr) in_proc->ReleaseAllRemoteInputs();
       ApplyHmdControlTransition(std::move(transition));
       if (cb != nullptr) cb(err);
     });
@@ -1258,11 +1345,14 @@ void CoreHandler::HandleIncomingJsonOnCenter(std::string type, std::string json)
   // 4. DisconnectFromPeerDeviceResponse: forward, then reset state & unload HMD control.
   if (type == "DisconnectFromPeerDeviceResponse") {
     ReceiveJsonEventCallbackFn cb = nullptr;
+    std::shared_ptr<InputProcessor> in_proc;
     {
       std::lock_guard<std::mutex> l(state_mutex_);
       if (!initialized_) return;
+      in_proc = input_processor_;
       cb = callbacks_.receive_json_event;
     }
+    if (in_proc != nullptr) in_proc->ReleaseAllRemoteInputs();
     if (cb != nullptr) cb(type.c_str(), json.c_str());
     HmdControlTransition transition{};
     {
@@ -1274,6 +1364,10 @@ void CoreHandler::HandleIncomingJsonOnCenter(std::string type, std::string json)
     }
     ApplyHmdControlTransition(std::move(transition));
     return;
+  }
+
+  if (type == "ChangeConfigEvent") {
+    ApplyClipboardSettingFromJson(json);
   }
 
   // 5. All other events: forward to JS, then update SteamVR state if applicable.
@@ -1489,6 +1583,10 @@ void CoreHandler::OnXrShellInputEvent(const XrShellInputEvent& event) {
 
 void CoreHandler::OnClipboardUpdate(std::string_view mime, std::string_view tag,
                                     std::span<const uint8_t> data) {
+  if (!clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+    OPENPICO_LOG_DEBUG("CoreHandler: ignoring remote clipboard update (clipboard sync disabled)");
+    return;
+  }
   UpdateClipboardCallbackFn cb = nullptr;
   std::shared_ptr<ClipboardMonitor> clip;
   {

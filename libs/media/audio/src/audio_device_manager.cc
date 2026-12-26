@@ -548,6 +548,7 @@ common::Result AudioDeviceManager::ApplyChangeAudioConfigJson(std::string_view j
 
   std::optional<AudioOutputRoute> new_output;
   std::optional<bool> new_bypass;
+  std::optional<int32_t> new_latency_ms;
 
   if (const auto it = doc.find("mic"); it != doc.end() && it->is_boolean()) {
     const common::Result r = SetMicrophoneMute(!it->get<bool>());
@@ -618,18 +619,59 @@ common::Result AudioDeviceManager::ApplyChangeAudioConfigJson(std::string_view j
     new_bypass = bypass;
   }
 
+  if (const auto it = doc.find("latency"); it != doc.end() && it->is_number()) {
+    const double raw_ms = it->get<double>();
+    if (!std::isfinite(raw_ms)) {
+      return common::errors::engine::kAudioDeviceInvalidParam;
+    }
+    const double clamped_d =
+        std::clamp(raw_ms, static_cast<double>(kMinAudioLatencyMs),
+                   static_cast<double>(kMaxAudioLatencyMs));
+    const auto clamped_ms = static_cast<int32_t>(std::lround(clamped_d));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      config_state_.latency_ms = clamped_ms;
+    }
+    OPENPICO_LOG_INFO("AudioDeviceManager updated audio latency={}ms (raw={})", clamped_ms, raw_ms);
+    new_latency_ms = clamped_ms;
+  }
+
+  if (const auto it = doc.find("micDenoise"); it != doc.end() && it->is_boolean()) {
+    const bool denoise = it->get<bool>();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      config_state_.mic_denoise = denoise;
+    }
+    OPENPICO_LOG_INFO("AudioDeviceManager updated micDenoise={} (HMD-side processing)", denoise);
+  }
+
+  if (const auto it = doc.find("desktopSpatialAudioEnabled");
+      it != doc.end() && it->is_boolean()) {
+    const bool spatial = it->get<bool>();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      config_state_.desktop_spatial_audio_enabled = spatial;
+    }
+    OPENPICO_LOG_INFO("AudioDeviceManager updated desktopSpatialAudioEnabled={}", spatial);
+  }
+
   OutputRouteChangedCallback output_cb;
   BypassChangedCallback bypass_cb;
+  LatencyChangedCallback latency_cb;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     output_cb = on_output_route_changed_;
     bypass_cb = on_bypass_changed_;
+    latency_cb = on_latency_changed_;
   }
   if (new_output.has_value() && output_cb) {
     output_cb(*new_output);
   }
   if (new_bypass.has_value() && bypass_cb) {
     bypass_cb(*new_bypass);
+  }
+  if (new_latency_ms.has_value() && latency_cb) {
+    latency_cb(*new_latency_ms);
   }
   return common::Result::Ok();
 }
@@ -644,9 +686,29 @@ void AudioDeviceManager::SetBypassChangedCallback(BypassChangedCallback cb) {
   on_bypass_changed_ = std::move(cb);
 }
 
+void AudioDeviceManager::SetLatencyChangedCallback(LatencyChangedCallback cb) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  on_latency_changed_ = std::move(cb);
+}
+
 AudioConfigState AudioDeviceManager::ConfigState() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return config_state_;
+}
+
+int32_t AudioDeviceManager::AudioLatencyMs() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_state_.latency_ms;
+}
+
+bool AudioDeviceManager::MicDenoiseEnabled() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_state_.mic_denoise;
+}
+
+bool AudioDeviceManager::DesktopSpatialAudioEnabled() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_state_.desktop_spatial_audio_enabled;
 }
 
 std::vector<AudioDeviceHistoryEntry> AudioDeviceManager::HistorySnapshot() const {

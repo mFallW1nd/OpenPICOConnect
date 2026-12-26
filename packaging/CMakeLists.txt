@@ -133,10 +133,10 @@ set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "pipewire, wireplumber, avahi-daemon, xdg-desktop-portal, libusb-1.0-0"
+  "pipewire, wireplumber, avahi-daemon, xdg-desktop-portal, libusb-1.0-0, wl-clipboard"
 )
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS
-  "libva-drm2, mesa-vulkan-drivers"
+  "libva-drm2, mesa-vulkan-drivers, xclip, ffmpeg"
 )
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst;${CMAKE_CURRENT_SOURCE_DIR}/debian/postrm"

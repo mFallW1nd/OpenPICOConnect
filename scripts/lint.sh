@@ -489,6 +489,56 @@ else
   log_fail "Markdown relative link check found broken links"
 fi
 
+# ------------------------------------------------------------------------------
+# 7. Packaging validation (desktop-file-validate & udevadm verify)
+# ------------------------------------------------------------------------------
+mapfile -t DESKTOP_FILES < <(
+  find "${REPO_ROOT}/packaging/desktop" \
+    -type f \( -name '*.desktop' -o -name '*.desktop.in' \) 2>/dev/null | sort
+)
+if [[ "${#DESKTOP_FILES[@]}" -gt 0 ]]; then
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    DF_OK=1
+    DF_TMPDIR="$(mktemp -d)"
+    for df in "${DESKTOP_FILES[@]}"; do
+      if [[ "${df}" == *.desktop.in ]]; then
+        df_base="$(basename "${df}" .in)"
+        sed 's|@CMAKE_INSTALL_FULL_BINDIR@|/usr/bin|g' "${df}" > "${DF_TMPDIR}/${df_base}"
+        if ! desktop-file-validate "${DF_TMPDIR}/${df_base}"; then
+          DF_OK=0
+        fi
+      else
+        if ! desktop-file-validate "${df}"; then
+          DF_OK=0
+        fi
+      fi
+    done
+    rm -rf "${DF_TMPDIR}"
+    if [[ "${DF_OK}" -eq 1 ]]; then
+      log_pass "desktop-file-validate (${#DESKTOP_FILES[@]} desktop file(s))"
+    else
+      log_fail "desktop-file-validate found errors in packaging/desktop/"
+    fi
+  else
+    log_skip "desktop-file-validate not installed (optional: sudo apt install -y desktop-file-utils)"
+  fi
+fi
+
+mapfile -t UDEV_FILES < <(
+  find "${REPO_ROOT}/packaging/udev" -type f -name '*.rules' 2>/dev/null | sort
+)
+if [[ "${#UDEV_FILES[@]}" -gt 0 ]]; then
+  if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; then
+    if udevadm verify "${UDEV_FILES[@]}"; then
+      log_pass "udevadm verify (${#UDEV_FILES[@]} udev rules file(s))"
+    else
+      log_fail "udevadm verify found errors in packaging/udev/"
+    fi
+  else
+    log_skip "udevadm verify unavailable (systemd >= 254 required)"
+  fi
+fi
+
 printf '\n=== Lint Summary: %d passed, %d skipped, %d failed ===\n' \
   "${PASS_COUNT}" "${SKIP_COUNT}" "${FAIL_COUNT}"
 

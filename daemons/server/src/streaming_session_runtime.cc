@@ -200,6 +200,35 @@ common::Result StreamingSessionRuntime::Init() {
     }
   });
 
+  std::weak_ptr<media::audio::IAudioBackend> weak_backend = audio_backend_;
+  audio_device_mgr_->SetOutputRouteChangedCallback(
+      [weak_state, weak_backend](media::audio::AudioOutputRoute route) {
+        auto st = weak_state.lock();
+        auto backend = weak_backend.lock();
+        if (!st || !backend) {
+          return;
+        }
+        std::shared_ptr<media::audio::AudioSendStream> sender;
+        bool active_and_started = false;
+        {
+          std::lock_guard<std::mutex> lock(st->mutex);
+          active_and_started = st->active && st->audio_started && (st->audio_sender != nullptr);
+          sender = st->audio_sender;
+        }
+        if (!active_and_started || !sender) {
+          return;
+        }
+        OPENPICO_LOG_INFO("Re-targeting live speaker capture route -> {}",
+                          static_cast<int>(route));
+        std::weak_ptr<media::audio::AudioSendStream> weak_tx = sender;
+        (void)backend->StartSpeakerCapture(
+            route, [weak_tx](std::span<const int16_t> samples) {
+              if (auto locked = weak_tx.lock()) {
+                (void)locked->OnCapturedSamples(samples, media::audio::kDefaultSampleRateHz);
+              }
+            });
+      });
+
   std::lock_guard<std::mutex> lock(state_->mutex);
   state_->initialized = true;
   return common::Result::Ok();
@@ -212,6 +241,10 @@ void StreamingSessionRuntime::Shutdown() {
     std::lock_guard<std::mutex> lock(state_->mutex);
     was_init = state_->initialized;
     state_->initialized = false;
+  }
+  if (audio_device_mgr_) {
+    audio_device_mgr_->SetBypassChangedCallback(nullptr);
+    audio_device_mgr_->SetOutputRouteChangedCallback(nullptr);
   }
   if (was_init && audio_device_mgr_) {
     audio_device_mgr_->Reset();
@@ -482,6 +515,7 @@ StreamingSessionRuntime::BuildVideoStreams(
         .display_id = desc,
         .codec = effective_params.codec,
         .backend = backend,
+        .requested_kbps = disp.bitrate_kbps,
         .ceiling_kbps = static_cast<int32_t>(effective_kbps),
         .render_width = raw_w,
         .render_height = raw_h,
@@ -725,8 +759,12 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->last_logged_abr_state = media::video::AbrState::kNormal;
     state_->last_logged_skip_encode = false;
     state_->abr_timer_running = false;
+    state_->hmd_screen_on = true;
     state_->latest_qos_rx_kbps = 0;
     state_->latest_qos_ts_ms = -1;
+    state_->latest_hmd_decode_ms = 0;
+    state_->latest_hmd_decode_ts_ms = -1;
+    state_->latest_hmd_stream_decode_ms.clear();
     state_->abr.SetConfig(abr_cfg);
     state_->abr.SetEnabled(abr_cfg.auto_bitrate, total_ceiling_kbps,
                            conn_type == common::ConnectionType::kTcp, base::TimestampMs());
@@ -1008,6 +1046,10 @@ void StreamingSessionRuntime::Reset() {
     state_->remote_param = {};
     state_->encoder_device_name.clear();
     state_->encoder_backend_name.clear();
+    state_->hmd_screen_on = true;
+    state_->latest_hmd_decode_ms = 0;
+    state_->latest_hmd_decode_ts_ms = -1;
+    state_->latest_hmd_stream_decode_ms.clear();
     state_->abr.SetEnabled(false, 0, false, base::TimestampMs());
   }
 
@@ -1265,9 +1307,222 @@ common::Result StreamingSessionRuntime::ApplyAudioConfigJson(std::string_view js
   return res;
 }
 
+void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_config_json) {
+  struct BitrateUpdate {
+    std::shared_ptr<media::video::VideoSendStream> sender;
+    uint32_t target_kbps = 0U;
+    uint32_t max_kbps = 0U;
+  };
+
+  std::vector<BitrateUpdate> updates;
+  bool should_start_abr_timer = false;
+  bool abr_enabled = false;
+  int32_t total_ceiling_kbps = 0;
+  int32_t abr_target_kbps = 0;
+  bool any_changed = false;
+  const int64_t now_ms = base::TimestampMs();
+
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active || state_->video_streams.empty() || !state_->connection) {
+      return;
+    }
+    const common::ConnectionType conn_type = state_->connection->ConnectionType();
+    const bool is_tcp = (conn_type == common::ConnectionType::kTcp);
+    const media::video::AbrConfig new_abr_cfg =
+        ParseDesktopAbrConfig(merged_config_json, state_->local_param.description, conn_type);
+
+    std::vector<std::pair<std::string, int32_t>> weights;
+    weights.reserve(state_->video_streams.size());
+    for (size_t i = 0; i < state_->video_streams.size(); ++i) {
+      auto& ve = state_->video_streams[i];
+      const int32_t new_ceiling = static_cast<int32_t>(
+          ClampDesktopBitrateKbps(ve.requested_kbps, conn_type, merged_config_json));
+      if (new_ceiling != ve.ceiling_kbps) {
+        ve.ceiling_kbps = new_ceiling;
+        any_changed = true;
+      }
+      if (i < state_->local_param.video_streams.size()) {
+        state_->local_param.video_streams[i].video_codec_config.bitrate_kbps = ve.ceiling_kbps;
+      }
+      total_ceiling_kbps += ve.ceiling_kbps;
+      weights.emplace_back(ve.stream_id, ve.ceiling_kbps);
+    }
+
+    const bool was_abr_enabled = state_->abr.IsEnabled();
+    const bool want_abr = new_abr_cfg.auto_bitrate && is_tcp && total_ceiling_kbps > 0;
+    state_->abr.SetConfig(new_abr_cfg);
+    if (was_abr_enabled && want_abr) {
+      if (state_->abr.CeilingKbps() != total_ceiling_kbps) {
+        state_->abr.SetCeilingKbps(total_ceiling_kbps, now_ms);
+        any_changed = true;
+      }
+    } else {
+      if (was_abr_enabled != want_abr || state_->abr.CeilingKbps() != total_ceiling_kbps) {
+        any_changed = true;
+      }
+      state_->abr.SetEnabled(new_abr_cfg.auto_bitrate, total_ceiling_kbps, is_tcp, now_ms);
+    }
+
+    abr_enabled = state_->abr.IsEnabled();
+    abr_target_kbps = state_->abr.TargetKbps();
+    if (abr_enabled && !state_->abr_timer_running) {
+      state_->abr_timer_running = true;
+      should_start_abr_timer = true;
+    } else if (!abr_enabled && state_->abr_timer_running) {
+      state_->abr_timer.Cancel();
+      state_->abr_timer_running = false;
+    }
+
+    if (any_changed) {
+      if (abr_enabled) {
+        const auto allocs = state_->abr.AllocateStreamBitrates(weights);
+        if (allocs.size() == state_->video_streams.size()) {
+          updates.reserve(allocs.size());
+          for (size_t i = 0; i < allocs.size(); ++i) {
+            if (state_->video_streams[i].sender) {
+              const uint32_t tk = std::max<uint32_t>(1000U, allocs[i].target_bps / 1000U);
+              const uint32_t mk = std::max<uint32_t>(tk, allocs[i].max_bps / 1000U);
+              updates.push_back(BitrateUpdate{state_->video_streams[i].sender, tk, mk});
+            }
+          }
+        }
+      } else {
+        updates.reserve(state_->video_streams.size());
+        for (const auto& ve : state_->video_streams) {
+          if (ve.sender && ve.ceiling_kbps > 0) {
+            const uint32_t tk = static_cast<uint32_t>(ve.ceiling_kbps);
+            updates.push_back(BitrateUpdate{ve.sender, tk, 0U});
+          }
+        }
+      }
+    }
+  }
+
+  for (const auto& upd : updates) {
+    (void)upd.sender->UpdateBitrate(upd.target_kbps, upd.max_kbps);
+  }
+  if (any_changed) {
+    OPENPICO_LOG_INFO("Updated live video config (ABR={}, ceiling={} kbps, target={} kbps)",
+                      abr_enabled ? "enabled" : "disabled", total_ceiling_kbps, abr_target_kbps);
+  }
+  if (should_start_abr_timer) {
+    ScheduleAbrTick(state_, task_queue_, config_.abr_tick_interval_ms);
+  }
+}
+
 void StreamingSessionRuntime::HandleHmdScreenState(bool screen_on) {
   nlohmann::json j = {{"bypass", !screen_on}};
   (void)ApplyAudioConfigJson(j.dump());
+
+  std::vector<std::shared_ptr<media::video::VideoSendStream>> senders;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->hmd_screen_on = screen_on;
+    if (state_->active) {
+      senders.reserve(state_->video_streams.size());
+      for (const auto& ve : state_->video_streams) {
+        if (ve.sender) {
+          senders.push_back(ve.sender);
+        }
+      }
+    }
+  }
+  if (senders.empty()) {
+    return;
+  }
+
+  const int64_t now_ms = base::TimestampMs();
+  if (!screen_on) {
+    OPENPICO_LOG_INFO("HMD screen OFF: pausing video encode on {} stream(s)", senders.size());
+    for (auto& sender : senders) {
+      sender->SetSkipEncode(true, now_ms);
+    }
+  } else {
+    OPENPICO_LOG_INFO("HMD screen ON: resuming video encode + arming IDR gate on {} stream(s)",
+                      senders.size());
+    for (auto& sender : senders) {
+      sender->SetSkipEncode(false, now_ms);
+      sender->RequestKeyframe(/*arm_idr_gate=*/true, now_ms);
+    }
+  }
+}
+
+void StreamingSessionRuntime::RecordHmdDesktopStreamingStats(
+    const ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent& hmd_stats,
+    int64_t now_ms) {
+  const int64_t ts_ms = (now_ms > 0) ? now_ms : base::TimestampMs();
+  int64_t top_decode = hmd_stats.decode_time_cost();
+  std::unordered_map<std::string, int64_t> per_stream;
+  for (const auto& vs : hmd_stats.video_stream_stats()) {
+    if (vs.decode_time_cost() > 0) {
+      if (!vs.description().empty()) {
+        per_stream[vs.description()] = vs.decode_time_cost();
+      }
+      top_decode = std::max(top_decode, vs.decode_time_cost());
+    }
+  }
+  if (top_decode <= 0 && per_stream.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->latest_hmd_decode_ms = top_decode;
+  state_->latest_hmd_decode_ts_ms = ts_ms;
+  if (!per_stream.empty()) {
+    state_->latest_hmd_stream_decode_ms = std::move(per_stream);
+  }
+}
+
+void StreamingSessionRuntime::EnrichHmdDesktopStreamingStats(
+    ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent* hmd_stats,
+    int64_t now_ms) const {
+  if (hmd_stats == nullptr) {
+    return;
+  }
+  const auto pc_opt = BuildDesktopStreamingStatsProto(now_ms);
+  if (!pc_opt.has_value()) {
+    if (hmd_stats->gpu_device_type().empty()) {
+      const std::string gpu = ActiveEncoderDeviceName();
+      if (!gpu.empty()) {
+        hmd_stats->set_gpu_device_type(gpu);
+      }
+    }
+    return;
+  }
+  const auto& pc = *pc_opt;
+  if (hmd_stats->gpu_device_type().empty() && !pc.gpu_device_type().empty()) {
+    hmd_stats->set_gpu_device_type(pc.gpu_device_type());
+  }
+  if (hmd_stats->content_type() == ps_rpc::pico_connect::kStreamingContentUndef) {
+    hmd_stats->set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
+  }
+  bool filled_delay_component = false;
+  if (hmd_stats->encode_time_cost() <= 0 && pc.encode_time_cost() > 0) {
+    hmd_stats->set_encode_time_cost(pc.encode_time_cost());
+    filled_delay_component = true;
+  }
+  if (hmd_stats->transport_delay() <= 0 && pc.transport_delay() > 0) {
+    hmd_stats->set_transport_delay(pc.transport_delay());
+    filled_delay_component = true;
+  }
+  if (hmd_stats->frame_rate() <= 0 && pc.frame_rate() > 0) {
+    hmd_stats->set_frame_rate(pc.frame_rate());
+  }
+  if (hmd_stats->bitrate_kbps() <= 0 && pc.bitrate_kbps() > 0) {
+    hmd_stats->set_bitrate_kbps(pc.bitrate_kbps());
+  }
+  if (hmd_stats->video_stream_stats_size() == 0 && pc.video_stream_stats_size() > 0) {
+    for (const auto& pvs : pc.video_stream_stats()) {
+      *hmd_stats->add_video_stream_stats() = pvs;
+    }
+  }
+  if (hmd_stats->total_delay() <= 0 || filled_delay_component) {
+    const int64_t sum = hmd_stats->encode_time_cost() + hmd_stats->transport_delay() +
+                        hmd_stats->decode_time_cost();
+    if (sum > 0) {
+      hmd_stats->set_total_delay(sum);
+    }
+  }
 }
 
 void StreamingSessionRuntime::ProcessStreamingQosSample(std::string_view raw_json) {
@@ -1363,18 +1618,22 @@ int32_t StreamingSessionRuntime::AbrCeilingKbps() const noexcept {
 }
 
 std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
-StreamingSessionRuntime::BuildDesktopStreamingStatsProto() const {
+StreamingSessionRuntime::BuildDesktopStreamingStatsProto(int64_t now_ms) const {
   struct StreamSnapshot {
     std::string display_id;
     uint32_t render_width = 0U;
     uint32_t render_height = 0U;
+    int32_t ceiling_kbps = 0;
     common::VideoCodecType codec = common::VideoCodecType::kH264;
     std::shared_ptr<media::video::VideoSendStream> sender;
   };
 
+  const int64_t ts_ms = (now_ms > 0) ? now_ms : base::TimestampMs();
   std::vector<StreamSnapshot> streams;
   std::shared_ptr<protocol::PeerServiceConnection> conn;
   std::string gpu_device;
+  int64_t cached_decode_ms = 0;
+  std::unordered_map<std::string, int64_t> cached_stream_decode_ms;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->active || state_->video_streams.empty()) {
@@ -1382,6 +1641,11 @@ StreamingSessionRuntime::BuildDesktopStreamingStatsProto() const {
     }
     conn = state_->connection;
     gpu_device = state_->encoder_device_name;
+    if (state_->latest_hmd_decode_ts_ms >= 0 &&
+        (ts_ms - state_->latest_hmd_decode_ts_ms) <= kHmdDecodeStatsStaleMs) {
+      cached_decode_ms = state_->latest_hmd_decode_ms;
+      cached_stream_decode_ms = state_->latest_hmd_stream_decode_ms;
+    }
     streams.reserve(state_->video_streams.size());
     for (const auto& ve : state_->video_streams) {
       if (ve.sender) {
@@ -1389,6 +1653,7 @@ StreamingSessionRuntime::BuildDesktopStreamingStatsProto() const {
             .display_id = ve.display_id,
             .render_width = ve.render_width,
             .render_height = ve.render_height,
+            .ceiling_kbps = ve.ceiling_kbps,
             .codec = ve.codec,
             .sender = ve.sender,
         });
@@ -1399,48 +1664,59 @@ StreamingSessionRuntime::BuildDesktopStreamingStatsProto() const {
     return std::nullopt;
   }
 
-  const int64_t now_ms = base::TimestampMs();
   const int64_t transport_delay_ms = conn ? static_cast<int64_t>(conn->LatestKeepAliveRttMs()) : 0;
 
   ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent ev;
   ev.set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
   ev.set_gpu_device_type(gpu_device);
 
-  int64_t total_bitrate_kbps = 0;
+  int64_t total_measured_bitrate_kbps = 0;
   int64_t max_fps = 0;
   int64_t max_encode_ms = 0;
+  int64_t max_decode_ms = cached_decode_ms;
 
   for (const auto& s : streams) {
-    const auto snap = s.sender->Stats(now_ms);
+    const auto snap = s.sender->Stats(ts_ms);
     const auto ctrs = s.sender->Counters();
     const int64_t enc_ms = (snap.avg_encode_ms > 0)
                                ? snap.avg_encode_ms
                                : static_cast<int64_t>(std::llround(ctrs.ema_encode_ms));
-    const int64_t stream_kbps = static_cast<int64_t>(snap.bitrate_kibps);
+    const int64_t measured_kbps = static_cast<int64_t>(snap.bitrate_kibps);
     const int64_t stream_fps = static_cast<int64_t>(snap.fps);
-    const int64_t stream_total_ms = enc_ms + transport_delay_ms;
+    int64_t stream_decode_ms = cached_decode_ms;
+    if (auto it = cached_stream_decode_ms.find(s.display_id);
+        it != cached_stream_decode_ms.end() && it->second > 0) {
+      stream_decode_ms = it->second;
+    }
+    const int64_t stream_total_ms = enc_ms + transport_delay_ms + stream_decode_ms;
 
+    // Report per-stream configured/ABR ceiling in video_stream_stats[].bitrate_kbps while
+    // keeping top-level ev.bitrate_kbps as real measured throughput so UI shows distinct
+    // current bitrate vs bitrate limit.
     auto* vs = ev.add_video_stream_stats();
     vs->set_description(s.display_id);
-    vs->set_bitrate_kbps(stream_kbps);
+    vs->set_bitrate_kbps(static_cast<int64_t>(s.ceiling_kbps));
     vs->set_frame_rate(stream_fps);
     vs->set_encode_time_cost(enc_ms);
+    vs->set_decode_time_cost(stream_decode_ms);
     vs->set_transport_delay(transport_delay_ms);
     vs->set_total_delay(stream_total_ms);
     vs->set_width(static_cast<int64_t>(s.render_width));
     vs->set_height(static_cast<int64_t>(s.render_height));
     vs->set_video_codec_type(common::cvt::ToProto(s.codec));
 
-    total_bitrate_kbps += stream_kbps;
+    total_measured_bitrate_kbps += measured_kbps;
     max_fps = std::max(max_fps, stream_fps);
     max_encode_ms = std::max(max_encode_ms, enc_ms);
+    max_decode_ms = std::max(max_decode_ms, stream_decode_ms);
   }
 
-  ev.set_bitrate_kbps(total_bitrate_kbps);
+  ev.set_bitrate_kbps(total_measured_bitrate_kbps);
   ev.set_frame_rate(max_fps);
   ev.set_encode_time_cost(max_encode_ms);
+  ev.set_decode_time_cost(max_decode_ms);
   ev.set_transport_delay(transport_delay_ms);
-  ev.set_total_delay(max_encode_ms + transport_delay_ms);
+  ev.set_total_delay(max_encode_ms + transport_delay_ms + max_decode_ms);
   return ev;
 }
 
@@ -1573,11 +1849,13 @@ void StreamingSessionRuntime::RunAbrTick(const std::shared_ptr<SharedState>& sta
   std::vector<media::video::StreamBitrateAllocation> allocs;
   media::video::AbrState prev_abr_state = media::video::AbrState::kNormal;
   bool prev_skip_encode = false;
+  bool hmd_screen_on = true;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->active) {
       return;
     }
+    hmd_screen_on = state->hmd_screen_on;
     prev_abr_state = state->last_logged_abr_state;
     prev_skip_encode = state->last_logged_skip_encode;
     tick_res = state->abr.Tick(sample);
@@ -1608,8 +1886,9 @@ void StreamingSessionRuntime::RunAbrTick(const std::shared_ptr<SharedState>& sta
       }
     }
   }
+  const bool effective_skip = !hmd_screen_on || tick_res.skip_encode;
   for (auto& s : senders) {
-    if (s) s->SetSkipEncode(tick_res.skip_encode, now_ms);
+    if (s) s->SetSkipEncode(effective_skip, now_ms);
   }
   if (tick_res.bitrate_changed && allocs.size() == senders.size()) {
     for (size_t i = 0; i < senders.size(); ++i) {

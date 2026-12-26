@@ -1,4 +1,4 @@
-import { useEffect, type ReactElement, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactElement, type ReactNode } from 'react';
 
 export interface PicoModalProps {
   visible: boolean;
@@ -6,6 +6,7 @@ export interface PicoModalProps {
   titleId?: string;
   compact?: boolean;
   align?: 'center' | 'left';
+  dismissible?: boolean;
   children: ReactNode;
   footer?: ReactNode | undefined;
   onClose?: (() => void) | undefined;
@@ -21,12 +22,15 @@ export function PicoModal({
   titleId,
   compact = false,
   align = 'center',
+  dismissible = true,
   children,
   footer,
   onClose,
 }: PicoModalProps): ReactElement | null {
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
-    if (!visible || !onClose) {
+    if (!visible || !dismissible || !onClose) {
       return;
     }
     const handleKey = (event: KeyboardEvent): void => {
@@ -34,18 +38,32 @@ export function PicoModal({
         onClose();
       }
     };
+    const backdropEl = backdropRef.current;
+    const handleBackdropClick = (event: MouseEvent): void => {
+      if (event.target === backdropEl) {
+        onClose();
+      }
+    };
     document.addEventListener('keydown', handleKey);
+    backdropEl?.addEventListener('click', handleBackdropClick);
     return () => {
       document.removeEventListener('keydown', handleKey);
+      backdropEl?.removeEventListener('click', handleBackdropClick);
     };
-  }, [visible, onClose]);
+  }, [visible, dismissible, onClose]);
 
   if (!visible) {
     return null;
   }
 
   return (
-    <div className="pico-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+    <div
+      ref={backdropRef}
+      className="pico-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+    >
       <div className={`pico-modal-card${compact ? ' compact' : ''}`}>
         {title ? (
           <h2 id={titleId} className={`pico-modal-title ${align}`}>

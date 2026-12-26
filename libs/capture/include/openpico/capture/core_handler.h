@@ -129,6 +129,8 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
   [[nodiscard]] bool CheckIfSupportSuchCodecType(int32_t codec_type) const;
   [[nodiscard]] int64_t GetClipboardChangeCount();
   void SendClipboardUpdate(const char* mime, const char* tag, const uint8_t* data, size_t len);
+  void SetClipboardSyncEnabled(bool enabled);
+  [[nodiscard]] bool IsClipboardSyncEnabled() const noexcept;
 
   // Synthetic shortcut trigger (emits "UnConnectJsonCommandEvent" with shortcut payload).
   void OnShortcutTriggered(std::string_view shortcut);
@@ -172,6 +174,7 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
   void ApplyHmdControlTransition(HmdControlTransition transition);
   void SyncInputDisplayGeometries();
   void HandleIncomingJsonOnCenter(std::string type, std::string json);
+  void ApplyClipboardSettingFromJson(std::string_view json);
   void LoadRemoteConfigFromFileAsync(std::filesystem::path file_path);
 
   mutable std::mutex state_mutex_;
@@ -184,6 +187,7 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
   std::string cached_client_id_;
   std::function<bool(CodecType)> codec_probe_override_;
   bool enable_background_clipboard_poll_ = false;
+  std::atomic<bool> clipboard_sync_enabled_{false};
   bool enable_maintenance_timer_ = true;
   int64_t maintenance_tick_interval_ms_ = 50;
   int64_t gpu_poll_interval_ms_ = kGpuMonitorPollIntervalMs;

@@ -348,7 +348,8 @@ TEST_F(CoreCApiTest, All44CApiExportsEndToEndAndRemoteConfig) {
   const uint64_t vd_id = rec_->vd_added[0].second;
   EXPECT_NE(vd_id, kInvalidDisplayId);
   EXPECT_TRUE(::SetResolutionForDisplay(vd_id, 2));
-  EXPECT_TRUE(::SetPrivacyForDisplay(vd_id, 1));
+  // Headless/Wayland virtual display backend honestly reports screen privacy unsupported (false).
+  EXPECT_FALSE(::SetPrivacyForDisplay(vd_id, 1));
   EXPECT_TRUE(::SetPrivacyForDisplay(vd_id, 0));
 
   DisplayOrigin layout[2] = {
@@ -713,6 +714,46 @@ TEST_F(CoreCApiTest, MaintenanceTimerAutoFlushesResizeCooldownDisplaySyncAndKeyR
 
   key_down.SetDown(false);
   bridge->SimulateInputDeviceEvent(key_down);
+  EXPECT_EQ(::Finalize(), 0);
+}
+
+TEST_F(CoreCApiTest, ClipboardSyncPrivacyDefaultAndChangeConfigGating) {
+  RegisterRequiredSevenCallbacks();
+  LoopbackServiceBridge* bridge = nullptr;
+  InjectTestDeps(&bridge);
+  ASSERT_EQ(::Initialize(), 0);
+  ASSERT_EQ(::ConnectToService(), 0);
+
+  // Privacy-safe default: clipboard sync is OFF until enabled.
+  EXPECT_FALSE(GlobalCoreHandler().IsClipboardSyncEnabled());
+  const std::vector<uint8_t> secret = {'s', 'e', 'c', 'r', 'e', 't'};
+  bridge->SimulateClipboardUpdate("text/plain", "hmd", secret);
+  {
+    std::lock_guard<std::mutex> l(rec_->mu);
+    EXPECT_TRUE(rec_->clipboard_mimes.empty());
+  }
+
+  // Enabling via ChangeConfigEvent({"contents":"{\"clipboard\":true}"}) activates remote sync!
+  const std::string enable_ev = R"({"contents":"{\"clipboard\":true}"})";
+  (void)::SendJsonEvent("ChangeConfigEvent", 17, enable_ev.c_str(), enable_ev.size());
+  EXPECT_TRUE(GlobalCoreHandler().IsClipboardSyncEnabled());
+  bridge->SimulateClipboardUpdate("text/plain", "hmd", secret);
+  {
+    std::lock_guard<std::mutex> l(rec_->mu);
+    ASSERT_EQ(rec_->clipboard_mimes.size(), 1u);
+    EXPECT_EQ(rec_->clipboard_mimes[0], "text/plain");
+  }
+
+  // Disabling via nested desktop.clipboard=false stops sync immediately!
+  const std::string disable_ev = R"({"contents":"{\"desktop\":{\"clipboard\":false}}"})";
+  bridge->SimulateReceiveJsonEvent("ChangeConfigEvent", disable_ev);
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_FALSE(GlobalCoreHandler().IsClipboardSyncEnabled());
+  bridge->SimulateClipboardUpdate("text/plain", "hmd", secret);
+  {
+    std::lock_guard<std::mutex> l(rec_->mu);
+    EXPECT_EQ(rec_->clipboard_mimes.size(), 1u);
+  }
   EXPECT_EQ(::Finalize(), 0);
 }
 

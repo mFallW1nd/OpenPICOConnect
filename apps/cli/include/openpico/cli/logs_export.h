@@ -17,6 +17,7 @@ struct LogsExportSummary {
   std::vector<std::string> notes;
 };
 
-[[nodiscard]] CommandResult RunLogsExportCommand(const CliOptions& opts);
+[[nodiscard]] CommandResult RunLogsExportCommand(const CliOptions& opts,
+                                                 const CliRuntimeConfig& runtime = {});
 
 }  // namespace openpico::cli

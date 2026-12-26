@@ -91,9 +91,10 @@ struct TransportSessionConfig {
   NetworkEndpoint remote_addr{};
   uint32_t send_buffer_bytes = 2U * 1024U * 1024U;
   uint32_t recv_buffer_bytes = 2U * 1024U * 1024U;
-  uint8_t dscp_tos = 0x88U;  // AF41 (DSCP 34) for TCP3 media
-  uint32_t usb_send_timeout_ms = 0U;  // 0 = infinite
-  uint32_t first_data_watchdog_ms = 0U;  // 0 = use transport default
+  uint8_t dscp_tos = 0x88U;                    // AF41 (DSCP 34) for TCP3 media
+  uint32_t usb_send_timeout_ms = 2000U;        // 0 = use transport default (2000 ms)
+  std::size_t usb_max_inflight_out_bytes = 0U; // 0 = use transport default (8 MiB)
+  uint32_t first_data_watchdog_ms = 0U;        // 0 = use transport default
 };
 
 struct TransportServerConfig {
@@ -147,7 +148,7 @@ class ITransportSession {
     return false;
   }
 
-  // ABR queue-pressure hooks (implemented by TCP3; no-op on USB2/Local/UDP2):
+  // ABR / backpressure queue hooks (implemented by TCP3 and USB2; no-op on Local/UDP2):
   [[nodiscard]] virtual size_t QueuedBytes() const { return 0; }
   [[nodiscard]] virtual uint64_t OldestQueuedAgeMs() const { return 0; }
   virtual size_t DropQueuedMedia(bool /*skip_front*/) { return 0; }

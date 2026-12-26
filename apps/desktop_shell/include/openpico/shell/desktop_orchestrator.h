@@ -43,6 +43,10 @@ class IUiEventSink {
   virtual void OnTrayStateChanged(bool connected, bool is_usb,
                                   std::string_view device_name) = 0;
 
+  // Optional host notifications for live WebKit background theme & localized tray menu.
+  virtual void OnThemeBackgroundChanged(bool /*dark*/) {}
+  virtual void OnLanguageChanged(std::string_view /*locale*/) {}
+
   // Window/OS host actions.
   virtual void OnWindowCommand(ShellWindowCommand command) = 0;
   virtual void OpenExternalUrl(std::string_view url) = 0;
@@ -228,6 +232,9 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   [[nodiscard]] bool ComputeAv1OptionEnabledLocked() const;
   [[nodiscard]] bool ComputeHevc10OptionEnabledLocked() const;
   [[nodiscard]] bool ComputeFaceTrackingEnabledLocked() const;
+  [[nodiscard]] nlohmann::json BuildCurrentSteamVrConfigSnapshotLocked() const;
+  [[nodiscard]] nlohmann::json SyncSteamVrSnapshotLocked(bool running);
+  [[nodiscard]] bool ApplyPrivacyToPhysicalDisplays(bool enabled);
 
   // Linux-extension IPC handlers (`window.openpicoLinux`).
   [[nodiscard]] InvokeResult HandleLinuxExtensionInvoke(std::string_view channel,
@@ -283,6 +290,8 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   capture::CodecSupportReport cached_codec_report_{};
   bool cached_av1_supported_ = false;
   bool cached_hevc10_supported_ = false;
+  bool steamvr_was_running_ = false;
+  std::optional<nlohmann::json> steamvr_launch_config_;
   GPUUtilization latest_gpu_util_{};
 };
 

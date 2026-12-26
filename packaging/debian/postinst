@@ -20,6 +20,8 @@ if [ "$1" = "configure" ]; then
       [ -d "$d" ] && gtk-update-icon-cache -q -f -t "$d" >/dev/null 2>&1 || true
     done
   fi
+  echo "OpenPICOConnect installed. To enable/start the user daemon:"
+  echo "  systemctl --user daemon-reload && systemctl --user enable --now openpico-server.service"
 fi
 
 exit 0

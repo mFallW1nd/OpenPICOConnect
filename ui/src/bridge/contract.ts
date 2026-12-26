@@ -40,6 +40,7 @@ export type CodecDropdownId = 'avc' | 'hevc' | 'hevc10' | 'av1';
 export type BitDepth = 8 | 10;
 export type ColorMode = 'none' | 'default' | 'rec2020' | 'hsv1_4';
 export type AudioOutputMode = 'hmd' | 'pc' | 'both';
+export type AppTheme = 'light' | 'dark';
 export type XrRuntimeType = 'steamxr' | 'openxr';
 export type DiscoveryMode = 'public' | 'private';
 export type FaceTrackingMode = 0 | 1 | 4;
@@ -131,6 +132,7 @@ export interface AudioSettings {
 export interface GeneralSettings {
   autoConnect: boolean;
   language: LocaleCode;
+  theme?: AppTheme;
   loginItem: boolean;
   closeToTray: boolean;
   confirmWirelessConnect: boolean;
@@ -799,6 +801,7 @@ export interface LinuxDiagnosticsReport {
 export interface OpenPicoLinuxExtensions {
   hasCustomTitlebar?: boolean;
   startWindowDrag?(): void;
+  setThemeBackground?(theme: AppTheme): void;
   getDiscoveredDevices(): Promise<DiscoveredDevice[]>;
   connectDevice(deviceId: string): Promise<void>;
   connectManualIp(ipAddress: string): Promise<void>;
@@ -820,6 +823,7 @@ export interface OpenPicoLinuxExtensions {
 export interface NativeShellChromeBridge {
   hasCustomTitlebar?: boolean;
   startWindowDrag?(): void;
+  setThemeBackground?(theme: AppTheme): void;
 }
 
 declare global {

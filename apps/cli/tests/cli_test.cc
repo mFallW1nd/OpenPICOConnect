@@ -488,6 +488,17 @@ TEST(DoctorLiveTest, ProducesValidJsonAndDetectsLiveHostHardware) {
   }
   EXPECT_TRUE(doc["vpn_route"].is_object());
   EXPECT_TRUE(doc["frame_ipc"].is_object());
+  ASSERT_TRUE(doc["clipboard"].is_object());
+  EXPECT_TRUE(doc["clipboard"]["ready"].is_boolean());
+  EXPECT_TRUE(doc["clipboard"]["backend"].is_string());
+  EXPECT_TRUE(doc["clipboard"]["missing_tools"].is_array());
+  bool has_clipboard_check = false;
+  for (const auto& chk : doc["checks"]) {
+    if (chk["id"] == "clipboard") {
+      has_clipboard_check = true;
+    }
+  }
+  EXPECT_TRUE(has_clipboard_check);
   EXPECT_TRUE(doc["audio"]["pipewire_compiled"].is_boolean());
   EXPECT_TRUE(doc["usb"]["libusb_loaded"].is_boolean());
   if (!runtime.udev_rules_override.empty()) {
@@ -693,13 +704,29 @@ TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
   const auto external_secret = base_tmp / "external_secret.txt";
   ASSERT_TRUE(std::filesystem::create_directories(src_dir, ec));
 
+  const auto mock_journalctl = base_tmp / "mock_journalctl.sh";
+  {
+    std::ofstream f(mock_journalctl);
+    f << "#!/bin/sh\n"
+      << "echo \"journal capture args: $*\"\n";
+  }
+  std::filesystem::permissions(
+      mock_journalctl,
+      std::filesystem::perms::owner_all,
+      std::filesystem::perm_options::replace, ec);
+  ASSERT_FALSE(ec);
+
+  CliRuntimeConfig rt{};
+  rt.journalctl_override = mock_journalctl.string();
+
   {
     std::ofstream f(src_dir / "openpico-server.log");
     f << "sample daemon log line\n";
   }
   {
     std::ofstream f(src_dir / "settings.json");
-    f << R"({"connect":{"verification":true,"token":"super_secret_value"}})" << "\n";
+    f << R"({"connect":{"verification":true,"token":"super_secret_value"},)"
+      << R"("auth":{"secret":"s1","access_token":"t2"}})" << "\n";
   }
   {
     std::ofstream f(external_secret);
@@ -708,7 +735,7 @@ TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
   std::filesystem::create_symlink(external_secret, src_dir / "escape_link.txt", ec);
   ASSERT_FALSE(ec);
 
-  // Export to directory
+  // Export to directory (verifies redaction, symlink skip, and systemd user journal capture)
   {
     std::ostringstream out;
     std::ostringstream err;
@@ -716,21 +743,36 @@ TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
     const std::string dst_str = out_dir.string();
     const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str, "--out",
                                              dst_str, "--json"};
-    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
     const auto doc = nlohmann::json::parse(out.str());
     EXPECT_TRUE(doc["ok"].get<bool>());
     EXPECT_FALSE(doc["archive"].get<bool>());
-    EXPECT_EQ(doc["exported_files"].get<uint32_t>(), 3U);
+    EXPECT_EQ(doc["exported_files"].get<uint32_t>(), 5U);
 
     // Verify symlinks are never followed/exfiltrated.
     EXPECT_FALSE(std::filesystem::exists(out_dir / "logs" / "escape_link.txt"));
 
-    // Verify token redaction in exported JSON!
+    // Verify token & secret redaction in exported JSON!
     std::ifstream exported_cfg(out_dir / "logs" / "settings.json");
     ASSERT_TRUE(exported_cfg.is_open());
     const auto cfg_doc = nlohmann::json::parse(exported_cfg);
     EXPECT_EQ(cfg_doc["connect"]["token"], "<REDACTED>");
+    EXPECT_EQ(cfg_doc["auth"]["secret"], "<REDACTED>");
+    EXPECT_EQ(cfg_doc["auth"]["access_token"], "<REDACTED>");
     EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "manifest.json"));
+
+    // Verify systemd user journals for both units were captured.
+    std::ifstream srv_j(out_dir / "logs" / "openpico-server.journal.log");
+    ASSERT_TRUE(srv_j.is_open());
+    std::string srv_line;
+    std::getline(srv_j, srv_line);
+    EXPECT_NE(srv_line.find("openpico-server.service"), std::string::npos);
+
+    std::ifstream gui_j(out_dir / "logs" / "openpico-connect-gui.journal.log");
+    ASSERT_TRUE(gui_j.is_open());
+    std::string gui_line;
+    std::getline(gui_j, gui_line);
+    EXPECT_NE(gui_line.find("openpico-connect-gui.service"), std::string::npos);
   }
 
   // Export to .tar.gz with colons in filename (verifies tar --force-local + clean stderr)
@@ -741,7 +783,7 @@ TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
     const std::string tgz_str = out_tgz.string();
     const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str, "--out",
                                              tgz_str, "--json"};
-    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
     const auto doc = nlohmann::json::parse(out.str());
     EXPECT_TRUE(doc["ok"].get<bool>());
     EXPECT_TRUE(doc["archive"].get<bool>());

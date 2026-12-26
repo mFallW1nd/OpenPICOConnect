@@ -58,31 +58,31 @@ NullTestAudioBackend::NullTestAudioBackend() {
 
 common::Result NullTestAudioBackend::Initialize() {
   std::lock_guard<std::mutex> lock(mutex_);
-  initialized_ = true;
+  initialized_.store(true, std::memory_order_release);
   return common::Result::Ok();
 }
 
 void NullTestAudioBackend::Shutdown() {
   std::lock_guard<std::mutex> lock(mutex_);
-  capturing_ = false;
-  rendering_ = false;
-  virtual_speaker_visible_ = false;
-  virtual_mic_visible_ = false;
+  capturing_.store(false, std::memory_order_release);
+  rendering_.store(false, std::memory_order_release);
+  virtual_speaker_visible_.store(false, std::memory_order_release);
+  virtual_mic_visible_.store(false, std::memory_order_release);
   capture_cb_ = nullptr;
   render_cb_ = nullptr;
   repacketizer_.Reset();
-  initialized_ = false;
+  initialized_.store(false, std::memory_order_release);
 }
 
 common::Result NullTestAudioBackend::StartSpeakerCapture(AudioOutputRoute route,
                                                          AudioCaptureCallback cb) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!initialized_) {
+  if (!initialized_.load(std::memory_order_acquire)) {
     return common::errors::engine::kAudioDeviceNotInited;
   }
-  active_route_ = route;
+  active_route_.store(route, std::memory_order_release);
   if (route == AudioOutputRoute::kPc) {
-    capturing_ = false;
+    capturing_.store(false, std::memory_order_release);
     capture_cb_ = nullptr;
     return common::Result::Ok();
   }
@@ -91,17 +91,17 @@ common::Result NullTestAudioBackend::StartSpeakerCapture(AudioOutputRoute route,
   }
   repacketizer_.Reset();
   capture_cb_ = std::move(cb);
-  capturing_ = true;
+  capturing_.store(true, std::memory_order_release);
   if (route == AudioOutputRoute::kHmd) {
-    virtual_speaker_visible_ = true;
+    virtual_speaker_visible_.store(true, std::memory_order_release);
   }
   return common::Result::Ok();
 }
 
 void NullTestAudioBackend::StopSpeakerCapture() {
   std::lock_guard<std::mutex> lock(mutex_);
-  capturing_ = false;
-  virtual_speaker_visible_ = false;
+  capturing_.store(false, std::memory_order_release);
+  virtual_speaker_visible_.store(false, std::memory_order_release);
   capture_cb_ = nullptr;
   repacketizer_.Reset();
 }
@@ -109,15 +109,15 @@ void NullTestAudioBackend::StopSpeakerCapture() {
 common::Result NullTestAudioBackend::StartVirtualMicrophone(bool set_as_default,
                                                             AudioRenderCallback cb) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!initialized_) {
+  if (!initialized_.load(std::memory_order_acquire)) {
     return common::errors::engine::kAudioDeviceNotInited;
   }
   if (!cb) {
     return common::errors::engine::kAudioDeviceInvalidParam;
   }
   render_cb_ = std::move(cb);
-  rendering_ = true;
-  virtual_mic_visible_ = true;
+  rendering_.store(true, std::memory_order_release);
+  virtual_mic_visible_.store(true, std::memory_order_release);
   if (set_as_default) {
     default_mic_id_ = std::string(kPicoVirtualMicNodeName);
   }
@@ -126,15 +126,15 @@ common::Result NullTestAudioBackend::StartVirtualMicrophone(bool set_as_default,
 
 void NullTestAudioBackend::StopVirtualMicrophone() {
   std::lock_guard<std::mutex> lock(mutex_);
-  rendering_ = false;
-  virtual_mic_visible_ = false;
+  rendering_.store(false, std::memory_order_release);
+  virtual_mic_visible_.store(false, std::memory_order_release);
   render_cb_ = nullptr;
 }
 
 void NullTestAudioBackend::SetMicMute(bool muted) {
   std::lock_guard<std::mutex> lock(mutex_);
-  mic_muted_ = muted;
-  ++set_mic_mute_calls_;
+  mic_muted_.store(muted, std::memory_order_release);
+  set_mic_mute_calls_.fetch_add(1, std::memory_order_release);
 }
 
 void NullTestAudioBackend::SetMicVolume(float volume_0_to_1) {
@@ -142,14 +142,14 @@ void NullTestAudioBackend::SetMicVolume(float volume_0_to_1) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  mic_volume_ = std::clamp(volume_0_to_1, 0.0F, 1.0F);
-  ++set_mic_vol_calls_;
+  mic_volume_.store(std::clamp(volume_0_to_1, 0.0F, 1.0F), std::memory_order_release);
+  set_mic_vol_calls_.fetch_add(1, std::memory_order_release);
 }
 
 std::vector<AudioDeviceInfo> NullTestAudioBackend::GetSpeakers() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<AudioDeviceInfo> out = speakers_;
-  if (virtual_speaker_visible_) {
+  if (virtual_speaker_visible_.load(std::memory_order_acquire)) {
     AudioDeviceInfo v{};
     v.id = std::string(kPicoVirtualSpeakerNodeName);
     v.name = std::string(kPicoVirtualSpeakerDisplayName);
@@ -167,7 +167,7 @@ std::vector<AudioDeviceInfo> NullTestAudioBackend::GetSpeakers() const {
 std::vector<AudioDeviceInfo> NullTestAudioBackend::GetMicrophones() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<AudioDeviceInfo> out = microphones_;
-  if (virtual_mic_visible_) {
+  if (virtual_mic_visible_.load(std::memory_order_acquire)) {
     AudioDeviceInfo v{};
     v.id = std::string(kPicoVirtualMicNodeName);
     v.name = std::string(kPicoVirtualMicDisplayName);
@@ -198,7 +198,7 @@ common::Result NullTestAudioBackend::SetDefaultSpeaker(std::string_view device_i
   }
   std::lock_guard<std::mutex> lock(mutex_);
   if (device_id == kPicoVirtualSpeakerNodeName || device_id == kPicoMacSpeakerUid) {
-    virtual_speaker_visible_ = true;
+    virtual_speaker_visible_.store(true, std::memory_order_release);
   }
   default_speaker_id_ = std::string(device_id);
   return common::Result::Ok();
@@ -210,7 +210,7 @@ common::Result NullTestAudioBackend::SetDefaultMicrophone(std::string_view devic
   }
   std::lock_guard<std::mutex> lock(mutex_);
   if (device_id == kPicoVirtualMicNodeName || device_id == kPicoMacMicUid) {
-    virtual_mic_visible_ = true;
+    virtual_mic_visible_.store(true, std::memory_order_release);
   }
   default_mic_id_ = std::string(device_id);
   return common::Result::Ok();
@@ -230,7 +230,7 @@ void NullTestAudioBackend::InjectCapturedSamples(std::span<const int16_t> sample
   AudioCaptureCallback cb;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!capturing_ || !capture_cb_) {
+    if (!capturing_.load(std::memory_order_acquire) || !capture_cb_) {
       return;
     }
     (void)repacketizer_.PushS16(samples);
@@ -245,15 +245,15 @@ bool NullTestAudioBackend::PullRenderedSamples(std::span<int16_t> out_samples) {
   float vol = 1.0F;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!rendering_ || !render_cb_) {
+    if (!rendering_.load(std::memory_order_acquire) || !render_cb_) {
       if (!out_samples.empty()) {
         std::memset(out_samples.data(), 0, out_samples.size_bytes());
       }
       return false;
     }
     cb = render_cb_;
-    muted = mic_muted_;
-    vol = mic_volume_;
+    muted = mic_muted_.load(std::memory_order_acquire);
+    vol = mic_volume_.load(std::memory_order_acquire);
   }
   cb(out_samples);
   if (muted) {
