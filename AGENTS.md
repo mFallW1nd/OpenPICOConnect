@@ -22,7 +22,9 @@
 | `libs/media/video/` | NVENC (CUDA ARGB GPU CSC + BT.709 VUI), VA-API, packetizer, bitstream parser, ABR | `openpico_media_video` |
 | `libs/media/audio/` | PipeWire virtual speaker/mic, WirePlumber restore, jitter buffer, RT SPSC decoupling | `openpico_media_audio` |
 | `libs/client_sdk/` | Local IPC client (`PICOConnectExternal`), fast-path input/event dispatch | `openpico_client_sdk` |
-| `libs/capture/` | Wayland Portal/PipeWire & X11 capture, dual `/dev/uinput` input, clipboard, 44-symbol C ABI | `openpico_connect_core` |
+| `libs/capture/` | Wayland Portal/PipeWire (zero-prompt `Registry.Register` + 10-bit HDR) & X11 capture, virtual displays, `InputCapture`+`libei` PCH, dual `/dev/uinput`, 44-symbol C ABI | `openpico_connect_core` |
+| `libs/vr/` | One Euro 31-bone hand tracking, eye tracking, built-in VRCFT OSC/OSCQuery, DP-VR (`wp_drm_lease_v1` / `VK_KHR_display` / AADT / 457-bit metadata), `SteamVrIpc`, `SteamVrManager` | `openpico_vr` |
+| `steamvr_driver/` | Clean-room OpenVR 2.x Linux Direct-Mode SteamVR driver (strictly 1 export: `HmdDriverFactory`) | `driver_openpico_linux.so` |
 | `daemons/server/` | Background streaming daemon (`openpico-server`) + read-only `ControlShimServer` | `openpico-server` |
 | `apps/desktop_shell/` | Native frameless `990×600` GTK3 + WebKitGTK-4.1 shell, tray, settings, orchestrator | `openpico-connect` |
 | `apps/cli/` | Headless CLI (`status`, `doctor --deep`, `optimize`, `connect`, `audio`, `logs export`) | `openpico-cli` |
@@ -75,7 +77,8 @@ Breaking any item below causes real-hardware regressions on **PICO Space Pro** (
    - `ps_common` vs `ps_rpc` has a `+1` enum shift on `DeviceType`, `SideType`, `DeviceTrackingOrigin`, and `SessionStateType`. Always convert through `openpico::common::cvt::*`; never cast raw ints across proto namespaces.
    - `proto/ps_rpc/pico_connect/desktop.proto` field `refresh_rate_khz` is legacy-named: real PICO Connect populates **raw Hz** (e.g. `90`), NOT mHz/kHz. Always normalize via `openpico/common/desktop_stream_params.h`.
 2. **Frozen Public ABIs:**
-   - `libopenpico_connect_core.so` exports strictly **44** `OPENPICO_CAPTURE_API` C symbols (`libs/capture/include/openpico/capture/pico_connect_core_c_api.h`). Do not break or add exports arbitrarily.
+   - `libopenpico_connect_core.so` exports strictly **44** `OPENPICO_CAPTURE_API` C symbols (`libs/capture/openpico_connect_core.version`). Do not break or add exports arbitrarily.
+   - `driver_openpico_linux.so` exports strictly **1** symbol (`HmdDriverFactory`, `steamvr_driver/driver_openpico_linux.version`).
    - Preload `window.apis` exposes strictly **111** upstream-compatible keys (`apps/desktop_shell/src/preload_script.cc`). Put Linux-specific extensions on `window.__OPENPICO_LINUX__` / `window.openpicoLinux`.
 3. **Single-Source Shared Contracts (`libs/common`):**
    - FPS normalization, 4K resolution clamping, 64-px codec alignment, audio mic percent-to-gain, and runtime dir resolution live in `libs/common/include/openpico/common/desktop_stream_params.h`.

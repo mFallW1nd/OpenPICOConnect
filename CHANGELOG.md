@@ -7,8 +7,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-### Fixed
+---
+
+## [2.0.0] — 2026-12-27
+
+### Added
+- **Clean-Room SteamVR Linux Direct-Mode PCVR & Full Tracking Engine (`libs/vr/`, `steamvr_driver/`):**
+  - Native OpenVR 2.x Linux Direct-Mode driver (`driver_openpico_linux.so`, strictly **1** exported dynamic symbol `HmdDriverFactory`), bundled with `driver.vrdrivermanifest` and `pico_controller_profile.json` across `.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`, and Nix packages.
+  - Lock-free `SteamVrIpc` (`AF_UNIX SOCK_SEQPACKET` + `SCM_RIGHTS` + `SO_PEERCRED` + 3-seal `memfd`) and atomic `SteamVrManager` (`openvrpaths.vrpath` native + Flatpak SteamVR discovery/registration).
+  - Real-time `OneEuroFilter` + 31-bone OpenXR/PICO `HandGestureEngine` (`0.51 µs/frame`) with steady-pinch hysteresis, grip curl, and left palm-up menu gesture, plus `EyeTrackingProcessor` and full `steamvr.proto` RPC/tracking/haptic/eye-frame routing in `openpico-server`.
+- **Built-in VRCFaceTracking (VRCFT) OSC 1.0 & OSCQuery Server (`libs/vr/`):**
+  - Zero-dependency loopback (`127.0.0.1:9000` / `:9001`) OSC 1.0 UDP + HTTP OSCQuery server mapping PICO eye & facial blendshapes to standard VRChat parameters (`3.59 µs/packet`, 46 params), controllable via `openpico-cli vrcft` and GUI Settings.
+- **PICO Space Pro DP-VR Direct Mode (`libs/vr/`):**
+  - VESA EDID 1.4 & DisplayID 1.3/2.0 HMD display detection, Wayland `wp_drm_lease_v1` + Vulkan `VK_KHR_display` probing, AADT/ET-AADT foveated packing math, and 457-bit DSC-resilient in-frame metadata codec (`0.24 µs/frame`).
+- **Full 10-Bit HDR10 PQ BT.2020 & AV1 Hardware Video Pipeline (`libs/media/video/`, `libs/capture/`):**
+  - End-to-end 10-bit HDR PipeWire capture (`ABGR_210LE`/`xBGR_210LE`/`ARGB_210LE`/`xRGB_210LE` + PQ preview tone-map), AVX2+F16C `ABGR2101010`/`ARGB2101010`/`RGBA16F` -> `P010` converters (`3.51 ms` 4K `2.55×`, `5.21 ms` 1080p scRGB PQ `4.34×`), NVENC HDR10 HEVC Main10 + NVENC AV1, AMD Mesa `radeonsi` VA-API HEVC Main10, and AV1 OBU parser — verified live via real `ffprobe` BT.2020/PQ + `ffmpeg` 10-bit pixel decode on both RTX 3060 NVENC and AMD RDNA VA-API.
+- **Multi-Compositor Wayland Virtual Displays & Native Wayland PCH (`libs/capture/`):**
+  - Real Wayland virtual displays (`xdg-desktop-portal` ScreenCast Virtual `SourceType=4`, Hyprland headless, Sway headless, X11 RandR) and native Wayland PCH edge-crossing input (`org.freedesktop.portal.InputCapture` v1/v2 + `libei-1.0` `ei_new_receiver` + `Ctrl+Alt+Esc` emergency escape).
+- **Legacy v10.6 Multi-Port Discovery, NixOS Flake/Module & Arch Release Pipeline:**
+  - Multi-port UDP discovery (`61537` / `61375` / `61735`) + automatic `kV20_6` / `kV10_6` headset generation detection.
+  - Clean-room Apache-2.0 `flake.nix` + `nix/{package,module}.nix` (`OPENPICO_USE_SYSTEM_DEPS`), and parallel 5-job GitHub Release CD building `.deb`, `.rpm`, Arch `.pkg.tar.zst`, `.tar.gz`, and `SHA256SUMS.txt`.
+- **Full-Stack CLI & Anti-Slop UI Integration (`apps/cli/`, `apps/desktop_shell/`, `ui/`):**
+  - New `openpico-cli` subcommands: `steamvr install|uninstall|status`, `vrcft status|test`, `dpvr probe|status`, `pch status`, and expanded `doctor --deep` probes.
+  - New `window.__OPENPICO_LINUX__` capabilities and Settings/Diagnostics controls (SteamVR Linux Driver one-click install/uninstall, VRCFT OSC, HDR10/AV1, DP-VR probe, Wayland PCH edge) while preserving strictly **111** `window.apis` keys and **`32.73 KiB`** built CSS (QG-6 `990×600@2x` Headless Chrome verified).
+
+### Fixed & Hardened (RSI-6 Full-Project Audit — `476` Automated Tests)
 - **Zero-Prompt Wayland ScreenCast Re-Authorization Across All Launch Modes (`PIT-IMPL-28`):** Register a dedicated long-lived private portal D-Bus connection via `org.freedesktop.host.portal.Registry.Register("openpico-connect", {})` before calling `ScreenCast`, and scope `portal_tokens.json` by effective portal `app_id` (`<app_id>::monitor_<id>` + `<app_id>::monitor`, with transparent legacy migration), eliminating repeat "Share Screen" prompts across desktop-icon, autostart, systemd, terminal launches, and reboots.
+- **ITU-T H.265 VUI Spec & AMD Mesa VA-API Main10 Fix (`PIT-IMPL-29`):** Removed spurious `vui_hrd_parameters_present_flag` bit when `vui_timing_info_present_flag == 0` in `BuildHevcSpsNal` and `RewriteHevcSpsVui` (verified 0 errors under `ffmpeg -bsf:v trace_headers`), and aligned VA-API HEVC Main10 buffer order (`VAEncSequenceParameterBufferHEVC` first), `VAEncMiscParameterHRD`, `rc.initial_qp = 0`, `cu_qp_delta_enabled_flag = 1`, and packed sequence headers.
+- **Zero-Leak Wayland `wp_drm_lease_v1` Cleanup (`PIT-IMPL-30`):** Destroyed `wp_drm_lease_device_v1` proxies after roundtrip `release()` and detached Wayland `user_data` pointers before scope exit (`0` bytes leaked under live Wayland LSan).
+- **Frozen ABI Linker Version Scripts (`PIT-IMPL-31`):** Added `libs/capture/openpico_connect_core.version` reducing `libopenpico_connect_core.so` exports from `20,651` internal symbols to strictly **`44`** C ABI symbols; verified `driver_openpico_linux.so` exports strictly **`1`** symbol (`HmdDriverFactory`) and `window.apis` exposes strictly **`111`** keys (moved `ipcRendererSend` to `window.openpicoLinux`).
+- **Concurrency, IPC & Security Hardening (RSI-6):**
+  - Unified single-source `common::ComputeDesktopFrameLayout` across `DesktopFrameIpc`, `SteamVrIpc`, and `openpico-server` (fixing 8-bpp `AB4H`/`XB4H` and semi-planar `P010` stride/buffer bounds), enforced 3-seal `memfd` + multi-FD flood defense, `O_NOFOLLOW` + 4 MiB cap on `openvrpaths.vrpath`, HTTP `413` + socket timeouts on VRCFT OSCQuery, held mouse button release + `libei` FD cleanup on `InputCapturePortal`, and compositor output allowlists on `VirtualDisplayManager`.
+  - Fixed `EnsureSteamVrIpcStarted()` AB-BA deadlock, `TransportSessionTcp3::TryRecoverFromNetworkError` lock-held callback, `ActiveConnectionId()` lock-order inversion, `StreamingServiceDaemon::Start()` `ControlShimServer` vs `running_` startup race, WebKit Promise leaks on dispatch error, and hostile/NaN/Inf VR tracking payloads — **447/447 C++ GTests** across Debug / Release / ASan+UBSan+LSan (`0` leaks) / TSan (`0` races) + **29/29 UI Vitest**.
 
 ---
 

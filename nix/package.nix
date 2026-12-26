@@ -45,7 +45,7 @@
   xsel,
   zlib,
   src ? ../.,
-  version ? "1.0.0",
+  version ? "2.0.0",
   doCheck ? false,
   # Optional prebuilt ui/dist path; when null, builds UI via pnpm.fetchDeps + pnpm.configHook.
   uiDist ? null,

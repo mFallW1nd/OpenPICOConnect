@@ -178,3 +178,32 @@ RSI-5 eliminates Ubuntu/GNOME/GCC-only assumptions across capture, desktop shell
 | **Multi-Distro GPU & PipeWire (`libs/media/{video,audio}`, `#448`, `#449`)** | Added NixOS/multi-distro NVENC/CUDA dynamic library fallback chain + env overrides (`OPENPICO_NVENC_LIB`/`OPENPICO_CUDA_LIB`), silenced `libva` stderr chatter on hybrid GPUs, codec-aware VA-API render node selection, PipeWire `0.3.48–1.4+` (`PW_CHECK_VERSION(0,3,50)` + `<0.3.64` `node.target`) & WirePlumber `0.4–0.5` metadata compatibility, plus Clang 18+ / `aarch64` scalar parity tests | `41/41` video + `45/45` audio PASS (incl. scalar-only & no-VAAPI/no-PipeWire compiles) |
 | **Cross-Distro `udev` & `uinput` Autoload (`packaging/`, `#450`)** | Removed Debian-only `GROUP="plugdev"` from all 30 USB rules in `packaging/udev/99-pico-vr.rules` in favor of universal `MODE="0660", TAG+="uaccess"` (preserving `GROUP="input", TAG+="uaccess"` on `/dev/uinput`); added `packaging/modules-load/openpico-uinput.conf` installed to `lib/modules-load.d`; updated `debian/postinst`, `rpm/postinst.sh`, and `install-system-integration.sh` to safely `modprobe uinput` and guard `systemctl --user` behind `/run/systemd/system` | `udevadm verify` exit 0 + `bash -n` + `sh -n` |
 | **Native `.rpm`, Arch `PKGBUILD`, `install-deps.sh` & Multi-Distro/Clang CI (`packaging/`, `.github/`, `#450`)** | Added complete `CPACK_RPM_*` configuration (`Apache-2.0`, FHS dir exclusions, RPM scripts), Apache-2.0 `packaging/arch/PKGBUILD`, universal `packaging/scripts/install-deps.sh` (`apt`/`dnf`/`pacman`/`zypper`); audited `cmake/CompilerWarnings.cmake` for Clang 18+; expanded `.github/workflows/ci.yml` with **Clang 18 Debug + CTest** and **`container: fedora:41` Release + CTest + smoke + CPack `.rpm`**; upgraded `.github/workflows/release.yml` to build & publish `.deb`, `.rpm`, `.tar.gz`, and unified `SHA256SUMS.txt` | `./scripts/ci.sh --full` **16/16 PASS** (`405/405` tests), local `1.0.0` `.deb` (`9.4M`) + `.rpm` (`5.2M`) + `.tar.gz` (`9.4M`) verified |
+
+---
+
+## 9. RSI Iteration 6 — SteamVR PCVR, HDR10/AV1, Wayland Virtual Displays/PCH & Full-Repo Security/ABI Hardening (`v2.0.0`)
+
+Following the Wave 1 + Wave 2 expansion into full SteamVR Linux Direct-Mode PCVR (`libs/vr`, `steamvr_driver`), built-in VRCFT OSC/OSCQuery, DP-VR Direct Mode, 10-bit HDR10 PQ BT.2020 + NVENC AV1 + AMD VA-API Main10, multi-compositor Wayland virtual displays + native `InputCapture`/`libei` PCH, v10.6 multi-port discovery, NixOS flake/module, and parallel Arch `.pkg.tar.zst` release CI, RSI-6 audited the **entire repository** across 3 parallel tracks and pushed automated verification to **`476` tests** (**`447` C++ GTests** × 4 presets `Debug`/`Release`/`ASan+UBSan+LSan`/`TSan` + **`29` UI Vitest**, **`32.73 KiB`** built CSS, strictly **`44`** / **`1`** ABI exports, strictly **`111`** `window.apis` keys, `0` leaks, `0` data races):
+
+### 9.1 v2.0.0 Release `-O3` Microbenchmarks (`openpico_perf_bench`)
+
+| Benchmark | Mean Latency | Throughput | Notes |
+|---|---:|---:|---|
+| `hdr.abgr2101010_to_p010_avx2` (`3840×2160`) | **`3.51 ms/frame`** | **`2,361.6 MPix/s`** | **2.55×** vs scalar (`8.96 ms`), bit-exact checksum |
+| `hdr.rgba16f_to_p010_pq_avx2` (`1920×1080`) | **`5.22 ms/frame`** | **`397.6 MPix/s`** | **4.34×** vs scalar (`22.62 ms`), AVX2+F16C |
+| `vr.one_euro_plus_31bone_hand` | **`0.51 µs/frame`** | **`1.96M frames/s`** | `OneEuroFilterPose` + 31-bone `HandGestureEngine` |
+| `vr.eye_tracking_plus_vrcft_osc` | **`3.59 µs/packet`** | **`278.9k packets/s`** | 46 VRCFT params + 2,428-byte OSC 1.0 bundle |
+| `vr.dpvr_457bit_encode_decode` | **`0.24 µs/frame`** | **`4.25M frames/s`** | 457-bit DSC-resilient metadata round-trip |
+| `vr.dpvr_457bit_sentinel_bgra_rw` | **`1.95 µs/frame`** | **`513.0k frames/s`** | Full 5,176 px stereo sentinel-row BGRA write+read |
+
+### 9.2 High-Impact Full-Repo Defects Caught & Eliminated in RSI-6
+
+| Area | Root Cause Found | Permanent Fix & Verification |
+|---|---|---|
+| **C ABI Hygiene (`PIT-IMPL-31`)** | `libopenpico_connect_core.so` exported `20,651` internal C++/Protobuf/Boost symbols without a linker script | Added `libs/capture/openpico_connect_core.version` -> strictly **`44`** exports; verified `driver_openpico_linux.so` exports strictly **`1`** (`HmdDriverFactory`) |
+| **Preload ABI Parity** | `preload_script.cc` exposed a 112th key (`ipcRendererSend`) on `window.apis` | Moved `ipcRendererSend` to `window.openpicoLinux` + explicit `EXPECT_EQ(apis_key_count, 111U)` |
+| **Wayland DRM Lease (`PIT-IMPL-30`)** | `wp_drm_lease_device_v1_release()` leaked 192 B `wl_proxy` + stack `user_data` UAF window | Destroy proxies after roundtrip + detach `user_data`; live Wayland LSan **0 bytes leaked** (removed temporary LSan suppression) |
+| **HEVC VUI & VA-API Main10 (`PIT-IMPL-29`)** | Spurious `vui_hrd_parameters_present_flag` bit + VA-API RC/HRD/`cu_qp_delta` mismatch | Spec-exact VUI verified 0 errors under `ffmpeg -bsf:v trace_headers` + live 10-bit pixel decode PASS on both RTX 3060 NVENC & AMD `radeonsi` VA-API |
+| **10-bit/FP16 Frame IPC Bounds** | `DesktopFrameIpc` & `SteamVrIpc` hardcoded 4 bpp, risking 2× OOB on 8-bpp `AB4H` & rejecting `P010` | Unified single-source `common::ComputeDesktopFrameLayout` across `DesktopFrameIpc`, `SteamVrIpc`, and `openpico-server` with 3-seal `memfd` enforcement |
+| **Daemon Deadlocks & Startup Race** | AB-BA deadlock in `EnsureSteamVrIpcStarted()`, lock-held `OnRecovering`, `ActiveConnectionId` inversion, `ControlShimServer` bound before `running_=true` | Refactored stop-outside-lock & atomic `running_` publish before `ControlShimServer::Start()`; **447/447** TSan (`0` races) & ASan+UBSan (`0` leaks) |
+| **Hostile Input & Symlink Hardening** | Unbounded VR payloads/NaNs, `openvrpaths.vrpath` symlinks, WebKit Promise leaks, Sway/Hyprland output injection, `libei` FD leak on error | Added `O_NOFOLLOW` + 4 MiB caps, HTTP `413`/timeouts, compositor allowlists, NaN/Inf/count clamps, `UniqueFd` RAII, and `scripts/lint.sh` coverage for `steamvr_driver/` + `nix/` |

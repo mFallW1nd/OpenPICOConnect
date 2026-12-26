@@ -4,7 +4,7 @@
 # Update checksums before AUR upload: updpkgsums
 
 pkgname=openpicoconnect
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc='Native Linux client and streaming daemon for PICO Connect (v20.6.7 & v10.6 wire-compatible)'
 arch=('x86_64')

@@ -7,7 +7,7 @@
 namespace openpico::shell {
 
 inline constexpr std::string_view kAppVersion = "20.6.7";
-inline constexpr std::string_view kProjectVersion = "1.0.0";
+inline constexpr std::string_view kProjectVersion = "2.0.0";
 inline constexpr int32_t kAppVersionCode = 10;
 
 inline constexpr std::string_view kProtocolScheme = "openpico";

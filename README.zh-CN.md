@@ -5,8 +5,8 @@
 <h1 align="center">OpenPICOConnect</h1>
 
 <p align="center">
-  <strong>专为 PICO Space Pro 打造的原生 Linux 客户端与串流守护进程</strong><br />
-  4K@90fps 桌面串流、PipeWire 双向音频与 Smart Type 键鼠反控 —— Wi-Fi 与 USB 直连，100% 协议兼容头显原装 PICO 互联（同时兼容 PICO 4 Ultra / PICO 4 / PICO Neo3）。
+  <strong>专为 PICO Space Pro 打造的原生 Linux 客户端、串流守护进程与 SteamVR 驱动</strong><br />
+  4K@90fps HDR10/AV1 桌面与 SteamVR PCVR 串流、内置 VRCFT 面捕 OSC、DP-VR 直连、PipeWire 双向音频与 Wayland Smart Type/跨屏反控 —— 100% 协议兼容头显原装 PICO 互联（v20.6.7 与 v10.6，同时兼容 PICO 4 Ultra / PICO 4 / PICO Neo3）。
 </p>
 
 <p align="center">
@@ -18,9 +18,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
-  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
-  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
-  <img src="https://img.shields.io/badge/Tests-407%20Passing-08CB6D.svg" alt="Tests: 407 Passing" />
+  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7%20%2F%20v10.6-529DFF.svg" alt="Protocol: PICO Connect v20.6.7 / v10.6" />
+  <img src="https://img.shields.io/badge/Packages-.deb%20%2F%20.rpm%20%2F%20Arch%20%2F%20Nix-282828.svg" alt="Packages: .deb / .rpm / Arch / Nix" />
+  <img src="https://img.shields.io/badge/Tests-476%20Passing-08CB6D.svg" alt="Tests: 476 Passing" />
 </p>
 
 ---
@@ -67,9 +67,10 @@
 |---|---|---|
 | **头显端兼容性** | 头显原装 PICO 互联 | **100% 兼容头显原装 PICO 互联**（零侧载、零 Root、开箱即连） |
 | **Linux 平台支持** | 无官方支持 | **原生 Linux**（Wayland 优先 + X11 回退、`systemd --user`、`udev`） |
-| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb` / `.rpm` / Arch `PKGBUILD`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `32.61 KiB`**，零 Electron） |
-| **4K 硬件编码** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC**（RTX 3060 实测 4K HEVC **`7.69 ms` / 130 FPS**、HEVC 10-bit `7.81 ms`）+ **AMD/Intel VA-API** + BT.709 全范围 VUI + 250 ms VBV 与 Spatial AQ |
-| **Wayland 采屏与反控** | 不适用 | **GNOME ScreenCast v5 + PipeWire** + 零拷贝 `memfd` 跨进程通道 + **双 `/dev/uinput` Smart Type 键鼠反控** + `wl-clipboard` |
+| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~11 MB` 原生 `.deb` / `.rpm` / Arch `.pkg.tar.zst` / NixOS Flake**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `32.73 KiB`**，零 Electron） |
+| **SteamVR PCVR 与全套追踪** | 仅 Windows SteamVR 驱动 | **原生 Linux OpenVR 2.x Direct-Mode 驱动**（`driver_openpico_linux.so`）+ One Euro 31 骨手势追踪 + **内置 VRCFaceTracking OSC/OSCQuery** + **DP-VR 直连模式**（`wp_drm_lease_v1` / `VK_KHR_display` / AADT） |
+| **4K HDR10 与 AV1 硬件编码** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC**（RTX 3060 实测 4K HEVC **`7.69 ms` / 130 FPS**、HDR10 HEVC Main10 与 NVENC AV1）+ **AMD/Intel VA-API**（H.264 / HEVC Main10）+ AVX2 10-bit PQ BT.2020（4K `3.51 ms`） |
+| **Wayland 采屏、虚拟屏与反控** | 不适用 | **免重复弹窗 ScreenCast v5**（`Registry.Register`）+ 10-bit HDR PipeWire + **多合成器 Wayland 虚拟屏**（`SourceType=4` / Hyprland / Sway）+ **双 `/dev/uinput` Smart Type** + **原生 Wayland 跨屏反控 PCH**（`InputCapture` + `libei`） |
 | **虚拟音频** | CoreAudio HAL / Windows 驱动 | **纯用户态 PipeWire** 48 kHz 虚拟扬声器与麦克风（完整支持 `头显`/`电脑`/`同时输出`）+ 崩溃自动恢复默认设备 |
 | **硬件一键调优** | 手动摸索参数 | **一键最佳配置**（`openpico-cli optimize` 与 GUI 弹窗），实测 GPU/显存/编码器/网络/头显自动给出最佳档位 |
 | **Clash / 代理 / TUN 兼容** | 开启 TUN 后常导致局域网搜不到电脑 | **定向子网广播**（如 `192.168.1.255:61537`）自动绕过 Clash / FlClash / Mihomo / WireGuard 策略路由黑洞 |
@@ -83,7 +84,7 @@
 |---|---|---|
 | **PICO Space Pro（`swan`）** | **核心目标 — 真机实测通过** | 已在 Ubuntu Wayland + RTX 3060 + PipeWire + 双 `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit 完整真机验证（原装 PICO 互联 `v20.6.7`） |
 | **其他 PICO 头显** | 协议兼容 | **PICO 4 Ultra**、**PICO 4**、**PICO Neo3**（兼容原装 PICO 互联 `v20.6.x` 协议） |
-| **Linux 发行版** | 原生安装包与源码 | **Ubuntu 22.04–26.04**、**Debian 12/13**（`.deb`）、**Fedora 40–43**、**openSUSE Tumbleweed**（`.rpm`，Fedora 41 CI 验证）、**Arch / CachyOS / SteamOS**（[`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)）、**NixOS**（源码构建） |
+| **Linux 发行版** | 原生安装包与 Flake | **Ubuntu 22.04–26.04**、**Debian 12/13**（`.deb`）、**Fedora 40–43**、**openSUSE Tumbleweed**（`.rpm`）、**Arch / CachyOS / SteamOS**（`.pkg.tar.zst` 与 [`PKGBUILD`](packaging/arch/PKGBUILD)）、**NixOS**（[`flake.nix`](flake.nix) 与 `nix/module.nix`） |
 | **桌面合成器与显示栈** | 实测通过 / 支持 | **GNOME Wayland**（Ubuntu 26.04 / GNOME 49 真机实测通过）、**KDE Plasma 6**、**Hyprland**、**Sway / wlroots**、**COSMIC**、**X11**（`XShm` / `XRandR` / `XTest`） |
 | **显卡与硬件编码** | 实测通过 | **NVIDIA**（NVENC H.264 / HEVC 8-bit &amp; 10-bit / Ada+ AV1，运行时 `dlopen` 加载，RTX 3060 实测通过）、**AMD**（VA-API H.264 / HEVC，RDNA/VCN 实测通过）、**Intel**（VA-API） |
 | **音频与输入栈** | 实测通过 | **PipeWire + WirePlumber**（48 kHz 立体声 S16LE 虚拟扬声器与麦克风）· **双 `/dev/uinput`**（全发行版通用 `uaccess` + `modules-load.d`）/ **`libei`** / **`XTest`** |
@@ -97,8 +98,8 @@
 从 [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) 下载最新 `openpicoconnect_*.deb`：
 
 ```bash
-# 1. 安装守护进程、CLI、桌面端、通用 uaccess udev 规则、uinput 自动加载配置与 systemd 用户服务
-sudo apt install ./openpicoconnect_1.0.0_amd64.deb
+# 1. 安装守护进程、CLI、桌面端、SteamVR 驱动、通用 uaccess udev 规则、uinput 自动加载与 systemd 服务
+sudo apt install ./openpicoconnect_2.0.0_amd64.deb
 
 # 2. 运行硬件与编码管线深度自检（含实时 NVENC/VA-API 强制 IDR -> ffmpeg 解码校验与 VPN 路由检测）
 openpico-cli doctor --deep
@@ -118,10 +119,10 @@ openpico-connect
 
 ```bash
 # Fedora 40-43
-sudo dnf install ./openpicoconnect-1.0.0-1.x86_64.rpm
+sudo dnf install ./openpicoconnect-2.0.0-1.x86_64.rpm
 
 # openSUSE Tumbleweed
-sudo zypper install --allow-unsigned-rpm ./openpicoconnect-1.0.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./openpicoconnect-2.0.0-1.x86_64.rpm
 
 # 自检并启动服务与客户端
 openpico-cli doctor --deep

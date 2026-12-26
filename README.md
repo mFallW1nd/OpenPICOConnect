@@ -5,8 +5,8 @@
 <h1 align="center">OpenPICOConnect</h1>
 
 <p align="center">
-  <strong>Native Linux client &amp; daemon for PICO Space Pro</strong><br />
-  4K@90fps desktop streaming, PipeWire audio &amp; Smart Type input over Wi-Fi &amp; USB — 100% wire-compatible with stock PICO Connect (also compatible with PICO 4 Ultra / PICO 4 / PICO Neo3).
+  <strong>Native Linux client, daemon &amp; SteamVR driver for PICO Space Pro</strong><br />
+  4K@90fps HDR10/AV1 desktop &amp; SteamVR PCVR streaming, built-in VRCFT OSC, DP-VR direct mode, PipeWire audio &amp; Wayland Smart Type/PCH — 100% wire-compatible with stock PICO Connect (v20.6.7 &amp; v10.6; also compatible with PICO 4 Ultra / PICO 4 / PICO Neo3).
 </p>
 
 <p align="center">
@@ -18,9 +18,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
-  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
-  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
-  <img src="https://img.shields.io/badge/Tests-407%20Passing-08CB6D.svg" alt="Tests: 407 Passing" />
+  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7%20%2F%20v10.6-529DFF.svg" alt="Protocol: PICO Connect v20.6.7 / v10.6" />
+  <img src="https://img.shields.io/badge/Packages-.deb%20%2F%20.rpm%20%2F%20Arch%20%2F%20Nix-282828.svg" alt="Packages: .deb / .rpm / Arch / Nix" />
+  <img src="https://img.shields.io/badge/Tests-476%20Passing-08CB6D.svg" alt="Tests: 476 Passing" />
 </p>
 
 ---
@@ -67,9 +67,10 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 |---|---|---|
 | **Headset Compatibility** | Stock PICO Connect headset app | **Stock PICO Connect headset app** (zero sideloading, zero root, zero ADB hacks) |
 | **Linux Support** | None | **Native Linux** (Wayland-first + X11 fallback, `systemd --user`, `udev`) |
-| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb` / `.rpm` / Arch `PKGBUILD`** (GTK3 + WebKitGTK-4.1, pure React 18, **`32.61 KiB` CSS**, zero Electron) |
-| **4K Hardware Encoding** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC** (`7.69 ms` 4K HEVC = **130 FPS**, `7.81 ms` HEVC 10-bit on RTX 3060) + **AMD/Intel VA-API** + BT.709 Full-Range VUI + 250 ms VBV &amp; Spatial AQ |
-| **Wayland Capture &amp; Input** | N/A | **GNOME ScreenCast v5 + PipeWire** + zero-copy `memfd` IPC + **dual `/dev/uinput` Smart Type** + `wl-clipboard` |
+| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~11 MB` native `.deb` / `.rpm` / Arch `.pkg.tar.zst` / NixOS Flake** (GTK3 + WebKitGTK-4.1, pure React 18, **`32.73 KiB` CSS**, zero Electron) |
+| **SteamVR PCVR &amp; Tracking** | Windows-only SteamVR driver | **Native Linux OpenVR 2.x Direct-Mode driver** (`driver_openpico_linux.so`) + One Euro 31-bone hand tracking + **built-in VRCFaceTracking OSC/OSCQuery** + **DP-VR Direct Mode** (`wp_drm_lease_v1` / `VK_KHR_display` / AADT) |
+| **4K HDR10 &amp; AV1 Encoding** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC** (`7.69 ms` 4K HEVC = **130 FPS**, HDR10 HEVC Main10 + NVENC AV1) + **AMD/Intel VA-API** (H.264 / HEVC Main10) + AVX2 10-bit PQ BT.2020 (`3.51 ms` 4K) |
+| **Wayland Capture, Virtual Displays &amp; Input** | N/A | **Zero-prompt ScreenCast v5** (`Registry.Register`) + PipeWire 10-bit HDR + **Wayland Virtual Displays** (`SourceType=4` / Hyprland / Sway) + **dual `/dev/uinput` Smart Type** + **Native Wayland PCH** (`InputCapture` + `libei`) |
 | **Virtual Audio** | CoreAudio HAL / Windows driver | **Userspace PipeWire** 48 kHz virtual speaker &amp; mic (`hmd`/`pc`/`both` `.monitor`) + crash-safe default restore |
 | **One-Click Tuning** | Manual preset selection | **Hardware Auto-Optimize** (`openpico-cli optimize` &amp; GUI modal) grounded in live GPU/VRAM/encoder/LAN/HMD probes |
 | **VPN / Clash Compatibility** | Broadcast often lost on TUN VPNs | **Directed subnet LAN broadcasts** (`192.168.x.255:61537`) bypass Clash / Mihomo / WireGuard TUN policy routes |
@@ -83,7 +84,7 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 |---|---|---|
 | **PICO Space Pro (`swan`)** | **Primary Target — Live Verified** | Verified live on Ubuntu Wayland + RTX 3060 + PipeWire + Dual `/dev/uinput` Smart Type + 4K@90fps HEVC 10-bit (stock PICO Connect `v20.6.7`) |
 | **Other PICO Headsets** | Protocol-Compatible | **PICO 4 Ultra**, **PICO 4**, **PICO Neo3** (stock PICO Connect `v20.6.x` wire protocol) |
-| **Linux Distros** | Native Packages &amp; Source | **Ubuntu 22.04–26.04** &amp; **Debian 12/13** (`.deb`), **Fedora 40–43** &amp; **openSUSE Tumbleweed** (`.rpm`, Fedora 41 CI-verified), **Arch / CachyOS / SteamOS** ([`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)), **NixOS** (source build) |
+| **Linux Distros** | Native Packages &amp; Flake | **Ubuntu 22.04–26.04** &amp; **Debian 12/13** (`.deb`), **Fedora 40–43** &amp; **openSUSE Tumbleweed** (`.rpm`), **Arch / CachyOS / SteamOS** (`.pkg.tar.zst` &amp; [`PKGBUILD`](packaging/arch/PKGBUILD)), **NixOS** ([`flake.nix`](flake.nix) &amp; `nix/module.nix`) |
 | **Compositors &amp; Display** | Live Verified / Supported | **GNOME Wayland** (live-verified on GNOME 49 / Ubuntu 26.04), **KDE Plasma 6**, **Hyprland**, **Sway / wlroots**, **COSMIC**, **X11** (`XShm` / `XRandR` / `XTest`) |
 | **GPUs &amp; Encoders** | Live Verified | **NVIDIA** (NVENC H.264 / HEVC 8-bit &amp; 10-bit / AV1 on Ada+ via runtime `dlopen`, verified on RTX 3060), **AMD** (VA-API H.264 / HEVC, verified on RDNA/VCN), **Intel** (VA-API) |
 | **Audio &amp; Input** | Live Verified | **PipeWire + WirePlumber** (48 kHz stereo S16LE virtual speaker &amp; mic) · **Dual `/dev/uinput`** (cross-distro `uaccess` + `modules-load.d`) / **`libei`** / **`XTest`** |
@@ -97,8 +98,8 @@ PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is 
 Download the latest `openpicoconnect_*.deb` from [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases):
 
 ```bash
-# 1. Install daemon, CLI, desktop app, udev uaccess rules, uinput module autoload & systemd user unit
-sudo apt install ./openpicoconnect_1.0.0_amd64.deb
+# 1. Install daemon, CLI, desktop app, SteamVR driver, udev uaccess rules, uinput autoload & systemd unit
+sudo apt install ./openpicoconnect_2.0.0_amd64.deb
 
 # 2. Verify GPU encoding, Wayland/PipeWire, clipboard, udev & VPN routing (with live ffmpeg pixel decode)
 openpico-cli doctor --deep
@@ -118,10 +119,10 @@ Download the latest `openpicoconnect-*.rpm` from [GitHub Releases](https://githu
 
 ```bash
 # Fedora 40-43
-sudo dnf install ./openpicoconnect-1.0.0-1.x86_64.rpm
+sudo dnf install ./openpicoconnect-2.0.0-1.x86_64.rpm
 
 # openSUSE Tumbleweed
-sudo zypper install --allow-unsigned-rpm ./openpicoconnect-1.0.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./openpicoconnect-2.0.0-1.x86_64.rpm
 
 # Verify, optimize, and launch
 openpico-cli doctor --deep

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   OpenPICOConnect
-  VERSION 1.0.0
+  VERSION 2.0.0
   DESCRIPTION "Open-source, wire-compatible Linux host for PICO Connect"
   LANGUAGES C CXX
 )

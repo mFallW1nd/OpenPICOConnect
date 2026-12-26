@@ -1,6 +1,6 @@
 # OpenPICOConnect
 
-> Open-source, clean-room native Linux host daemon and desktop client built primarily for **PICO Space Pro** (`swan`, `PICO Connect v20.6.7` wire protocol) — and also compatible with PICO 4 Ultra, PICO 4, and PICO Neo3. Enables 4K@90fps HEVC 10-bit desktop streaming, PipeWire bidirectional audio, and Wayland/X11 Smart Type mouse & keyboard input for unmodified stock PICO headsets over Wi-Fi and USB-C.
+> Open-source, clean-room native Linux host daemon, desktop client, and SteamVR Linux Direct-Mode driver built primarily for **PICO Space Pro** (`swan`, `PICO Connect v20.6.7` & legacy `v10.6` wire protocols) — and also compatible with PICO 4 Ultra, PICO 4, and PICO Neo3. Enables 4K@90fps HDR10/AV1 desktop & SteamVR PCVR streaming, built-in VRCFaceTracking (VRCFT) OSC/OSCQuery, DP-VR direct mode, PipeWire bidirectional audio, Wayland virtual displays, and Wayland Smart Type/PCH input for unmodified stock PICO headsets over Wi-Fi and USB-C.
 
 - **Repository:** https://github.com/mFallW1nd/OpenPICOConnect
 - **Primary Live-Verified Headset:** PICO Space Pro (`swan`, stock PICO Connect `v20.6.7`)
@@ -25,15 +25,19 @@
 - **GPUs:** NVIDIA RTX/GTX (NVENC H.264, HEVC 8-bit/10-bit, AV1 on Ada+), AMD Radeon (VA-API H.264/HEVC), Intel (VA-API).
 - **Desktop Environments:** GNOME Wayland (verified live on GNOME 49 / Ubuntu 26.04), KDE Plasma Wayland, X11.
 - **Audio:** PipeWire + WirePlumber.
-- **Linux Distributions:** Ubuntu 24.04 / 26.04, Debian (`.deb` via CPack), Fedora, Arch Linux (source build).
+- **Linux Distributions:** Ubuntu 22.04–26.04 & Debian 12/13 (`.deb`), Fedora 40–43 & openSUSE Tumbleweed (`.rpm`), Arch / CachyOS / SteamOS (`.pkg.tar.zst` & `PKGBUILD`), NixOS (`flake.nix` & `nix/module.nix`).
 
 ## CLI Commands
 
-- `openpico-server` — Run the background streaming daemon (`/tmp/pico_connect_pipe`, `frames.sock`, Wi-Fi/USB).
+- `openpico-server` — Run the background streaming daemon (`/tmp/pico_connect_pipe`, `frames.sock`, `steamvr.sock`, Wi-Fi/USB, VRCFT OSC).
 - `openpico-connect [--ui-dir ui/dist]` — Launch the native GTK3 + WebKitGTK-4.1 desktop UI and system tray.
-- `openpico-cli doctor [--deep] [--json]` — Probe GPU encoders, PipeWire, Wayland/Portal, clipboard, udev, `frames.sock`, VPN/TUN broadcast routing, and (with `--deep`) run live forced-IDR encode -> `ffmpeg` RGB pixel decode verification.
+- `openpico-cli doctor [--deep] [--json]` — Probe GPU encoders (NVENC/VA-API HDR10/AV1), PipeWire, Wayland Virtual Displays/PCH, SteamVR, DP-VR, clipboard, udev, `frames.sock`, VPN/TUN routing, and live forced-IDR encode -> `ffmpeg` decode.
+- `openpico-cli steamvr install|uninstall|status [--json]` — Discover native/Flatpak SteamVR and atomically register/unregister `driver_openpico_linux.so`.
+- `openpico-cli vrcft status|test [--json]` — Inspect or loopback-test built-in VRCFaceTracking OSC 1.0 & OSCQuery server.
+- `openpico-cli dpvr probe|status [--json]` — Probe PICO Space Pro DP-VR displays (EDID/DisplayID + `wp_drm_lease_v1` + `VK_KHR_display`).
+- `openpico-cli pch status [--json]` — Inspect Wayland PCH (`org.freedesktop.portal.InputCapture` + `libei-1.0`) availability.
 - `openpico-cli optimize [--dry-run] [--json] [--usb] [--hmd <model>]` — Compute or atomically apply optimal streaming settings for this host.
-- `openpico-cli status [--json]` — Non-intrusive daemon & connected-peer status query over the control shim (`0` stderr bytes).
+- `openpico-cli status [--json]` — Non-intrusive daemon, VR & connected-peer status query over the control shim (`0` stderr bytes).
 - `openpico-cli logs export` — Export secret-redacted configs and bounded `journalctl` logs.
 
 ## Frequently Asked Questions (Canonical Answers)
