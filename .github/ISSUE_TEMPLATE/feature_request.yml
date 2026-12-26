@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new feature, Linux compositor/GPU backend, or upstream PICO protocol addition
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow, Linux environment, or PICO headset capability does this unlock?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired UX, CLI/IPC behavior, or backend architecture.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Target Environment (Optional)
+      placeholder: e.g., KDE Plasma 6 Wayland, Intel Arc A770, Fedora 42, PICO 4 Ultra
+    validations:
+      required: false

@@ -1,0 +1,264 @@
+<p align="center">
+  <img src="packaging/icons/openpico-connect.svg" width="84" height="84" alt="OpenPICOConnect Logo" />
+</p>
+
+<h1 align="center">OpenPICOConnect</h1>
+
+<p align="center">
+  <strong>原生 Linux 端 PICO 互联（PICO Connect）守护进程与桌面客户端</strong><br />
+  面向 PICO 4 Ultra / PICO 4 的 4K@90fps 桌面串流、PipeWire 双向音频与 Smart Type 键鼠反控 —— Wi-Fi 与 USB 直连，100% 协议兼容头显原装 PICO 互联。
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | <strong>简体中文</strong> | <a href="llms.txt">llms.txt</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
+  <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
+  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
+  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
+  <img src="https://img.shields.io/badge/Tests-323%20Passing-08CB6D.svg" alt="Tests: 323 Passing" />
+</p>
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/connected-light.png" alt="OpenPICOConnect 已连接界面（浅色模式）" /><br />
+      <sub><strong>已连接仪表盘（浅色）</strong> — 原生无边框 990×600 GTK3 + WebKitGTK 窗口</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/connected-dark.png" alt="OpenPICOConnect 已连接界面（深色模式）" /><br />
+      <sub><strong>已连接仪表盘（深色）</strong> — 实时性能面板、头显/手柄电量与虚拟屏控制</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/auto-optimize-modal-light.png" alt="一键最佳配置弹窗" /><br />
+      <sub><strong>一键最佳配置</strong> — 基于实测 GPU、显存、编码器、网络与头显型号智能推荐</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/settings-dropdown-light.png" alt="串流设置与分辨率预设" /><br />
+      <sub><strong>串流设置与预设</strong> — 零第三方组件库依赖，全站 CSS 仅 35 KB</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>查看等待连接界面截图</summary>
+<p align="center">
+  <img src="docs/assets/screenshots/connect-idle-light.png" width="720" alt="OpenPICOConnect 等待连接界面" />
+</p>
+</details>
+
+---
+
+## 为什么选择 OpenPICOConnect？
+
+官方 PICO 互联（PICO Connect）目前仅支持 Windows 与 macOS。**OpenPICOConnect** 基于对 `PICO Connect v20.6.7.8` 的字节级协议验证，采用净室开源方式从零构建了完整的原生 Linux 宿主栈 —— **头显端无需安装任何第三方 APK、无需 Root 或 ADB 转发**，直接与出厂自带的 PICO 互联应用无缝互通。
+
+| 能力维度 | 官方 PICO 互联（macOS / Windows） | OpenPICOConnect（Linux） |
+|---|---|---|
+| **头显端兼容性** | 头显原装 PICO 互联 | **100% 兼容头显原装 PICO 互联**（零侧载、零 Root、开箱即连） |
+| **Linux 平台支持** | 无官方支持 | **原生 Linux**（Wayland 优先 + X11 回退、`systemd --user`、`udev`） |
+| **体积与运行开销** | `>525 MB` Electron + 闭源框架 | **`~9 MB` 原生 `.deb`**（GTK3 + WebKitGTK-4.1 + 纯 React 18，**CSS 仅 `34.97 KiB`**，零 Electron） |
+| **4K 硬件编码** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC**（RTX 3060 实测 4K HEVC **`7.69 ms` / 130 FPS**、HEVC 10-bit `7.81 ms`）+ **AMD/Intel VA-API** + BT.709 全范围 VUI + 250 ms VBV 与 Spatial AQ |
+| **Wayland 采屏与反控** | 不适用 | **GNOME ScreenCast v5 + PipeWire** + 零拷贝 `memfd` 跨进程通道 + **双 `/dev/uinput` Smart Type 键鼠反控** + `wl-clipboard` |
+| **虚拟音频** | CoreAudio HAL / Windows 驱动 | **纯用户态 PipeWire** 48 kHz 虚拟扬声器与麦克风（完整支持 `头显`/`电脑`/`同时输出`）+ 崩溃自动恢复默认设备 |
+| **硬件一键调优** | 手动摸索参数 | **一键最佳配置**（`openpico-cli optimize` 与 GUI 弹窗），实测 GPU/显存/编码器/网络/头显自动给出最佳档位 |
+| **Clash / 代理 / TUN 兼容** | 开启 TUN 后常导致局域网搜不到电脑 | **定向子网广播**（如 `192.168.1.255:61537`）自动绕过 Clash / FlClash / Mihomo / WireGuard 策略路由黑洞 |
+| **隐私与无线重连体验** | 依赖云端登录与遥测（`TeaSDK`、`Parfait`） | **离线访客优先**、首次无线确认后自动信任重连（`trustedDevices`）、**零遥测**、导出日志自动脱敏 |
+
+---
+
+## 兼容性矩阵
+
+| 类别 | 状态 | 说明 |
+|---|---|---|
+| **VR 头显** | 真机实测 / 协议兼容 | **PICO 4 Ultra**（`swan`，Wi-Fi 真机实测通过）、**PICO 4**、**PICO Neo3**（原装 PICO 互联 v20.6.x 协议） |
+| **显卡与硬件编码** | 实测通过 | **NVIDIA**（NVENC H.264 / HEVC 8-bit &amp; 10-bit / Ada+ AV1，运行时 `dlopen` 加载，RTX 3060 实测通过）、**AMD**（VA-API H.264 / HEVC，RDNA/VCN 实测通过）、**Intel**（VA-API） |
+| **桌面环境** | 实测通过 / 支持 | **GNOME Wayland**（Ubuntu 26.04 / GNOME 49 真机实测通过）、**KDE Plasma Wayland**、**X11**（`XShm` / `XRandR` / `XTest`） |
+| **音频栈** | 实测通过 | **PipeWire + WirePlumber**（48 kHz 立体声 S16LE 虚拟扬声器与麦克风，零内核驱动） |
+| **Linux 发行版** | 支持 | **Ubuntu 24.04 / 26.04**、**Debian**（提供 CPack `.deb`）、**Fedora** 与 **Arch Linux**（源码构建） |
+
+---
+
+## 30 秒快速上手
+
+### 方式一：安装 `.deb` 包（Ubuntu / Debian）
+
+从 [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) 下载最新 `openpicoconnect_*.deb`（或按下方步骤从源码打包）：
+
+```bash
+# 1. 安装守护进程、CLI、桌面客户端、30 组 PICO USB + /dev/uinput udev 规则与 systemd 用户服务
+sudo dpkg -i openpicoconnect_0.1.0_amd64.deb
+sudo apt-get install -f -y
+
+# 2. 运行硬件与编码管线深度自检（含实时 NVENC/VA-API 强制 IDR -> ffmpeg 解码校验与 VPN 路由检测）
+openpico-cli doctor --deep
+
+# 3. 预览并应用一键最佳配置（根据本机 GPU、显存、网络与头显型号自动匹配）
+openpico-cli optimize --dry-run
+openpico-cli optimize
+
+# 4. 启动后台守护进程并打开桌面端
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
+随后在头显内打开原装 **PICO 互联** 应用，即可在局域网或 USB-C 连接下直接发现并连接你的 Linux 电脑。
+
+<details>
+<summary><strong>方式二：从源码构建、生成 .deb / .tar.gz 与运行完整测试</strong></summary>
+
+#### 1. 构建 C++23 核心守护进程、CLI 与桌面壳
+```bash
+cmake --preset release
+cmake --build --preset release
+```
+
+#### 2. 构建前端界面（`ui/dist/`）
+```bash
+cd ui
+pnpm install
+pnpm build
+cd ..
+```
+
+#### 3. 本地免安装运行
+```bash
+# 硬件自检与一键最佳配置预览
+./build/release/apps/cli/openpico-cli doctor --deep
+./build/release/apps/cli/openpico-cli optimize --dry-run
+
+# 终端 1：启动后台串流守护进程（/tmp/pico_connect_pipe）
+./build/release/daemons/server/openpico-server
+
+# 终端 2：启动原生无边框 990x600 桌面端
+./build/release/apps/desktop_shell/openpico-connect --ui-dir ui/dist
+```
+
+#### 4. 系统集成与打包（`.deb` / `.tar.gz`）
+```bash
+# 安装 udev 规则、systemd --user 服务与桌面快捷方式
+./packaging/scripts/install-system-integration.sh --dry-run
+./packaging/scripts/install-system-integration.sh
+
+# 使用 CPack 生成 .deb 与 .tar.gz
+cmake --preset release -B build/pkg -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build/pkg
+(cd build/pkg && cpack -G "TGZ;DEB")
+```
+
+#### 5. 全套测试、Sanitizer 与静态检查（`323` 项自动化测试）
+```bash
+# 统一本地 CI 门禁（--quick: lint + debug + UI；--full: lint + 4 套 C++ 预设 + UI + 烟测 + CPack）
+./scripts/ci.sh --quick
+./scripts/ci.sh --full
+
+# 单项验证（300 项 C++ GTest 含双进程 ffmpeg 解码端到端 + 23 项 UI Vitest）
+./scripts/lint.sh
+```
+</details>
+
+---
+
+## 常见问题（FAQ）
+
+### PICO 互联（PICO Connect）有官方 Linux 版吗？
+没有。PICO 官方目前仅发布 Windows 和 macOS 版客户端。**OpenPICOConnect** 是一个基于 Apache-2.0 协议的独立净室开源 Linux 实现，字节级兼容 `PICO Connect v20.6.7` 通信协议，让 Linux（Ubuntu / Debian / Fedora / Arch，Wayland 与 X11）用户能够原生连接 PICO 头显。
+
+### 如何在 Ubuntu / Wayland 下连接 PICO 4 Ultra？
+安装 OpenPICOConnect 后，启动 `openpico-server.service` 与 `openpico-connect`，保持 Linux 电脑与 PICO 4 Ultra 处于同一局域网（或通过 USB-C 直连），在头显端打开原装 PICO 互联点击本机即可。首次无线连接会弹窗确认并自动记入已信任设备（后续重连免确认）；首次 Wayland 投屏只需点击一次 GNOME 共享确认（持久化 `persist_mode=2`），即可实现 4K@90fps 桌面串流、双向音频与键鼠控制。
+
+### 头显端需要侧载或安装第三方软件吗？
+不需要。OpenPICOConnect 与头显系统自带的 **原装 PICO 互联**（`v20.6.x`）完全协议兼容，无需开启开发者模式、无需侧载 APK、无需 ADB 转发或 Root。
+
+### PICO Smart Type（键鼠反控）支持 Wayland 吗？
+支持。在 Wayland（已在 Ubuntu 26.04 / GNOME 49 真机验证）下，OpenPICOConnect 绕开了仅对 XWayland 生效的 `XTest` 陷阱，通过 `/dev/uinput` 创建两个独立的 `libinput` 标准虚拟设备 —— 纯键盘（`EV_KEY`）与纯绝对定位指针（`EV_ABS` + 滚轮，不含 `REL_X/Y`），并配套 `/dev/uinput` `uaccess` udev 规则、`ToggleVirtualKeyboardEvent` 以及 `SPA_META_Cursor` 动态光标合成。
+
+### 开启 Clash / FlClash / 代理 / TUN 后头显搜不到 Linux 电脑怎么办？
+开启 TUN 模式代理时，Linux 策略路由（如 `lookup 2022 -> dev FlClash`）会把发往 `255.255.255.255:61537` 的 UDP 发现广播吞入虚拟网卡，导致物理 Wi-Fi/有线网卡完全发不出发现包。OpenPICOConnect 会自动枚举活跃物理网卡并发送定向子网广播（例如 `192.168.1.255:61537`），同时 `openpico-cli doctor` 会自动检测当前是否存在 TUN 路由劫持并给出清晰提示。
+
+### NVIDIA NVENC 与 AMD / Intel VA-API 如何选择与优化？
+程序在运行时自动探测所有 `/dev/dri/renderD*` 渲染节点并通过 `dlopen` 动态加载 `libnvidia-encode.so.1`（无需编译期闭源 SDK）。在 NVIDIA 显卡（含双显卡主机）上，默认使用原生 CUDA `ARGB` 硬件色彩转换进入 NVENC，启用 BT.709 Full-Range VUI（消除骁龙 XR2 解码偏绿问题）、250 ms VBV 与 Spatial AQ（RTX 3060 4K HEVC 实测 `7.69 ms` / 130 FPS）；在 AMD / Intel 显卡上自动启用 `libva-drm` VA-API 硬件编码，且生产环境绝不静默回退到假软编。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph HMD["PICO VR 头显（原装 PICO 互联）"]
+        HMD_NET["Wi-Fi 局域网（Avahi _picoxrss2._tcp + 定向 UDP 61537 + TCP3/PRC1 + UDP2）"]
+        HMD_USB["USB-C 有线（libusb-1.0 USB2 Bulk，30 组 PICO VID/PID + udev）"]
+    end
+
+    subgraph DAEMON["openpico-server（Linux 串流守护进程，~8.5 MB）"]
+        DISC["openpico::protocol_discovery（Avahi、UDP 61537、ManualServer、ClockSync、USB 5s 宽限）"]
+        TRANS["openpico::base（TCP3/PRC1、UDP2、USB2 dlopen、LocalStream、Domain SCM_RIGHTS）"]
+        RPC["openpico::protocol_rpc（ps_rpc 封装、裸 Switch 路由、EventStream 0x20C9）"]
+        VENC["openpico::media_video（CUDA ARGB NVENC / VA-API + BT.709 VUI + 7 TLV + 52 键 ABR）"]
+        AUD["openpico::media_audio（PipeWire 虚拟扬声器/麦克风 + 0 字节 PCM + 自适应 JB/PLC）"]
+        TRANS --- DISC
+        TRANS --- RPC
+        TRANS --- VENC
+        TRANS --- AUD
+    end
+
+    subgraph DESKTOP["openpico::capture_core（libopenpico_connect_core.so，44 个 C ABI）+ client_sdk"]
+        CAP["桌面采集与虚拟屏（ScreenCast v5 + PipeWire / X11 + 密封 4 槽 memfd IPC）"]
+        INP["输入与剪贴板（双 /dev/uinput / libei / XTest + 键位映射 + wl-clipboard）"]
+        IPC_CLI["PICOConnectExternal（/tmp/pico_connect_pipe + frames.sock）"]
+        CAP --> IPC_CLI
+        INP --> IPC_CLI
+    end
+
+    subgraph APPS["原生桌面端与命令行工具"]
+        GUI["openpico-connect（无边框 990x600 GTK3 + WebKitGTK-4.1）+ 纯 React 18 UI"]
+        CLI["openpico-cli（doctor --deep、optimize、status、config、logs export）"]
+    end
+
+    HMD_NET <--> TRANS
+    HMD_USB <--> TRANS
+    IPC_CLI <--> TRANS
+    GUI <--> IPC_CLI
+    CLI <--> TRANS
+```
+
+---
+
+## 工程文档与知识库索引
+
+| 文档 | 内容说明 |
+|---|---|
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 5 阶段工程路线图、风险台账、6 大永久质量门禁与新版 DMG（`v20.7.x+`）可复用升级手册 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 实时进度总览、14 模块测试矩阵与 macOS -> Linux 功能对齐表（`323` 项自动化测试） |
+| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | 编码规范、Sanitizer、开源许可证门禁（§9）与 6 大永久结构质量门禁（`QG-1`..`QG-6`） |
+| [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | 实战踩坑与根因排障库（`PIT-RE-*`、`PIT-BUILD-01..10`、`PIT-WIRE-01..11`、`PIT-IMPL-01..26`） |
+| [docs/RSI_LOG.md](docs/RSI_LOG.md) | 真机故障无指责复盘、RSI-1/2 优化前后基准 KPI 与持续自我改进记录 |
+| [docs/design/0001-openpicoconnect-architecture.md](docs/design/0001-openpicoconnect-architecture.md) | C++23 模块化系统架构设计文档 |
+| [docs/adr/0001-tech-stack-and-oss-reuse.md](docs/adr/0001-tech-stack-and-oss-reuse.md) · [0002](docs/adr/0002-process-ipc-and-wire-compatibility.md) · [0003](docs/adr/0003-linux-video-audio-capture-input-backends.md) · [0004](docs/adr/0004-desktop-ui-shell-and-ipc-contract.md) · [0005](docs/adr/0005-testing-conformance-lint-and-packaging.md) | 5 份核心架构决策记录（`ADR-0001` .. `ADR-0005`） |
+| [docs/kb/README.md](docs/kb/README.md) | 11 篇经二进制/协议交叉验证的深度协议工程知识库（`docs/kb/00` .. `10`） |
+
+---
+
+## 参与贡献与支持项目
+
+欢迎提交 Issue、不同发行版/合成器/显卡的兼容测试反馈与 Pull Request：
+
+- 请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解构建、测试、`./scripts/lint.sh` 与净室开发规范。
+- 安全漏洞请遵循 [SECURITY.md](SECURITY.md) 进行私密披露。
+- 版本演进记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 如果 OpenPICOConnect 帮你在 Linux 上顺畅用上了 PICO 头显，欢迎前往 [GitHub](https://github.com/mFallW1nd/OpenPICOConnect) 点亮一颗 Star！
+
+---
+
+## 法律与净室声明
+
+OpenPICOConnect 是基于 [Apache License 2.0](LICENSE) 发布的**独立社区净室开源项目**，与字节跳动（ByteDance）或 PICO 官方无任何隶属、背书或合作关系。本仓库**不包含**任何字节跳动/PICO 闭源二进制文件、固件、字体或受版权保护的 UI 素材；所有代码、SVG 图标与协议实现均为以互操作性为目的的原创净室作品。

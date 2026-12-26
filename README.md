@@ -1,34 +1,128 @@
-# OpenPICOConnect
+<p align="center">
+  <img src="packaging/icons/openpico-connect.svg" width="84" height="84" alt="OpenPICOConnect Logo" />
+</p>
 
-**Open-source, clean-room Linux implementation of the PICO Connect host stack**, delivering byte-accurate wire interoperability with unmodified PICO VR headsets against the **`PICO Connect v20.6.7.8`** (macOS universal CN) protocol baseline.
+<h1 align="center">OpenPICOConnect</h1>
 
-> **Project Status:** **Phases 1–4 + RSI-1/2 + UI Overhaul + Auto-Optimize + Live-HMD Color/ABR/Trust Polish 100% COMPLETE** (`14/14` modules, **`320` automated tests** [`297` C++ GTests across `Debug`/`Release`/`ASan+UBSan`/`TSan` + `23` Vitest UI tests], `scripts/lint.sh` **7-check gate PASS**) · **Live Real PICO 4 Ultra Interop Verified:** Trusted Wi-Fi Discovery + **4K BT.709 Full-Range NVENC (250 ms VBV/AQ, `>=30–32 Mbps` ABR floor)** + PipeWire Bidirectional Audio + GNOME 49 Wayland Smart Type
-> See live tracker: [docs/PROGRESS.md](docs/PROGRESS.md) · RSI Postmortem & KPIs: [docs/RSI_LOG.md](docs/RSI_LOG.md)
+<p align="center">
+  <strong>Native Linux host daemon &amp; desktop client for PICO Connect</strong><br />
+  4K@90fps desktop streaming, PipeWire audio &amp; Smart Type input for PICO 4 Ultra / PICO 4 over Wi-Fi &amp; USB — 100% wire-compatible with the stock PICO headset app.
+</p>
+
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="llms.txt">llms.txt</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-2ea44f.svg" alt="Platform: Linux (Wayland / X11)" />
+  <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
+  <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
+  <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20(No%20Electron)-282828.svg" alt="Package: ~9 MB .deb (No Electron)" />
+  <img src="https://img.shields.io/badge/Tests-323%20Passing-08CB6D.svg" alt="Tests: 323 Passing" />
+</p>
 
 ---
 
-## Mission & Capabilities
+## Screenshots
 
-PICO Connect officially ships host software for Windows and macOS, leaving Linux desktops without native low-latency wired (USB) and wireless (LAN/mDNS) VR desktop streaming, virtual displays, bidirectional audio, and session control.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/connected-light.png" alt="OpenPICOConnect Connected View (Light Mode)" /><br />
+      <sub><strong>Connected Dashboard (Light)</strong> — Frameless 990×600 native GTK3 + WebKitGTK window</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/connected-dark.png" alt="OpenPICOConnect Connected View (Dark Mode)" /><br />
+      <sub><strong>Connected Dashboard (Dark)</strong> — Live telemetry, battery &amp; virtual display controls</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/auto-optimize-modal-light.png" alt="One-Click Hardware Auto-Optimize Modal" /><br />
+      <sub><strong>One-Click Hardware Auto-Optimize</strong> — GPU, VRAM, encoder, LAN &amp; HMD-aware tuning</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/settings-dropdown-light.png" alt="Streaming Settings & Resolution Presets" /><br />
+      <sub><strong>Settings &amp; Presets</strong> — Zero-dependency primitives, 35 KB total CSS</sub>
+    </td>
+  </tr>
+</table>
 
-**OpenPICOConnect** delivers:
-1. **Protocol-Faithful Interoperability:** Wire-compatible discovery (`_picoxrss2._tcp` Avahi/mDNS + UDP `61537` broadcast + `ManualServer`), transport (`TCP3` with `PRC1` transparent reconnect, `UDP2`, `USB2` direct bulk via dynamic `libusb-1.0` across all `30` PICO VID/PIDs), `ps_rpc` Protobuf control plane (`26` `.proto` schemas, `0` diffs), `PICODynamicExtensionPacket` (7 TLVs) + 52-key ABR, and `48 kHz / 2ch / S16LE` raw PCM (`1,920 B` / 10 ms) audio compatible with unmodified PICO headset clients.
-2. **Native Modern Linux Stack:** Wayland-first screen capture (`xdg-desktop-portal` ScreenCast + PipeWire DMA-BUF `20002`, X11 `XShm`/`XDamage` fallback), multi-vendor hardware encoding (NVENC via runtime `dlopen`, VA-API via `libva-drm`, Vulkan Video probe, permissive SW fallback), zero-kernel-module PipeWire virtual audio (`PICO Virtual Speaker` & `PICO Virtual Microphone` with full `"hmd"`/`"pc"`/`"both"` parity + 3-layer crash restore), and `libei`/`/dev/uinput`/`XTest` input injection.
-3. **Lightweight, Authentic & Telemetry-Free:** Replaces macOS's `>525 MB` Electron/Lynx/RenderKit wrapper with a frameless `990×600` native C++23 GTK3 + WebKitGTK-4.1 + AppIndicator3 shell (`openpico-connect`, `~9.1 MB`) + pure React 18 & 4 zero-dependency clean-room UI primitives (`34.97 KiB` CSS / `7.50 KiB` gzip, `-94%` vs Semi-UI) + One-Click Hardware Auto-Optimize and `openpico-server` daemon (`~8.5 MB`) — zero cloud SSO, telemetry (`TeaSDK`), crash uploaders (`Parfait`), or anti-abuse (`libMetaSecML`).
-4. **Repeatable Upgradeability:** Full binary extraction, `zword`-driven reverse-engineering, and Protobuf descriptor diffing workflow to track upstream PICO Connect releases (`v20.7.x+`) in [docs/ROADMAP.md](docs/ROADMAP.md).
+<details>
+<summary>View waiting screen screenshot</summary>
+<p align="center">
+  <img src="docs/assets/screenshots/connect-idle-light.png" width="720" alt="OpenPICOConnect Waiting Screen" />
+</p>
+</details>
 
 ---
 
-## Quickstart (Build, Verify & Run on Linux)
+## Why OpenPICOConnect?
 
-### 1. Build C++23 Core, Daemon, CLI & Desktop Shell
+PICO Connect officially supports Windows and macOS only. **OpenPICOConnect** is a clean-room, open-source Linux host built from byte-verified protocol analysis of `PICO Connect v20.6.7.8` — designed to work out of the box with the **unmodified stock PICO Connect app** preinstalled on PICO headsets.
+
+| Feature | Official PICO Connect (macOS / Windows) | OpenPICOConnect (Linux) |
+|---|---|---|
+| **Headset Compatibility** | Stock PICO Connect headset app | **Stock PICO Connect headset app** (zero sideloading, zero root, zero ADB hacks) |
+| **Linux Support** | None | **Native Linux** (Wayland-first + X11 fallback, `systemd --user`, `udev`) |
+| **Package & UI Footprint** | `>525 MB` Electron + proprietary frameworks | **`~9 MB` native `.deb`** (GTK3 + WebKitGTK-4.1, pure React 18, **`34.97 KiB` CSS**, zero Electron) |
+| **4K Hardware Encoding** | VideoToolbox / NVENC / AMF | **CUDA `ARGB` NVENC** (`7.69 ms` 4K HEVC = **130 FPS**, `7.81 ms` HEVC 10-bit on RTX 3060) + **AMD/Intel VA-API** + BT.709 Full-Range VUI + 250 ms VBV &amp; Spatial AQ |
+| **Wayland Capture &amp; Input** | N/A | **GNOME ScreenCast v5 + PipeWire** + zero-copy `memfd` IPC + **dual `/dev/uinput` Smart Type** + `wl-clipboard` |
+| **Virtual Audio** | CoreAudio HAL / Windows driver | **Userspace PipeWire** 48 kHz virtual speaker &amp; mic (`hmd`/`pc`/`both` `.monitor`) + crash-safe default restore |
+| **One-Click Tuning** | Manual preset selection | **Hardware Auto-Optimize** (`openpico-cli optimize` &amp; GUI modal) grounded in live GPU/VRAM/encoder/LAN/HMD probes |
+| **VPN / Clash Compatibility** | Broadcast often lost on TUN VPNs | **Directed subnet LAN broadcasts** (`192.168.x.255:61537`) bypass Clash / Mihomo / WireGuard TUN policy routes |
+| **Wireless UX &amp; Privacy** | Cloud SSO + telemetry (`TeaSDK`, `Parfait`) | **Offline-first Guest Mode**, first-time-only trusted wireless reconnect (`trustedDevices`), **zero telemetry**, redacted log export |
+
+---
+
+## Compatibility Matrix ("Works With")
+
+| Category | Status | Details |
+|---|---|---|
+| **Headsets** | Live Verified / Protocol-Compatible | **PICO 4 Ultra** (`swan`, verified live over Wi-Fi), **PICO 4**, **PICO Neo3** (stock PICO Connect v20.6.x protocol) |
+| **GPUs &amp; Encoders** | Live Verified | **NVIDIA** (NVENC H.264 / HEVC 8-bit &amp; 10-bit / AV1 on Ada+ via runtime `dlopen`, verified on RTX 3060), **AMD** (VA-API H.264 / HEVC, verified on RDNA/VCN), **Intel** (VA-API) |
+| **Desktops** | Live Verified / Supported | **GNOME Wayland** (live-verified on GNOME 49 / Ubuntu 26.04), **KDE Plasma Wayland**, **X11** (`XShm` / `XRandR` / `XTest`) |
+| **Audio** | Live Verified | **PipeWire + WirePlumber** (48 kHz stereo S16LE virtual speaker &amp; microphone, zero kernel modules) |
+| **Linux Distros** | Supported | **Ubuntu 24.04 / 26.04**, **Debian** (`.deb` via CPack), **Fedora** &amp; **Arch Linux** (build from source) |
+
+---
+
+## 30-Second Quickstart
+
+### Option A: Install `.deb` Package (Ubuntu / Debian)
+
+Download the latest `openpicoconnect_*.deb` from [GitHub Releases](https://github.com/mFallW1nd/OpenPICOConnect/releases) (or build it below):
+
 ```bash
-# Release build (-O3, -Werror, Ninja)
+# 1. Install daemon, CLI, desktop app, 30-VID/PID PICO USB + /dev/uinput udev rules & systemd user unit
+sudo dpkg -i openpicoconnect_0.1.0_amd64.deb
+sudo apt-get install -f -y
+
+# 2. Verify GPU encoding, Wayland/PipeWire, clipboard, udev & VPN routing (with live ffmpeg pixel decode)
+openpico-cli doctor --deep
+
+# 3. Preview and apply optimal settings matched to your GPU, VRAM, LAN & headset
+openpico-cli optimize --dry-run
+openpico-cli optimize
+
+# 4. Enable the background daemon and launch OpenPICOConnect from your app launcher (or terminal)
+systemctl --user enable --now openpico-server.service
+openpico-connect
+```
+
+Then open the stock **PICO Connect** app inside your headset — your Linux PC appears automatically over Wi-Fi or USB.
+
+<details>
+<summary><strong>Option B: Build from Source, Package (.deb / .tar.gz) &amp; Run Full Tests</strong></summary>
+
+#### 1. Build C++23 Daemon, CLI &amp; Native Desktop Shell
+```bash
 cmake --preset release
 cmake --build --preset release
 ```
 
-### 2. Build Frontend Web UI (`ui/dist/`)
+#### 2. Build Frontend UI (`ui/dist/`)
 ```bash
 cd ui
 pnpm install
@@ -36,83 +130,87 @@ pnpm build
 cd ..
 ```
 
-### 3. Hardware Self-Check & One-Click Auto-Optimize (`openpico-cli`)
+#### 3. Run Locally Without Installing
 ```bash
-# Quick check (GPU probes, PipeWire, Wayland/Portal, clipboard, udev, VPN route hijack, frames.sock):
-./build/release/apps/cli/openpico-cli doctor
-
-# Deep live hardware encode -> forced-IDR -> ffmpeg 4-quadrant RGB pixel-decode check:
-./build/release/apps/cli/openpico-cli doctor --deep --json
-
-# Preview or apply One-Click Hardware Auto-Optimize (GPU/VRAM/RAM/encoder/network/HMD-aware):
+# Self-check + one-click hardware auto-optimize
+./build/release/apps/cli/openpico-cli doctor --deep
 ./build/release/apps/cli/openpico-cli optimize --dry-run
-./build/release/apps/cli/openpico-cli optimize [--dry-run] [--json] [--usb] [--hmd "PICO 4 Ultra"]
-```
 
-### 4. Start the Streaming Daemon & Desktop UI
-```bash
-# Terminal 1: Start background streaming daemon (exposes /tmp/pico_connect_pipe)
+# Terminal 1: Start background streaming daemon (/tmp/pico_connect_pipe)
 ./build/release/daemons/server/openpico-server
 
-# Terminal 2: Launch native GTK3 + WebKitGTK-4.1 desktop UI (system tray + 990x600 window)
+# Terminal 2: Launch native frameless 990x600 GTK3 + WebKitGTK desktop client
 ./build/release/apps/desktop_shell/openpico-connect --ui-dir ui/dist
-
-# Optional: Check live daemon status via CLI
-./build/release/apps/cli/openpico-cli status --json
 ```
 
-### 5. Install System Integration (`udev` Rules, `systemd --user`, `.desktop` & Icon)
+#### 4. System Integration &amp; Distributable Packaging
 ```bash
-# Preview all actions first (dry-run):
+# Install udev rules (30 PICO USB VID/PIDs + /dev/uinput), systemd --user unit & .desktop entry
 ./packaging/scripts/install-system-integration.sh --dry-run
-
-# Install 30-VID/PID PICO udev rules (rootless USB access), systemd user unit & desktop entry:
 ./packaging/scripts/install-system-integration.sh
-```
 
-### 6. Build Distributable Packages (`.deb` & `.tar.gz`)
-```bash
+# Build .deb & .tar.gz packages via CPack
 cmake --preset release -B build/pkg -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build/pkg
 (cd build/pkg && cpack -G "TGZ;DEB")
 ```
 
-### 7. Run Test Suites, Sanitizers & Static Lint Gates
+#### 5. Test Suites, Sanitizers &amp; Lint Gates (`323` Automated Tests)
 ```bash
-# Unified local CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + CPack)
+# Unified CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + smoke + CPack)
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# Or run individual gates directly (297 C++ GTests incl. 2-process ffmpeg E2E + 23 UI Vitest):
+# Or run individual gates (300 C++ GTests incl. 2-process ffmpeg E2E + 23 UI Vitest):
 for preset in debug release asan-ubsan tsan; do
   cmake --preset "$preset"
   cmake --build --preset "$preset"
   ctest --preset "$preset" --output-on-failure
 done
-
 (cd ui && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build)
-
-# Repository-wide 7-check hygiene, license, stub, proto, shell, desktop/udev & markdown link gate
 ./scripts/lint.sh
 ```
+</details>
 
 ---
 
-## High-Level Architecture
+## Frequently Asked Questions (FAQ)
+
+### Is there an official Linux version of PICO Connect?
+No. PICO officially ships PICO Connect host software only for Windows and macOS. **OpenPICOConnect** is an independent, Apache-2.0 clean-room Linux host implementation that speaks the exact `PICO Connect v20.6.7` wire protocol so Linux desktop users can stream to PICO VR headsets natively.
+
+### How do I connect PICO 4 Ultra to Linux (Ubuntu / Wayland)?
+Install OpenPICOConnect (`.deb` or source build), start `openpico-server.service` and `openpico-connect`, ensure your Linux PC and PICO 4 Ultra are on the same LAN (or connected over USB-C), and open the stock PICO Connect app inside the headset. Approve the one-time wireless pairing prompt (remembered automatically in `general.trustedDevices`), grant the GNOME ScreenCast portal share dialog once (saved via `persist_mode=2`), and your desktop streams at up to 4K@90fps with audio and input.
+
+### Do I need to install or sideload anything on my PICO headset?
+No. OpenPICOConnect is 100% wire-compatible with the **unmodified, preinstalled PICO Connect app** on PICO OS (`v20.6.x`). No APK sideloading, developer mode, ADB forwarding, or headset root is required.
+
+### Does PICO Smart Type (mouse &amp; keyboard control) work on Wayland?
+Yes. On Wayland (verified on GNOME 49 / Ubuntu 26.04), OpenPICOConnect avoids XWayland `XTest` traps by creating two dedicated `libinput`-recognized `/dev/uinput` virtual devices — a clean keyboard (`EV_KEY`) and an absolute pointer (`EV_ABS` + scroll wheel, no `REL_X/Y`) — paired with `ToggleVirtualKeyboardEvent` handling, `/dev/uinput` `uaccess` udev rules, and dynamic `SPA_META_Cursor` compositing.
+
+### Why can't my PICO headset discover my Linux PC when using Clash / VPN / TUN?
+Many Linux proxy/VPN clients (such as Clash / FlClash / Mihomo or WireGuard TUN setups) install policy routing rules that capture `255.255.255.255:61537` UDP discovery broadcasts and route them into the virtual TUN interface instead of your physical LAN/Wi-Fi adapter. OpenPICOConnect enumerates active physical `IFF_BROADCAST` interfaces and transmits directed subnet broadcasts (e.g., `192.168.1.255:61537`) alongside `255.255.255.255`, while `openpico-cli doctor` detects active TUN route hijacks automatically.
+
+### How does OpenPICOConnect handle NVIDIA NVENC vs AMD VA-API?
+At runtime, OpenPICOConnect probes every `/dev/dri/renderD*` node plus `libnvidia-encode.so.1` via `dlopen` (zero proprietary compile-time SDK required). On NVIDIA GPUs (including dual-GPU NVIDIA + AMD laptops/desktops), it selects native CUDA `ARGB` GPU color-space conversion into NVENC with BT.709 Full-Range VUI, 250 ms VBV, and Spatial AQ (`7.69 ms` 4K HEVC on RTX 3060); on AMD and Intel GPUs, it uses native `libva-drm` VA-API hardware encoding. Production builds never silently fall back to fake software encoders.
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph HMD["PICO VR Headset (Unmodified Client)"]
-        HMD_NET["Wi-Fi LAN (Avahi mDNS _picoxrss2._tcp + UDP 61537 + TCP3/PRC1 + UDP2)"]
-        HMD_USB["Wired USB (libusb-1.0 USB2 Bulk, 30 VID/PIDs + udev)"]
+    subgraph HMD["PICO VR Headset (Unmodified Stock PICO Connect App)"]
+        HMD_NET["Wi-Fi LAN (Avahi _picoxrss2._tcp + Directed UDP 61537 + TCP3/PRC1 + UDP2)"]
+        HMD_USB["Wired USB-C (libusb-1.0 USB2 Bulk, 30 PICO VID/PIDs + udev)"]
     end
 
-    subgraph DAEMON["openpico-server (Linux Streaming Daemon)"]
+    subgraph DAEMON["openpico-server (Linux Streaming Daemon, ~8.5 MB)"]
         DISC["openpico::protocol_discovery (Avahi, UDP 61537, ManualServer, ClockSync, USB 5s Grace)"]
         TRANS["openpico::base (TCP3/PRC1, UDP2, USB2 dlopen, LocalStream, Domain SCM_RIGHTS)"]
         RPC["openpico::protocol_rpc (ps_rpc Envelope, Bare Switch, EventStream 0x20C9)"]
-        VENC["openpico::media_video (NVENC / VA-API / Vulkan / SW + 7 TLVs + 52-Key ABR)"]
-        AUD["openpico::media_audio (PipeWire Virtual Sink/Source + 0-B PCM + JB/PLC)"]
+        VENC["openpico::media_video (CUDA ARGB NVENC / VA-API + BT.709 VUI + 7 TLVs + 52-Key ABR)"]
+        AUD["openpico::media_audio (PipeWire Virtual Sink/Source + 0-B PCM + Adaptive JB/PLC)"]
         TRANS --- DISC
         TRANS --- RPC
         TRANS --- VENC
@@ -120,16 +218,16 @@ flowchart TB
     end
 
     subgraph DESKTOP["openpico::capture_core (libopenpico_connect_core.so, 44 C ABI) + openpico::client_sdk"]
-        CAP["Capture & Virtual Displays (XDG Portal ScreenCast + PipeWire DMA-BUF / X11 XShm)"]
-        INP["Input & Clipboard (XDG RemoteDesktop + libei / uinput / XTest + Keymaps)"]
-        IPC_CLI["PICOConnectExternal (/tmp/pico_connect_pipe LocalStream IPC)"]
+        CAP["Capture & Virtual Displays (ScreenCast v5 + PipeWire / X11 + Sealed 4-Slot memfd IPC)"]
+        INP["Input & Clipboard (Dual /dev/uinput / libei / XTest + Keymaps + wl-clipboard)"]
+        IPC_CLI["PICOConnectExternal (/tmp/pico_connect_pipe + frames.sock)"]
         CAP --> IPC_CLI
         INP --> IPC_CLI
     end
 
-    subgraph APPS["Desktop UI Shell & CLI"]
+    subgraph APPS["Desktop Client & CLI"]
         GUI["openpico-connect (Frameless 990x600 GTK3 + WebKitGTK-4.1) + Pure React 18 UI"]
-        CLI["openpico-cli (doctor, optimize, status, config, logs export)"]
+        CLI["openpico-cli (doctor --deep, optimize, status, config, logs export)"]
     end
 
     HMD_NET <--> TRANS
@@ -139,60 +237,53 @@ flowchart TB
     CLI <--> TRANS
 ```
 
-### Parity Target Baseline
-
-| Upstream Repository | Bundle Version | Branch | Upstream Commit | Role in macOS `v20.6.7.8` |
-|---|---|---|---|---|
-| `pico_connect_pc_swan` | `20.6.7.8` (CN) | `dev_release_20.6.7` | `c16db5277525338a6772f8ab0367e7f60ce3f998` | Electron desktop UI, preload IPC, N-API addon |
-| `streaming_service` | `20.6.7.3` (pkg `2.5.6.7`, CN) | `dev_release_20.6.7` | `73a020a1eab30404365fd3d8252da6864e1a1e50` | Background streaming daemon (`ps_server`), virtual audio HAL |
-| `desktop_capture` | `20.6.7.5` (CN) | `dev_release_20.6.7` | `dbd4098fa35a5fb555d1c547c2d54dc451dcdda6` | Capture (`ScreenCaptureKit`), virtual display, input, client SDK |
-
-> **Scope Note:** The macOS `v20.6.7.8` baseline implements desktop/multi-monitor streaming, virtual displays, bidirectional audio, input, clipboard, and HMD session control. All cross-platform `ps_rpc` Protobuf schemas (SteamVR, OpenXR runtime, tracking, MR, passthrough) are compiled into `openpico_proto` and documented in the Knowledge Base for future Linux Monado/WiVRn/OpenXR integration.
-
 ---
 
-## Documentation Navigation
+## Engineering Documentation & Knowledge Base
 
-### Engineering Governance & Planning
+### Governance, Architecture & Quality Gates
 | Document | Purpose |
 |---|---|
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 5-phase engineering roadmap, dependency DAG, exit gates, risk register, and **Reusable Upgrade Playbook** for newer DMGs (`v20.7.x+`) |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package & 14-module tracker, macOS -> Linux parity matrix, and verified test/gate ledger |
-| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | Google-grade coding standards, sanitizers (ASan/UBSan/TSan), OSS license gate (§9), and 6 Permanent Structural Quality Gates (§10, incl. QG-6 Visual Gate) |
-| [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Living troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-GPU/WAYLAND/AUDIO/USB-*`, `PIT-WIRE-01..11`, `PIT-IMPL-01..24`) |
-| [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem (`v0.1.0` -> `v0.1.1`), 6 permanent quality gates (`QG-1`..`QG-6`), and Recursive Self-Improvement (RSI) KPI ledger |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 5-phase engineering roadmap, dependency DAG, risk register, 6 permanent quality gates, and reusable `v20.7.x+` upgrade playbook |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package &amp; 14-module tracker, feature parity matrix, and verified test ledger (`323` tests) |
+| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | C++23 / TypeScript / Protobuf standards, sanitizers, OSS license gate (§9), and 6 Permanent Structural Quality Gates (`QG-1`..`QG-6`) |
+| [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Battle-tested troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-WIRE-01..11`, `PIT-IMPL-01..26`) |
+| [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem, before/after KPI benchmarks, and Recursive Self-Improvement ledger |
+| [docs/design/0001-openpicoconnect-architecture.md](docs/design/0001-openpicoconnect-architecture.md) | Master C++23 modular architecture, subsystem interfaces &amp; implementation DAG |
+| [docs/adr/0001-tech-stack-and-oss-reuse.md](docs/adr/0001-tech-stack-and-oss-reuse.md) · [0002](docs/adr/0002-process-ipc-and-wire-compatibility.md) · [0003](docs/adr/0003-linux-video-audio-capture-input-backends.md) · [0004](docs/adr/0004-desktop-ui-shell-and-ipc-contract.md) · [0005](docs/adr/0005-testing-conformance-lint-and-packaging.md) | Five accepted Architecture Decision Records (`ADR-0001` .. `ADR-0005`) |
 
-### Architecture Design & ADRs
-| Document | Scope |
-|---|---|
-| [docs/design/0001-openpicoconnect-architecture.md](docs/design/0001-openpicoconnect-architecture.md) | Master C++23 modular architecture, subsystem interfaces & 3-wave implementation DAG |
-| [docs/adr/0001-tech-stack-and-oss-reuse.md](docs/adr/0001-tech-stack-and-oss-reuse.md) | **ADR-0001:** Tech Stack & Permissive OSS Reuse |
-| [docs/adr/0002-process-ipc-and-wire-compatibility.md](docs/adr/0002-process-ipc-and-wire-compatibility.md) | **ADR-0002:** Process Boundaries, IPC & Wire Compatibility |
-| [docs/adr/0003-linux-video-audio-capture-input-backends.md](docs/adr/0003-linux-video-audio-capture-input-backends.md) | **ADR-0003:** Linux Video, Audio, Capture & Input Backends |
-| [docs/adr/0004-desktop-ui-shell-and-ipc-contract.md](docs/adr/0004-desktop-ui-shell-and-ipc-contract.md) | **ADR-0004:** Native Desktop UI Shell (GTK3 + WebKitGTK-4.1) & IPC Contract |
-| [docs/adr/0005-testing-conformance-lint-and-packaging.md](docs/adr/0005-testing-conformance-lint-and-packaging.md) | **ADR-0005:** Testing, Conformance, Lint & Packaging |
-| [docs/adr/0000-template.md](docs/adr/0000-template.md) · [docs/design/TEMPLATE.md](docs/design/TEMPLATE.md) | Google / MADR ADR & Engineering Design Doc templates |
+<details>
+<summary><strong>Protocol Engineering Knowledge Base (<code>docs/kb/</code> — 11/11 Verified Specifications)</strong></summary>
 
-### Engineering Knowledge Base (`docs/kb/` — 11/11 `VERIFIED`)
 | Document | Topic | Status |
 |---|---|---|
-| [docs/kb/README.md](docs/kb/README.md) | Master KB index, citation standards, and verification taxonomy (`VERIFIED_BINARY` .. `NEEDS_HARDWARE_TEST`) | `ACTIVE` |
-| [docs/kb/00-re-methodology-and-zword.md](docs/kb/00-re-methodology-and-zword.md) | Reusable APFS DMG / ASAR / XAR+CPIO extraction, Mach-O slicing, `zword` CLI runbook, and Protobuf extraction workflow | `VERIFIED` |
-| [docs/kb/01-system-topology-and-linux-map.md](docs/kb/01-system-topology-and-linux-map.md) | Upstream provenance, 48-binary catalog, macOS -> Linux subsystem mapping matrix, and Linux host capability baseline | `VERIFIED` |
-| [docs/kb/02-protobuf-and-wire-models.md](docs/kb/02-protobuf-and-wire-models.md) | Recovered `26` `ps_rpc` / `service_detector` `.proto` schemas (`0` diffs) and `libps_common` C++ wire models & 138 error codes | `VERIFIED` |
-| [docs/kb/03-transport-and-usb-aoa.md](docs/kb/03-transport-and-usb-aoa.md) | `libps_base` 0/1/4/5-B framing, `TCP3`/`PRC1`, `UDP2`, `USB2` (30-entry allowlist, no AOA), `LocalStream`/`Domain`, SHM | `VERIFIED` |
-| [docs/kb/04-discovery-pairing-clocksync.md](docs/kb/04-discovery-pairing-clocksync.md) | Browse-only `_picoxrss2._tcp`, UDP `61537`, `"hmd_"<"xre_"` outbound TCP3, HMD-init `0x65`, USB grace & `ClockSync` | `VERIFIED` |
-| [docs/kb/05-rpc-and-switch-protocol.md](docs/kb/05-rpc-and-switch-protocol.md) | `ps_rpc::Rpc` wire framing, `/tmp/pico_connect_pipe` IPC, bare `Switch*` routing, and `EventStream` (`0x20C9`) | `VERIFIED` |
-| [docs/kb/06-video-pipeline-and-abr.md](docs/kb/06-video-pipeline-and-abr.md) | Dynamic/Extension packetizers (7 TLVs), strict closed-RAP, AADT, encoder params, 52-key ABR & `"PUPB"` probe | `VERIFIED` |
-| [docs/kb/07-audio-pipeline-and-pipewire.md](docs/kb/07-audio-pipeline-and-pipewire.md) | Lock-free HAL 512 KiB ring, 0-B raw PCM wire, `micVolume 0..100 / 100.0f`, `[40..150] ms` JB + Hann/50Hz HPF PLC, PipeWire blueprint | `VERIFIED` |
-| [docs/kb/08-capture-display-input-clipboard.md](docs/kb/08-capture-display-input-clipboard.md) | `libpico_connect_core` (`44` C ABI) & `addon` (`37` N-API): capture, virtual displays, `144+119+10+JP/DE/UK` keymaps & Linux blueprint | `VERIFIED` |
-| [docs/kb/09-app-orchestration-and-ui-ipc.md](docs/kb/09-app-orchestration-and-ui-ipc.md) | Nodeguard `.jsc` (`1,412` SFIs), daemon lifecycle, `31` JSON events, wire transforms (`WP-8`) + preload IPC (`111` props), `zN` settings & UI (`WP-9`) | `VERIFIED` |
-| [docs/kb/10-sca-oss-bom.md](docs/kb/10-sca-oss-bom.md) | Deep SCA & OSS BOM: 5-lib core C++ stack, confirmed absences, 740 npm pkgs (`0` GPL/LGPL) & `Apache-2.0`/`MIT` reuse matrix | `VERIFIED` |
+| [docs/kb/README.md](docs/kb/README.md) | Master KB index, citation standards &amp; verification taxonomy | `ACTIVE` |
+| [docs/kb/00-re-methodology-and-zword.md](docs/kb/00-re-methodology-and-zword.md) | Reusable extraction, Mach-O slicing, `zword` CLI &amp; Protobuf recovery runbook | `VERIFIED` |
+| [docs/kb/01-system-topology-and-linux-map.md](docs/kb/01-system-topology-and-linux-map.md) | macOS -> Linux subsystem mapping matrix &amp; host capability baseline | `VERIFIED` |
+| [docs/kb/02-protobuf-and-wire-models.md](docs/kb/02-protobuf-and-wire-models.md) | `26` `ps_rpc` / `service_detector` `.proto` schemas (`0` diffs) &amp; `138` error codes | `VERIFIED` |
+| [docs/kb/03-transport-and-usb-aoa.md](docs/kb/03-transport-and-usb-aoa.md) | `TCP3`/`PRC1`, `UDP2`, `USB2` (30-entry allowlist), `LocalStream`/`Domain` &amp; SHM | `VERIFIED` |
+| [docs/kb/04-discovery-pairing-clocksync.md](docs/kb/04-discovery-pairing-clocksync.md) | `_picoxrss2._tcp` mDNS, UDP `61537`, `"hmd_"<"xre_"` TCP3, USB 5 s grace &amp; `ClockSync` | `VERIFIED` |
+| [docs/kb/05-rpc-and-switch-protocol.md](docs/kb/05-rpc-and-switch-protocol.md) | `ps_rpc::Rpc` envelope, `/tmp/pico_connect_pipe` IPC, bare `Switch*` &amp; `EventStream` (`0x20C9`) | `VERIFIED` |
+| [docs/kb/06-video-pipeline-and-abr.md](docs/kb/06-video-pipeline-and-abr.md) | Dynamic/Extension packetizers (7 TLVs), strict closed-RAP, AADT &amp; 52-key ABR | `VERIFIED` |
+| [docs/kb/07-audio-pipeline-and-pipewire.md](docs/kb/07-audio-pipeline-and-pipewire.md) | 0-B raw PCM wire, `micVolume 0..100 / 100.0f`, `[40..150] ms` JB + PLC &amp; PipeWire blueprint | `VERIFIED` |
+| [docs/kb/08-capture-display-input-clipboard.md](docs/kb/08-capture-display-input-clipboard.md) | `44` C ABI exports, capture, virtual displays, `144+119+10+JP/DE/UK` keymaps &amp; Linux blueprint | `VERIFIED` |
+| [docs/kb/09-app-orchestration-and-ui-ipc.md](docs/kb/09-app-orchestration-and-ui-ipc.md) | Main-process lifecycle, `31` JSON events, wire transforms, `111` `window.apis` &amp; `zN` settings | `VERIFIED` |
+| [docs/kb/10-sca-oss-bom.md](docs/kb/10-sca-oss-bom.md) | Software Composition Analysis, permissive OSS BOM (`0` copyleft deps) &amp; clean-room frontend | `VERIFIED` |
+</details>
 
 ---
 
-## Contributing & Verification Rules
+## Contributing & Community
 
-- **Zero Guesswork on Wire Specs:** All protocol fields, magic bytes, offsets, ports, and enums in `docs/kb/` carry explicit verification tags (`VERIFIED_BINARY`, `VERIFIED_PROTO`, `VERIFIED_JS`) citing binary/symbol provenance.
-- **Keep Proprietary Artifacts Out of Git:** Never commit extracted DMG binaries, `app.asar` contents, or `.zword` index stores into this repository. Always isolate RE stores via `zword --store <scratch_dir>`.
-- **Follow Style & Quality Gates:** Review [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) and [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md), and ensure `./scripts/lint.sh` and 4-preset `ctest` pass before opening changes.
+Contributions, bug reports from diverse Linux distros/compositors/GPUs, and protocol conformance tests are welcome!
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, `./scripts/lint.sh`, `./scripts/ci.sh`, and our clean-room policy.
+- Report security issues privately via [SECURITY.md](SECURITY.md).
+- See release history in [CHANGELOG.md](CHANGELOG.md).
+- If OpenPICOConnect helps you use your PICO headset on Linux, please consider starring the repository on [GitHub](https://github.com/mFallW1nd/OpenPICOConnect).
+
+---
+
+## Legal & Clean-Room Notice
+
+OpenPICOConnect is an **independent, community clean-room implementation** licensed under the [Apache License 2.0](LICENSE). It is not affiliated with, endorsed by, or sponsored by ByteDance or PICO. This repository contains **zero** proprietary ByteDance/PICO binaries, firmware blobs, fonts, or copyrighted UI artwork; all source code, SVG artwork, and protocol implementations are original clean-room work written for interoperability.

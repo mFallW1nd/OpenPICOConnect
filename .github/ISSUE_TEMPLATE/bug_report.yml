@@ -1,0 +1,101 @@
+name: Bug Report
+description: Report a bug, connection failure, video/audio issue, or Linux desktop incompatibility
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please run `openpico-cli doctor --json` and paste its output below so we can diagnose GPU, PipeWire, Wayland/X11, udev, and VPN routing quickly.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and what you expected to happen.
+      placeholder: e.g., Connected PICO 4 Ultra over Wi-Fi, screen freezes after 20 seconds...
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distribution & Kernel
+      placeholder: e.g., Ubuntu 26.04 LTS (kernel 7.0) / Fedora 42 / Arch Linux
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop Environment & Session Type
+      options:
+        - GNOME (Wayland)
+        - GNOME (X11)
+        - KDE Plasma (Wayland)
+        - KDE Plasma (X11)
+        - wlroots / Hyprland / Sway (Wayland)
+        - Other X11 / Wayland
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU(s) & Driver Version
+      placeholder: e.g., NVIDIA RTX 3060 (driver 595.x) + AMD iGPU (Mesa 25.x)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: headset
+    attributes:
+      label: PICO Headset Model
+      options:
+        - PICO 4 Ultra
+        - PICO 4
+        - PICO Neo3
+        - Other PICO Headset
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection Mode
+      options:
+        - Wi-Fi (PC on Ethernet)
+        - Wi-Fi (PC on Wi-Fi / Dual-hop)
+        - USB-C Wired
+        - Both Wi-Fi & USB-C
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Output of `openpico-cli doctor --json`
+      description: Paste the output of `openpico-cli doctor --json` (or `openpico-cli doctor --deep --json`).
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start openpico-server and openpico-connect
+        2. Connect from headset over Wi-Fi / USB
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Optional)
+      description: Paste excerpts from `journalctl --user -u openpico-server -u openpico-connect-gui -n 100 --no-pager` (redacted).
+      render: text
+    validations:
+      required: false

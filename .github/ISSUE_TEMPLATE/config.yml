@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Engineering Knowledge Base & Troubleshooting
+    url: https://github.com/mFallW1nd/OpenPICOConnect/blob/master/docs/PITFALLS_AND_GOTCHAS.md
+    about: Check verified Linux Wayland, PipeWire, NVENC/VA-API, Clash/VPN, and USB pitfalls first.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/mFallW1nd/OpenPICOConnect/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories instead of public issues.
