@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <boost/system/error_code.hpp>
+
+namespace openpico::base {
+
+// Synthetic non-transient watchdog error code used by TCP3 (3.5s) and LocalStream (2.0s)
+// receive watchdogs (WP-2 §2.5 / PIT-WIRE-04).
+inline constexpr int kWatchdogNoDataErrorCode = 123;
+
+struct NetworkEndpoint {
+  std::string host;  // IPv4/IPv6 string, "broadcast", or Unix socket name/path
+  uint16_t port = 0;
+
+  [[nodiscard]] bool IsValid() const noexcept { return !host.empty() && port != 0; }
+  bool operator==(const NetworkEndpoint&) const = default;
+};
+
+using NetworkAddress = NetworkEndpoint;
+
+struct LocalInterfaceInfo {
+  std::string name;
+  std::string ipv4;
+  bool is_wireless = false;
+  bool is_default_route = false;
+};
+
+// Linux symbolic errno classifier replacing macOS raw numeric table (WP-2 §2.5, PIT-WIRE-04).
+// Always returns false for synthetic watchdog error_code(123, generic_category()).
+[[nodiscard]] bool IsTransientNetworkError(const std::error_code& ec,
+                                           bool is_client = false) noexcept;
+[[nodiscard]] bool IsTransientNetworkError(const boost::system::error_code& ec,
+                                           bool is_client = false) noexcept;
+
+// Builds the synthetic non-transient watchdog error_code(123, generic_category()).
+[[nodiscard]] std::error_code MakeWatchdogNoDataError() noexcept;
+
+// Enumerates active IPv4 local network interfaces via getifaddrs() + freeifaddrs() (no leak).
+// When include_virtual == false, filters loopback, TUN/point-to-point, and container bridges.
+[[nodiscard]] std::vector<LocalInterfaceInfo> GetLocalInterfaces(bool include_virtual = false);
+
+// Convenience wrapper returning just IPv4 address strings (replaces broken macOS stub).
+[[nodiscard]] std::vector<std::string> GetLocalIps(bool include_virtual = false);
+
+}  // namespace openpico::base

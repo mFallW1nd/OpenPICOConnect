@@ -1,0 +1,623 @@
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "openpico/capture/capture_backend.h"
+#include "openpico/capture/clipboard_backend.h"
+#include "openpico/capture/core_handler.h"
+#include "openpico/capture/gpu_monitor.h"
+#include "openpico/capture/input_backend.h"
+#include "openpico/capture/module_info.h"
+#include "openpico/capture/pico_connect_core_c_abi.h"
+#include "openpico/capture/pico_connect_core_c_api.h"
+#include "openpico/capture/service_bridge.h"
+#include "openpico/capture/virtual_display_manager.h"
+#include "openpico/common/remote_config_store.h"
+
+namespace openpico::capture {
+namespace {
+
+struct CallbackRecorder {
+  std::mutex mu;
+  int connect_calls = 0;
+  int32_t last_connect_err = -999;
+  std::string last_client_id;
+  int disconnect_calls = 0;
+  std::vector<std::pair<std::string, std::string>> json_events;
+  std::vector<std::pair<uint64_t, uint64_t>> vd_added;
+  std::vector<std::pair<bool, uint64_t>> vd_removed;
+  std::vector<uint64_t> error_stopped;
+  int size_change_calls = 0;
+  int gpu_util_calls = 0;
+  std::vector<std::string> clipboard_mimes;
+  int user_activity_calls = 0;
+};
+
+CallbackRecorder* g_rec = nullptr;
+
+void OnConnect(int32_t err, const char* cid) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  ++g_rec->connect_calls;
+  g_rec->last_connect_err = err;
+  g_rec->last_client_id = cid != nullptr ? cid : "";
+}
+
+void OnDisconnect(int32_t /*err*/) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  ++g_rec->disconnect_calls;
+}
+
+void OnJson(const char* type, const char* json) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  g_rec->json_events.emplace_back(type != nullptr ? type : "", json != nullptr ? json : "");
+}
+
+void OnVdAdded(uint64_t internal_id, uint64_t display_id) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  g_rec->vd_added.emplace_back(internal_id, display_id);
+}
+
+void OnVdRemoved(bool ok, uint64_t display_id) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  g_rec->vd_removed.emplace_back(ok, display_id);
+}
+
+void OnSizeChange(double /*w*/, double /*h*/, uint64_t /*id*/) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  ++g_rec->size_change_calls;
+}
+
+void OnErrStopped(uint64_t id) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  g_rec->error_stopped.push_back(id);
+}
+
+void OnGpuUtil(const GPUUtilization* /*util*/) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  ++g_rec->gpu_util_calls;
+}
+
+void OnClipboard(const char* mime, const char* /*tag*/, const uint8_t* /*data*/, size_t /*len*/) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  g_rec->clipboard_mimes.emplace_back(mime != nullptr ? mime : "");
+}
+
+void OnUserActivity(const char* /*s0*/, const char* /*s1*/, uint64_t /*u2*/, int64_t /*i3*/) {
+  std::lock_guard<std::mutex> l(g_rec->mu);
+  ++g_rec->user_activity_calls;
+}
+
+void ClearAllGlobalCallbacks() {
+  ::SetConnectToServiceCallback(nullptr);
+  ::SetDisconnectFromServiceCallback(nullptr);
+  ::SetReceiveJsonEventCallback(nullptr);
+  ::SetVirtualDisplayAddedCallback(nullptr);
+  ::SetVirtualDisplayRemovedCallback(nullptr);
+  ::SetCaptureSourceSizeChangeCallback(nullptr);
+  ::SetCaptureErrorStoppedCallback(nullptr);
+  ::SetUpdateGPUUtilizationCallback(nullptr);
+  ::SetUpdateClipboardCallback(nullptr);
+  ::SetPcUserActivityChangedCallback(nullptr);
+}
+
+void RegisterRequiredSevenCallbacks() {
+  ::SetConnectToServiceCallback(&OnConnect);
+  ::SetDisconnectFromServiceCallback(&OnDisconnect);
+  ::SetReceiveJsonEventCallback(&OnJson);
+  ::SetCaptureSourceSizeChangeCallback(&OnSizeChange);
+  ::SetCaptureErrorStoppedCallback(&OnErrStopped);
+  ::SetUpdateGPUUtilizationCallback(&OnGpuUtil);
+  ::SetUpdateClipboardCallback(&OnClipboard);
+}
+
+class CoreCApiTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    rec_ = std::make_unique<CallbackRecorder>();
+    g_rec = rec_.get();
+    (void)::Finalize();
+    ClearAllGlobalCallbacks();
+    common::RemoteConfigStore::GetInstance().Clear();
+  }
+
+  void TearDown() override {
+    (void)::Finalize();
+    ClearAllGlobalCallbacks();
+    g_rec = nullptr;
+  }
+
+  void InjectTestDeps(LoopbackServiceBridge** out_bridge = nullptr,
+                      SyntheticTestCapture** out_cap = nullptr,
+                      MockInputBackend** out_input = nullptr) {
+    auto bridge = std::make_unique<LoopbackServiceBridge>("testcid1");
+    auto cap = std::make_unique<SyntheticTestCapture>();
+    auto input = std::make_unique<MockInputBackend>();
+    if (out_bridge != nullptr) *out_bridge = bridge.get();
+    if (out_cap != nullptr) *out_cap = cap.get();
+    if (out_input != nullptr) *out_input = input.get();
+
+    CoreHandlerDependencies deps{};
+    deps.service_bridge = std::move(bridge);
+    deps.capture_backend = std::move(cap);
+    deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+    deps.input_backend = std::move(input);
+    deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+    deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{
+        .valid = true,
+        .gpu_name = "Mock RTX 3060",
+        .driver_version = "580.00",
+        .percent_3d = 42.0,
+        .percent_encode = 17.0,
+        .percent_memory = 55.5,
+    });
+    deps.codec_probe_override = [](CodecType c) {
+      return c == CodecType::kAvc || c == CodecType::kHevc;
+    };
+    deps.gpu_poll_interval_ms = 20;
+    GlobalCoreHandler().ConfigureDependencies(std::move(deps));
+  }
+
+  std::unique_ptr<CallbackRecorder> rec_;
+};
+
+TEST_F(CoreCApiTest, ModuleInfoAndStructLayouts) {
+  EXPECT_EQ(ModuleName(), "openpico_capture_core");
+  EXPECT_EQ(sizeof(Resolution), 0x20u);
+  EXPECT_EQ(sizeof(CaptureObject), 0xB30u);
+  EXPECT_EQ(offsetof(CaptureObject, supportedResolutions), 0x28u);
+  EXPECT_EQ(offsetof(CaptureObject, name), 0x828u);
+  EXPECT_EQ(offsetof(CaptureObject, rotateDeg), 0xB28u);
+  EXPECT_EQ(offsetof(CaptureObject, refreshRate), 0xB2Cu);
+  EXPECT_EQ(sizeof(DisplayOrigin), 0x28u);
+  EXPECT_EQ(sizeof(GPUUtilization), 0x18u);
+  EXPECT_EQ(sizeof(GPUInfo), 0x220u);
+  EXPECT_EQ(offsetof(GPUInfo, name), 1u);
+  EXPECT_EQ(offsetof(GPUInfo, utilization), 0x208u);
+}
+
+TEST_F(CoreCApiTest, InitializeEnforcesAllSevenRequiredCallbacks) {
+  // Missing all callbacks -> -2.
+  EXPECT_EQ(::Initialize(), -2);
+
+  // Drop each of the 7 required callbacks individually -> must return -2 every time.
+  for (int omit = 0; omit < 7; ++omit) {
+    RegisterRequiredSevenCallbacks();
+    switch (omit) {
+      case 0:
+        ::SetConnectToServiceCallback(nullptr);
+        break;
+      case 1:
+        ::SetDisconnectFromServiceCallback(nullptr);
+        break;
+      case 2:
+        ::SetReceiveJsonEventCallback(nullptr);
+        break;
+      case 3:
+        ::SetCaptureSourceSizeChangeCallback(nullptr);
+        break;
+      case 4:
+        ::SetCaptureErrorStoppedCallback(nullptr);
+        break;
+      case 5:
+        ::SetUpdateGPUUtilizationCallback(nullptr);
+        break;
+      case 6:
+        ::SetUpdateClipboardCallback(nullptr);
+        break;
+    }
+    EXPECT_EQ(::Initialize(), -2) << "Failed enforcement when omitting required callback #" << omit;
+  }
+
+  // All 7 required set (3 optional left null) -> returns 0; second call returns -1.
+  RegisterRequiredSevenCallbacks();
+  InjectTestDeps();
+  EXPECT_EQ(::Initialize(), 0);
+  EXPECT_EQ(::Initialize(), -1);
+  EXPECT_EQ(::Finalize(), 0);
+}
+
+TEST_F(CoreCApiTest, All44CApiExportsEndToEndAndRemoteConfig) {
+  RegisterRequiredSevenCallbacks();
+  ::SetVirtualDisplayAddedCallback(&OnVdAdded);
+  ::SetVirtualDisplayRemovedCallback(&OnVdRemoved);
+  ::SetPcUserActivityChangedCallback(&OnUserActivity);
+
+  LoopbackServiceBridge* bridge = nullptr;
+  SyntheticTestCapture* cap = nullptr;
+  InjectTestDeps(&bridge, &cap);
+
+  // Prepare temporary remote_config.json next to log prefix parent.
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "openpico_capture_capi_test_cfg";
+  std::filesystem::create_directories(tmp_root / "remote_config");
+  const auto cfg_file = tmp_root / "remote_config" / "remote_config.json";
+  {
+    std::ofstream out(cfg_file);
+    out << R"({
+      "data": {
+        "settings": {
+          "video": { "max_fps": 90, "big_num": 5000000000, "gamma": 1.25, "label": "hello_world" },
+          "CodeSwitchFlag": { "enable_fast_path": true }
+        }
+      }
+    })";
+  }
+
+  const std::string log_prefix = (tmp_root / "capture.log").string();
+  ::SetLogPrefix(log_prefix.c_str());
+  ::SetLogLevel(2);
+  ASSERT_EQ(::Initialize(), 0);
+
+  // Verify all 6 RemoteConfig getters + empty-segment rejection.
+  EXPECT_EQ(::GetRemoteConfigIntValue("video|max_fps", 60), 90);
+  EXPECT_EQ(::GetRemoteConfigIntValue("|video|max_fps", 60), 60);
+  EXPECT_EQ(::GetRemoteConfigIntValue("video||max_fps", 60), 60);
+  EXPECT_EQ(::GetRemoteConfigIntValue("video|max_fps|", 60), 60);
+  EXPECT_EQ(::GetRemoteConfigInt64Value("video|big_num", 1), 5000000000LL);
+  EXPECT_NEAR(::GetRemoteConfigFloatValue("video|gamma", 1.0F), 1.25F, 1e-5F);
+  EXPECT_NEAR(::GetRemoteConfigDoubleValue("video|gamma", 1.0), 1.25, 1e-6);
+  EXPECT_TRUE(::IsRemoteConfigCodeSwitchEnabled("enable_fast_path", false));
+  EXPECT_FALSE(::IsRemoteConfigCodeSwitchEnabled("", false));
+
+  // String getter returns required size (len + 1) and truncates cleanly.
+  char small_buf[6] = {};
+  const size_t req =
+      ::GetRemoteConfigStringValue("video|label", "def", small_buf, sizeof(small_buf));
+  EXPECT_EQ(req, std::string("hello_world").size() + 1);
+  EXPECT_STREQ(small_buf, "hello");
+  std::vector<char> full_buf(req, '\0');
+  EXPECT_EQ(::GetRemoteConfigStringValue("video|label", "def", full_buf.data(), full_buf.size()),
+            req);
+  EXPECT_STREQ(full_buf.data(), "hello_world");
+
+  // Service connect auto-sends RemoteConfigUpdateRequest.
+  EXPECT_EQ(::ConnectToService(), 0);
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_STREQ(::GetClientId(), "testcid1");
+  {
+    std::lock_guard<std::mutex> l(rec_->mu);
+    EXPECT_EQ(rec_->connect_calls, 1);
+    EXPECT_EQ(rec_->last_connect_err, 0);
+  }
+  const auto sent = bridge->SentJsonEvents();
+  ASSERT_FALSE(sent.empty());
+  EXPECT_EQ(sent.front().type, "RemoteConfigUpdateRequest");
+  EXPECT_EQ(sent.front().json, "{}");
+
+  // Permissions, SteamVR stubs, user activity, codec probe, clipboard, GPU monitor.
+  ::RequestScreenCapturePermission(true);
+  EXPECT_EQ(cap->PermissionRequestCount(), 1u);
+  EXPECT_TRUE(cap->LastPermissionResetFlag());
+
+  ::NotifyPcUserActivityChanged("active", "desktop", 42u, -7);
+  EXPECT_EQ(rec_->user_activity_calls, 1);
+
+  EXPECT_EQ(::StartSteamVRAppCheck(), 0);
+  ::StopSteamVRAppCheck();
+
+  EXPECT_TRUE(::CheckIfSupportSuchCodecType(1));
+  EXPECT_TRUE(::CheckIfSupportSuchCodecType(2));
+  EXPECT_FALSE(::CheckIfSupportSuchCodecType(3));
+
+  EXPECT_EQ(::GetClipboardChangeCount(), 0);
+  const uint8_t clip_bytes[] = {'h', 'i'};
+  ::SendClipboardUpdate("text/plain", "tag1", clip_bytes, sizeof(clip_bytes));
+  ::SendClipboardUpdate(nullptr, "tag1", clip_bytes, sizeof(clip_bytes));  // Must not crash
+  ASSERT_EQ(bridge->SentClipboardUpdates().size(), 1u);
+  EXPECT_EQ(bridge->SentClipboardUpdates()[0].mime, "text/plain");
+
+  GPUInfo gpu_info{};
+  ::StartGPUMonitor(&gpu_info);
+  EXPECT_EQ(gpu_info.valid, 1u);
+  EXPECT_STREQ(gpu_info.name, "Mock RTX 3060");
+  EXPECT_DOUBLE_EQ(gpu_info.utilization.percent3d, 42.0);
+  ::StopGPUMonitor();
+
+  // Capture enumeration + start/stop + virtual display + layout C API.
+  ::RefreshCaptureObjectList();
+  CaptureObject objs[16] = {};
+  uint64_t count = 16;
+  ::GetCaptureObjectList(objs, &count);
+  ASSERT_EQ(count, 1u);
+  EXPECT_TRUE(::StartCapture(objs[0].id, 1920.0, 1080.0, 60));
+  ::StopCapture(objs[0].id);
+  ::StopCaptureAll();
+
+  ::AddVirtualDisplay(90, 777);
+  ASSERT_EQ(rec_->vd_added.size(), 1u);
+  const uint64_t vd_id = rec_->vd_added[0].second;
+  EXPECT_NE(vd_id, kInvalidDisplayId);
+  EXPECT_TRUE(::SetResolutionForDisplay(vd_id, 2));
+  EXPECT_TRUE(::SetPrivacyForDisplay(vd_id, 1));
+  EXPECT_TRUE(::SetPrivacyForDisplay(vd_id, 0));
+
+  DisplayOrigin layout[2] = {
+      {objs[0].id, 0.0, 0.0, 1920.0, 1080.0},
+      {vd_id, 1920.0, 0.0, 1600.0, 900.0},
+  };
+  EXPECT_TRUE(::SetOriginForDisplay(layout, 2));
+  EXPECT_TRUE(::ArrangeDisplaysHorizontally(layout, 2));
+  ::RemoveVirtualDisplay(vd_id);
+  ASSERT_EQ(rec_->vd_removed.size(), 1u);
+  EXPECT_TRUE(rec_->vd_removed[0].first);
+
+  EXPECT_EQ(::DisconnectFromService(), 0);
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_EQ(::Finalize(), 0);
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST_F(CoreCApiTest, JsonEventInterceptionAndHmdControlStateMachine) {
+  RegisterRequiredSevenCallbacks();
+  LoopbackServiceBridge* bridge = nullptr;
+  MockInputBackend* input = nullptr;
+  InjectTestDeps(&bridge, nullptr, &input);
+  ASSERT_EQ(::Initialize(), 0);
+  ASSERT_EQ(::ConnectToService(), 0);
+  GlobalCoreHandler().WaitForPendingTasks();
+
+  // 1. ConnectToExternalDeviceResponse with auto_enter_desktop_streaming: false -> does NOT load
+  // HMD control.
+  const std::string resp_false = R"({"result":"Success","auto_enter_desktop_streaming":false})";
+  ::SendJsonEvent("ConnectToExternalDeviceResponse", 31, resp_false.c_str(), resp_false.size());
+  GlobalCoreHandler().WaitForPendingTasks();
+  auto st = GlobalCoreHandler().HmdControlState();
+  EXPECT_TRUE(st.hmd_wearing);
+  EXPECT_FALSE(st.auto_enter_desktop_streaming);
+  EXPECT_FALSE(st.hmd_control_loaded);
+
+  // 2. ConnectToExternalDeviceResponse with Success (default auto_enter=true) -> loads HMD control!
+  const std::string resp_true = R"({"result":"Success"})";
+  ::SendJsonEvent("ConnectToExternalDeviceResponse", 31, resp_true.c_str(), resp_true.size());
+  GlobalCoreHandler().WaitForPendingTasks();
+  st = GlobalCoreHandler().HmdControlState();
+  EXPECT_TRUE(st.hmd_wearing);
+  EXPECT_TRUE(st.auto_enter_desktop_streaming);
+  EXPECT_TRUE(st.hmd_control_loaded);
+  EXPECT_TRUE(input->CaptureActive());
+
+  // 3. StartSteamVRStreamingRequest unloads HMD control; UpdateSteamVRStateEvent non-Streaming
+  // reloads it.
+  bridge->SimulateReceiveJsonEvent("StartSteamVRStreamingRequest", "{}");
+  GlobalCoreHandler().WaitForPendingTasks();
+  st = GlobalCoreHandler().HmdControlState();
+  EXPECT_TRUE(st.steamvr_streaming);
+  EXPECT_FALSE(st.hmd_control_loaded);
+
+  bridge->SimulateReceiveJsonEvent("UpdateSteamVRStateEvent", R"({"state":"Idle"})");
+  GlobalCoreHandler().WaitForPendingTasks();
+  st = GlobalCoreHandler().HmdControlState();
+  EXPECT_FALSE(st.steamvr_streaming);
+  EXPECT_TRUE(st.hmd_control_loaded);
+
+  // 4. RemoteConfigChangedEvent is consumed internally (never forwarded to JS) & reloads file.
+  const auto tmp_cfg =
+      std::filesystem::temp_directory_path() / "openpico_dynamic_remote_config.json";
+  {
+    std::ofstream out(tmp_cfg);
+    out << R"({"data":{"settings":{"dynamic":{"flag":123}}}})";
+  }
+  const size_t before_json_count = rec_->json_events.size();
+  bridge->SimulateReceiveJsonEvent("RemoteConfigChangedEvent",
+                                   std::string(R"({"file_path":")") + tmp_cfg.string() + R"("})");
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_EQ(rec_->json_events.size(), before_json_count);
+  EXPECT_EQ(::GetRemoteConfigIntValue("dynamic|flag", 0), 123);
+  std::filesystem::remove(tmp_cfg);
+
+  // 5. DynamicCommandEvent nested pc_peer_disconnecting is consumed internally!
+  const std::string peer_disc = R"({"command":"{\"command\":\"pc_peer_disconnecting\"}"})";
+  bridge->SimulateReceiveJsonEvent("DynamicCommandEvent", peer_disc);
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_EQ(rec_->json_events.size(), before_json_count);
+  EXPECT_TRUE(GlobalCoreHandler().HmdControlState().peer_disconnecting);
+
+  // 6. DynamicCommandEvent wearoff / wearon / kbd_forward_off / kbd_forward_on forwarded + applied.
+  bridge->SimulateReceiveJsonEvent("DynamicCommandEvent", R"({"command":"wearoff"})");
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_EQ(rec_->json_events.size(), before_json_count + 1);
+  EXPECT_FALSE(GlobalCoreHandler().HmdControlState().hmd_wearing);
+  EXPECT_FALSE(GlobalCoreHandler().HmdControlState().hmd_control_loaded);
+
+  bridge->SimulateReceiveJsonEvent("DynamicCommandEvent",
+                                   R"({"command":"wearon kbd_forward_off"})");
+  GlobalCoreHandler().WaitForPendingTasks();
+  EXPECT_TRUE(GlobalCoreHandler().HmdControlState().hmd_wearing);
+  EXPECT_TRUE(GlobalCoreHandler().HmdControlState().hmd_control_loaded);
+  EXPECT_FALSE(GlobalCoreHandler().HmdControlState().keyboard_forward_enabled);
+
+  // 7. Synthetic shortcut emits UnConnectJsonCommandEvent("Control+Command+K").
+  bridge->ClearRecorded();
+  GlobalCoreHandler().OnShortcutTriggered("Control+Command+K");
+  GlobalCoreHandler().WaitForPendingTasks();
+  const auto shortcut_events = bridge->SentJsonEvents();
+  ASSERT_EQ(shortcut_events.size(), 1u);
+  EXPECT_EQ(shortcut_events[0].type, "UnConnectJsonCommandEvent");
+  EXPECT_EQ(shortcut_events[0].json, "Control+Command+K");
+
+  // 8. DisconnectFromPeerDeviceResponse resets state and unloads HMD control.
+  bridge->SimulateReceiveJsonEvent("DisconnectFromPeerDeviceResponse", "{}");
+  GlobalCoreHandler().WaitForPendingTasks();
+  st = GlobalCoreHandler().HmdControlState();
+  EXPECT_FALSE(st.hmd_wearing);
+  EXPECT_FALSE(st.steamvr_streaming);
+  EXPECT_FALSE(st.hmd_control_loaded);
+}
+
+class SharedBridgeAdapter final : public ICoreServiceBridge {
+ public:
+  explicit SharedBridgeAdapter(std::shared_ptr<LoopbackServiceBridge> inner)
+      : inner_(std::move(inner)) {}
+  void SetObserver(ICoreServiceBridgeObserver* observer) override { inner_->SetObserver(observer); }
+  int32_t Connect() override { return inner_->Connect(); }
+  int32_t Disconnect() override { return inner_->Disconnect(); }
+  [[nodiscard]] std::string GetClientId() const override { return inner_->GetClientId(); }
+  int32_t SendJsonEvent(std::string_view type, std::string_view json) override {
+    return inner_->SendJsonEvent(type, json);
+  }
+  bool SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
+                        const common::GraphicsImage& image) override {
+    return inner_->SubmitVideoFrame(timestamp_ms, display_id, image);
+  }
+  bool SendInputDeviceEvent(const common::InputDeviceEvent& event) override {
+    return inner_->SendInputDeviceEvent(event);
+  }
+  bool SendMouseCursorStyle(MouseCursorStyle style) override {
+    return inner_->SendMouseCursorStyle(style);
+  }
+  bool SendClipboardUpdate(std::string_view mime, std::string_view tag,
+                           std::span<const uint8_t> data) override {
+    return inner_->SendClipboardUpdate(mime, tag, data);
+  }
+  bool SendPchRequest(uint64_t display_id, double x, double y, bool edge_triggered) override {
+    return inner_->SendPchRequest(display_id, x, y, edge_triggered);
+  }
+  bool SendPchActive(bool active) override { return inner_->SendPchActive(active); }
+
+ private:
+  std::shared_ptr<LoopbackServiceBridge> inner_;
+};
+
+class SharedCaptureAdapter final : public ICaptureBackend {
+ public:
+  explicit SharedCaptureAdapter(std::shared_ptr<SyntheticTestCapture> inner)
+      : inner_(std::move(inner)) {}
+  [[nodiscard]] std::string_view Name() const noexcept override { return inner_->Name(); }
+  std::vector<DisplayInfo> EnumerateDisplays() override { return inner_->EnumerateDisplays(); }
+  bool StartCapture(uint64_t object_id, double width, double height, int32_t fps,
+                    FrameCallback on_frame, ErrorStoppedCallback on_error_stopped,
+                    SizeChangeCallback on_size_change) override {
+    return inner_->StartCapture(object_id, width, height, fps, std::move(on_frame),
+                                std::move(on_error_stopped), std::move(on_size_change));
+  }
+  void StopCapture(uint64_t object_id) override { inner_->StopCapture(object_id); }
+  void StopAll() override { inner_->StopAll(); }
+  void SetShowCursor(bool show) override { inner_->SetShowCursor(show); }
+  void RequestPermission(bool reset) override { inner_->RequestPermission(reset); }
+
+ private:
+  std::shared_ptr<SyntheticTestCapture> inner_;
+};
+
+TEST_F(CoreCApiTest, ConcurrentFinalizeAndCallbacksUnderStress) {
+  RegisterRequiredSevenCallbacks();
+  ::SetVirtualDisplayAddedCallback(&OnVdAdded);
+  ::SetVirtualDisplayRemovedCallback(&OnVdRemoved);
+  ::SetPcUserActivityChangedCallback(&OnUserActivity);
+
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    auto shared_bridge = std::make_shared<LoopbackServiceBridge>("stress01");
+    auto shared_cap = std::make_shared<SyntheticTestCapture>(/*use_vulkan_fd_mode=*/true);
+
+    CoreHandlerDependencies deps{};
+    deps.service_bridge = std::make_unique<SharedBridgeAdapter>(shared_bridge);
+    deps.capture_backend = std::make_unique<SharedCaptureAdapter>(shared_cap);
+    deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+    deps.input_backend = std::make_unique<MockInputBackend>();
+    deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+    deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{
+        .valid = true,
+        .gpu_name = "Stress GPU",
+        .driver_version = "580.00",
+        .percent_3d = 10.0,
+        .percent_encode = 5.0,
+        .percent_memory = 20.0,
+    });
+    deps.gpu_poll_interval_ms = 5;
+    GlobalCoreHandler().ConfigureDependencies(std::move(deps));
+
+    ASSERT_EQ(::Initialize(), 0);
+    ASSERT_EQ(::ConnectToService(), 0);
+    ::RefreshCaptureObjectList();
+    const uint64_t did = shared_cap->EnumerateDisplays()[0].id;
+    ASSERT_TRUE(::StartCapture(did, 640.0, 360.0, 60));
+
+    GPUInfo gpu_info{};
+    ::StartGPUMonitor(&gpu_info);
+
+    std::atomic<bool> stop_workers{false};
+
+    std::thread t_json([&]() {
+      const std::string ok_resp = R"({"result":"Success"})";
+      while (!stop_workers.load(std::memory_order_relaxed)) {
+        (void)::SendJsonEvent("ConnectToExternalDeviceResponse", 31, ok_resp.c_str(),
+                              ok_resp.size());
+        (void)::SendJsonEvent("DisconnectFromPeerDeviceRequest", 31, "{}", 2);
+        const char* cid = ::GetClientId();
+        EXPECT_NE(cid, nullptr);
+        const std::string copy(cid);
+        (void)copy.size();
+      }
+    });
+
+    std::thread t_bridge([&]() {
+      common::InputDeviceEvent key_ev{};
+      key_ev.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+      key_ev.keycode = 29;
+      key_ev.SetDown(true);
+      const std::vector<uint8_t> clip = {'o', 'k'};
+      while (!stop_workers.load(std::memory_order_relaxed)) {
+        shared_bridge->SimulateReceiveJsonEvent("DynamicCommandEvent",
+                                                R"({"command":"wearon kbd_forward_on"})");
+        shared_bridge->SimulateReceiveJsonEvent("StartSteamVRStreamingRequest", "{}");
+        shared_bridge->SimulateReceiveJsonEvent("UpdateSteamVRStateEvent", R"({"state":"Idle"})");
+        shared_bridge->SimulatePchActiveEvent(true, 0);
+        shared_bridge->SimulateInputDeviceEvent(key_ev);
+        shared_bridge->SimulateClipboardUpdate("text/plain", "t", clip);
+        shared_bridge->SimulatePchActiveEvent(false, 0);
+      }
+    });
+
+    std::thread t_capture([&]() {
+      CaptureObject objs[8] = {};
+      int iter = 0;
+      while (!stop_workers.load(std::memory_order_relaxed)) {
+        (void)shared_cap->EmitOneFrame(did);
+        shared_cap->SimulateSourceSizeChange(did, 640.0 + ((iter % 2) * 80.0), 360.0);
+        if ((++iter % 8) == 0) {
+          shared_cap->SimulateErrorStop(did);
+        }
+        ::RefreshCaptureObjectList();
+        uint64_t cnt = 8;
+        ::GetCaptureObjectList(objs, &cnt);
+      }
+    });
+
+    std::thread t_ctrl([&]() {
+      const uint8_t bytes[] = {'a', 'b'};
+      GPUInfo local_gpu{};
+      while (!stop_workers.load(std::memory_order_relaxed)) {
+        (void)::StartCapture(did, 640.0, 360.0, 60);
+        ::StartGPUMonitor(&local_gpu);
+        ::SendClipboardUpdate("text/plain", "tag", bytes, sizeof(bytes));
+        const char* cid = ::GetClientId();
+        EXPECT_NE(cid, nullptr);
+        ::StopGPUMonitor();
+        ::StopCapture(did);
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_EQ(::Finalize(), 0);
+    EXPECT_FALSE(GlobalCoreHandler().IsInitialized());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    stop_workers.store(true, std::memory_order_relaxed);
+    t_json.join();
+    t_bridge.join();
+    t_capture.join();
+    t_ctrl.join();
+  }
+}
+
+}  // namespace
+}  // namespace openpico::capture

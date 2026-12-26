@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OpenPICOConnect
+GenericName=VR Desktop & Streaming Host
+Comment=Open-source, wire-compatible Linux host for PICO VR headset streaming
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/openpico-connect %u
+Icon=openpico-connect
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=VR;PICO;Streaming;Desktop;Headset;
+StartupNotify=true
+StartupWMClass=openpico-connect
+MimeType=x-scheme-handler/picoconnectpcswan;x-scheme-handler/pico-connect-sw;

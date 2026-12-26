@@ -1,0 +1,512 @@
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <boost/asio/error.hpp>
+#include <gtest/gtest.h>
+
+#include "openpico/base/data_buffer.h"
+#include "openpico/base/framing.h"
+#include "openpico/base/log.h"
+#include "openpico/base/module_info.h"
+#include "openpico/base/net_utils.h"
+#include "openpico/base/rate_statistics.h"
+#include "openpico/base/shm_ring.h"
+#include "openpico/base/time_util.h"
+#include "openpico/base/transport.h"
+#include "openpico/base/usb2_transport.h"
+
+namespace openpico::base {
+namespace {
+
+std::vector<std::byte> BytesFromString(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  std::memcpy(out.data(), text.data(), text.size());
+  return out;
+}
+
+TEST(BasePrimitivesTest, ModuleInfoAndMonotonicTime) {
+  EXPECT_EQ(ModuleName(), "openpico_base");
+  const int64_t t1_us = TimeUtil::MonotonicTimestampUs();
+  const int64_t t1_ms = TimeUtil::MonotonicTimestampMs();
+  EXPECT_GT(t1_us, 0);
+  EXPECT_GT(t1_ms, 0);
+  EXPECT_GE(TimestampUs(), t1_us);
+  EXPECT_GE(TimestampMs(), t1_ms);
+}
+
+TEST(BasePrimitivesTest, DataBufferGrowthAndReader) {
+  DataBuffer buf(8U);
+  EXPECT_EQ(buf.Capacity(), 8U);
+  EXPECT_TRUE(buf.Empty());
+
+  const auto payload = BytesFromString("0123456789ABCDEF");
+  buf.SetData(payload);
+  EXPECT_EQ(buf.Size(), 16U);
+  EXPECT_GE(buf.Capacity(), 16U);
+
+  buf.AdvanceOffset(4U);
+  EXPECT_EQ(buf.Offset(), 4U);
+  EXPECT_EQ(buf.Size(), 12U);
+  EXPECT_EQ(static_cast<char>(buf.Data()[0]), '4');
+
+  buf.Compact();
+  EXPECT_EQ(buf.Offset(), 0U);
+  EXPECT_EQ(buf.Size(), 12U);
+  EXPECT_EQ(static_cast<char>(buf.Data()[0]), '4');
+
+  // Verify EnsureCapacityWithHeadroom shifts in-place when total fits AND reallocates when needed.
+  buf.EnsureCapacityWithHeadroom(12U, 4U);
+  EXPECT_GE(buf.Offset(), 4U);
+  EXPECT_EQ(buf.Size(), 12U);
+  EXPECT_EQ(static_cast<char>(buf.Data()[0]), '4');
+  EXPECT_EQ(static_cast<char>(buf.Data()[11]), 'F');
+
+  buf.EnsureCapacityWithHeadroom(32U, 8U);
+  EXPECT_GE(buf.Offset(), 8U);
+  EXPECT_GE(buf.Capacity(), 40U);
+  EXPECT_EQ(buf.Size(), 12U);
+  EXPECT_EQ(static_cast<char>(buf.Data()[0]), '4');
+  EXPECT_EQ(static_cast<char>(buf.Data()[11]), 'F');
+
+  // Reader endianness checks
+  const std::array<std::byte, 15> raw = {
+      std::byte{0xAB},
+      std::byte{0x12}, std::byte{0x34},
+      std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
+      std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44},
+      std::byte{0x55}, std::byte{0x66}, std::byte{0x77}, std::byte{0x88},
+  };
+  DataBufferReader reader(raw);
+  uint8_t u8 = 0;
+  uint16_t u16 = 0;
+  uint32_t u32 = 0;
+  uint64_t u64 = 0;
+  ASSERT_TRUE(reader.ReadU8(&u8));
+  ASSERT_TRUE(reader.ReadBe16(&u16));
+  ASSERT_TRUE(reader.ReadBe32(&u32));
+  ASSERT_TRUE(reader.ReadBe64(&u64));
+  EXPECT_EQ(u8, 0xABU);
+  EXPECT_EQ(u16, 0x1234U);
+  EXPECT_EQ(u32, 0x01020304U);
+  EXPECT_EQ(u64, 0x1122334455667788ULL);
+  EXPECT_TRUE(reader.Empty());
+  EXPECT_FALSE(reader.ReadU8(&u8));
+}
+
+TEST(BasePrimitivesTest, PatternSearchHorspool) {
+  const auto haystack = BytesFromString("ababcababdababcab");
+  const auto needle = BytesFromString("ababc");
+  PatternSearch search(needle);
+  EXPECT_EQ(search.FindFirst(haystack), 0U);
+  const auto all = search.FindAll(haystack);
+  ASSERT_EQ(all.size(), 2U);
+  EXPECT_EQ(all[0], 0U);
+  EXPECT_EQ(all[1], 10U);
+}
+
+TEST(FramingGoldenTest, FiveByteChannelAndLengthFrame) {
+  const auto payload = BytesFromString("hello");
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(EncodeFrame({.enable_packet = true, .enable_channel = true}, 0x05U, payload, wire));
+
+  // Golden vector: [ch=0x05][be32=0x00000005]["hello"]
+  const std::array<uint8_t, 10> expected = {
+      0x05, 0x00, 0x00, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o',
+  };
+  ASSERT_EQ(wire.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(static_cast<uint8_t>(wire[i]), expected[i]) << "at byte " << i;
+  }
+
+  // Feed 1 byte at a time into PacketParser
+  PacketParser parser({.enable_packet = true, .enable_channel = true}, 64U);
+  std::vector<std::pair<uint8_t, std::vector<std::byte>>> frames;
+  for (size_t i = 0; i < wire.size(); ++i) {
+    ASSERT_TRUE(parser.Feed(std::span<const std::byte>(wire.data() + i, 1U),
+                            [&](uint8_t ch, std::span<const std::byte> body) {
+                              frames.emplace_back(ch,
+                                                  std::vector<std::byte>(body.begin(), body.end()));
+                            }));
+  }
+  ASSERT_EQ(frames.size(), 1U);
+  EXPECT_EQ(frames[0].first, 0x05U);
+  EXPECT_EQ(frames[0].second, payload);
+}
+
+TEST(FramingGoldenTest, FourOneAndZeroByteModes) {
+  const auto payload = BytesFromString("ABCD");
+
+  // 4-byte mode (enable_packet=true, enable_channel=false) -> receiver emits channel 0xFF
+  {
+    std::vector<std::byte> wire;
+    ASSERT_TRUE(
+        EncodeFrame({.enable_packet = true, .enable_channel = false}, 0x07U, payload, wire));
+    ASSERT_EQ(wire.size(), 8U);
+    EXPECT_EQ(static_cast<uint8_t>(wire[0]), 0x00U);
+    EXPECT_EQ(static_cast<uint8_t>(wire[1]), 0x00U);
+    EXPECT_EQ(static_cast<uint8_t>(wire[2]), 0x00U);
+    EXPECT_EQ(static_cast<uint8_t>(wire[3]), 0x04U);
+
+    PacketParser parser({.enable_packet = true, .enable_channel = false}, 64U);
+    uint8_t got_ch = 0;
+    std::vector<std::byte> got_body;
+    ASSERT_TRUE(parser.Feed(wire, [&](uint8_t ch, std::span<const std::byte> body) {
+      got_ch = ch;
+      got_body.assign(body.begin(), body.end());
+    }));
+    EXPECT_EQ(got_ch, kChannelInvalid);
+    EXPECT_EQ(got_body, payload);
+  }
+
+  // 1-byte mode (enable_packet=false, enable_channel=true)
+  {
+    std::vector<std::byte> wire;
+    ASSERT_TRUE(
+        EncodeFrame({.enable_packet = false, .enable_channel = true}, 0x2AU, payload, wire));
+    ASSERT_EQ(wire.size(), 5U);
+    EXPECT_EQ(static_cast<uint8_t>(wire[0]), 0x2AU);
+
+    PacketParser parser({.enable_packet = false, .enable_channel = true}, 64U);
+    uint8_t got_ch = 0;
+    std::vector<std::byte> got_body;
+    ASSERT_TRUE(parser.Feed(wire, [&](uint8_t ch, std::span<const std::byte> body) {
+      got_ch = ch;
+      got_body.assign(body.begin(), body.end());
+    }));
+    EXPECT_EQ(got_ch, 0x2AU);
+    EXPECT_EQ(got_body, payload);
+  }
+
+  // 0-byte mode (enable_packet=false, enable_channel=false)
+  {
+    std::vector<std::byte> wire;
+    ASSERT_TRUE(
+        EncodeFrame({.enable_packet = false, .enable_channel = false}, 0x2AU, payload, wire));
+    EXPECT_EQ(wire, payload);
+
+    PacketParser parser({.enable_packet = false, .enable_channel = false}, 64U);
+    uint8_t got_ch = 0;
+    std::vector<std::byte> got_body;
+    ASSERT_TRUE(parser.Feed(wire, [&](uint8_t ch, std::span<const std::byte> body) {
+      got_ch = ch;
+      got_body.assign(body.begin(), body.end());
+    }));
+    EXPECT_EQ(got_ch, kChannelInvalid);
+    EXPECT_EQ(got_body, payload);
+  }
+}
+
+TEST(FramingGoldenTest, RejectsZeroLengthAndOversizedPayload) {
+  std::vector<std::byte> wire;
+  EXPECT_FALSE(EncodeFrame({.enable_packet = true, .enable_channel = true}, 0U, {}, wire));
+
+  // Zero-length frame in PacketParser triggers fatal error
+  {
+    const std::array<std::byte, 5> zero_hdr = {
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
+    PacketParser parser({.enable_packet = true, .enable_channel = true}, 64U);
+    EXPECT_FALSE(parser.Feed(zero_hdr, [](uint8_t, std::span<const std::byte>) {}));
+    EXPECT_TRUE(parser.HasError());
+  }
+
+  // Over-32MiB frame (0x02000001) triggers fatal error
+  {
+    const std::array<std::byte, 5> huge_hdr = {
+        std::byte{0x01}, std::byte{0x02}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+    PacketParser parser({.enable_packet = true, .enable_channel = true}, 64U);
+    EXPECT_FALSE(parser.Feed(huge_hdr, [](uint8_t, std::span<const std::byte>) {}));
+    EXPECT_TRUE(parser.HasError());
+  }
+}
+
+TEST(FramingGoldenTest, Prc1Hello17ByteAnd16ByteGoldenVectors) {
+  constexpr uint64_t kToken = 0x0102030405060708ULL;
+
+  // 17-byte channel_flag == true golden vector
+  const auto hello17 = BuildPrc1Hello(/*channel_flag=*/true, kToken);
+  const std::array<uint8_t, 17> expected17 = {
+      0xFE, 0x00, 0x00, 0x00, 0x0C, 0x50, 0x52, 0x43, 0x31,
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+  };
+  ASSERT_EQ(hello17.size(), expected17.size());
+  for (size_t i = 0; i < expected17.size(); ++i) {
+    EXPECT_EQ(static_cast<uint8_t>(hello17[i]), expected17[i]) << "at byte " << i;
+  }
+
+  uint64_t out_token = 0;
+  size_t out_len = 0;
+  for (size_t partial = 0; partial < hello17.size(); ++partial) {
+    EXPECT_EQ(ClassifyHelloPrefix(std::span<const std::byte>(hello17.data(), partial), &out_token,
+                                  &out_len),
+              HelloClassification::kIncomplete);
+  }
+  EXPECT_EQ(ClassifyHelloPrefix(hello17, &out_token, &out_len), HelloClassification::kMatched);
+  EXPECT_EQ(out_token, kToken);
+  EXPECT_EQ(out_len, 17U);
+
+  // 16-byte channel_flag == false golden vector
+  const auto hello16 = BuildPrc1Hello(/*channel_flag=*/false, kToken);
+  const std::array<uint8_t, 16> expected16 = {
+      0x00, 0x00, 0x00, 0x0C, 0x50, 0x52, 0x43, 0x31,
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+  };
+  ASSERT_EQ(hello16.size(), expected16.size());
+  for (size_t i = 0; i < expected16.size(); ++i) {
+    EXPECT_EQ(static_cast<uint8_t>(hello16[i]), expected16[i]) << "at byte " << i;
+  }
+
+  out_token = 0;
+  out_len = 0;
+  EXPECT_EQ(ClassifyHelloPrefix(hello16, &out_token, &out_len), HelloClassification::kMatched);
+  EXPECT_EQ(out_token, kToken);
+  EXPECT_EQ(out_len, 16U);
+
+  // Non-hello traffic (e.g. legacy channel 0 RPC frame) -> kNotHello
+  const std::array<std::byte, 6> legacy = {
+      std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0x10}, std::byte{0x30}};
+  EXPECT_EQ(ClassifyHelloPrefix(legacy, &out_token, &out_len), HelloClassification::kNotHello);
+}
+
+TEST(TransportLogicTest, DropQueuedMediaPurgesOnlyDroppableNonRapVideo) {
+  std::deque<TcpPendingSend> queue;
+  // Index 0: in-flight droppable non-RAP video -> MUST be preserved when skip_front == true
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(100U),
+      .sent_offset = 10U,
+      .enqueue_ts_ms = 1000,
+      .channel = 1U,
+      .media_metadata = {
+          .media_type = 2U, .frame_index = 1U, .droppable = true, .is_closed_rap = false},
+  });
+  // Index 1: control frame -> keep
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(50U),
+      .sent_offset = 0U,
+      .enqueue_ts_ms = 1010,
+      .channel = 0U,
+      .media_metadata = {
+          .media_type = 0U, .frame_index = 0U, .droppable = true, .is_closed_rap = false},
+  });
+  // Index 2: droppable non-RAP P-frame -> DROP (age 80ms)
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(2000U),
+      .sent_offset = 0U,
+      .enqueue_ts_ms = 1020,
+      .channel = 1U,
+      .media_metadata = {
+          .media_type = 2U, .frame_index = 2U, .droppable = true, .is_closed_rap = false},
+  });
+  // Index 3: closed-RAP IDR keyframe -> KEEP
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(5000U),
+      .sent_offset = 0U,
+      .enqueue_ts_ms = 1030,
+      .channel = 1U,
+      .media_metadata = {
+          .media_type = 2U, .frame_index = 3U, .droppable = true, .is_closed_rap = true},
+  });
+  // Index 4: non-droppable video -> KEEP
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(300U),
+      .sent_offset = 0U,
+      .enqueue_ts_ms = 1040,
+      .channel = 1U,
+      .media_metadata = {
+          .media_type = 2U, .frame_index = 4U, .droppable = false, .is_closed_rap = false},
+  });
+  // Index 5: droppable non-RAP P-frame -> DROP (age 50ms)
+  queue.push_back(TcpPendingSend{
+      .wire_bytes = std::make_shared<std::vector<std::byte>>(1500U),
+      .sent_offset = 0U,
+      .enqueue_ts_ms = 1050,
+      .channel = 1U,
+      .media_metadata = {
+          .media_type = 2U, .frame_index = 5U, .droppable = true, .is_closed_rap = false},
+  });
+
+  const auto res = DropQueuedMedia(queue, /*skip_front=*/true, /*now_ms=*/1100);
+  EXPECT_EQ(res.dropped_packets, 2U);
+  EXPECT_EQ(res.dropped_frames, 2U);
+  EXPECT_EQ(res.dropped_bytes, 3500U);
+  EXPECT_EQ(res.max_dropped_age_ms, 80);
+  ASSERT_EQ(queue.size(), 4U);
+  EXPECT_EQ(queue[0].media_metadata.frame_index, 1U);  // In-flight front kept
+  EXPECT_EQ(queue[1].channel, 0U);                     // Control kept
+  EXPECT_EQ(queue[2].media_metadata.frame_index, 3U);  // IDR kept
+  EXPECT_EQ(queue[3].media_metadata.frame_index, 4U);  // Non-droppable kept
+}
+
+TEST(TransportLogicTest, LinuxTransientErrorsAndWatchdogNonTransient) {
+  for (int err : {EPIPE, ENETDOWN, ENETUNREACH, ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT,
+                  EHOSTDOWN, EHOSTUNREACH, ECANCELED}) {
+    EXPECT_TRUE(IsTransientNetworkError(std::error_code(err, std::generic_category())))
+        << "errno=" << err;
+  }
+  EXPECT_TRUE(IsTransientNetworkError(boost::asio::error::eof));
+  EXPECT_FALSE(IsTransientNetworkError(std::error_code(EINVAL, std::generic_category())));
+  // Synthetic watchdog error_code(123, generic_category()) MUST NEVER be transient.
+  EXPECT_FALSE(IsTransientNetworkError(MakeWatchdogNoDataError(), false));
+  EXPECT_FALSE(IsTransientNetworkError(MakeWatchdogNoDataError(), true));
+}
+
+TEST(TransportLogicTest, LocalInterfacesAndIpsNoLeak) {
+  const auto all_ifaces = GetLocalInterfaces(/*include_virtual=*/true);
+  bool found_lo = false;
+  for (const auto& info : all_ifaces) {
+    if (info.ipv4 == "127.0.0.1") {
+      found_lo = true;
+    }
+  }
+  EXPECT_TRUE(found_lo);
+
+  const auto phys_ips = GetLocalIps(/*include_virtual=*/false);
+  for (const auto& ip : phys_ips) {
+    EXPECT_NE(ip, "127.0.0.1");
+  }
+}
+
+TEST(RateStatisticsTest, SlidingWindowAndWp5Scale) {
+  RateStatistics bps(1000, 8000.0F);
+  EXPECT_FALSE(bps.Rate(1000).has_value());
+  EXPECT_EQ(bps.RateOrSentinel(1000), RateStatistics::kInvalidRate);
+
+  // Feed 1000 bytes every 100 ms over 1000 ms => 10,000 B/s = 80,000 bps.
+  for (int64_t t = 100; t <= 1000; t += 100) {
+    bps.Update(1000, t);
+  }
+  const auto rate = bps.Rate(1000);
+  ASSERT_TRUE(rate.has_value());
+  EXPECT_GE(*rate, 75000U);
+  EXPECT_LE(*rate, 90000U);
+
+  // Advance past window -> expired
+  EXPECT_FALSE(bps.Rate(2500).has_value());
+
+  // WP-5 scale = 7.8125f (1000/128 -> kbps from bytes)
+  RateStatistics kbps(1000, 7.8125F);
+  for (int64_t t = 100; t <= 1000; t += 100) {
+    kbps.Update(12800, t);  // 128,000 B/s = 1000 kbps
+  }
+  const auto krate = kbps.Rate(1000);
+  ASSERT_TRUE(krate.has_value());
+  EXPECT_GE(*krate, 950U);
+  EXPECT_LE(*krate, 1150U);
+}
+
+TEST(SharedSingleBufferTest, FixedOffsetReadWriteAndCleanUnlink) {
+  const std::string shm_name = "openpico_test_shm_" + std::to_string(::getpid());
+  SharedSingleBuffer::Unlink(shm_name);
+
+  SharedSingleBuffer shm;
+  ASSERT_TRUE(shm.Init(shm_name, 256U));
+
+  const auto msg = BytesFromString("OFFSET_BUG_FIXED!");
+  // Upstream macOS SharedSingleBufferImpl broke when offset > 0; verify our clean fix works!
+  const ptrdiff_t written = shm.Write(64U, msg);
+  ASSERT_EQ(written, static_cast<ptrdiff_t>(msg.size()));
+
+  std::vector<std::byte> readback(msg.size());
+  const ptrdiff_t nread = shm.Read(64U, readback);
+  ASSERT_EQ(nread, static_cast<ptrdiff_t>(msg.size()));
+  EXPECT_EQ(readback, msg);
+
+  // Out-of-bounds offset fails cleanly
+  EXPECT_EQ(shm.Write(256U, msg), -1);
+  EXPECT_EQ(shm.Read(256U, readback), -1);
+
+  shm.ResetAndUnlink();
+  EXPECT_FALSE(shm.IsInitialized());
+}
+
+TEST(TransportFactoryTest, UnsupportedTypesReturnNullptr) {
+  EXPECT_EQ(ToString(TransportType::kTcp), "tcp");
+  EXPECT_EQ(ToString(TransportType::kUdp), "udp");
+  EXPECT_EQ(ToString(TransportType::kAoa), "aoa");
+  EXPECT_EQ(ToString(TransportType::kUsb), "usb");
+  EXPECT_EQ(ToString(TransportType::kDomain), "domain");
+  EXPECT_EQ(ToString(TransportType::kLocalStream), "local_stream");
+
+  for (TransportType t : {TransportType::kUdp, TransportType::kAoa, TransportType::kFileDescriptor,
+                          TransportType::kBinder}) {
+    TransportServerConfig cfg{};
+    cfg.type = t;
+    EXPECT_EQ(CreateTransportServer(cfg), nullptr);
+  }
+  for (TransportType t : {TransportType::kUdp, TransportType::kAoa, TransportType::kFileDescriptor,
+                          TransportType::kUsb, TransportType::kBinder}) {
+    TransportClientConfig cfg{};
+    cfg.type = t;
+    EXPECT_EQ(CreateTransportClient(cfg), nullptr);
+  }
+  for (TransportType t : {TransportType::kTcp, TransportType::kAoa, TransportType::kUsb,
+                          TransportType::kDomain, TransportType::kLocalStream}) {
+    TransportSessionConfig cfg{};
+    cfg.type = t;
+    EXPECT_EQ(CreateTransportSession(cfg), nullptr);
+  }
+}
+
+TEST(Usb2FilterTest, Exact30EntryAllowlistProductFilterAndFaultMap) {
+  EXPECT_EQ(kDefaultUsbDeviceDescriptorInfoList.size(), 30U);
+
+  uint8_t iface = 99U;
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00c0U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 0U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00cbU, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 0U);
+  // 0x2d40:0x00cc is intentionally omitted in ps_server:0x1003f0820!
+  EXPECT_FALSE(MatchesUsbAllowlist(0x2d40U, 0x00ccU, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00cdU, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 0U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00d8U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 0U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00b4U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 0U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x2d40U, 0x00b7U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 1U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x05c6U, 0x9101U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 1U);
+  EXPECT_TRUE(MatchesUsbAllowlist(0x05c6U, 0x9102U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+  EXPECT_EQ(iface, 1U);
+  EXPECT_FALSE(MatchesUsbAllowlist(0x18d1U, 0x2d00U, kDefaultUsbDeviceDescriptorInfoList, &iface));
+
+  EXPECT_TRUE(MatchesPicoProductString("PICO 4 Ultra SWAN"));
+  EXPECT_TRUE(MatchesPicoProductString("PICO Space Pro"));
+  EXPECT_TRUE(MatchesPicoProductString("swan_hmd"));
+  EXPECT_FALSE(MatchesPicoProductString("Generic Android ADB"));
+  EXPECT_FALSE(MatchesPicoProductString(""));
+
+  // Fault code mappings (WP-2 §4.5)
+  EXPECT_EQ(MapLibusbTransferStatusToFault(0, true), 0);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(1, true), kUsbFaultRecvError);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(1, false), kUsbFaultSendError);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(2, true), kUsbFaultTimeout);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(3, true), kUsbFaultCancelled);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(3, false), 0);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(4, true), kUsbFaultStall);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(5, true), kUsbFaultNoDevice);
+  EXPECT_EQ(MapLibusbTransferStatusToFault(6, true), kUsbFaultOverflow);
+
+  EXPECT_EQ(MapLibusbErrorToFault(-1), kUsbFaultIo);
+  EXPECT_EQ(MapLibusbErrorToFault(-2), kUsbFaultInvalidParam);
+  EXPECT_EQ(MapLibusbErrorToFault(-3), kUsbFaultAccess);
+  EXPECT_EQ(MapLibusbErrorToFault(-4), kUsbFaultNoDevice);
+  EXPECT_EQ(MapLibusbErrorToFault(-5), kUsbFaultNotFound);
+  EXPECT_EQ(MapLibusbErrorToFault(-6), kUsbFaultBusy);
+  EXPECT_EQ(MapLibusbErrorToFault(-7), kUsbFaultTimeout);
+  EXPECT_EQ(MapLibusbErrorToFault(-8), kUsbFaultOverflow);
+  EXPECT_EQ(MapLibusbErrorToFault(-9), kUsbFaultStall);
+}
+
+}  // namespace
+}  // namespace openpico::base

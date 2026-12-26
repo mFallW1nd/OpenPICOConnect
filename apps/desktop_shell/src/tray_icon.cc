@@ -1,0 +1,175 @@
+#include "openpico/shell/tray_icon.h"
+
+#include <glib.h>
+#include <gtk/gtk.h>
+#include <libayatana-appindicator/app-indicator.h>
+
+#include <utility>
+
+namespace openpico::shell {
+
+namespace {
+
+struct TrayStateTask {
+  std::shared_ptr<TrayIcon::SharedState> state;
+  bool connected = false;
+  bool is_usb = false;
+  std::string device_name;
+};
+
+void DestroyTrayTask(gpointer user_data) {
+  std::unique_ptr<TrayStateTask> owned(static_cast<TrayStateTask*>(user_data));
+}
+
+}  // namespace
+
+TrayIcon::TrayIcon(TrayCallbacks callbacks)
+    : callbacks_(std::move(callbacks)),
+      state_(std::make_shared<SharedState>()) {
+  state_->tray = this;
+}
+
+TrayIcon::~TrayIcon() {
+  Dispose();
+}
+
+bool TrayIcon::Initialize() {
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+  indicator_ = app_indicator_new("openpico-connect", "video-display",
+                                 APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+  if (indicator_ == nullptr) {
+    return false;
+  }
+
+  app_indicator_set_icon_full(indicator_, "video-display", "OpenPICOConnect");
+  app_indicator_set_title(indicator_, "OpenPICOConnect");
+  app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_ACTIVE);
+
+  menu_ = gtk_menu_new();
+
+  GtkWidget* show_item = gtk_menu_item_new_with_label("Show / Hide OpenPICOConnect");
+  g_signal_connect(show_item, "activate", G_CALLBACK(&TrayIcon::OnToggleActivated), this);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), show_item);
+
+  status_item_ = gtk_menu_item_new_with_label("Status: Disconnected");
+  gtk_widget_set_sensitive(status_item_, FALSE);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), status_item_);
+
+  disconnect_item_ = gtk_menu_item_new_with_label("Disconnect Headset");
+  gtk_widget_set_sensitive(disconnect_item_, FALSE);
+  g_signal_connect(disconnect_item_, "activate", G_CALLBACK(&TrayIcon::OnDisconnectActivated),
+                   this);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), disconnect_item_);
+
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), gtk_separator_menu_item_new());
+
+  GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit");
+  g_signal_connect(quit_item, "activate", G_CALLBACK(&TrayIcon::OnQuitActivated), this);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), quit_item);
+
+  gtk_widget_show_all(menu_);
+  app_indicator_set_menu(indicator_, GTK_MENU(menu_));
+  app_indicator_set_secondary_activate_target(indicator_, show_item);
+
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->initialized = true;
+  }
+  return true;
+}
+
+void TrayIcon::UpdateConnectionState(bool connected, bool is_usb, std::string_view device_name) {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->alive || !state_->initialized) {
+      return;
+    }
+  }
+  auto task = std::make_unique<TrayStateTask>(
+      TrayStateTask{state_, connected, is_usb, std::string(device_name)});
+  g_idle_add_full(
+      G_PRIORITY_DEFAULT_IDLE,
+      [](gpointer data) -> gboolean {
+        auto* t = static_cast<TrayStateTask*>(data);
+        if (t != nullptr && t->state) {
+          TrayIcon* tray = nullptr;
+          {
+            std::lock_guard<std::mutex> lock(t->state->mutex);
+            if (t->state->alive && t->state->initialized) {
+              tray = t->state->tray;
+            }
+          }
+          if (tray != nullptr) {
+            tray->ApplyConnectionStateOnMainThread(t->connected, t->is_usb, t->device_name);
+          }
+        }
+        return G_SOURCE_REMOVE;
+      },
+      task.release(), &DestroyTrayTask);
+}
+
+void TrayIcon::ApplyConnectionStateOnMainThread(bool connected, bool is_usb,
+                                                const std::string& device_name) {
+  if (status_item_ != nullptr) {
+    std::string label = "Status: Disconnected";
+    if (connected) {
+      label = std::string("Status: Connected (") + (is_usb ? "USB" : "Wi-Fi") + ")";
+      if (!device_name.empty()) {
+        label += " - " + device_name;
+      }
+    }
+    gtk_menu_item_set_label(GTK_MENU_ITEM(status_item_), label.c_str());
+  }
+  if (disconnect_item_ != nullptr) {
+    gtk_widget_set_sensitive(disconnect_item_, connected ? TRUE : FALSE);
+  }
+}
+
+void TrayIcon::Dispose() {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->alive = false;
+    state_->initialized = false;
+    state_->tray = nullptr;
+  }
+  status_item_ = nullptr;
+  disconnect_item_ = nullptr;
+  if (indicator_ != nullptr) {
+    app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_PASSIVE);
+    g_object_unref(indicator_);
+    indicator_ = nullptr;
+  }
+  if (menu_ != nullptr) {
+    gtk_widget_destroy(menu_);
+    menu_ = nullptr;
+  }
+}
+
+void TrayIcon::OnToggleActivated(GtkWidget* /*item*/, void* user_data) {
+  auto* self = static_cast<TrayIcon*>(user_data);
+  if (self != nullptr && self->callbacks_.on_toggle_visibility) {
+    self->callbacks_.on_toggle_visibility();
+  }
+}
+
+void TrayIcon::OnDisconnectActivated(GtkWidget* /*item*/, void* user_data) {
+  auto* self = static_cast<TrayIcon*>(user_data);
+  if (self != nullptr && self->callbacks_.on_disconnect) {
+    self->callbacks_.on_disconnect();
+  }
+}
+
+void TrayIcon::OnQuitActivated(GtkWidget* /*item*/, void* user_data) {
+  auto* self = static_cast<TrayIcon*>(user_data);
+  if (self != nullptr && self->callbacks_.on_quit) {
+    self->callbacks_.on_quit();
+  }
+}
+
+}  // namespace openpico::shell

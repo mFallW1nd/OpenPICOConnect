@@ -1,0 +1,149 @@
+#include "openpico/capture/input_backend.h"
+
+#include <cmath>
+#include <mutex>
+#include <utility>
+
+#include "openpico/common/error_codes.h"
+
+#if defined(OPENPICO_HAS_X11)
+#include <X11/Xlib.h>
+#include <X11/extensions/XTest.h>
+#endif
+
+namespace openpico::capture {
+namespace {
+
+#if defined(OPENPICO_HAS_X11)
+
+unsigned int MaskToX11Button(uint32_t mask) noexcept {
+  switch (mask) {
+    case 1u:
+      return 1u;  // Left
+    case 2u:
+      return 3u;  // Right
+    case 4u:
+      return 2u;  // Middle
+    case 8u:
+      return 8u;  // Back / Side
+    case 16u:
+      return 9u;  // Forward / Extra
+    default:
+      return 1u;
+  }
+}
+
+class XTestInputBackend final : public IInputBackend {
+ public:
+  XTestInputBackend() = default;
+  ~XTestInputBackend() override { Shutdown(); }
+
+  [[nodiscard]] std::string_view Name() const noexcept override { return "xtest"; }
+
+  common::Result Initialize() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ != nullptr) return common::Result::Ok();
+    dpy_ = XOpenDisplay(nullptr);
+    if (dpy_ == nullptr) return common::errors::engine::kNotSupported;
+    int ev = 0;
+    int err = 0;
+    int maj = 0;
+    int min = 0;
+    if (XTestQueryExtension(dpy_, &ev, &err, &maj, &min) == 0) {
+      XCloseDisplay(dpy_);
+      dpy_ = nullptr;
+      return common::errors::engine::kNotSupported;
+    }
+    return common::Result::Ok();
+  }
+
+  void Shutdown() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ != nullptr) {
+      XCloseDisplay(dpy_);
+      dpy_ = nullptr;
+    }
+  }
+
+  bool InjectPointerAbsolute(double x, double y, double /*display_w*/, double /*display_h*/,
+                             bool /*is_drag*/, double /*rel_dx*/, double /*rel_dy*/,
+                             uint32_t /*echo_tag*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ == nullptr) return false;
+    XTestFakeMotionEvent(dpy_, -1, static_cast<int>(std::lround(x)),
+                         static_cast<int>(std::lround(y)), CurrentTime);
+    XFlush(dpy_);
+    return true;
+  }
+
+  bool InjectPointerButton(uint32_t button_mask, bool down, uint32_t /*click_count*/,
+                           uint32_t /*echo_tag*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ == nullptr) return false;
+    XTestFakeButtonEvent(dpy_, MaskToX11Button(button_mask), down ? True : False, CurrentTime);
+    XFlush(dpy_);
+    return true;
+  }
+
+  bool InjectScroll(double dx, double dy, bool /*is_precise*/, int32_t /*phase*/,
+                    uint32_t /*echo_tag*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ == nullptr) return false;
+    if (dy != 0.0) {
+      const unsigned int btn = dy > 0.0 ? 4u : 5u;
+      XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
+      XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
+    }
+    if (dx != 0.0) {
+      const unsigned int btn = dx < 0.0 ? 6u : 7u;
+      XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
+      XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
+    }
+    XFlush(dpy_);
+    return true;
+  }
+
+  bool InjectKey(uint16_t evdev_code, bool down, bool /*is_repeat*/,
+                 uint32_t /*echo_tag*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (dpy_ == nullptr || evdev_code == 0 || evdev_code > 247u) return false;
+    // Standard X11 evdev keycode offset is +8.
+    const unsigned int x_keycode = static_cast<unsigned int>(evdev_code) + 8u;
+    XTestFakeKeyEvent(dpy_, x_keycode, down ? True : False, CurrentTime);
+    XFlush(dpy_);
+    return true;
+  }
+
+  bool StartCapture(CapturedEventCallback on_event, ShortcutCallback on_shortcut) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_event_ = std::move(on_event);
+    on_shortcut_ = std::move(on_shortcut);
+    return true;
+  }
+
+  void StopCapture() override {}
+  void SetKeyboardForwardEnabled(bool /*enabled*/) override {}
+  void SetPeerDisconnecting(bool /*disconnecting*/) override {}
+  void SetInDisplayRegion(bool /*in_region*/) override {}
+  MouseCursorStyle QueryCursorStyle() override { return MouseCursorStyle::kArrow; }
+
+ private:
+  mutable std::mutex mutex_;
+  Display* dpy_ = nullptr;
+  CapturedEventCallback on_event_;
+  ShortcutCallback on_shortcut_;
+};
+
+#endif
+
+}  // namespace
+
+std::unique_ptr<IInputBackend> CreateXTestInputBackend() {
+#if defined(OPENPICO_HAS_X11)
+  return std::make_unique<XTestInputBackend>();
+#else
+  return nullptr;
+#endif
+}
+
+}  // namespace openpico::capture

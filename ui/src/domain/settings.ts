@@ -1,0 +1,1021 @@
+import type {
+  AudioOutputMode,
+  AudioSettings,
+  BitDepth,
+  BoneKey,
+  BoneSettingsState,
+  CodecDropdownId,
+  CodecType,
+  ColorMode,
+  ControllerPose,
+  GameSettings,
+  LocaleCode,
+  PlatformType,
+  RefreshRateHz,
+  ResolutionPresetId,
+  RgbNormalized,
+  SettingMutationValue,
+  Settings,
+  SettingsSection,
+  SteamVrStreamingConfigSnapshot,
+  VstChromaKeyConfig,
+} from '../bridge/contract';
+
+/** High-bitrate threshold for AVC extended mode (20..1000 Mbps vs 20..600 Mbps). */
+export const HIGH_BITRATE_WARNING_THRESHOLD_MBPS = 600;
+export const MIN_BITRATE_MBPS = 20;
+export const STANDARD_MAX_BITRATE_MBPS = 600;
+export const EXTENDED_AVC_MAX_BITRATE_MBPS = 1000;
+export const ULTRA_BITRATE_COUNTDOWN_SECONDS = 3;
+export const WIRELESS_CONFIRM_TIMEOUT_SECONDS = 30;
+export const MAX_VST_HISTORY_COLORS = 10;
+
+export interface ResolutionPresetDef {
+  readonly id: ResolutionPresetId;
+  readonly perEyeWidth: number;
+  readonly recommendedBitrateMbps: number;
+  readonly recommendedGpu: string;
+  readonly requiresRiskModal: boolean;
+  readonly riskModalTier: 'none' | 'uhd' | 'uhdplus';
+}
+
+/** Exact 8 resolution tiers from WP-9 §3.2 & WP-8 §8.3 (`dp`) */
+export const RESOLUTION_PRESETS: readonly ResolutionPresetDef[] = [
+  {
+    id: 'smooth',
+    perEyeWidth: 1728,
+    recommendedBitrateMbps: 20,
+    recommendedGpu: 'GTX 1070 / RX 5500-XT',
+    requiresRiskModal: false,
+    riskModalTier: 'none',
+  },
+  {
+    id: 'sd',
+    perEyeWidth: 1920,
+    recommendedBitrateMbps: 60,
+    recommendedGpu: 'RTX 2070 / RX 5700-XT',
+    requiresRiskModal: false,
+    riskModalTier: 'none',
+  },
+  {
+    id: 'hd',
+    perEyeWidth: 2208,
+    recommendedBitrateMbps: 100,
+    recommendedGpu: 'RTX 3070 / RX 6800-XT',
+    requiresRiskModal: false,
+    riskModalTier: 'none',
+  },
+  {
+    id: 'ultra',
+    perEyeWidth: 2592,
+    recommendedBitrateMbps: 150,
+    recommendedGpu: 'RTX 3090 / RX 6950-XT',
+    requiresRiskModal: false,
+    riskModalTier: 'none',
+  },
+  {
+    id: 'uhd',
+    perEyeWidth: 3120,
+    recommendedBitrateMbps: 150,
+    recommendedGpu: 'RTX 4090 / RX 7900-XTX',
+    requiresRiskModal: true,
+    riskModalTier: 'uhd',
+  },
+  {
+    id: 'uhdplus',
+    perEyeWidth: 3480,
+    recommendedBitrateMbps: 150,
+    recommendedGpu: 'RTX 4090 / RX 7900-XTX',
+    requiresRiskModal: true,
+    riskModalTier: 'uhdplus',
+  },
+  {
+    id: 'legend',
+    perEyeWidth: 4320,
+    recommendedBitrateMbps: 150,
+    recommendedGpu: 'RTX 4090 / RX 7900-XTX',
+    requiresRiskModal: true,
+    riskModalTier: 'uhdplus',
+  },
+  {
+    id: 'legendplus',
+    perEyeWidth: 5184,
+    recommendedBitrateMbps: 150,
+    recommendedGpu: 'RTX 4090 / RX 7900-XTX',
+    requiresRiskModal: true,
+    riskModalTier: 'uhdplus',
+  },
+] as const;
+
+export const REFRESH_RATE_OPTIONS: readonly RefreshRateHz[] = [72, 90, 120] as const;
+
+export const SUPPORTED_LOCALES: ReadonlyArray<{
+  readonly code: LocaleCode;
+  readonly label: string;
+}> = [
+  { code: 'zh-Hans-CN', label: '简体中文' },
+  { code: 'en-US', label: 'English' },
+  { code: 'de-DE', label: 'Deutsch' },
+  { code: 'es-ES', label: 'Español' },
+  { code: 'fr-FR', label: 'Français' },
+  { code: 'it-IT', label: 'Italiano' },
+  { code: 'ja-JP', label: '日本語' },
+  { code: 'ko-KR', label: '한국어' },
+  { code: 'pt-BR', label: 'Português' },
+  { code: 'ru-RU', label: 'Русский язык' },
+  { code: 'th-TH', label: 'ภาษาไทย' },
+  { code: 'zh-Hant-HK', label: '繁體中文（中國香港）' },
+  { code: 'zh-Hant-TW', label: '繁體中文（中國台灣）' },
+] as const;
+
+/** Exact 7 VST Chroma Key default swatches from WP-9 §3.8 (`eV`) */
+export const VST_COLOR_PRESETS: ReadonlyArray<{
+  readonly hex: string;
+  readonly rgb: RgbNormalized;
+}> = [
+  { hex: '#FF595E', rgb: [1, 0.35, 0.37] },
+  { hex: '#FFB021', rgb: [1, 0.69, 0.13] },
+  { hex: '#FFD60A', rgb: [1, 0.84, 0.04] },
+  { hex: '#29C770', rgb: [0.16, 0.78, 0.44] },
+  { hex: '#00C2FF', rgb: [0, 0.76, 1] },
+  { hex: '#3D8CFF', rgb: [0.24, 0.55, 1] },
+  { hex: '#FF4FD9', rgb: [1, 0.31, 0.85] },
+] as const;
+
+export interface ControllerPosePresetDef {
+  readonly id: 'tr' | 'rr' | 'nr' | 'ir' | 'sr';
+  readonly i18nKey: string;
+  /** Offset values in overlay UI coordinates (x/y/z cm, pitch/yaw/roll deg) */
+  readonly pose: ControllerPose;
+  /** Raw upstream meter-based left-hand reference (WP-8 §8.3 `SFI#81909`) */
+  readonly upstreamLeftMeters: ControllerPose;
+}
+
+/** 5 built-in controller pose presets derived from WP-8 §8.3 (`tr`, `rr`, `nr`, `ir`, `sr`) */
+export const CONTROLLER_POSE_PRESETS: readonly ControllerPosePresetDef[] = [
+  {
+    id: 'tr',
+    i18nKey: 'overlay.presetStandard',
+    pose: { x: 0, y: 0.7, z: -7.5, pitch: 33, yaw: 0, roll: 0 },
+    upstreamLeftMeters: { x: -0.002, y: 0.007, z: -0.075, pitch: 33, yaw: -3, roll: 0 },
+  },
+  {
+    id: 'rr',
+    i18nKey: 'overlay.presetCloseGrip',
+    pose: { x: 0, y: -1.0, z: -4.0, pitch: 24, yaw: 0, roll: 0 },
+    upstreamLeftMeters: { x: 0, y: -0.01, z: -0.04, pitch: 24, yaw: 0, roll: 0 },
+  },
+  {
+    id: 'nr',
+    i18nKey: 'overlay.presetRhythm',
+    pose: { x: 3.9, y: 0, z: -6.8, pitch: 13, yaw: 0, roll: 0 },
+    upstreamLeftMeters: { x: 0.039, y: 0, z: -0.068, pitch: 12.7, yaw: 0, roll: 0 },
+  },
+  {
+    id: 'ir',
+    i18nKey: 'overlay.presetFpsAngled',
+    pose: { x: 0, y: 2.8, z: -7.0, pitch: 38, yaw: 0, roll: 0 },
+    upstreamLeftMeters: { x: 0, y: 0.028, z: -0.07, pitch: 38, yaw: 0, roll: 0 },
+  },
+  {
+    id: 'sr',
+    i18nKey: 'overlay.presetNeutral',
+    pose: { x: 0, y: 0, z: 0, pitch: 28, yaw: 0, roll: 0 },
+    upstreamLeftMeters: { x: 0, y: 0, z: 0, pitch: 28, yaw: 0, roll: 0 },
+  },
+] as const;
+
+export const ZERO_CONTROLLER_POSE: ControllerPose = {
+  x: 0,
+  y: 0,
+  z: 0,
+  pitch: 0,
+  yaw: 0,
+  roll: 0,
+};
+
+export interface BoneToggleDef {
+  readonly id: 'chest' | 'waist' | 'hip' | 'ankle' | 'shoulders' | 'elbow' | 'wrist' | 'knee';
+  readonly i18nKey: string;
+  readonly bones: readonly BoneKey[];
+  readonly side: 'left' | 'right';
+  readonly cardLeft: number;
+  readonly cardTop: number;
+  readonly markers: ReadonlyArray<{ readonly x: number; readonly y: number }>;
+}
+
+/** Exact 8 toggle cards mapping to all 14 Swift body-tracker bone keys (WP-9 §4.8) */
+export const BONE_TOGGLE_DEFS: readonly BoneToggleDef[] = [
+  {
+    id: 'chest',
+    i18nKey: 'overlay.boneChest',
+    bones: ['Chest'],
+    side: 'left',
+    cardLeft: 32,
+    cardTop: 58,
+    markers: [{ x: 320, y: 170 }],
+  },
+  {
+    id: 'waist',
+    i18nKey: 'overlay.boneWaist',
+    bones: ['Waist'],
+    side: 'left',
+    cardLeft: 32,
+    cardTop: 158,
+    markers: [{ x: 320, y: 224 }],
+  },
+  {
+    id: 'hip',
+    i18nKey: 'overlay.boneHips',
+    bones: ['LeftHip', 'RightHip'],
+    side: 'left',
+    cardLeft: 32,
+    cardTop: 258,
+    markers: [
+      { x: 300, y: 254 },
+      { x: 340, y: 254 },
+    ],
+  },
+  {
+    id: 'ankle',
+    i18nKey: 'overlay.boneAnkles',
+    bones: ['LeftFoot', 'RightFoot'],
+    side: 'left',
+    cardLeft: 32,
+    cardTop: 358,
+    markers: [
+      { x: 296, y: 382 },
+      { x: 344, y: 382 },
+    ],
+  },
+  {
+    id: 'shoulders',
+    i18nKey: 'overlay.boneShoulders',
+    bones: ['LeftShoulder', 'RightShoulder'],
+    side: 'right',
+    cardLeft: 468,
+    cardTop: 58,
+    markers: [
+      { x: 352, y: 145 },
+      { x: 288, y: 145 },
+    ],
+  },
+  {
+    id: 'elbow',
+    i18nKey: 'overlay.boneElbows',
+    bones: ['LeftElbow', 'RightElbow'],
+    side: 'right',
+    cardLeft: 468,
+    cardTop: 158,
+    markers: [
+      { x: 360, y: 198 },
+      { x: 280, y: 198 },
+    ],
+  },
+  {
+    id: 'wrist',
+    i18nKey: 'overlay.boneWrists',
+    bones: ['LeftWrist', 'RightWrist'],
+    side: 'right',
+    cardLeft: 468,
+    cardTop: 258,
+    markers: [
+      { x: 368, y: 238 },
+      { x: 272, y: 238 },
+    ],
+  },
+  {
+    id: 'knee',
+    i18nKey: 'overlay.boneKnees',
+    bones: ['LeftKnee', 'RightKnee'],
+    side: 'right',
+    cardLeft: 468,
+    cardTop: 358,
+    markers: [
+      { x: 340, y: 310 },
+      { x: 300, y: 310 },
+    ],
+  },
+] as const;
+
+/** Exact `swift.ini` default bone state from WP-8 §8.2 */
+export function createDefaultBoneSettings(): BoneSettingsState {
+  return {
+    Waist: 1,
+    LeftHip: 0,
+    RightHip: 0,
+    LeftKnee: 1,
+    RightKnee: 1,
+    Chest: 1,
+    LeftFoot: 1,
+    RightFoot: 1,
+    LeftShoulder: 0,
+    RightShoulder: 0,
+    LeftElbow: 1,
+    RightElbow: 1,
+    LeftWrist: 0,
+    RightWrist: 0,
+  };
+}
+
+export function createDefaultVstChromaKey(): VstChromaKeyConfig {
+  return {
+    enabled: false,
+    algorithm: 3,
+    applyStage: 1,
+    keyColor: [1, 0.35, 0.37],
+    similarity: 0.1,
+    smoothness: 0.03,
+    spill: 0,
+    saturationGuard: 0.18,
+    svWeight: 0.25,
+    transparency: 1,
+    debugView: 0,
+    historyColors: [],
+    edgeSmoothing: true,
+  };
+}
+
+export function createDefaultBitrateMap(): Record<ResolutionPresetId, number> {
+  return {
+    smooth: 20,
+    sd: 60,
+    hd: 100,
+    ultra: 150,
+    uhd: 150,
+    uhdplus: 150,
+    legend: 150,
+    legendplus: 150,
+  };
+}
+
+export function createDefaultAudioSettings(platform: PlatformType): AudioSettings {
+  return {
+    mic: true,
+    volume: platform === 'win32' ? 50 : 80,
+    output: platform === 'darwin' ? 'hmd' : 'both',
+    latency: 30,
+    changeDefaultMic: true,
+    micDenoise: true,
+    desktopSpatialAudioEnabled: true,
+  };
+}
+
+export function createDefaultGameSettings(): GameSettings {
+  return {
+    resolution: 'sd',
+    bitrate: createDefaultBitrateMap(),
+    autoBitrate: true,
+    refreshRate: 72,
+    frameBuffer: true,
+    codec: 'avc',
+    bitDepth: 8,
+    asw: false,
+    sharpenRate: 75,
+    superResolution: false,
+    gamma: 1,
+    colorMode: 'default',
+    handTracking: false,
+    performancePanel: false,
+  };
+}
+
+export function createDefaultSettings(
+  platform: PlatformType = 'linux',
+  language: LocaleCode = 'zh-Hans-CN',
+): Settings {
+  return {
+    game: createDefaultGameSettings(),
+    desktop: {
+      sharpenRate: 0,
+      mipmapBias: -0.25,
+      clipboard: false,
+      privacyMode: false,
+    },
+    video: {
+      resolution: 'sd',
+      bitrate: createDefaultBitrateMap(),
+      autoBitrate: true,
+      refreshRate90Hz: false,
+      frameBuffer: true,
+      codec: 'hevc',
+      asw: false,
+      sharpenRate: 75,
+    },
+    audio: createDefaultAudioSettings(platform),
+    general: {
+      autoConnect: true,
+      language,
+      loginItem: true,
+      closeToTray: true,
+      confirmWirelessConnect: true,
+      autoKmReverseControl: false,
+    },
+    lab: {
+      quic: false,
+      faceTrackingMode: 0,
+      faceTrackingTransferProtocol: 0,
+      bodyTracking: false,
+      controllerSensitivity: 50,
+      superResolution: false,
+      gamma: 1,
+      runtime: 'steamxr',
+      developerMode: false,
+      alpha: true,
+      depth: false,
+      dpvrMode: false,
+      dpvrClarityMode: 3,
+      dpvrColorMode: 'default',
+      dpvrGamma: 1,
+      vstChromaKey: createDefaultVstChromaKey(),
+    },
+  };
+}
+
+export function getResolutionPreset(id: ResolutionPresetId): ResolutionPresetDef {
+  for (const preset of RESOLUTION_PRESETS) {
+    if (preset.id === id) {
+      return preset;
+    }
+  }
+  return {
+    id: 'sd',
+    perEyeWidth: 1920,
+    recommendedBitrateMbps: 60,
+    recommendedGpu: 'RTX 2070 / RX 5700-XT',
+    requiresRiskModal: false,
+    riskModalTier: 'none',
+  };
+}
+
+/**
+ * Extended AVC wired bitrate range (20..1000 Mbps) applies ONLY when
+ * codec === 'avc' and resolution is neither 'smooth' nor 'sd'.
+ */
+export function isExtendedAvcBitrateActive(
+  codec: CodecType,
+  resolution: ResolutionPresetId,
+): boolean {
+  return codec === 'avc' && resolution !== 'smooth' && resolution !== 'sd';
+}
+
+export function getMaxBitrateMbps(codec: CodecType, resolution: ResolutionPresetId): number {
+  return isExtendedAvcBitrateActive(codec, resolution)
+    ? EXTENDED_AVC_MAX_BITRATE_MBPS
+    : STANDARD_MAX_BITRATE_MBPS;
+}
+
+export type BitrateGuardDecision = 'none' | 'hint' | 'warning';
+
+/**
+ * Evaluates WP-9 §3.3 bitrate guard thresholds:
+ * - Only fires when AVC extended range is active.
+ * - `> 600` => `'warning'` (3-second mandatory countdown modal)
+ * - `recommendedBitrate < value <= 600` => `'hint'` (one-time wired hint modal)
+ */
+export function evaluateBitrateGuard(
+  codec: CodecType,
+  resolution: ResolutionPresetId,
+  valueMbps: number,
+): BitrateGuardDecision {
+  if (!isExtendedAvcBitrateActive(codec, resolution)) {
+    return 'none';
+  }
+  if (valueMbps > HIGH_BITRATE_WARNING_THRESHOLD_MBPS) {
+    return 'warning';
+  }
+  const preset = getResolutionPreset(resolution);
+  if (valueMbps > preset.recommendedBitrateMbps) {
+    return 'hint';
+  }
+  return 'none';
+}
+
+export function getCodecDropdownId(codec: CodecType, bitDepth: BitDepth): CodecDropdownId {
+  if (codec === 'hevc' && bitDepth === 10) {
+    return 'hevc10';
+  }
+  return codec;
+}
+
+export function codecDropdownToStored(id: CodecDropdownId): readonly [CodecType, BitDepth] {
+  if (id === 'hevc10') {
+    return ['hevc', 10] as const;
+  }
+  return [id, 8] as const;
+}
+
+export function getAudioOutputOptions(platform: PlatformType): readonly AudioOutputMode[] {
+  return platform === 'darwin' ? (['hmd', 'pc'] as const) : (['hmd', 'pc', 'both'] as const);
+}
+
+/**
+ * Immutable settings reducer applying single-key or paired-key mutations
+ * matching `window.apis.updateSettings(fullSettings, section, keyPath, value)`.
+ */
+export function applySettingsMutation(
+  prev: Settings,
+  section: SettingsSection,
+  keyPath: readonly string[],
+  value: SettingMutationValue,
+): Settings {
+  const next: Settings = {
+    ...prev,
+    game: { ...prev.game, bitrate: { ...prev.game.bitrate } },
+    desktop: { ...prev.desktop },
+    video: { ...prev.video, bitrate: { ...prev.video.bitrate } },
+    audio: { ...prev.audio },
+    general: { ...prev.general },
+    lab: {
+      ...prev.lab,
+      vstChromaKey: {
+        ...prev.lab.vstChromaKey,
+        keyColor: [...prev.lab.vstChromaKey.keyColor] as RgbNormalized,
+        historyColors: prev.lab.vstChromaKey.historyColors.map((c) => [...c] as RgbNormalized),
+      },
+    },
+  };
+
+  if (section === 'game') {
+    if (keyPath[0] === 'bitrate' && keyPath[1]) {
+      const resId = keyPath[1] as ResolutionPresetId;
+      if (typeof value === 'number') {
+        const maxB = getMaxBitrateMbps(next.game.codec, resId);
+        next.game.bitrate[resId] = Math.min(maxB, Math.max(MIN_BITRATE_MBPS, Math.round(value)));
+      }
+      return next;
+    }
+    if (
+      keyPath.length === 2 &&
+      keyPath[0] === 'codec' &&
+      keyPath[1] === 'bitDepth' &&
+      Array.isArray(value)
+    ) {
+      const codec = value[0] as CodecType;
+      const bitDepth = value[1] as BitDepth;
+      next.game.codec = codec;
+      next.game.bitDepth = codec === 'hevc' ? bitDepth : 8;
+      // Clamp per-tier bitrates to new codec limit
+      for (const preset of RESOLUTION_PRESETS) {
+        const cap = getMaxBitrateMbps(next.game.codec, preset.id);
+        if (next.game.bitrate[preset.id] > cap) {
+          next.game.bitrate[preset.id] = cap;
+        }
+      }
+      return next;
+    }
+    if (
+      keyPath.length === 2 &&
+      keyPath[0] === 'colorMode' &&
+      keyPath[1] === 'gamma' &&
+      Array.isArray(value)
+    ) {
+      next.game.colorMode = value[0] as ColorMode;
+      next.game.gamma = Number(value[1]);
+      return next;
+    }
+    const key = keyPath[0];
+    if (key === 'resolution' && typeof value === 'string') {
+      const resId = value as ResolutionPresetId;
+      next.game.resolution = resId;
+      const cap = getMaxBitrateMbps(next.game.codec, resId);
+      if (next.game.bitrate[resId] > cap) {
+        next.game.bitrate[resId] = cap;
+      }
+    } else if (key === 'autoBitrate' && typeof value === 'boolean') {
+      next.game.autoBitrate = value;
+    } else if (key === 'refreshRate' && typeof value === 'number') {
+      next.game.refreshRate = value as RefreshRateHz;
+    } else if (key === 'frameBuffer' && typeof value === 'boolean') {
+      next.game.frameBuffer = value;
+    } else if (key === 'asw' && typeof value === 'boolean') {
+      next.game.asw = value;
+    } else if (key === 'sharpenRate' && typeof value === 'number') {
+      next.game.sharpenRate = Math.min(100, Math.max(0, Math.round(value)));
+    } else if (key === 'superResolution' && typeof value === 'boolean') {
+      next.game.superResolution = value;
+    } else if (key === 'gamma' && typeof value === 'number') {
+      next.game.gamma = Number(Math.min(1.5, Math.max(0.5, value)).toFixed(2));
+    } else if (key === 'colorMode' && typeof value === 'string') {
+      next.game.colorMode = value as ColorMode;
+    } else if (key === 'handTracking' && typeof value === 'boolean') {
+      next.game.handTracking = value;
+    }
+    return next;
+  }
+
+  if (section === 'desktop') {
+    const key = keyPath[0];
+    if (key === 'sharpenRate' && typeof value === 'number') {
+      next.desktop.sharpenRate = Math.min(100, Math.max(0, Math.round(value)));
+    } else if (key === 'mipmapBias' && typeof value === 'number') {
+      next.desktop.mipmapBias = Number(Math.min(0.5, Math.max(-1, value)).toFixed(2));
+    } else if (key === 'clipboard' && typeof value === 'boolean') {
+      next.desktop.clipboard = value;
+    } else if (key === 'privacyMode' && typeof value === 'boolean') {
+      next.desktop.privacyMode = value;
+    }
+    return next;
+  }
+
+  if (section === 'audio') {
+    const key = keyPath[0];
+    if (key === 'mic' && typeof value === 'boolean') {
+      next.audio.mic = value;
+    } else if (key === 'volume' && typeof value === 'number') {
+      next.audio.volume = Math.min(100, Math.max(0, Math.round(value)));
+    } else if (key === 'output' && typeof value === 'string') {
+      next.audio.output = value as AudioOutputMode;
+    } else if (key === 'changeDefaultMic' && typeof value === 'boolean') {
+      next.audio.changeDefaultMic = value;
+    } else if (key === 'micDenoise' && typeof value === 'boolean') {
+      next.audio.micDenoise = value;
+    } else if (key === 'desktopSpatialAudioEnabled' && typeof value === 'boolean') {
+      next.audio.desktopSpatialAudioEnabled = value;
+    }
+    return next;
+  }
+
+  if (section === 'general') {
+    const key = keyPath[0];
+    if (key === 'autoConnect' && typeof value === 'boolean') {
+      next.general.autoConnect = value;
+    } else if (key === 'language' && typeof value === 'string') {
+      next.general.language = value as LocaleCode;
+    } else if (key === 'loginItem' && typeof value === 'boolean') {
+      next.general.loginItem = value;
+    } else if (key === 'closeToTray' && typeof value === 'boolean') {
+      next.general.closeToTray = value;
+    } else if (key === 'confirmWirelessConnect' && typeof value === 'boolean') {
+      next.general.confirmWirelessConnect = value;
+    } else if (key === 'autoKmReverseControl' && typeof value === 'boolean') {
+      next.general.autoKmReverseControl = value;
+    }
+    return next;
+  }
+
+  // section === 'lab'
+  if (
+    keyPath.length === 2 &&
+    keyPath[0] === 'faceTrackingMode' &&
+    keyPath[1] === 'faceTrackingTransferProtocol' &&
+    Array.isArray(value)
+  ) {
+    next.lab.faceTrackingMode = value[0] as 0 | 1 | 4;
+    next.lab.faceTrackingTransferProtocol = value[1] as 0 | 2;
+    return next;
+  }
+  const key = keyPath[0];
+  if (key === 'controllerSensitivity' && typeof value === 'number') {
+    next.lab.controllerSensitivity = Math.min(100, Math.max(0, Math.round(value)));
+  } else if (key === 'runtime' && typeof value === 'string') {
+    next.lab.runtime = value as 'steamxr' | 'openxr';
+  } else if (key === 'developerMode' && typeof value === 'boolean') {
+    next.lab.developerMode = value;
+  } else if (key === 'alpha' && typeof value === 'boolean') {
+    next.lab.alpha = value;
+  } else if (key === 'depth' && typeof value === 'boolean') {
+    next.lab.depth = value;
+  } else if (key === 'dpvrMode' && typeof value === 'boolean') {
+    next.lab.dpvrMode = value;
+  } else if (key === 'dpvrClarityMode' && typeof value === 'number') {
+    next.lab.dpvrClarityMode = value as 1 | 2 | 3;
+  } else if (key === 'dpvrColorMode' && typeof value === 'string') {
+    next.lab.dpvrColorMode = value as ColorMode;
+  } else if (key === 'dpvrGamma' && typeof value === 'number') {
+    next.lab.dpvrGamma = Number(Math.min(1.5, Math.max(0.5, value)).toFixed(2));
+  } else if (key === 'vstChromaKey' && typeof value === 'object' && 'keyColor' in value) {
+    next.lab.vstChromaKey = value;
+  }
+  return next;
+}
+
+/**
+ * Resets Game + Game-hosted Lab settings (preserving `lab.runtime`, `lab.developerMode`,
+ * `lab.alpha`, `lab.depth` exactly per WP-9 §3.9, and including all 8 resolution tiers!).
+ */
+export function createGameResetSettings(current: Settings): Settings {
+  return {
+    ...current,
+    game: createDefaultGameSettings(),
+    lab: {
+      ...current.lab,
+      faceTrackingMode: 0,
+      faceTrackingTransferProtocol: 0,
+      controllerSensitivity: 50,
+      dpvrMode: false,
+      dpvrClarityMode: 3,
+      dpvrColorMode: 'default',
+      dpvrGamma: 1,
+      vstChromaKey: createDefaultVstChromaKey(),
+    },
+  };
+}
+
+/** Resets Audio settings matching platform defaults (fixing WP-9 bug #2). */
+export function createAudioResetSettings(current: Settings, platform: PlatformType): Settings {
+  return {
+    ...current,
+    audio: createDefaultAudioSettings(platform),
+  };
+}
+
+/**
+ * Checks whether Game+Lab or Audio settings differ from clean defaults.
+ * Fixes WP-9 upstream bugs #1 (`codec === 'avc'`), #2 (platform-aware audio volume/output),
+ * and #3 (checks all 8 resolution bitrate tiers including `legend` and `legendplus`).
+ */
+export function isSettingsDirty(
+  settings: Settings,
+  scope: 'game' | 'audio',
+  platform: PlatformType = 'linux',
+): boolean {
+  if (scope === 'audio') {
+    const def = createDefaultAudioSettings(platform);
+    const a = settings.audio;
+    return (
+      a.mic !== def.mic ||
+      a.volume !== def.volume ||
+      a.output !== def.output ||
+      a.changeDefaultMic !== def.changeDefaultMic ||
+      a.micDenoise !== def.micDenoise ||
+      a.desktopSpatialAudioEnabled !== def.desktopSpatialAudioEnabled
+    );
+  }
+
+  const defGame = createDefaultGameSettings();
+  const defVst = createDefaultVstChromaKey();
+  const g = settings.game;
+  const l = settings.lab;
+
+  const bitrateDiff = RESOLUTION_PRESETS.some(
+    (preset) => g.bitrate[preset.id] !== defGame.bitrate[preset.id],
+  );
+  const vstDiff =
+    l.vstChromaKey.enabled !== defVst.enabled ||
+    Math.abs(l.vstChromaKey.similarity - defVst.similarity) > 1e-4 ||
+    Math.abs(l.vstChromaKey.smoothness - defVst.smoothness) > 1e-4 ||
+    Math.abs(l.vstChromaKey.transparency - defVst.transparency) > 1e-4 ||
+    l.vstChromaKey.keyColor.some((c, i) => Math.abs(c - (defVst.keyColor[i] ?? 0)) > 1e-3);
+
+  return (
+    g.resolution !== defGame.resolution ||
+    bitrateDiff ||
+    g.refreshRate !== defGame.refreshRate ||
+    g.codec !== defGame.codec ||
+    g.bitDepth !== defGame.bitDepth ||
+    g.asw !== defGame.asw ||
+    g.frameBuffer !== defGame.frameBuffer ||
+    g.sharpenRate !== defGame.sharpenRate ||
+    g.superResolution !== defGame.superResolution ||
+    Math.abs(g.gamma - defGame.gamma) > 1e-4 ||
+    g.colorMode !== defGame.colorMode ||
+    g.handTracking !== defGame.handTracking ||
+    l.faceTrackingMode !== 0 ||
+    l.faceTrackingTransferProtocol !== 0 ||
+    l.controllerSensitivity !== 50 ||
+    l.dpvrMode ||
+    l.dpvrClarityMode !== 3 ||
+    l.dpvrColorMode !== 'default' ||
+    Math.abs(l.dpvrGamma - 1) > 1e-4 ||
+    vstDiff
+  );
+}
+
+/** Checks whether active SteamVR config differs from current Game settings (all 8 tiers). */
+export function doesSteamVrConfigDiffer(
+  game: GameSettings,
+  activeCfg: SteamVrStreamingConfigSnapshot,
+): boolean {
+  return (
+    game.resolution !== activeCfg.resolution ||
+    game.bitrate[game.resolution] !== activeCfg.bitrate ||
+    game.codec !== activeCfg.codec ||
+    game.bitDepth !== activeCfg.bitDepth
+  );
+}
+
+// ============================================================================
+// Wire-Conformance Transform Helpers (WP-8 §6.1 & §8.3)
+// ============================================================================
+
+/** WP-8 §8.3: Both game and desktop sharpenRate cap at 0.95 when >= 95. */
+export function normalizeSharpenRateForWire(percent: number): number {
+  const clamped = Math.min(100, Math.max(0, percent));
+  return clamped < 95 ? Number((clamped / 100).toFixed(4)) : 0.95;
+}
+
+/** WP-8 §8.3: Non-DPVR gamma scales by 0.9; DPVR sends raw dpvrGamma. */
+export function normalizeGammaForWire(settings: Settings): number {
+  if (settings.lab.dpvrMode) {
+    return settings.lab.dpvrGamma;
+  }
+  return Number((0.9 * settings.game.gamma).toFixed(4));
+}
+
+/** WP-8 §8.3: controllerSensitivity sends Math.round(0.5 * value). */
+export function normalizeControllerSensitivityForWire(percent: number): number {
+  return Math.round(0.5 * Math.min(100, Math.max(0, percent)));
+}
+
+export interface ConnectConfigWirePayload {
+  autoConnect: boolean;
+  verification: boolean;
+  token: string;
+  confirmWirelessConnect: boolean;
+  autoKmReverseControl: boolean;
+}
+
+/** WP-8 §6.1: Flat `connect` payload (verification: boolean, token: string — NOT nested!). */
+export function buildConnectPayload(
+  general: Settings['general'],
+  guestMode: boolean,
+  token = '',
+): ConnectConfigWirePayload {
+  return {
+    autoConnect: general.autoConnect,
+    verification: !guestMode,
+    token: guestMode ? '' : token,
+    confirmWirelessConnect: general.confirmWirelessConnect,
+    autoKmReverseControl: general.autoKmReverseControl,
+  };
+}
+
+// ============================================================================
+// VST Chroma Key Color & Slider Math (WP-9 §3.8)
+// ============================================================================
+
+export function vstToleranceToSimilarity(toleranceUi: number): number {
+  const clamped = Math.min(100, Math.max(0, toleranceUi));
+  return Number(((clamped / 100) * 0.6).toFixed(4));
+}
+
+export function vstSimilarityToTolerance(similarity: number): number {
+  return Math.round(Math.min(100, Math.max(0, (similarity / 0.6) * 100)));
+}
+
+export function vstSmoothToSmoothness(smoothUi: number): {
+  smoothness: number;
+  edgeSmoothing: boolean;
+} {
+  const clamped = Math.min(100, Math.max(0, smoothUi));
+  const smoothness = Math.max(1e-4, Number(((clamped / 100) * 0.3).toFixed(4)));
+  return {
+    smoothness,
+    edgeSmoothing: smoothness > 1e-4,
+  };
+}
+
+export function vstSmoothnessToSmooth(smoothness: number): number {
+  if (smoothness <= 1e-4) {
+    return 0;
+  }
+  return Math.round(Math.min(100, Math.max(0, (smoothness / 0.3) * 100)));
+}
+
+export function normalizedRgbToBytes(rgb: RgbNormalized): readonly [number, number, number] {
+  return [
+    Math.round(Math.min(1, Math.max(0, rgb[0])) * 255),
+    Math.round(Math.min(1, Math.max(0, rgb[1])) * 255),
+    Math.round(Math.min(1, Math.max(0, rgb[2])) * 255),
+  ] as const;
+}
+
+export function bytesToNormalizedRgb(r: number, g: number, b: number): RgbNormalized {
+  return [
+    Number((Math.min(255, Math.max(0, r)) / 255).toFixed(4)),
+    Number((Math.min(255, Math.max(0, g)) / 255).toFixed(4)),
+    Number((Math.min(255, Math.max(0, b)) / 255).toFixed(4)),
+  ] as const;
+}
+
+export function normalizedRgbToHex(rgb: RgbNormalized): string {
+  const [r, g, b] = normalizedRgbToBytes(rgb);
+  const toHex = (n: number): string => n.toString(16).padStart(2, '0').toUpperCase();
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export function rgbNormalizedToHsv(rgb: RgbNormalized): { h: number; s: number; v: number } {
+  const [r, g, b] = rgb;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === r) {
+      h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    } else if (max === g) {
+      h = ((b - r) / d + 2) * 60;
+    } else {
+      h = ((r - g) / d + 4) * 60;
+    }
+  }
+  const s = max <= 1e-6 ? 0 : d / max;
+  return { h: Math.round(h) % 360, s, v: max };
+}
+
+export function hsvToRgbNormalized(h: number, s: number, v: number): RgbNormalized {
+  const hue = ((h % 360) + 360) % 360;
+  const sat = Math.min(1, Math.max(0, s));
+  const val = Math.min(1, Math.max(0, v));
+  const c = val * sat;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = val - c;
+  let rp = 0;
+  let gp = 0;
+  let bp = 0;
+  if (hue < 60) {
+    rp = c;
+    gp = x;
+  } else if (hue < 120) {
+    rp = x;
+    gp = c;
+  } else if (hue < 180) {
+    gp = c;
+    bp = x;
+  } else if (hue < 240) {
+    gp = x;
+    bp = c;
+  } else if (hue < 300) {
+    rp = x;
+    bp = c;
+  } else {
+    rp = c;
+    bp = x;
+  }
+  return [
+    Number((rp + m).toFixed(4)),
+    Number((gp + m).toFixed(4)),
+    Number((bp + m).toFixed(4)),
+  ] as const;
+}
+
+export function colorsClose(a: RgbNormalized, b: RgbNormalized): boolean {
+  const [ar, ag, ab] = normalizedRgbToBytes(a);
+  const [br, bg, bb] = normalizedRgbToBytes(b);
+  return Math.abs(ar - br) <= 2 && Math.abs(ag - bg) <= 2 && Math.abs(ab - bb) <= 2;
+}
+
+/** Prepends color to deduplicated history list capped at 10 slots (WP-9 §3.8). */
+export function prependVstHistoryColor(
+  history: readonly RgbNormalized[],
+  color: RgbNormalized,
+): RgbNormalized[] {
+  const deduped = history.filter((entry) => !colorsClose(entry, color));
+  return [color, ...deduped].slice(0, MAX_VST_HISTORY_COLORS);
+}
+
+// ============================================================================
+// Display & Device Formatting Helpers (WP-9 §4.4)
+// ============================================================================
+
+export function normalizeDeviceName(rawName: string): string {
+  const trimmed = rawName.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'swan') {
+    return 'PICO Space Pro';
+  }
+  if (trimmed.toUpperCase() === 'SPARROW') {
+    return 'PICO 4 Ultra';
+  }
+  return trimmed.replace(/Pico/g, 'PICO');
+}
+
+export function formatBitrateKbps(kbps: number | string | undefined): string {
+  const numeric = typeof kbps === 'string' ? Number(kbps) : kbps;
+  if (numeric === undefined || !Number.isFinite(numeric) || numeric < 0) {
+    return 'N/A';
+  }
+  if (numeric >= 1024) {
+    return `${Math.round(numeric / 1024)} Mbps`;
+  }
+  return `${Math.round(numeric)} Kbps`;
+}
+
+/** Decodes base64 ASCII display ID from `VideoStreamStat.description`, stripping NUL padding. */
+export function decodeDisplayIdBase64(encoded: string | undefined): string {
+  if (!encoded) {
+    return '';
+  }
+  try {
+    return atob(encoded).replace(/\0+$/g, '');
+  } catch {
+    return encoded.replace(/\0+$/g, '');
+  }
+}
+
+export function isUltraSilhouetteDevice(deviceName: string): boolean {
+  const upper = deviceName.toUpperCase();
+  return upper.includes('4 ULTRA') || upper.includes('SPARROW');
+}
+
+export function isControllerPoseZero(pose: ControllerPose): boolean {
+  return (
+    Math.abs(pose.x) < 1e-4 &&
+    Math.abs(pose.y) < 1e-4 &&
+    Math.abs(pose.z) < 1e-4 &&
+    Math.abs(pose.pitch) < 1e-4 &&
+    Math.abs(pose.yaw) < 1e-4 &&
+    Math.abs(pose.roll) < 1e-4
+  );
+}

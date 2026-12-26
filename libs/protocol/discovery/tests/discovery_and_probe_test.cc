@@ -1,0 +1,672 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <boost/asio/connect.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
+
+#include "openpico/base/task_queue.h"
+#include "openpico/base/tcp3_transport.h"
+#include "openpico/protocol/broadcast_server.h"
+#include "openpico/protocol/discovery.h"
+#include "openpico/protocol/manual_server.h"
+#include "openpico/protocol/mdns_browser.h"
+#include "openpico/protocol/service_detector.h"
+#include "openpico/protocol/udp_probe_session.h"
+
+#if defined(__SANITIZE_THREAD__)
+extern "C" const char* __tsan_default_suppressions() {
+  // Uninstrumented system GLib/GIO (libglib-2.0 / libgio-2.0) spawns an internal 'gdbus' worker
+  // synchronized via uninstrumented g_mutex calls during AvahiMdnsBrowser system D-Bus probing.
+  return "called_from_lib:libglib-2.0.so.0\n"
+         "called_from_lib:libgio-2.0.so.0\n";
+}
+#endif
+
+namespace openpico::protocol {
+namespace {
+
+using namespace std::chrono_literals;
+
+class DummyTcpServerObserver : public base::ITransportServerObserver {
+ public:
+  void OnSessionAccepted(std::shared_ptr<base::ITransportSession> session) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    accepted_.push_back(std::move(session));
+    cv_.notify_all();
+  }
+
+  void OnServerError(int32_t /*error_code*/, std::string_view /*reason*/) override {}
+
+  bool WaitForAcceptedCount(size_t target, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&]() { return accepted_.size() >= target; });
+  }
+
+  void CloseAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& session : accepted_) {
+      if (session != nullptr) {
+        session->Close();
+      }
+    }
+    accepted_.clear();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<std::shared_ptr<base::ITransportSession>> accepted_;
+};
+
+class RecordingDetectorObserver : public IServiceDetectorObserver {
+ public:
+  struct Established {
+    std::shared_ptr<base::ITransportSession> session;
+    bool outbound = false;
+    std::string remote_id;
+  };
+
+  void OnTransportSessionEstablished(std::shared_ptr<base::ITransportSession> session,
+                                     bool outbound, std::string_view remote_service_id) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    established_.push_back(Established{
+        .session = std::move(session),
+        .outbound = outbound,
+        .remote_id = std::string(remote_service_id),
+    });
+    cv_.notify_all();
+  }
+
+  void OnServiceDiscoveryTrack(const ServiceDiscoveryTrackEvent& track) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tracks_.push_back(track);
+    cv_.notify_all();
+  }
+
+  bool WaitForEstablishedCount(size_t target, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&]() { return established_.size() >= target; });
+  }
+
+  std::vector<Established> SnapshotEstablished() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return established_;
+  }
+
+  std::vector<ServiceDiscoveryTrackEvent> SnapshotTracks() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracks_;
+  }
+
+  void CloseAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& item : established_) {
+      if (item.session != nullptr) {
+        item.session->Close();
+      }
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<Established> established_;
+  std::vector<ServiceDiscoveryTrackEvent> tracks_;
+};
+
+TEST(DiscoveryHelpersTest, GenerateServiceIdAndIpv4Validation) {
+  const std::string hmd_id = GenerateServiceId(common::StreamingServiceType::kMr);
+  EXPECT_EQ(hmd_id.size(), 12U);
+  EXPECT_TRUE(hmd_id.starts_with("hmd_"));
+
+  const std::string pc_id = GenerateServiceId(common::StreamingServiceType::kMrExternal);
+  EXPECT_EQ(pc_id.size(), 12U);
+  EXPECT_TRUE(pc_id.starts_with("xre_"));
+  EXPECT_NE(hmd_id, pc_id);
+
+  EXPECT_TRUE(IsValidIpv4Address("127.0.0.1"));
+  EXPECT_TRUE(IsValidIpv4Address("192.168.10.42"));
+  EXPECT_TRUE(IsValidIpv4Address("0.0.0.0"));
+  EXPECT_FALSE(IsValidIpv4Address("::1"));
+  EXPECT_FALSE(IsValidIpv4Address("fe80::1"));
+  EXPECT_FALSE(IsValidIpv4Address("256.0.0.1"));
+  EXPECT_FALSE(IsValidIpv4Address("pico.local"));
+  EXPECT_FALSE(IsValidIpv4Address(""));
+}
+
+TEST(BroadcastServerTest, GoldenRawProtobufWireFormatAndFilters) {
+  const std::vector<std::byte> wire = EncodeBroadcastMessage("hmd_12345678", 41234U);
+  ASSERT_GT(wire.size(), kBroadcastPassword.size() + 2U);
+
+  // Raw protobuf BroadcastMessage (zero magic/header): field 1 tag = 0x0A, length = 41 (0x29).
+  EXPECT_EQ(std::to_integer<uint8_t>(wire[0]), 0x0AU);
+  EXPECT_EQ(std::to_integer<uint8_t>(wire[1]), 41U);
+  const std::string_view wire_pwd(reinterpret_cast<const char*>(wire.data() + 2), 41U);
+  EXPECT_EQ(wire_pwd, kBroadcastPassword);
+
+  const auto valid = DecodeAndValidateBroadcastMessage(wire, "xre_87654321");
+  ASSERT_TRUE(valid.has_value());
+  EXPECT_EQ(valid->password(), kBroadcastPassword);
+  EXPECT_EQ(valid->id(), "hmd_12345678");
+  EXPECT_EQ(valid->port(), 41234U);
+
+  // Same 3-char prefix filter rejects own role ("hmd" vs "hmd", "xre" vs "xre").
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(wire, "hmd_99999999").has_value());
+  const auto xre_wire = EncodeBroadcastMessage("xre_11111111", 40000U);
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(xre_wire, "xre_22222222").has_value());
+  EXPECT_TRUE(DecodeAndValidateBroadcastMessage(xre_wire, "hmd_22222222").has_value());
+
+  // Wrong password rejected.
+  const auto bad_pwd = EncodeBroadcastMessage("hmd_12345678", 41234U, "wrong_password");
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(bad_pwd, "xre_87654321").has_value());
+
+  // Zero port rejected.
+  const auto zero_port = EncodeBroadcastMessage("hmd_12345678", 0U);
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(zero_port, "xre_87654321").has_value());
+
+  // Port > 65535 rejected.
+  ps_service::BroadcastMessage oversized_port_msg;
+  oversized_port_msg.set_password(std::string(kBroadcastPassword));
+  oversized_port_msg.set_id("hmd_12345678");
+  oversized_port_msg.set_port(70000U);
+  std::string raw_oversized;
+  ASSERT_TRUE(oversized_port_msg.SerializeToString(&raw_oversized));
+  std::vector<std::byte> oversized_bytes(raw_oversized.size());
+  for (size_t i = 0; i < raw_oversized.size(); ++i) {
+    oversized_bytes[i] = static_cast<std::byte>(raw_oversized[i]);
+  }
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(oversized_bytes, "xre_87654321").has_value());
+}
+
+TEST(BroadcastServerTest, DeterministicPeerExpiryBoundary) {
+  BroadcastServerConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.port = 0U;
+  cfg.enable_broadcast = false;
+  cfg.target_host = "127.0.0.1";
+  auto server = std::make_shared<BroadcastServer>(cfg);
+
+  int added_events = 0;
+  int removed_events = 0;
+  ASSERT_TRUE(server->Start("xre_local001", 40000U,
+                            [&](const DiscoveredPeer& peer, bool added) {
+                              EXPECT_EQ(peer.remote_id, "hmd_peer0001");
+                              if (added) {
+                                ++added_events;
+                              } else {
+                                ++removed_events;
+                              }
+                            }));
+
+  const auto wire = EncodeBroadcastMessage("hmd_peer0001", 41111U);
+  server->ProcessDatagramAt(wire, "192.168.1.50", 1000);
+  EXPECT_EQ(added_events, 1);
+  EXPECT_EQ(server->SnapshotPeers().size(), 1U);
+
+  // Elapsed == 1500 ms -> still alive (upstream expires at >= 1501 ms).
+  server->ExpirePeersAt(2500);
+  EXPECT_EQ(removed_events, 0);
+  EXPECT_EQ(server->SnapshotPeers().size(), 1U);
+
+  // Elapsed == 1501 ms -> expired.
+  server->ExpirePeersAt(2501);
+  EXPECT_EQ(removed_events, 1);
+  EXPECT_TRUE(server->SnapshotPeers().empty());
+
+  server->Stop();
+}
+
+TEST(BroadcastServerTest, Udp2LoopbackDiscoveryExchange) {
+  auto tq = std::make_shared<base::TaskQueue>("bcast-test");
+  tq->Start();
+
+  BroadcastServerConfig cfg_b{};
+  cfg_b.bind_host = "127.0.0.1";
+  cfg_b.port = 0U;
+  cfg_b.enable_broadcast = false;
+  cfg_b.target_host = "127.0.0.1";
+  cfg_b.target_port = 0U;
+  cfg_b.tx_interval_ms = 50U;
+  auto server_b = std::make_shared<BroadcastServer>(cfg_b, tq);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  DiscoveredPeer received_by_b{};
+  bool got_b = false;
+
+  ASSERT_TRUE(server_b->Start("hmd_peer0001", 42222U, [&](const DiscoveredPeer& peer, bool added) {
+    if (added) {
+      std::lock_guard<std::mutex> lock(mu);
+      received_by_b = peer;
+      got_b = true;
+      cv.notify_all();
+    }
+  }));
+  const uint16_t port_b = server_b->BoundPort();
+  ASSERT_GT(port_b, 0U);
+
+  BroadcastServerConfig cfg_a{};
+  cfg_a.bind_host = "127.0.0.1";
+  cfg_a.port = 0U;
+  cfg_a.enable_broadcast = false;
+  cfg_a.target_host = "127.0.0.1";
+  cfg_a.target_port = port_b;
+  cfg_a.tx_interval_ms = 50U;
+  auto server_a = std::make_shared<BroadcastServer>(cfg_a, tq);
+  ASSERT_TRUE(server_a->Start("xre_host0001", 43333U, nullptr));
+
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, 2s, [&]() { return got_b; }));
+  }
+  EXPECT_EQ(received_by_b.method, "broadcast");
+  EXPECT_EQ(received_by_b.remote_id, "xre_host0001");
+  EXPECT_EQ(received_by_b.ipv4, "127.0.0.1");
+  EXPECT_EQ(received_by_b.tcp_port, 43333U);
+
+  server_a->Stop();
+  server_b->Stop();
+  tq->Stop();
+}
+
+TEST(ManualServerTest, ParseManualDetectLineValidation) {
+  const auto ok1 = ParseManualDetectLine("hmd_abcd1234 45678\n");
+  ASSERT_TRUE(ok1.has_value());
+  EXPECT_EQ(ok1->service_id, "hmd_abcd1234");
+  EXPECT_EQ(ok1->tcp_port, 45678U);
+
+  const auto ok2 = ParseManualDetectLine("hmd_abcd1234 45678\r\n");
+  ASSERT_TRUE(ok2.has_value());
+  EXPECT_EQ(ok2->tcp_port, 45678U);
+
+  const auto ok3 = ParseManualDetectLine("hmd_abcd1234   45678");
+  ASSERT_TRUE(ok3.has_value());
+  EXPECT_EQ(ok3->tcp_port, 45678U);
+
+  EXPECT_FALSE(ParseManualDetectLine("").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_only").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_id 0").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_id 65536").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_id -1").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_id abc").has_value());
+  EXPECT_FALSE(ParseManualDetectLine("hmd_id 1234 extra").has_value());
+  EXPECT_FALSE(ParseManualDetectLine(std::string(kMaxManualLineBytes + 1U, 'a')).has_value());
+}
+
+TEST(ManualServerTest, TcpLoopbackDrainAndIdleTimeout) {
+  ManualServerConfig cfg{};
+  cfg.bind_host = "127.0.0.1";
+  cfg.bind_port = 0U;
+  cfg.read_timeout_ms = 200U;
+  auto server = std::make_shared<ManualServer>(cfg);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  DiscoveredPeer discovered{};
+  bool got_peer = false;
+
+  ASSERT_TRUE(server->Start("xre_host0001", 40000U, [&](const DiscoveredPeer& peer, bool added) {
+    if (added) {
+      std::lock_guard<std::mutex> lock(mu);
+      discovered = peer;
+      got_peer = true;
+      cv.notify_all();
+    }
+  }));
+  const uint16_t manual_port = server->GetManualDetectPort();
+  ASSERT_GT(manual_port, 0U);
+
+  // Client 1 sends a valid "<service_id> <tcp_port>\n" line.
+  {
+    boost::asio::io_context ioc;
+    boost::asio::ip::tcp::socket sock(ioc);
+    boost::asio::ip::tcp::endpoint ep(boost::asio::ip::make_address("127.0.0.1"), manual_port);
+    sock.connect(ep);
+    const std::string line = "hmd_manual01 42000\n";
+    boost::asio::write(sock, boost::asio::buffer(line));
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, 2s, [&]() { return got_peer; }));
+  }
+  EXPECT_EQ(discovered.method, "manual");
+  EXPECT_EQ(discovered.remote_id, "hmd_manual01");
+  EXPECT_EQ(discovered.ipv4, "127.0.0.1");
+  EXPECT_EQ(discovered.tcp_port, 42000U);
+
+  const auto drained = server->DrainPendingPeers();
+  ASSERT_EQ(drained.size(), 1U);
+  EXPECT_EQ(drained[0].remote_id, "hmd_manual01");
+  EXPECT_TRUE(server->DrainPendingPeers().empty());
+
+  // Client 2 connects and stays idle -> server must close it around the 200 ms read timeout.
+  {
+    boost::asio::io_context ioc;
+    boost::asio::ip::tcp::socket sock(ioc);
+    boost::asio::ip::tcp::endpoint ep(boost::asio::ip::make_address("127.0.0.1"), manual_port);
+    sock.connect(ep);
+    std::array<char, 16> buf{};
+    boost::system::error_code ec;
+    const auto start = std::chrono::steady_clock::now();
+    (void)sock.read_some(boost::asio::buffer(buf), ec);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_TRUE(ec == boost::asio::error::eof || ec == boost::asio::error::connection_reset);
+    EXPECT_LT(elapsed, 2s);
+  }
+
+  server->Stop();
+}
+
+TEST(MdnsBrowserTest, ExtractIdFilterAndGracefulLifecycle) {
+  EXPECT_EQ(ExtractMdnsServiceId("hmd_abcd1234._picoxrss2._tcp.local."), "hmd_abcd1234");
+  EXPECT_EQ(ExtractMdnsServiceId("hmd_abcd1234"), "hmd_abcd1234");
+  EXPECT_EQ(ExtractMdnsServiceId(".leadingdot"), "");
+
+  EXPECT_TRUE(ShouldAcceptMdnsPeer("hmd_12345678", "xre_87654321", "192.168.1.99", 41234U));
+  EXPECT_FALSE(ShouldAcceptMdnsPeer("xre_87654321", "xre_87654321", "192.168.1.99", 41234U));
+  EXPECT_FALSE(ShouldAcceptMdnsPeer("hmd_12345678", "xre_87654321", "fe80::1", 41234U));
+  EXPECT_FALSE(ShouldAcceptMdnsPeer("hmd_12345678", "xre_87654321", "::1", 41234U));
+  EXPECT_FALSE(ShouldAcceptMdnsPeer("hmd_12345678", "xre_87654321", "192.168.1.99", 0U));
+  EXPECT_FALSE(ShouldAcceptMdnsPeer("", "xre_87654321", "192.168.1.99", 41234U));
+
+  AvahiMdnsBrowser browser;
+  int added_count = 0;
+  int removed_count = 0;
+  ASSERT_TRUE(browser.Start("xre_local001", 40000U,
+                            [&](const DiscoveredPeer& peer, bool added) {
+                              EXPECT_EQ(peer.method, "mdns");
+                              EXPECT_EQ(peer.remote_id, "hmd_mdns0001");
+                              if (added) {
+                                ++added_count;
+                              } else {
+                                ++removed_count;
+                              }
+                            }));
+
+  // IPv6 and self records are dropped; valid IPv4 record is accepted.
+  browser.HandleResolvedPeer("hmd_mdns0001._picoxrss2._tcp.local.", "fe80::2", 42000U, 100);
+  browser.HandleResolvedPeer("xre_local001._picoxrss2._tcp.local.", "192.168.1.5", 40000U, 100);
+  EXPECT_EQ(added_count, 0);
+
+  browser.HandleResolvedPeer("hmd_mdns0001._picoxrss2._tcp.local.", "192.168.1.25", 42000U, 200);
+  EXPECT_EQ(added_count, 1);
+  ASSERT_EQ(browser.SnapshotPeers().size(), 1U);
+  EXPECT_EQ(browser.SnapshotPeers()[0].ipv4, "192.168.1.25");
+
+  browser.HandleRemovedPeer("hmd_mdns0001._picoxrss2._tcp.local.");
+  EXPECT_EQ(removed_count, 1);
+  EXPECT_TRUE(browser.SnapshotPeers().empty());
+
+  browser.Stop();
+}
+
+TEST(ServiceDetectorTest, TieBreakerAllowlistAndOutboundTcp3Reconnect) {
+  EXPECT_TRUE(ShouldInitiateOutboundTcp("xre_00000001", "hmd_00000001"));
+  EXPECT_FALSE(ShouldInitiateOutboundTcp("hmd_00000001", "xre_00000001"));
+  EXPECT_FALSE(ShouldInitiateOutboundTcp("xre_00000001", "xre_00000001"));
+
+  const ServiceDetectorConfig default_cfg{};
+  EXPECT_EQ(default_cfg.usb_allowlist.size(), 30U);
+  for (const auto& entry : default_cfg.usb_allowlist) {
+    EXPECT_FALSE(entry.vendor_id == 0x2d40U && entry.product_id == 0x00ccU);
+  }
+
+  auto tq = std::make_shared<base::TaskQueue>("detector-test");
+  tq->Start();
+
+  // Real TCP3 peer listener representing an HMD ("hmd_11112222").
+  auto peer_server_obs = std::make_shared<DummyTcpServerObserver>();
+  base::TransportServerConfig srv_cfg{};
+  srv_cfg.type = base::TransportType::kTcp;
+  srv_cfg.local_addr = base::NetworkEndpoint{.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing.enable_packet = true;
+  srv_cfg.session_framing.enable_channel = true;
+  auto peer_srv_tq = std::make_shared<base::TaskQueue>("peer-srv-test");
+  peer_srv_tq->Start();
+  auto peer_tcp_server = std::make_shared<base::TransportServerTcp3>(srv_cfg, peer_srv_tq);
+  ASSERT_TRUE(peer_tcp_server->Start(peer_server_obs));
+  const uint16_t peer_port = peer_tcp_server->BoundEndpoint().port;
+  ASSERT_GT(peer_port, 0U);
+
+  ServiceDetectorConfig det_cfg{};
+  det_cfg.local_service_id = "xre_aaaabbbb";
+  det_cfg.tcp_bind_host = "127.0.0.1";
+  det_cfg.tcp_bind_port = 0U;
+  det_cfg.enable_tcp_server = true;
+  det_cfg.enable_usb_server = false;
+  det_cfg.enable_mdns = false;
+  det_cfg.enable_broadcast = false;
+  det_cfg.enable_manual = false;
+  det_cfg.tcp_reconnect_delay_ms = 50U;
+
+  auto mock_backend = std::make_shared<MockDiscoveryBackend>("mock");
+  auto detector = std::make_shared<ServiceDetector>(det_cfg, tq);
+  detector->AddBackend(mock_backend);
+
+  auto detector_obs = std::make_shared<RecordingDetectorObserver>();
+  ASSERT_TRUE(detector->Start(detector_obs));
+  EXPECT_GT(detector->GetMajorServicePort(), 0U);
+
+  // Peer with id > local ("zre_99999999" > "xre_aaaabbbb") must NOT trigger outbound dial.
+  mock_backend->InjectPeerAdded(DiscoveredPeer{
+      .method = "mock",
+      .remote_id = "zre_99999999",
+      .ipv4 = "127.0.0.1",
+      .tcp_port = peer_port,
+      .last_seen_ms = 100,
+  });
+  std::this_thread::sleep_for(80ms);
+  EXPECT_TRUE(detector_obs->SnapshotEstablished().empty());
+
+  // Peer with id < local ("hmd_11112222" < "xre_aaaabbbb") triggers outbound TCP3 dial.
+  mock_backend->InjectPeerAdded(DiscoveredPeer{
+      .method = "mock",
+      .remote_id = "hmd_11112222",
+      .ipv4 = "127.0.0.1",
+      .tcp_port = peer_port,
+      .last_seen_ms = 200,
+  });
+  ASSERT_TRUE(detector_obs->WaitForEstablishedCount(1U, 3s));
+  ASSERT_TRUE(peer_server_obs->WaitForAcceptedCount(1U, 3s));
+
+  const auto first_batch = detector_obs->SnapshotEstablished();
+  EXPECT_TRUE(first_batch[0].outbound);
+  EXPECT_EQ(first_batch[0].remote_id, "hmd_11112222");
+
+  const auto tracks = detector_obs->SnapshotTracks();
+  ASSERT_FALSE(tracks.empty());
+  EXPECT_EQ(tracks.back().method, "mock");
+  EXPECT_EQ(tracks.back().local_service_id, "xre_aaaabbbb");
+  EXPECT_EQ(tracks.back().remote_service_id, "hmd_11112222");
+
+  // Trigger disconnect notification -> verifies reconnect retry establishes a second session.
+  detector->NotifyOutboundClientDisconnected("hmd_11112222");
+  ASSERT_TRUE(detector_obs->WaitForEstablishedCount(2U, 3s));
+
+  detector_obs->CloseAll();
+  peer_server_obs->CloseAll();
+  detector->Stop();
+  peer_tcp_server->Stop();
+  peer_srv_tq->Stop();
+  peer_tcp_server.reset();
+  peer_srv_tq.reset();
+  tq->Stop();
+}
+
+TEST(UdpProbeSessionTest, GoldenBigEndianWireCodec) {
+  UdpProbePacket pkt{};
+  pkt.version = kUdpProbeVersion;
+  pkt.msg_type = kUdpProbeTypeProbe;
+  pkt.flags = kUdpProbeFlagBurst;
+  pkt.reserved = 0U;
+  pkt.nonce = 0x0123456789ABCDEFULL;
+  pkt.seq = 1U;
+  pkt.send_ts_ms = 0x1122334455667788ULL;
+  pkt.peer_rx_bytes = 0x0000000102030405ULL;
+  pkt.peer_rx_pkts = 0x0A0B0C0DU;
+
+  const std::vector<std::byte> small_wire = EncodeUdpProbePacket(pkt, kUdpProbeSmallBytes);
+  ASSERT_EQ(small_wire.size(), 64U);
+
+  const std::vector<std::byte> burst_wire = EncodeUdpProbePacket(pkt, kUdpProbeBurstBytes);
+  ASSERT_EQ(burst_wire.size(), 1200U);
+
+  const std::vector<std::byte> ack_wire = EncodeUdpProbePacket(pkt, kUdpProbeAckBytes);
+  ASSERT_EQ(ack_wire.size(), 40U);
+
+  // Verify exact 40-byte big-endian "PUPB" header layout.
+  const std::array<uint8_t, 40> expected_hdr = {
+      0x50, 0x55, 0x50, 0x42,                          // "PUPB"
+      0x01, 0x01, 0x01, 0x00,                          // version=1, PROBE=1, burst=1, reserved=0
+      0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,  // nonce BE
+      0x00, 0x00, 0x00, 0x01,                          // seq=1 BE
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,  // send_ts_ms BE
+      0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,  // peer_rx_bytes BE
+      0x0A, 0x0B, 0x0C, 0x0D,                          // peer_rx_pkts BE
+  };
+  for (size_t i = 0; i < expected_hdr.size(); ++i) {
+    EXPECT_EQ(std::to_integer<uint8_t>(small_wire[i]), expected_hdr[i]) << "byte " << i;
+  }
+  for (size_t i = 40U; i < small_wire.size(); ++i) {
+    EXPECT_EQ(std::to_integer<uint8_t>(small_wire[i]), 0U) << "pad byte " << i;
+  }
+
+  const auto decoded = DecodeUdpProbePacket(burst_wire);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(*decoded, pkt);
+
+  // Reject truncated, bad magic, bad version, bad msg_type.
+  EXPECT_FALSE(DecodeUdpProbePacket(std::span<const std::byte>(ack_wire.data(), 39U)).has_value());
+
+  std::vector<std::byte> bad_magic = ack_wire;
+  bad_magic[0] = std::byte{0x00};
+  EXPECT_FALSE(DecodeUdpProbePacket(bad_magic).has_value());
+
+  std::vector<std::byte> bad_ver = ack_wire;
+  bad_ver[4] = std::byte{2};
+  EXPECT_FALSE(DecodeUdpProbePacket(bad_ver).has_value());
+
+  std::vector<std::byte> bad_type = ack_wire;
+  bad_type[5] = std::byte{3};
+  EXPECT_FALSE(DecodeUdpProbePacket(bad_type).has_value());
+}
+
+TEST(UdpProbeSessionTest, BurstFormulasAndDeterministicStats) {
+  EXPECT_EQ(ComputeBurstProbeKbps(0), 250);
+  EXPECT_EQ(ComputeBurstProbeKbps(4000), 250);
+  EXPECT_EQ(ComputeBurstProbeKbps(50000), 2500);
+  EXPECT_EQ(ComputeBurstProbeKbps(100000), 5000);
+  EXPECT_EQ(ComputeBurstProbeKbps(200000), 5000);
+
+  EXPECT_EQ(ComputeBurstSpacingMs(250), 39U);
+  EXPECT_EQ(ComputeBurstSpacingMs(2500), 4U);
+  EXPECT_EQ(ComputeBurstSpacingMs(5000), 2U);
+  EXPECT_EQ(ComputeBurstSpacingMs(9600), 1U);
+  EXPECT_EQ(ComputeBurstSpacingMs(0), 39U);
+  EXPECT_NE(GenerateUdpProbeNonce(), 0U);
+
+  auto session = std::make_shared<UdpProbeSession>();
+  session->RecordPendingProbeForTest(1U, 1000);
+  session->RecordPendingProbeForTest(2U, 1100);
+  session->RecordPendingProbeForTest(3U, 1200);
+
+  UdpProbePacket ack1{};
+  ack1.msg_type = kUdpProbeTypeAck;
+  ack1.seq = 1U;
+  ack1.send_ts_ms = 1000U;
+  ack1.peer_rx_bytes = 1000U;
+  session->ProcessAckForTest(ack1, 1020);  // rtt = 20 ms
+
+  UdpProbePacket ack2{};
+  ack2.msg_type = kUdpProbeTypeAck;
+  ack2.seq = 2U;
+  ack2.send_ts_ms = 1100U;
+  ack2.peer_rx_bytes = 11000U;
+  session->ProcessAckForTest(ack2, 1136);  // rtt = 36 ms, dt = 116 ms
+
+  UdpProbeStats s = session->GetStats();
+  EXPECT_TRUE(s.valid);
+  EXPECT_EQ(s.acked_probes, 2U);
+  EXPECT_EQ(s.latest_rtt_ms, 36);
+  EXPECT_EQ(s.min_rtt_ms, 20);
+  EXPECT_NEAR(s.jitter_ms, 1.0, 1e-9);
+  EXPECT_EQ(s.rx_kbps, 689U);  // (10000 * 8) / 116 = 689
+  EXPECT_EQ(s.loss_percent, 0U);
+
+  // Pending seq 3 sent at 1200: still alive at 1699, expires at 1700 (500 ms timeout).
+  session->ExpirePendingProbesAtForTest(1699);
+  EXPECT_EQ(session->GetStats().lost_probes, 0U);
+
+  session->ExpirePendingProbesAtForTest(1700);
+  s = session->GetStats();
+  EXPECT_EQ(s.lost_probes, 1U);
+  EXPECT_EQ(s.loss_percent, 33U);  // round(1 / 3 * 100) = 33
+
+  // 64 subsequent deliveries flush the 64-slot loss window back to 0%.
+  for (uint32_t i = 0; i < 64U; ++i) {
+    const uint32_t seq = 100U + i;
+    const int64_t ts = 2000 + static_cast<int64_t>(i) * 10;
+    session->RecordPendingProbeForTest(seq, ts);
+    UdpProbePacket ack{};
+    ack.msg_type = kUdpProbeTypeAck;
+    ack.seq = seq;
+    ack.send_ts_ms = static_cast<uint64_t>(ts);
+    session->ProcessAckForTest(ack, ts + 5);
+  }
+  EXPECT_EQ(session->GetStats().loss_percent, 0U);
+}
+
+TEST(UdpProbeSessionTest, Udp2LoopbackInitiatorResponder) {
+  auto tq = std::make_shared<base::TaskQueue>("probe-loopback");
+  tq->Start();
+
+  constexpr uint64_t kNonce = 0xCAFEBABE12345678ULL;
+  auto responder = std::make_shared<UdpProbeSession>(tq);
+  ASSERT_TRUE(responder->Start(kNonce, false, "127.0.0.1", 0U));
+  ASSERT_GT(responder->LocalPort(), 0U);
+
+  auto initiator = std::make_shared<UdpProbeSession>(tq);
+  ASSERT_TRUE(initiator->Start(kNonce, true, "127.0.0.1", 0U));
+  initiator->ConfigureRemote("127.0.0.1", responder->LocalPort());
+  initiator->SetProbeMode(true, true, 50000);
+
+  ASSERT_TRUE(initiator->SendProbeNow(false));  // 64B small probe (seq = 1)
+  ASSERT_TRUE(initiator->SendProbeNow(true));   // 1200B burst probe (seq = 2)
+
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (initiator->GetStats().acked_probes >= 2U && responder->GetStats().rx_probes >= 2U) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+
+  const UdpProbeStats init_stats = initiator->GetStats();
+  const UdpProbeStats resp_stats = responder->GetStats();
+  EXPECT_TRUE(init_stats.valid);
+  EXPECT_GE(init_stats.acked_probes, 2U);
+  EXPECT_GE(init_stats.latest_rtt_ms, 0);
+  EXPECT_GE(resp_stats.rx_probes, 2U);
+  EXPECT_GE(resp_stats.rx_bytes, kUdpProbeSmallBytes + kUdpProbeBurstBytes);
+
+  initiator->Stop();
+  responder->Stop();
+  tq->Stop();
+}
+
+}  // namespace
+}  // namespace openpico::protocol

@@ -1,0 +1,358 @@
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "openpico/common/error_codes.h"
+#include "openpico/media/audio/audio_ring_buffer.h"
+#include "openpico/media/audio/audio_streams.h"
+#include "openpico/media/audio/module_info.h"
+
+namespace openpico::media::audio {
+namespace {
+
+TEST(AudioRingAndWireTest, ModuleNamePreserved) {
+  EXPECT_EQ(ModuleName(), "openpico_media_audio");
+}
+
+TEST(AudioRingAndWireTest, FloatS16ConversionsAndEdgeCases) {
+  EXPECT_EQ(FloatToS16(0.0F), 0);
+  EXPECT_EQ(FloatToS16(1.0F), 32767);
+  EXPECT_EQ(FloatToS16(-1.0F), -32767);
+  EXPECT_EQ(FloatToS16(2.5F), 32767);
+  EXPECT_EQ(FloatToS16(-2.5F), -32767);
+  EXPECT_EQ(FloatToS16(std::numeric_limits<float>::quiet_NaN()), 0);
+  EXPECT_EQ(FloatToS16(std::numeric_limits<float>::infinity()), 32767);
+  EXPECT_EQ(FloatToS16(-std::numeric_limits<float>::infinity()), -32767);
+
+  EXPECT_FLOAT_EQ(S16ToFloat(0), 0.0F);
+  EXPECT_FLOAT_EQ(S16ToFloat(std::numeric_limits<int16_t>::min()), -1.0F);
+  EXPECT_NEAR(S16ToFloat(16384), 0.5F, 1e-5F);
+
+  std::vector<float> f32 = {-1.0F, -0.5F, 0.0F, 0.5F, 1.0F};
+  std::vector<int16_t> s16(f32.size());
+  ConvertF32ToS16(f32, s16, 0.5F);
+  EXPECT_NEAR(s16[0], -16383, 1);
+  EXPECT_EQ(s16[2], 0);
+  EXPECT_NEAR(s16[4], 16383, 1);
+
+  std::vector<float> back(f32.size());
+  ConvertS16ToF32(s16, back);
+  EXPECT_NEAR(back[4], 0.5F, 1e-3F);
+
+  ApplyGainS16(s16, 0.0F);
+  for (int16_t v : s16) {
+    EXPECT_EQ(v, 0);
+  }
+}
+
+TEST(AudioRingAndWireTest, SpscRingWraparoundAndDiscard) {
+  LockFreeSpscRingBuffer ring(128);
+  EXPECT_EQ(ring.Capacity(), 128u);
+  EXPECT_TRUE(ring.Empty());
+  EXPECT_EQ(ring.WritableBytes(), 128u);
+
+  std::vector<std::byte> in(100);
+  for (size_t i = 0; i < in.size(); ++i) {
+    in[i] = static_cast<std::byte>(i & 0xFFu);
+  }
+  EXPECT_EQ(ring.Write(in), 100u);
+  EXPECT_EQ(ring.ReadableBytes(), 100u);
+
+  std::vector<std::byte> out(60);
+  EXPECT_EQ(ring.Read(out), 60u);
+  for (size_t i = 0; i < 60u; ++i) {
+    EXPECT_EQ(out[i], static_cast<std::byte>(i));
+  }
+
+  // Write across end-of-buffer wraparound boundary.
+  std::vector<std::byte> in2(80);
+  for (size_t i = 0; i < in2.size(); ++i) {
+    in2[i] = static_cast<std::byte>((100u + i) & 0xFFu);
+  }
+  EXPECT_EQ(ring.Write(in2), 80u);
+  EXPECT_EQ(ring.ReadableBytes(), 120u);
+
+  EXPECT_EQ(ring.Discard(40u), 40u);
+  EXPECT_EQ(ring.ReadableBytes(), 80u);
+
+  std::vector<std::byte> out2(80);
+  EXPECT_EQ(ring.Read(out2), 80u);
+  for (size_t i = 0; i < 80u; ++i) {
+    EXPECT_EQ(out2[i], static_cast<std::byte>((100u + i) & 0xFFu));
+  }
+  EXPECT_TRUE(ring.Empty());
+}
+
+TEST(AudioRingAndWireTest, SpscRingConcurrentTsanStress) {
+  LockFreeSpscRingBuffer ring(4096);
+  constexpr uint32_t kTotalSamples = 120000;
+
+  std::atomic<bool> producer_done{false};
+  std::vector<int16_t> received;
+  received.reserve(kTotalSamples);
+
+  std::jthread producer([&]() {
+    std::vector<int16_t> batch(193);  // Prime batch size exercises every wrap alignment.
+    uint32_t produced = 0;
+    while (produced < kTotalSamples) {
+      const size_t n = std::min<size_t>(batch.size(), kTotalSamples - produced);
+      for (size_t i = 0; i < n; ++i) {
+        batch[i] = static_cast<int16_t>((produced + i) & 0x7FFFu);
+      }
+      size_t offset = 0;
+      while (offset < n) {
+        const size_t w = ring.WriteSamples(std::span<const int16_t>(batch.data() + offset,
+                                                                    n - offset));
+        offset += w;
+        if (w == 0) {
+          std::this_thread::yield();
+        }
+      }
+      produced += static_cast<uint32_t>(n);
+    }
+    producer_done.store(true, std::memory_order_release);
+  });
+
+  std::jthread consumer([&]() {
+    std::vector<int16_t> buf(251);
+    while (received.size() < kTotalSamples) {
+      const size_t r = ring.ReadSamples(buf);
+      if (r > 0) {
+        received.insert(received.end(), buf.begin(), buf.begin() + static_cast<ptrdiff_t>(r));
+      } else if (!producer_done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  producer.join();
+  consumer.join();
+
+  ASSERT_EQ(received.size(), kTotalSamples);
+  for (uint32_t i = 0; i < kTotalSamples; ++i) {
+    ASSERT_EQ(received[i], static_cast<int16_t>(i & 0x7FFFu)) << "mismatch at sample " << i;
+  }
+}
+
+TEST(AudioRingAndWireTest, RepacketizerArbitraryQuantaToExact1920Bytes) {
+  AudioChunkRepacketizer repacketizer(kChunkBytes10Ms, 32768);
+  EXPECT_EQ(repacketizer.ChunkBytes(), 1920u);
+  EXPECT_EQ(repacketizer.ChunkSamples(), 960u);
+
+  // Feed PipeWire-like quanta (1024 frames = 2048 samples, 256 frames = 512 samples, etc.).
+  const std::vector<size_t> quanta_samples = {2048, 512, 1024, 174, 1042};  // sum = 4800 = 5*960
+  std::vector<int16_t> emitted_all;
+  size_t emitted_chunks = 0;
+
+  int16_t counter = 0;
+  for (size_t q : quanta_samples) {
+    std::vector<int16_t> block(q);
+    for (size_t i = 0; i < q; ++i) {
+      block[i] = counter++;
+    }
+    EXPECT_EQ(repacketizer.PushS16(block), q);
+    emitted_chunks += repacketizer.DrainChunks([&](std::span<const int16_t> chunk) {
+      EXPECT_EQ(chunk.size(), kChunkSamples10Ms);
+      EXPECT_EQ(chunk.size_bytes(), kChunkBytes10Ms);
+      emitted_all.insert(emitted_all.end(), chunk.begin(), chunk.end());
+    });
+  }
+
+  EXPECT_EQ(emitted_chunks, 5u);
+  EXPECT_EQ(repacketizer.QueuedBytes(), 0u);
+  ASSERT_EQ(emitted_all.size(), 4800u);
+  for (size_t i = 0; i < emitted_all.size(); ++i) {
+    EXPECT_EQ(emitted_all[i], static_cast<int16_t>(i));
+  }
+
+  // Verify unaligned-offset PushS16Bytes + odd trailing byte truncation (no unaligned UB).
+  std::vector<std::byte> raw_buf(kChunkBytes10Ms + 3u, std::byte{0});
+  for (size_t i = 0; i < kChunkSamples10Ms; ++i) {
+    const auto v = static_cast<int16_t>(i + 10);
+    std::memcpy(raw_buf.data() + 1u + i * sizeof(int16_t), &v, sizeof(int16_t));
+  }
+  const auto unaligned_span = std::span<const std::byte>(raw_buf).subspan(1u, kChunkBytes10Ms + 1u);
+  EXPECT_EQ(repacketizer.PushS16Bytes(unaligned_span), kChunkSamples10Ms);
+  std::vector<int16_t> out_chunk(kChunkSamples10Ms);
+  ASSERT_TRUE(repacketizer.PopChunk(out_chunk));
+  EXPECT_EQ(out_chunk[0], 10);
+  EXPECT_EQ(out_chunk[kChunkSamples10Ms - 1u], static_cast<int16_t>(kChunkSamples10Ms + 9u));
+}
+
+TEST(AudioRingAndWireTest, RenderRepacketizerArbitraryPipeWireQuanta) {
+  // Exercises 1024, 512, 256, and 37-frame PipeWire render quanta pulling from a strict
+  // 10 ms (480-frame / 960-sample / 1,920 B) AudioSink source with zero false underruns.
+  int64_t fake_ms = 1000;
+  auto sink = std::make_shared<AudioSink>([&]() { return fake_ms; });
+  ASSERT_TRUE(sink->Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+  sink->Start();
+
+  // Unlock 1000 ms startup holdoff and warm up steady state.
+  fake_ms = 2000;
+  std::vector<std::byte> tmp(kChunkBytes10Ms);
+  (void)sink->PullRenderData(tmp);
+  ASSERT_TRUE(sink->IsHoldoffComplete());
+
+  // Pre-buffer 3 chunks (30 ms) and continue feeding 1 chunk per 10 ms pull.
+  int16_t next_tx_sample = 1;
+  auto feed_one_10ms_chunk = [&]() {
+    std::vector<int16_t> pkt(kChunkSamples10Ms);
+    for (size_t i = 0; i < pkt.size(); ++i) {
+      pkt[i] = static_cast<int16_t>((next_tx_sample++) & 0x7FFFu);
+    }
+    ASSERT_TRUE(sink->OnAudioData(std::as_bytes(std::span<const int16_t>(pkt))));
+  };
+
+  // Consume initial fade-in chunk so subsequent pulls are bit-exact steady-state.
+  feed_one_10ms_chunk();
+  (void)sink->PullRenderData(tmp);
+  const int16_t expected_start = next_tx_sample;
+
+  feed_one_10ms_chunk();
+  feed_one_10ms_chunk();
+
+  AudioRenderRepacketizer render_repack(kChunkBytes10Ms, 65536);
+  const std::vector<size_t> pw_quanta_frames = {1024, 512, 256, 37, 1024, 480, 512};
+  std::vector<int16_t> rendered_all;
+  size_t source_pull_calls = 0;
+
+  for (size_t frames : pw_quanta_frames) {
+    std::vector<int16_t> pw_out(frames * kDefaultChannels, 0);
+    (void)render_repack.Pull(pw_out, [&](std::span<int16_t> chunk_10ms) {
+      // Every single pull into AudioSink MUST be exact 10 ms (960 samples = 1,920 bytes)!
+      EXPECT_EQ(chunk_10ms.size(), kChunkSamples10Ms);
+      EXPECT_EQ(chunk_10ms.size_bytes(), kChunkBytes10Ms);
+      fake_ms += 10;
+      feed_one_10ms_chunk();
+      AudioPullResult pull_res{};
+      EXPECT_EQ(sink->PullRenderData(std::as_writable_bytes(chunk_10ms), &pull_res),
+                kChunkBytes10Ms);
+      EXPECT_EQ(pull_res.fade_status, AudioFadeStatus::kNormal);
+      EXPECT_EQ(pull_res.drop_count, 0u);
+      ++source_pull_calls;
+    });
+    rendered_all.insert(rendered_all.end(), pw_out.begin(), pw_out.end());
+  }
+
+  EXPECT_GT(source_pull_calls, 0u);
+  ASSERT_EQ(rendered_all.size(), (1024u + 512u + 256u + 37u + 1024u + 480u + 512u) * 2u);
+  for (size_t i = 0; i < rendered_all.size(); ++i) {
+    const uint32_t seq = static_cast<uint32_t>(expected_start) + static_cast<uint32_t>(i);
+    const auto expected = static_cast<int16_t>(seq & 0x7FFFu);
+    ASSERT_EQ(rendered_all[i], expected) << "sample continuity broken at index " << i;
+  }
+}
+
+TEST(AudioRingAndWireTest, ZeroHeaderWireRoundTripSendAndReceiveStreams) {
+  common::AudioStream tx_cfg{};
+  ASSERT_TRUE(tx_cfg.SetStreamId("audtx001"));
+  tx_cfg.audio_codec_config = DefaultPcmCodecConfig();
+  tx_cfg.connection_config.connection_type = common::ConnectionType::kTcp;
+  tx_cfg.connection_config.direction = common::Direction::kSend;
+  tx_cfg.connection_config.channel = 7;
+  tx_cfg.package_config.package_type = common::PackageType::kDynamic;
+
+  // Unsupported package type (RTP) must be rejected (WP-6 §4.2).
+  common::AudioStream bad_pkg = tx_cfg;
+  bad_pkg.package_config.package_type = common::PackageType::kRtp;
+  AudioSendStream send_stream;
+  EXPECT_EQ(send_stream.SetLocalParam(bad_pkg), common::errors::engine::kNotSupported);
+
+  ASSERT_TRUE(send_stream.SetLocalParam(tx_cfg).ok());
+
+  // Fake clock starting at t=1000 ms for AudioSink holdoff control.
+  int64_t fake_now_ms = 1000;
+  auto clock_fn = [&]() { return fake_now_ms; };
+
+  auto sink = std::make_shared<AudioSink>(clock_fn);
+  ASSERT_TRUE(sink->Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+  sink->Start();
+
+  AudioReceiveStream recv_stream;
+  common::AudioStream rx_cfg = tx_cfg;
+  rx_cfg.connection_config.direction = common::Direction::kReceive;
+  rx_cfg.package_config.package_type = common::PackageType::kRaw;  // Both kRaw and kDynamic work.
+  ASSERT_TRUE(recv_stream.SetLocalParam(rx_cfg).ok());
+  recv_stream.AttachSink(sink);
+
+  // Advance past 1000 ms startup holdoff and perform one unlock pull.
+  fake_now_ms = 2000;
+  std::vector<int16_t> unlock_buf(kChunkSamples10Ms);
+  (void)recv_stream.PullRenderedSamples(unlock_buf);
+  ASSERT_TRUE(sink->IsHoldoffComplete());
+
+  // Prepare deterministic 10 ms stereo S16LE test chunk (1,920 bytes).
+  std::vector<int16_t> tx_pcm(kChunkSamples10Ms);
+  for (size_t i = 0; i < tx_pcm.size(); ++i) {
+    tx_pcm[i] = static_cast<int16_t>(1000 + static_cast<int32_t>(i % 200) * 10);
+  }
+
+  std::vector<std::byte> captured_wire_bytes;
+  uint8_t captured_ch = 0;
+  send_stream.SetSendCallback([&](uint8_t ch, base::DataBuffer payload) {
+    captured_ch = ch;
+    captured_wire_bytes = payload.ToVector();
+    return recv_stream.OnReceiveMediaData(ch, captured_wire_bytes);
+  });
+
+  // Sample-rate mismatch must be rejected.
+  EXPECT_FALSE(send_stream.OnCapturedSamples(tx_pcm, 44100));
+  EXPECT_EQ(send_stream.SentPacketCount(), 0u);
+
+  // Bypass silently drops without sending.
+  send_stream.EnableBypass(true);
+  EXPECT_TRUE(send_stream.OnCapturedSamples(tx_pcm, 48000));
+  EXPECT_EQ(send_stream.SentPacketCount(), 0u);
+  send_stream.EnableBypass(false);
+
+  // Send two chunks so chunk 2 passes through steady-state (after fade-in on chunk 1).
+  EXPECT_TRUE(send_stream.OnCapturedSamples(tx_pcm, 48000));
+  EXPECT_EQ(captured_ch, 7u);
+  // CRITICAL WIRE INVARIANT: 0-byte audio header — exact 1,920 bytes raw PCM!
+  ASSERT_EQ(captured_wire_bytes.size(), kChunkBytes10Ms);
+  EXPECT_EQ(std::memcmp(captured_wire_bytes.data(), tx_pcm.data(), kChunkBytes10Ms), 0);
+
+  fake_now_ms += 10;
+  EXPECT_TRUE(send_stream.OnCapturedSamples(tx_pcm, 48000));
+
+  std::vector<int16_t> rx_chunk1(kChunkSamples10Ms);
+  std::vector<int16_t> rx_chunk2(kChunkSamples10Ms);
+  AudioPullResult res1{};
+  AudioPullResult res2{};
+  EXPECT_EQ(recv_stream.PullRenderedSamples(rx_chunk1, &res1), kChunkSamples10Ms);
+  EXPECT_EQ(res1.fade_status, AudioFadeStatus::kFadeIn);
+
+  fake_now_ms += 10;
+  EXPECT_EQ(recv_stream.PullRenderedSamples(rx_chunk2, &res2), kChunkSamples10Ms);
+  EXPECT_EQ(res2.fade_status, AudioFadeStatus::kNormal);
+  EXPECT_EQ(rx_chunk2, tx_pcm);
+
+  // Verify micVolume scaling and micMute.
+  fake_now_ms += 10;
+  EXPECT_TRUE(send_stream.OnCapturedSamples(tx_pcm, 48000));
+  recv_stream.SetMicVolume(0.5F);
+  std::vector<int16_t> rx_half(kChunkSamples10Ms);
+  EXPECT_EQ(recv_stream.PullRenderedSamples(rx_half), kChunkSamples10Ms);
+  EXPECT_NEAR(rx_half[0], tx_pcm[0] / 2, 2);
+
+  fake_now_ms += 10;
+  EXPECT_TRUE(send_stream.OnCapturedSamples(tx_pcm, 48000));
+  recv_stream.SetMicMute(true);
+  std::vector<int16_t> rx_muted(kChunkSamples10Ms);
+  EXPECT_EQ(recv_stream.PullRenderedSamples(rx_muted), kChunkSamples10Ms);
+  for (int16_t s : rx_muted) {
+    EXPECT_EQ(s, 0);
+  }
+}
+
+}  // namespace
+}  // namespace openpico::media::audio

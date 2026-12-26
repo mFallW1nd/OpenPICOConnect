@@ -1,0 +1,859 @@
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/ip/tcp.hpp>
+#include <gtest/gtest.h>
+
+#include "openpico/base/domain_transport.h"
+#include "openpico/base/local_stream_transport.h"
+#include "openpico/base/task_queue.h"
+#include "openpico/base/tcp3_transport.h"
+#include "openpico/base/udp2_transport.h"
+#include "openpico/base/usb2_transport.h"
+
+namespace openpico::base {
+namespace {
+
+std::vector<std::byte> BytesFromString(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  std::memcpy(out.data(), text.data(), text.size());
+  return out;
+}
+
+std::string StringFromBytes(std::span<const std::byte> bytes) {
+  return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+bool WaitForQueueDrained(const ITransportSession& session, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (session.QueuedBytes() != 0U && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return session.QueuedBytes() == 0U;
+}
+
+class RecordingSessionObserver : public ITransportSessionObserver {
+ public:
+  struct Message {
+    uint8_t channel = 0;
+    std::string body;
+    NetworkEndpoint peer;
+  };
+
+  void OnReceiveData(uint8_t channel_id, std::vector<std::byte> payload,
+                     const NetworkEndpoint& peer) override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      messages_.push_back(Message{channel_id, StringFromBytes(payload), peer});
+    }
+    cv_.notify_all();
+  }
+
+  void OnReceiveFd(UniqueFd fd, std::vector<std::byte> payload) override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      received_fds_.emplace_back(std::move(fd), StringFromBytes(payload));
+    }
+    cv_.notify_all();
+  }
+
+  void OnClosed(int32_t transport_error_code, std::string_view reason) override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      closed_ = true;
+      close_code_ = transport_error_code;
+      close_reason_ = std::string(reason);
+    }
+    cv_.notify_all();
+  }
+
+  void OnRecovering(uint32_t /*remaining_budget_ms*/) override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      recovering_count_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    cv_.notify_all();
+  }
+
+  void OnRecovered() override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      recovered_count_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    cv_.notify_all();
+  }
+
+  bool WaitForRecovering(int min_count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() {
+      return recovering_count_.load(std::memory_order_acquire) >= min_count;
+    });
+  }
+
+  bool WaitForMessages(size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() { return messages_.size() >= count; });
+  }
+
+  bool WaitForFds(size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() { return received_fds_.size() >= count; });
+  }
+
+  bool WaitForRecovered(int min_count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() {
+      return recovered_count_.load(std::memory_order_acquire) >= min_count;
+    });
+  }
+
+  bool WaitForClosed(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() { return closed_; });
+  }
+
+  std::vector<Message> Messages() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return messages_;
+  }
+
+  std::pair<UniqueFd, std::string> TakeFirstFd() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    auto pair = std::move(received_fds_.front());
+    received_fds_.erase(received_fds_.begin());
+    return pair;
+  }
+
+  int32_t CloseCode() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return close_code_;
+  }
+
+  int RecoveringCount() const { return recovering_count_.load(std::memory_order_acquire); }
+  int RecoveredCount() const { return recovered_count_.load(std::memory_order_acquire); }
+
+ private:
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::vector<Message> messages_;
+  std::vector<std::pair<UniqueFd, std::string>> received_fds_;
+  bool closed_ = false;
+  int32_t close_code_ = 0;
+  std::string close_reason_;
+  std::atomic<int> recovering_count_{0};
+  std::atomic<int> recovered_count_{0};
+};
+
+class RecordingServerObserver : public ITransportServerObserver {
+ public:
+  void OnSessionAccepted(std::shared_ptr<ITransportSession> session) override {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      sessions_.push_back(std::move(session));
+    }
+    cv_.notify_all();
+  }
+
+  void OnServerError(int32_t /*error_code*/, std::string_view /*reason*/) override {}
+
+  bool WaitForSessions(size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return cv_.wait_for(lock, timeout, [&]() { return sessions_.size() >= count; });
+  }
+
+  std::vector<std::shared_ptr<ITransportSession>> Sessions() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return sessions_;
+  }
+
+ private:
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::vector<std::shared_ptr<ITransportSession>> sessions_;
+};
+
+TEST(Tcp3LoopbackTest, ConnectPollTcpInfoAndTransparentPrc1ReconnectRebind) {
+  auto tq = std::make_shared<TaskQueue>("test-tcp3", 2U);
+  tq->Start();
+
+  Tcp3TimingConfig timing{};
+  timing.first_byte_watchdog_ms = 5000U;
+  timing.hello_peek_timeout_ms = 2000U;
+  timing.recovery_window_ms = 5000U;
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+  const auto bound = server->BoundEndpoint();
+  ASSERT_GT(bound.port, 0U);
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kTcp;
+  cli_cfg.remote_addr = {.host = "127.0.0.1", .port = bound.port};
+  cli_cfg.framing = {.enable_packet = true, .enable_channel = true};
+
+  auto client = std::make_shared<TransportClientTcp3>(cli_cfg, tq, timing);
+  auto cli_obs = std::make_shared<RecordingSessionObserver>();
+  client->SetObserver(cli_obs);
+  ASSERT_TRUE(client->Start());
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(2000)));
+  auto sessions = srv_obs->Sessions();
+  ASSERT_EQ(sessions.size(), 1U);
+  auto tcp_session = std::dynamic_pointer_cast<TransportSessionTcp3>(sessions[0]);
+  ASSERT_NE(tcp_session, nullptr);
+  EXPECT_NE(client->ReconnectToken(), 0U);
+  EXPECT_EQ(tcp_session->ReconnectToken(), client->ReconnectToken());
+
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  tcp_session->SetObserver(sess_obs);
+  ASSERT_TRUE(tcp_session->Start());
+
+  // Initial bidirectional exchange
+  ASSERT_TRUE(client->SendData(0U, BytesFromString("ping_before_drop")));
+  ASSERT_TRUE(sess_obs->WaitForMessages(1U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(sess_obs->Messages()[0].channel, 0U);
+  EXPECT_EQ(sess_obs->Messages()[0].body, "ping_before_drop");
+
+  ASSERT_TRUE(tcp_session->SendData(2U, BytesFromString("pong_before_drop")));
+  ASSERT_TRUE(cli_obs->WaitForMessages(1U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(cli_obs->Messages()[0].channel, 2U);
+  EXPECT_EQ(cli_obs->Messages()[0].body, "pong_before_drop");
+
+  // Verify real Linux TCP_INFO 40-byte snapshot
+  TcpInfoSnapshot snap{};
+  ASSERT_TRUE(client->PollTcpInfo(&snap));
+  EXPECT_EQ(snap.valid, 1U);
+  EXPECT_GT(snap.bytes_sent, 0U);
+
+  // Ensure prior send completions have popped both queues before simulating socket drop.
+  ASSERT_TRUE(WaitForQueueDrained(*client, std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(WaitForQueueDrained(*tcp_session, std::chrono::milliseconds(2000)));
+
+  // Trigger transparent PRC1 reconnect and verify send filtering + ordering!
+  const uint64_t gen_before = tcp_session->SocketGeneration();
+  client->SimulateSocketDropForTest();
+  ASSERT_TRUE(cli_obs->WaitForRecovering(1, std::chrono::milliseconds(2000)));
+  // While reconnecting with enable_channel=true, non-ch0 frames MUST be dropped,
+  // while ch=0 control frames MUST queue cleanly behind PRC1 hello.
+  EXPECT_FALSE(client->SendData(1U, BytesFromString("dropped_media_during_reconnect")));
+  EXPECT_TRUE(client->SendData(0U, BytesFromString("ctrl_during_reconnect")));
+
+  // Send a server heartbeat frame after rebind so client confirms recovery on inbound data.
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (tcp_session->SocketGeneration() == gen_before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GT(tcp_session->SocketGeneration(), gen_before);
+  // Server must NOT create a new session on PRC1 token match!
+  EXPECT_EQ(srv_obs->Sessions().size(), 1U);
+
+  ASSERT_TRUE(tcp_session->SendData(0U, BytesFromString("server_after_rebind")));
+  ASSERT_TRUE(cli_obs->WaitForRecovered(1, std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(cli_obs->WaitForMessages(2U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(cli_obs->Messages()[1].body, "server_after_rebind");
+
+  ASSERT_TRUE(client->SendData(3U, BytesFromString("client_after_rebind")));
+  ASSERT_TRUE(sess_obs->WaitForMessages(3U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(sess_obs->Messages()[1].channel, 0U);
+  EXPECT_EQ(sess_obs->Messages()[1].body, "ctrl_during_reconnect");
+  EXPECT_EQ(sess_obs->Messages()[2].channel, 3U);
+  EXPECT_EQ(sess_obs->Messages()[2].body, "client_after_rebind");
+
+  client->Close();
+  tcp_session->Close();
+  server->Stop();
+  tq->Stop();
+}
+
+TEST(Tcp3LoopbackTest, DestructorsWithoutExplicitStopDoNotCrash) {
+  // Verifies Fix #2 + cycle-free weak_from_this(): dropping running servers/clients/UDP
+  // without Stop()/Close() actually invokes destructors (weak_ptr expires) with zero crashes.
+  std::weak_ptr<ITransportServer> weak_tcp;
+  {
+    TransportServerConfig tcp_cfg{};
+    tcp_cfg.type = TransportType::kTcp;
+    tcp_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto tcp_srv = CreateTransportServer(tcp_cfg);
+    weak_tcp = tcp_srv;
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(tcp_srv->Start(obs));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(weak_tcp.expired());
+
+  std::weak_ptr<ITransportServer> weak_ls;
+  {
+    TransportServerConfig ls_cfg{};
+    ls_cfg.type = TransportType::kLocalStream;
+    ls_cfg.local_addr.host = "openpico_dtor_ls_" + std::to_string(::getpid());
+    auto ls_srv = CreateTransportServer(ls_cfg);
+    weak_ls = ls_srv;
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(ls_srv->Start(obs));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(weak_ls.expired());
+
+  std::weak_ptr<ITransportServer> weak_dom;
+  {
+    const std::string dom_path = "/tmp/openpico_dtor_dom_" + std::to_string(::getpid());
+    (void)::unlink(dom_path.c_str());
+    {
+      TransportServerConfig dom_cfg{};
+      dom_cfg.type = TransportType::kDomain;
+      dom_cfg.local_addr.host = dom_path;
+      auto dom_srv = CreateTransportServer(dom_cfg);
+      weak_dom = dom_srv;
+      auto obs = std::make_shared<RecordingServerObserver>();
+      ASSERT_TRUE(dom_srv->Start(obs));
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_TRUE(weak_dom.expired());
+    (void)::unlink(dom_path.c_str());
+  }
+
+  std::weak_ptr<ITransportSession> weak_udp;
+  {
+    TransportSessionConfig udp_cfg{};
+    udp_cfg.type = TransportType::kUdp;
+    udp_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto udp = CreateTransportSession(udp_cfg);
+    weak_udp = udp;
+    auto obs = std::make_shared<RecordingSessionObserver>();
+    udp->SetObserver(obs);
+    ASSERT_TRUE(udp->Start());
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(weak_udp.expired());
+}
+
+TEST(Tcp3LoopbackTest, FirstByteWatchdogInjectsError123) {
+  auto tq = std::make_shared<TaskQueue>("test-tcp3-wd", 1U);
+  tq->Start();
+
+  Tcp3TimingConfig timing{};
+  timing.hello_peek_timeout_ms = 60U;
+  timing.first_byte_watchdog_ms = 100U;
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+
+  // Connect a raw silent TCP socket that sends zero bytes.
+  boost::asio::io_context raw_ctx;
+  boost::asio::ip::tcp::socket silent_sock(raw_ctx);
+  silent_sock.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
+                                                     server->BoundEndpoint().port));
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  sess->SetObserver(sess_obs);
+  ASSERT_TRUE(sess->Start());
+
+  ASSERT_TRUE(sess_obs->WaitForClosed(std::chrono::milliseconds(1000)));
+  EXPECT_EQ(sess_obs->CloseCode(), kWatchdogNoDataErrorCode);
+
+  boost::system::error_code ec;
+  silent_sock.close(ec);
+  server->Stop();
+  tq->Stop();
+}
+
+TEST(Tcp3LoopbackTest, NoChannel16BytePrc1HelloAndReconnectSendFilter) {
+  auto tq = std::make_shared<TaskQueue>("test-tcp3-16b", 2U);
+  tq->Start();
+
+  Tcp3TimingConfig timing{};
+  timing.first_byte_watchdog_ms = 5000U;
+  timing.hello_peek_timeout_ms = 2000U;
+  timing.recovery_window_ms = 5000U;
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = false};
+
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kTcp;
+  cli_cfg.remote_addr = {.host = "127.0.0.1", .port = server->BoundEndpoint().port};
+  cli_cfg.framing = {.enable_packet = true, .enable_channel = false};
+
+  auto client = std::make_shared<TransportClientTcp3>(cli_cfg, tq, timing);
+  auto cli_obs = std::make_shared<RecordingSessionObserver>();
+  client->SetObserver(cli_obs);
+  ASSERT_TRUE(client->Start());
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(2000)));
+  auto tcp_session = std::dynamic_pointer_cast<TransportSessionTcp3>(srv_obs->Sessions()[0]);
+  ASSERT_NE(tcp_session, nullptr);
+  EXPECT_EQ(tcp_session->ReconnectToken(), client->ReconnectToken());
+
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  tcp_session->SetObserver(sess_obs);
+  ASSERT_TRUE(tcp_session->Start());
+
+  ASSERT_TRUE(client->SendData(kChannelInvalid, BytesFromString("no_ch_hello")));
+  ASSERT_TRUE(sess_obs->WaitForMessages(1U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(sess_obs->Messages()[0].channel, kChannelInvalid);
+  EXPECT_EQ(sess_obs->Messages()[0].body, "no_ch_hello");
+
+  // Ensure prior send completion has popped client->send_queue_ before simulating socket drop.
+  ASSERT_TRUE(WaitForQueueDrained(*client, std::chrono::milliseconds(2000)));
+
+  // Trigger reconnect and verify WP-2 §2.4 <= 256-byte no-channel send filter.
+  const uint64_t gen_before = tcp_session->SocketGeneration();
+  client->SimulateSocketDropForTest();
+  ASSERT_TRUE(cli_obs->WaitForRecovering(1, std::chrono::milliseconds(2000)));
+
+  EXPECT_FALSE(client->SendData(kChannelInvalid, std::vector<std::byte>(257U, std::byte{0x41})));
+  EXPECT_TRUE(client->SendData(kChannelInvalid, std::vector<std::byte>(256U, std::byte{0x42})));
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (tcp_session->SocketGeneration() == gen_before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GT(tcp_session->SocketGeneration(), gen_before);
+  ASSERT_TRUE(tcp_session->SendData(kChannelInvalid, BytesFromString("srv_16b_ok")));
+  ASSERT_TRUE(cli_obs->WaitForRecovered(1, std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(sess_obs->WaitForMessages(2U, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(sess_obs->Messages()[1].body.size(), 256U);
+
+  client->Close();
+  tcp_session->Close();
+  server->Stop();
+  tq->Stop();
+}
+
+TEST(Udp2LoopbackTest, RawDatagramRoundTrip) {
+  auto tq = std::make_shared<TaskQueue>("test-udp2", 1U);
+  tq->Start();
+
+  TransportSessionConfig cfg_a{};
+  cfg_a.type = TransportType::kUdp;
+  cfg_a.local_addr = {.host = "127.0.0.1", .port = 0U};
+  auto udp_a = CreateTransportSession(cfg_a, tq);
+  ASSERT_NE(udp_a, nullptr);
+  auto obs_a = std::make_shared<RecordingSessionObserver>();
+  udp_a->SetObserver(obs_a);
+  ASSERT_TRUE(udp_a->Start());
+
+  TransportSessionConfig cfg_b{};
+  cfg_b.type = TransportType::kUdp;
+  cfg_b.local_addr = {.host = "127.0.0.1", .port = 0U};
+  auto udp_b = CreateTransportSession(cfg_b, tq);
+  ASSERT_NE(udp_b, nullptr);
+  auto obs_b = std::make_shared<RecordingSessionObserver>();
+  udp_b->SetObserver(obs_b);
+  ASSERT_TRUE(udp_b->Start());
+
+  const auto ep_a = udp_a->LocalEndpoint();
+  const auto ep_b = udp_b->LocalEndpoint();
+  ASSERT_GT(ep_a.port, 0U);
+  ASSERT_GT(ep_b.port, 0U);
+
+  const auto pkt = BytesFromString("PUPB_DATAGRAM_TEST");
+  ASSERT_TRUE(udp_a->SendTo(ep_b, pkt));
+  ASSERT_TRUE(obs_b->WaitForMessages(1U, std::chrono::milliseconds(1000)));
+  EXPECT_EQ(obs_b->Messages()[0].channel, kChannelInvalid);
+  EXPECT_EQ(obs_b->Messages()[0].body, "PUPB_DATAGRAM_TEST");
+  EXPECT_EQ(obs_b->Messages()[0].peer.port, ep_a.port);
+
+  udp_a->Close();
+  udp_b->Close();
+  tq->Stop();
+}
+
+TEST(LocalStreamLoopbackTest, TmpAutoPrefixMode0600AndFramedRoundTrip) {
+  EXPECT_EQ(ResolveLocalStreamPath("pico_connect_pipe"), "/tmp/pico_connect_pipe");
+  EXPECT_EQ(ResolveLocalStreamPath("/tmp/pico_connect_pipe"), "/tmp/pico_connect_pipe");
+
+  auto tq = std::make_shared<TaskQueue>("test-ls", 1U);
+  tq->Start();
+
+  const std::string sock_name = "openpico_test_ls_" + std::to_string(::getpid());
+  const std::string full_path = ResolveLocalStreamPath(sock_name);
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kLocalStream;
+  srv_cfg.local_addr.host = sock_name;
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+  srv_cfg.socket_mode = 0600U;
+
+  auto server = CreateTransportServer(srv_cfg, tq);
+  ASSERT_NE(server, nullptr);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+  EXPECT_EQ(server->BoundEndpoint().host, full_path);
+
+  struct stat st{};
+  ASSERT_EQ(::stat(full_path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777U, 0600U);
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kLocalStream;
+  cli_cfg.remote_addr.host = sock_name;
+  cli_cfg.framing = {.enable_packet = true, .enable_channel = true};
+
+  auto client = CreateTransportClient(cli_cfg, tq);
+  ASSERT_NE(client, nullptr);
+  auto cli_obs = std::make_shared<RecordingSessionObserver>();
+  client->SetObserver(cli_obs);
+  ASSERT_TRUE(client->Start());
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  sess->SetObserver(sess_obs);
+  ASSERT_TRUE(sess->Start());
+
+  ASSERT_TRUE(client->SendData(0U, BytesFromString("ipc_hello")));
+  ASSERT_TRUE(sess_obs->WaitForMessages(1U, std::chrono::milliseconds(1000)));
+  EXPECT_EQ(sess_obs->Messages()[0].channel, 0U);
+  EXPECT_EQ(sess_obs->Messages()[0].body, "ipc_hello");
+
+  ASSERT_TRUE(sess->SendData(7U, BytesFromString("ipc_reply")));
+  ASSERT_TRUE(cli_obs->WaitForMessages(1U, std::chrono::milliseconds(1000)));
+  EXPECT_EQ(cli_obs->Messages()[0].channel, 7U);
+  EXPECT_EQ(cli_obs->Messages()[0].body, "ipc_reply");
+
+  client->Close();
+  sess->Close();
+  server->Stop();
+  tq->Stop();
+}
+
+TEST(DomainLoopbackTest, VerbatimPathScmRightsFdPassingRoundTrip) {
+  auto tq = std::make_shared<TaskQueue>("test-dom", 1U);
+  tq->Start();
+
+  const std::string verbatim_path = "/tmp/openpico_test_domain_" + std::to_string(::getpid());
+  (void)::unlink(verbatim_path.c_str());
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kDomain;
+  srv_cfg.local_addr.host = verbatim_path;
+  srv_cfg.fd_sharing_flag = true;
+
+  auto server = CreateTransportServer(srv_cfg, tq);
+  ASSERT_NE(server, nullptr);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kDomain;
+  cli_cfg.remote_addr.host = verbatim_path;
+  cli_cfg.fd_sharing_flag = true;
+
+  auto client = CreateTransportClient(cli_cfg, tq);
+  ASSERT_NE(client, nullptr);
+  ASSERT_TRUE(client->Start());
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  auto sess_obs = std::make_shared<RecordingSessionObserver>();
+  sess->SetObserver(sess_obs);
+  ASSERT_TRUE(sess->Start());
+
+  // Create a memfd, write magic bytes, pass FD + metadata via SCM_RIGHTS.
+  UniqueFd memfd(::memfd_create("openpico_fd_test", MFD_CLOEXEC));
+  ASSERT_TRUE(memfd.Valid());
+  const std::string content = "OPENPICO_DMABUF_FD_CONTENT";
+  ASSERT_EQ(::write(memfd.Get(), content.data(), content.size()),
+            static_cast<ssize_t>(content.size()));
+  ASSERT_EQ(::lseek(memfd.Get(), 0, SEEK_SET), 0);
+
+  const auto meta = BytesFromString("frame_meta_42");
+  ASSERT_TRUE(client->SendFd(memfd.Get(), meta));
+
+  ASSERT_TRUE(sess_obs->WaitForFds(1U, std::chrono::milliseconds(1000)));
+  auto [recv_fd, recv_meta] = sess_obs->TakeFirstFd();
+  ASSERT_TRUE(recv_fd.Valid());
+  EXPECT_NE(recv_fd.Get(), memfd.Get());
+  EXPECT_EQ(recv_meta, "frame_meta_42");
+
+  std::string read_buf(content.size(), '\0');
+  ASSERT_EQ(::lseek(recv_fd.Get(), 0, SEEK_SET), 0);
+  ASSERT_EQ(::read(recv_fd.Get(), read_buf.data(), read_buf.size()),
+            static_cast<ssize_t>(content.size()));
+  EXPECT_EQ(read_buf, content);
+
+  client->Close();
+  sess->Close();
+  server->Stop();
+  (void)::unlink(verbatim_path.c_str());
+  tq->Stop();
+}
+
+TEST(Usb2RuntimeTest, DynamicDlopenAndGracefulFallback) {
+  LibusbDynamicLoader missing_loader;
+  EXPECT_FALSE(missing_loader.Load("libusb_nonexistent_999.so.0"));
+  EXPECT_FALSE(missing_loader.IsLoaded());
+
+  LibusbDynamicLoader host_loader;
+  const bool loaded = host_loader.Load("libusb-1.0.so.0");
+  // On Ubuntu devbox libusb-1.0.so.0 is present; if absent on a minimal container, fallback holds.
+  if (loaded) {
+    EXPECT_TRUE(host_loader.IsLoaded());
+    EXPECT_NE(host_loader.Api(), nullptr);
+
+    TransportServerConfig cfg{};
+    cfg.type = TransportType::kUsb;
+    cfg.usb_poll_interval_ms = 50U;
+    auto srv = std::make_shared<TransportServerUsb2>(cfg);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(srv->Start(obs));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    srv->Stop();
+  }
+}
+
+TEST(TransportTeardownTest, SharedTaskQueueRemainsRunningAfterTransportDestruction) {
+  auto shared_tq = std::make_shared<TaskQueue>("shared-tq-test", 2U);
+  shared_tq->Start();
+  ASSERT_TRUE(shared_tq->IsRunning());
+
+  const std::string suffix = std::to_string(::getpid());
+  const std::string ls_name = "openpico_shared_tq_ls_" + suffix;
+  const std::string dom_path = "/tmp/openpico_shared_tq_dom_" + suffix;
+  (void)::unlink(dom_path.c_str());
+
+  // 1. UDP2 session with shared TaskQueue
+  {
+    TransportSessionConfig cfg{};
+    cfg.type = TransportType::kUdp;
+    cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto udp = CreateTransportSession(cfg, shared_tq);
+    ASSERT_TRUE(udp->Start());
+    udp->Close();
+  }
+  EXPECT_TRUE(shared_tq->IsRunning());
+
+  // 2. TCP3 server + client with shared TaskQueue
+  {
+    TransportServerConfig srv_cfg{};
+    srv_cfg.type = TransportType::kTcp;
+    srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto srv = CreateTransportServer(srv_cfg, shared_tq);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(srv->Start(obs));
+
+    TransportClientConfig cli_cfg{};
+    cli_cfg.type = TransportType::kTcp;
+    cli_cfg.remote_addr = {.host = "127.0.0.1", .port = srv->BoundEndpoint().port};
+    auto cli = CreateTransportClient(cli_cfg, shared_tq);
+    ASSERT_TRUE(cli->Start());
+    cli->Close();
+    srv->Stop();
+  }
+  EXPECT_TRUE(shared_tq->IsRunning());
+
+  // 3. LocalStream server + client with shared TaskQueue
+  {
+    TransportServerConfig srv_cfg{};
+    srv_cfg.type = TransportType::kLocalStream;
+    srv_cfg.local_addr.host = ls_name;
+    auto srv = CreateTransportServer(srv_cfg, shared_tq);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(srv->Start(obs));
+
+    TransportClientConfig cli_cfg{};
+    cli_cfg.type = TransportType::kLocalStream;
+    cli_cfg.remote_addr.host = ls_name;
+    auto cli = CreateTransportClient(cli_cfg, shared_tq);
+    ASSERT_TRUE(cli->Start());
+    cli->Close();
+    srv->Stop();
+  }
+  EXPECT_TRUE(shared_tq->IsRunning());
+
+  // 4. Domain server + client with shared TaskQueue
+  {
+    TransportServerConfig srv_cfg{};
+    srv_cfg.type = TransportType::kDomain;
+    srv_cfg.local_addr.host = dom_path;
+    auto srv = CreateTransportServer(srv_cfg, shared_tq);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(srv->Start(obs));
+
+    TransportClientConfig cli_cfg{};
+    cli_cfg.type = TransportType::kDomain;
+    cli_cfg.remote_addr.host = dom_path;
+    auto cli = CreateTransportClient(cli_cfg, shared_tq);
+    ASSERT_TRUE(cli->Start());
+    cli->Close();
+    srv->Stop();
+  }
+  (void)::unlink(dom_path.c_str());
+  EXPECT_TRUE(shared_tq->IsRunning());
+
+  // Prove the shared TaskQueue still executes posted tasks after all 7 transports destroyed.
+  std::promise<int> ran;
+  auto fut = ran.get_future();
+  shared_tq->Post([&ran]() { ran.set_value(42); });
+  ASSERT_EQ(fut.wait_for(std::chrono::milliseconds(1000)), std::future_status::ready);
+  EXPECT_EQ(fut.get(), 42);
+
+  // Also verify owning server/UDP restartability after Stop()/Close().
+  {
+    TransportServerConfig srv_cfg{};
+    srv_cfg.type = TransportType::kTcp;
+    srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+    auto owned_srv = CreateTransportServer(srv_cfg);
+    auto obs = std::make_shared<RecordingServerObserver>();
+    ASSERT_TRUE(owned_srv->Start(obs));
+    owned_srv->Stop();
+    ASSERT_TRUE(owned_srv->Start(obs));
+    owned_srv->Stop();
+  }
+
+  shared_tq->Stop();
+}
+
+TEST(TransportTeardownTest, RapidCloseAndImmediateDropStressDoesNotCrash) {
+  const std::string ls_name = "openpico_stress_ls_" + std::to_string(::getpid());
+  const std::string dom_path = "/tmp/openpico_stress_dom_" + std::to_string(::getpid());
+  (void)::unlink(dom_path.c_str());
+
+  auto srv_tq = std::make_shared<TaskQueue>("stress-srv", 2U);
+  srv_tq->Start();
+
+  TransportServerConfig ls_srv_cfg{};
+  ls_srv_cfg.type = TransportType::kLocalStream;
+  ls_srv_cfg.local_addr.host = ls_name;
+  auto ls_srv = CreateTransportServer(ls_srv_cfg, srv_tq);
+  auto ls_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(ls_srv->Start(ls_obs));
+
+  TransportServerConfig tcp_srv_cfg{};
+  tcp_srv_cfg.type = TransportType::kTcp;
+  tcp_srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  auto tcp_srv = CreateTransportServer(tcp_srv_cfg, srv_tq);
+  auto tcp_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(tcp_srv->Start(tcp_obs));
+  const uint16_t tcp_port = tcp_srv->BoundEndpoint().port;
+
+  TransportServerConfig dom_srv_cfg{};
+  dom_srv_cfg.type = TransportType::kDomain;
+  dom_srv_cfg.local_addr.host = dom_path;
+  auto dom_srv = CreateTransportServer(dom_srv_cfg, srv_tq);
+  auto dom_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(dom_srv->Start(dom_obs));
+
+  constexpr int kIterations = 30;
+  for (int i = 0; i < kIterations; ++i) {
+    // Live LocalStream client (owned TaskQueue): Start -> SendData -> Close -> immediate drop!
+    std::weak_ptr<ITransportClient> weak_ls;
+    {
+      TransportClientConfig cfg{};
+      cfg.type = TransportType::kLocalStream;
+      cfg.remote_addr.host = ls_name;
+      auto cli = CreateTransportClient(cfg);
+      weak_ls = cli;
+      ASSERT_TRUE(cli->Start());
+      (void)cli->SendData(0U, BytesFromString("stress_ls"));
+      cli->Close();
+    }
+    EXPECT_TRUE(weak_ls.expired());
+
+    // Failing LocalStream client (owned TaskQueue): Start fails -> Close -> immediate drop!
+    std::weak_ptr<ITransportClient> weak_fail;
+    {
+      TransportClientConfig cfg{};
+      cfg.type = TransportType::kLocalStream;
+      cfg.remote_addr.host = "openpico_nonexistent_sock_999999";
+      auto cli = CreateTransportClient(cfg);
+      weak_fail = cli;
+      EXPECT_FALSE(cli->Start());
+      cli->Close();
+    }
+    EXPECT_TRUE(weak_fail.expired());
+
+    // Live TCP3 client (owned TaskQueue): Start -> SendData -> Close -> immediate drop!
+    std::weak_ptr<ITransportClient> weak_tcp;
+    {
+      TransportClientConfig cfg{};
+      cfg.type = TransportType::kTcp;
+      cfg.remote_addr = {.host = "127.0.0.1", .port = tcp_port};
+      auto cli = CreateTransportClient(cfg);
+      weak_tcp = cli;
+      ASSERT_TRUE(cli->Start());
+      (void)cli->SendData(0U, BytesFromString("stress_tcp"));
+      cli->Close();
+    }
+    EXPECT_TRUE(weak_tcp.expired());
+
+    // Live Domain client (owned TaskQueue): Start -> Close -> immediate drop!
+    std::weak_ptr<ITransportClient> weak_dom;
+    {
+      TransportClientConfig cfg{};
+      cfg.type = TransportType::kDomain;
+      cfg.remote_addr.host = dom_path;
+      auto cli = CreateTransportClient(cfg);
+      weak_dom = cli;
+      ASSERT_TRUE(cli->Start());
+      cli->Close();
+    }
+    EXPECT_TRUE(weak_dom.expired());
+
+    // Live UDP2 session (owned TaskQueue): Start -> SendTo -> Close -> immediate drop!
+    std::weak_ptr<ITransportSession> weak_udp;
+    {
+      TransportSessionConfig cfg{};
+      cfg.type = TransportType::kUdp;
+      cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+      auto udp = CreateTransportSession(cfg);
+      weak_udp = udp;
+      ASSERT_TRUE(udp->Start());
+      (void)udp->SendTo(udp->LocalEndpoint(), BytesFromString("stress_udp"));
+      udp->Close();
+    }
+    EXPECT_TRUE(weak_udp.expired());
+  }
+
+  for (auto& s : ls_obs->Sessions()) {
+    s->Close();
+  }
+  for (auto& s : tcp_obs->Sessions()) {
+    s->Close();
+  }
+  for (auto& s : dom_obs->Sessions()) {
+    s->Close();
+  }
+  ls_srv->Stop();
+  tcp_srv->Stop();
+  dom_srv->Stop();
+  (void)::unlink(dom_path.c_str());
+  srv_tq->Stop();
+}
+
+}  // namespace
+}  // namespace openpico::base

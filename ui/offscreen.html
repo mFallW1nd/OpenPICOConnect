@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-Hans-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' openpico:; script-src 'self' openpico: 'unsafe-inline'; style-src 'self' openpico: 'unsafe-inline'; img-src 'self' data: openpico:; font-src 'self' data: openpico:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenPICOConnect VR Overlay</title>
+  </head>
+  <body class="overlay-body">
+    <div id="root"></div>
+    <script type="module" src="/src/offscreen.tsx"></script>
+  </body>
+</html>

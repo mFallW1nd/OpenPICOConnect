@@ -1,0 +1,104 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace openpico::shell {
+
+struct ServiceStatusSnapshot {
+  // Exact WP-8/WP-9 enum:
+  //   0 = healthy/running
+  //   1 = not installed
+  //   2 = update required
+  //   3 = installed, not running
+  int32_t service_status = 3;
+  bool service_update_required = false;
+  bool pipe_reachable = false;
+  bool systemd_unit_active = false;
+  std::string daemon_unit = "openpico-server.service";
+  std::string pipe_path = "/tmp/pico_connect_pipe";
+};
+
+struct LocalNetworkSnapshot {
+  std::string interface_or_ssid;
+  std::vector<std::string> ipv4_addresses;
+  bool wired = false;
+};
+
+struct LogExportResult {
+  std::string status;  // "success" | "cancelled" | "error"
+  std::string path;
+  std::string message;
+  size_t copied_files = 0;
+  size_t failed_files = 0;
+};
+
+// Abstract supervisor for openpico-server lifecycle, host diagnostics, and log export.
+class IServiceSupervisor {
+ public:
+  virtual ~IServiceSupervisor() = default;
+
+  [[nodiscard]] virtual ServiceStatusSnapshot ProbeServiceStatus() = 0;
+  [[nodiscard]] virtual ServiceStatusSnapshot RestartOrStartDaemon() = 0;
+
+  [[nodiscard]] virtual nlohmann::json ProbeHardwareDetect() = 0;
+  [[nodiscard]] virtual nlohmann::json ProbeSteamVrDetect() = 0;
+  [[nodiscard]] virtual nlohmann::json ProbeLinuxPermissions() = 0;
+  [[nodiscard]] virtual nlohmann::json ProbeLinuxDiagnostics() = 0;
+  [[nodiscard]] virtual LocalNetworkSnapshot ProbeLocalNetwork() = 0;
+  [[nodiscard]] virtual bool CheckSteamVrRunning() = 0;
+  [[nodiscard]] virtual std::string GetCpuModel() = 0;
+  [[nodiscard]] virtual int32_t GetTotalMemoryGb() = 0;
+  [[nodiscard]] virtual std::string GetHostname() = 0;
+
+  [[nodiscard]] virtual LogExportResult ExportLogsArchive(
+      const std::filesystem::path& destination_path,
+      const std::filesystem::path& config_dir,
+      const std::filesystem::path& log_dir) = 0;
+};
+
+// Real Linux implementation probing /tmp/pico_connect_pipe, systemd --user,
+// /dev/dri/renderD*, PipeWire, XDG portals, /dev/uinput, udev rules, /proc, and getifaddrs.
+class LinuxServiceSupervisor final : public IServiceSupervisor {
+ public:
+  LinuxServiceSupervisor(
+      std::string pipe_path = "/tmp/pico_connect_pipe",
+      std::string daemon_unit = "openpico-server.service");
+
+  [[nodiscard]] ServiceStatusSnapshot ProbeServiceStatus() override;
+  [[nodiscard]] ServiceStatusSnapshot RestartOrStartDaemon() override;
+
+  [[nodiscard]] nlohmann::json ProbeHardwareDetect() override;
+  [[nodiscard]] nlohmann::json ProbeSteamVrDetect() override;
+  [[nodiscard]] nlohmann::json ProbeLinuxPermissions() override;
+  [[nodiscard]] nlohmann::json ProbeLinuxDiagnostics() override;
+  [[nodiscard]] LocalNetworkSnapshot ProbeLocalNetwork() override;
+  [[nodiscard]] bool CheckSteamVrRunning() override;
+  [[nodiscard]] std::string GetCpuModel() override;
+  [[nodiscard]] int32_t GetTotalMemoryGb() override;
+  [[nodiscard]] std::string GetHostname() override;
+
+  [[nodiscard]] LogExportResult ExportLogsArchive(
+      const std::filesystem::path& destination_path,
+      const std::filesystem::path& config_dir,
+      const std::filesystem::path& log_dir) override;
+
+  // Exposed pure helper for unit-testing POSIX USTAR .tar.gz creation.
+  [[nodiscard]] static bool WriteTarGzArchive(
+      const std::filesystem::path& destination_path,
+      const std::vector<std::pair<std::string, std::string>>& entries);
+
+ private:
+  [[nodiscard]] bool IsPipeConnectable() const;
+  [[nodiscard]] bool IsSystemdUnitActive() const;
+  [[nodiscard]] std::filesystem::path FindDaemonBinary() const;
+
+  std::string pipe_path_;
+  std::string daemon_unit_;
+};
+
+}  // namespace openpico::shell

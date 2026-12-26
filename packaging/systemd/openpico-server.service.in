@@ -1,0 +1,31 @@
+[Unit]
+Description=OpenPICOConnect Streaming Daemon (wire-compatible PICO Connect host)
+Documentation=https://github.com/OpenPICOConnect/OpenPICOConnect
+After=pipewire.service pipewire-pulse.service avahi-daemon.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/openpico-server
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+KillMode=mixed
+
+# Default region identifier matching upstream PICO Connect CN baseline;
+# override via `systemctl --user edit openpico-server.service` (e.g. OVERSEA / TTP).
+Environment=PICO_REGION=CN
+Environment=XDG_RUNTIME_DIR=%t
+
+# Unprivileged hardening compatible with PipeWire RT audio, USB bulk (/dev/bus/usb),
+# shared local IPC (/tmp/pico_connect_pipe), and GPU DRM/Vulkan/NVENC (/dev/dri, /dev/nvidia*).
+# PrivateTmp, PrivateDevices, and MemoryDenyWriteExecute are intentionally omitted.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=no
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

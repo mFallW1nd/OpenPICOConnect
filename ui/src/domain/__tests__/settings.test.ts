@@ -1,0 +1,214 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applySettingsMutation,
+  BONE_TOGGLE_DEFS,
+  buildConnectPayload,
+  CONTROLLER_POSE_PRESETS,
+  createAudioResetSettings,
+  createDefaultSettings,
+  createGameResetSettings,
+  decodeDisplayIdBase64,
+  doesSteamVrConfigDiffer,
+  evaluateBitrateGuard,
+  formatBitrateKbps,
+  getAudioOutputOptions,
+  getMaxBitrateMbps,
+  hsvToRgbNormalized,
+  isSettingsDirty,
+  normalizeControllerSensitivityForWire,
+  normalizeDeviceName,
+  normalizeGammaForWire,
+  normalizeSharpenRateForWire,
+  prependVstHistoryColor,
+  RESOLUTION_PRESETS,
+  rgbNormalizedToHsv,
+  SUPPORTED_LOCALES,
+  VST_COLOR_PRESETS,
+  vstSimilarityToTolerance,
+  vstSmoothnessToSmooth,
+  vstSmoothToSmoothness,
+  vstToleranceToSimilarity,
+} from '../settings';
+import { enUS } from '../../i18n/en-US';
+
+describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
+  it('defines all 8 resolution presets with exact per-eye dimensions and UHD/UHD+ risk flags', () => {
+    expect(RESOLUTION_PRESETS.map((p) => [p.id, p.perEyeWidth, p.recommendedBitrateMbps])).toEqual([
+      ['smooth', 1728, 20],
+      ['sd', 1920, 60],
+      ['hd', 2208, 100],
+      ['ultra', 2592, 150],
+      ['uhd', 3120, 150],
+      ['uhdplus', 3480, 150],
+      ['legend', 4320, 150],
+      ['legendplus', 5184, 150],
+    ]);
+    expect(RESOLUTION_PRESETS.filter((p) => p.requiresRiskModal).map((p) => p.id)).toEqual([
+      'uhd',
+      'uhdplus',
+      'legend',
+      'legendplus',
+    ]);
+    expect(SUPPORTED_LOCALES).toHaveLength(13);
+    expect(VST_COLOR_PRESETS).toHaveLength(7);
+    expect(CONTROLLER_POSE_PRESETS).toHaveLength(5);
+    expect(BONE_TOGGLE_DEFS).toHaveLength(8);
+  });
+
+  it('enforces exact AVC 1000 Mbps vs HEVC/AV1 600 Mbps caps and bitrate guard thresholds', () => {
+    expect(getMaxBitrateMbps('avc', 'smooth')).toBe(600);
+    expect(getMaxBitrateMbps('avc', 'sd')).toBe(600);
+    expect(getMaxBitrateMbps('avc', 'hd')).toBe(1000);
+    expect(getMaxBitrateMbps('avc', 'legendplus')).toBe(1000);
+    expect(getMaxBitrateMbps('hevc', 'hd')).toBe(600);
+    expect(getMaxBitrateMbps('av1', 'ultra')).toBe(600);
+
+    expect(evaluateBitrateGuard('avc', 'hd', 100)).toBe('none');
+    expect(evaluateBitrateGuard('avc', 'hd', 150)).toBe('hint');
+    expect(evaluateBitrateGuard('avc', 'hd', 600)).toBe('hint');
+    expect(evaluateBitrateGuard('avc', 'hd', 601)).toBe('warning');
+    expect(evaluateBitrateGuard('hevc', 'hd', 550)).toBe('none');
+  });
+
+  it('implements exact WP-8 wire serialization transforms', () => {
+    // sharpenRate caps at 0.95 when >= 95
+    expect(normalizeSharpenRateForWire(0)).toBe(0);
+    expect(normalizeSharpenRateForWire(75)).toBe(0.75);
+    expect(normalizeSharpenRateForWire(94)).toBe(0.94);
+    expect(normalizeSharpenRateForWire(95)).toBe(0.95);
+    expect(normalizeSharpenRateForWire(100)).toBe(0.95);
+
+    // gamma: 0.9 * game.gamma vs raw dpvrGamma
+    const defaults = createDefaultSettings('linux');
+    expect(normalizeGammaForWire(defaults)).toBe(0.9);
+    const dpvrOn = applySettingsMutation(
+      applySettingsMutation(defaults, 'lab', ['dpvrMode'], true),
+      'lab',
+      ['dpvrGamma'],
+      1.25,
+    );
+    expect(normalizeGammaForWire(dpvrOn)).toBe(1.25);
+
+    // controllerSensitivity: Math.round(0.5 * val)
+    expect(normalizeControllerSensitivityForWire(50)).toBe(25);
+    expect(normalizeControllerSensitivityForWire(75)).toBe(38);
+
+    // Flat connect payload (verification boolean + token string)
+    expect(buildConnectPayload(defaults.general, true, 'ignored')).toEqual({
+      autoConnect: true,
+      verification: false,
+      token: '',
+      confirmWirelessConnect: true,
+      autoKmReverseControl: false,
+    });
+    expect(buildConnectPayload(defaults.general, false, 'tok_123')).toEqual({
+      autoConnect: true,
+      verification: true,
+      token: 'tok_123',
+      confirmWirelessConnect: true,
+      autoKmReverseControl: false,
+    });
+  });
+
+  it('implements VST chroma key slider conversions, HSV math, and 10-slot deduplicated history', () => {
+    expect(vstToleranceToSimilarity(100)).toBe(0.6);
+    expect(vstSimilarityToTolerance(0.1)).toBe(17);
+
+    expect(vstSmoothToSmoothness(0)).toEqual({ smoothness: 1e-4, edgeSmoothing: false });
+    expect(vstSmoothToSmoothness(10)).toEqual({ smoothness: 0.03, edgeSmoothing: true });
+    expect(vstSmoothnessToSmooth(0.03)).toBe(10);
+    expect(vstSmoothnessToSmooth(1e-4)).toBe(0);
+
+    const hsv = rgbNormalizedToHsv([0.16, 0.78, 0.44]);
+    const roundTrip = hsvToRgbNormalized(hsv.h, hsv.s, hsv.v);
+    expect(roundTrip[0]).toBeCloseTo(0.16, 1);
+    expect(roundTrip[1]).toBeCloseTo(0.78, 1);
+    expect(roundTrip[2]).toBeCloseTo(0.44, 1);
+
+    let history: readonly (readonly [number, number, number])[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      history = prependVstHistoryColor(history, [i / 12, 0.5, 0.2]);
+    }
+    expect(history).toHaveLength(10);
+    // Dedup moves existing entry to front without exceeding 10
+    const deduped = prependVstHistoryColor(history, history[5] ?? [0, 0, 0]);
+    expect(deduped).toHaveLength(10);
+    expect(deduped[0]).toEqual(history[5]);
+  });
+
+  it('fixes ALL 5 upstream WP-9 bugs and Linux platform conditionals', () => {
+    // Bug #1: Game dirty-check uses 'avc' default (not 'hevc')
+    const linuxDefaults = createDefaultSettings('linux');
+    expect(isSettingsDirty(linuxDefaults, 'game', 'linux')).toBe(false);
+
+    // Bug #2 & ADR-0004 Linux parity: Audio defaults & dirty-check match all 3 platforms
+    // (linux: 80/'both', darwin: 80/'hmd', win32: 50/'both')
+    const darwinDefaults = createDefaultSettings('darwin');
+    const win32Defaults = createDefaultSettings('win32');
+    expect(linuxDefaults.audio.volume).toBe(80);
+    expect(linuxDefaults.audio.output).toBe('both');
+    expect(darwinDefaults.audio.volume).toBe(80);
+    expect(darwinDefaults.audio.output).toBe('hmd');
+    expect(win32Defaults.audio.volume).toBe(50);
+    expect(win32Defaults.audio.output).toBe('both');
+    expect(isSettingsDirty(linuxDefaults, 'audio', 'linux')).toBe(false);
+    expect(isSettingsDirty(darwinDefaults, 'audio', 'darwin')).toBe(false);
+    expect(isSettingsDirty(win32Defaults, 'audio', 'win32')).toBe(false);
+    expect(getAudioOutputOptions('linux')).toEqual(['hmd', 'pc', 'both']);
+    expect(getAudioOutputOptions('darwin')).toEqual(['hmd', 'pc']);
+
+    // Bug #3: legend & legendplus included in dirty-check, SteamVR diff, and reset
+    const legendEdited = applySettingsMutation(
+      applySettingsMutation(linuxDefaults, 'game', ['resolution'], 'legendplus'),
+      'game',
+      ['bitrate', 'legendplus'],
+      720,
+    );
+    expect(isSettingsDirty(legendEdited, 'game', 'linux')).toBe(true);
+    expect(
+      doesSteamVrConfigDiffer(legendEdited.game, {
+        resolution: 'legendplus',
+        bitrate: 150,
+        codec: 'avc',
+        bitDepth: 8,
+      }),
+    ).toBe(true);
+
+    // Reset preserves lab.runtime and lab.developerMode while resetting all 8 tiers
+    const withDev = applySettingsMutation(
+      applySettingsMutation(legendEdited, 'lab', ['runtime'], 'openxr'),
+      'lab',
+      ['developerMode'],
+      true,
+    );
+    const resetGame = createGameResetSettings(withDev);
+    expect(resetGame.game.resolution).toBe('sd');
+    expect(resetGame.game.bitrate.legendplus).toBe(150);
+    expect(resetGame.lab.runtime).toBe('openxr');
+    expect(resetGame.lab.developerMode).toBe(true);
+    expect(isSettingsDirty(resetGame, 'game', 'linux')).toBe(false);
+
+    // Audio reset matches platform defaults
+    const loudAudio = applySettingsMutation(linuxDefaults, 'audio', ['volume'], 92);
+    expect(isSettingsDirty(loudAudio, 'audio', 'linux')).toBe(true);
+    expect(isSettingsDirty(createAudioResetSettings(loudAudio, 'linux'), 'audio', 'linux')).toBe(
+      false,
+    );
+
+    // Bug #5: English wireless translation fixed
+    expect(enUS.connected.wirelessNetwork).toBe('Wireless Connection');
+    expect(enUS.connect.guideWifiTitle).toBe('Wireless Connection');
+  });
+
+  it('normalizes device names, formats bitrates, and decodes base64 display IDs', () => {
+    expect(normalizeDeviceName('swan')).toBe('PICO Space Pro');
+    expect(normalizeDeviceName('SPARROW')).toBe('PICO 4 Ultra');
+    expect(normalizeDeviceName('Pico 4 Pro')).toBe('PICO 4 Pro');
+
+    expect(formatBitrateKbps(512)).toBe('512 Kbps');
+    expect(formatBitrateKbps(61440)).toBe('60 Mbps');
+    expect(formatBitrateKbps(undefined)).toBe('N/A');
+
+    expect(decodeDisplayIdBase64(btoa('DP-1\0\0'))).toBe('DP-1');
+  });
+});

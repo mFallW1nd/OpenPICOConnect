@@ -1,0 +1,379 @@
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "openpico/capture/input_backend.h"
+#include "openpico/capture/keymap.h"
+#include "openpico/common/enums.h"
+#include "openpico/common/models.h"
+
+namespace openpico::capture {
+namespace {
+
+TEST(KeymapTest, Exact119MacVkToEvdevTableAndUnmappedSlots) {
+  const auto& tbl = MacVkToEvdevTable();
+  size_t non_zero = 0;
+  for (const uint16_t v : tbl) {
+    if (v != 0u) ++non_zero;
+  }
+  EXPECT_EQ(non_zero, 119u);
+
+  // Verify key verified anchors (including #4 fix 0x32 -> 41 Grave, 0x3F -> 464 Fn).
+  EXPECT_EQ(MacVkToEvdev(0x00), 30u);   // A
+  EXPECT_EQ(MacVkToEvdev(0x0C), 16u);   // Q
+  EXPECT_EQ(MacVkToEvdev(0x32), 41u);   // Grave
+  EXPECT_EQ(MacVkToEvdev(0x35), 1u);    // Esc
+  EXPECT_EQ(MacVkToEvdev(0x37), 125u);  // LeftMeta
+  EXPECT_EQ(MacVkToEvdev(0x3F), 464u);  // Fn
+  EXPECT_EQ(MacVkToEvdev(0x7E), 103u);  // Up
+  EXPECT_EQ(MacVkToEvdev(0xFF), 0u);    // Out of range
+
+  // All 9 unmapped slots in 0..127 must be 0.
+  const std::array<uint16_t, 9> unmapped = {0x34, 0x42, 0x44, 0x46, 0x4D, 0x6C, 0x6E, 0x70, 0x7F};
+  for (const uint16_t vk : unmapped) {
+    EXPECT_EQ(MacVkToEvdev(vk), 0u) << "Expected unmapped macVK 0x" << std::hex << vk;
+  }
+}
+
+TEST(KeymapTest, Exact144AndroidToMacVkAndComposedAndroidToEvdev) {
+  const auto& a2m = AndroidToMacVkTable();
+  const auto& a2e = AndroidToEvdevTable();
+
+  size_t mapped_mac = 0;
+  size_t mapped_evdev = 0;
+  for (size_t i = 0; i < kAndroidKeyTableSize; ++i) {
+    if (a2m[i] != kUnmappedMacVk) {
+      ++mapped_mac;
+      EXPECT_EQ(a2e[i], MacVkToEvdev(a2m[i])) << "Mismatch at AKEYCODE " << i;
+      EXPECT_NE(a2e[i], 0u) << "Zero evdev at AKEYCODE " << i;
+    } else {
+      EXPECT_EQ(a2e[i], 0u) << "Unexpected evdev at unmapped AKEYCODE " << i;
+    }
+    if (a2e[i] != 0u) ++mapped_evdev;
+  }
+  EXPECT_EQ(mapped_mac, 144u);
+  EXPECT_EQ(mapped_evdev, 144u);
+
+  // Spot check representative Android keys.
+  EXPECT_EQ(AndroidKeyToEvdev(29), 30u);   // AKEYCODE_A -> KEY_A
+  EXPECT_EQ(AndroidKeyToEvdev(53), 21u);   // AKEYCODE_Y -> KEY_Y
+  EXPECT_EQ(AndroidKeyToEvdev(54), 44u);   // AKEYCODE_Z -> KEY_Z
+  EXPECT_EQ(AndroidKeyToEvdev(66), 28u);   // AKEYCODE_ENTER -> KEY_ENTER
+  EXPECT_EQ(AndroidKeyToEvdev(111), 1u);   // AKEYCODE_ESCAPE -> KEY_ESC
+  EXPECT_EQ(AndroidKeyToEvdev(119), 464u); // AKEYCODE_FUNCTION -> KEY_FN
+  EXPECT_EQ(AndroidKeyToEvdev(333), 190u); // AKEYCODE_F20 -> KEY_F20
+}
+
+TEST(KeymapTest, Exact10AndroidMediaKeys) {
+  size_t count = 0;
+  for (int32_t k = 0; k < 400; ++k) {
+    if (IsAndroidMediaKey(k)) {
+      ++count;
+      EXPECT_NE(AndroidMediaKeyToEvdev(k), 0u) << "Missing evdev media mapping for AKEYCODE " << k;
+    }
+  }
+  EXPECT_EQ(count, 10u);
+  EXPECT_TRUE(IsAndroidMediaKey(24));   // VOLUME_UP
+  EXPECT_TRUE(IsAndroidMediaKey(25));   // VOLUME_DOWN
+  EXPECT_TRUE(IsAndroidMediaKey(83));   // NOTIFICATION
+  EXPECT_TRUE(IsAndroidMediaKey(84));   // SEARCH
+  EXPECT_TRUE(IsAndroidMediaKey(85));   // MEDIA_PLAY_PAUSE
+  EXPECT_TRUE(IsAndroidMediaKey(87));   // MEDIA_NEXT
+  EXPECT_TRUE(IsAndroidMediaKey(88));   // MEDIA_PREVIOUS
+  EXPECT_TRUE(IsAndroidMediaKey(164));  // VOLUME_MUTE
+  EXPECT_TRUE(IsAndroidMediaKey(220));  // BRIGHTNESS_DOWN
+  EXPECT_TRUE(IsAndroidMediaKey(221));  // BRIGHTNESS_UP
+}
+
+TEST(KeymapTest, AllJapanese14German6British1LayoutOverrides) {
+  // Japanese (14 overrides, including verified 53 -> 0x10).
+  ASSERT_EQ(kJapaneseAndroidOverrides.size(), 14u);
+  for (const auto& kv : kJapaneseAndroidOverrides) {
+    const auto vk = AndroidKeyToMacVk(kv.from, KeyboardLayoutKind::kJapanese);
+    ASSERT_TRUE(vk.has_value());
+    EXPECT_EQ(*vk, kv.to) << "JP override mismatch for AKEYCODE " << kv.from;
+    EXPECT_EQ(AndroidKeyToEvdev(kv.from, KeyboardLayoutKind::kJapanese), MacVkToEvdev(kv.to));
+  }
+  EXPECT_EQ(AndroidKeyToEvdev(53, KeyboardLayoutKind::kJapanese), 21u);   // Y -> 0x10 -> 21
+  EXPECT_EQ(AndroidKeyToEvdev(279, KeyboardLayoutKind::kJapanese), 89u);  // 0x5E -> Ro(89)
+
+  // German (6 overrides, explicitly verifying BOTH halves of QWERTZ Y<->Z swap: 53->Z, 54->Y).
+  ASSERT_EQ(kGermanAndroidOverrides.size(), 6u);
+  for (const auto& kv : kGermanAndroidOverrides) {
+    const auto vk = AndroidKeyToMacVk(kv.from, KeyboardLayoutKind::kGerman);
+    ASSERT_TRUE(vk.has_value());
+    EXPECT_EQ(*vk, kv.to) << "DE override mismatch for AKEYCODE " << kv.from;
+  }
+  EXPECT_EQ(AndroidKeyToEvdev(53, KeyboardLayoutKind::kGerman), 44u);  // AKEYCODE_Y -> KEY_Z (44)
+  EXPECT_EQ(AndroidKeyToEvdev(54, KeyboardLayoutKind::kGerman), 21u);  // AKEYCODE_Z -> KEY_Y (21)
+
+  // British (1 override: 81 -> 0x0A -> 86).
+  ASSERT_EQ(kBritishAndroidOverrides.size(), 1u);
+  EXPECT_EQ(AndroidKeyToMacVk(81, KeyboardLayoutKind::kBritish), 0x0Au);
+  EXPECT_EQ(AndroidKeyToEvdev(81, KeyboardLayoutKind::kBritish), 86u);
+
+  EXPECT_EQ(DetectKeyboardLayout("com.apple.inputmethod.Kotoeri.RomajiTyping"),
+            KeyboardLayoutKind::kJapanese);
+  EXPECT_EQ(DetectKeyboardLayout("com.apple.keylayout.German"), KeyboardLayoutKind::kGerman);
+  EXPECT_EQ(DetectKeyboardLayout("com.apple.keylayout.British"), KeyboardLayoutKind::kBritish);
+  EXPECT_EQ(DetectKeyboardLayout("us"), KeyboardLayoutKind::kDefault);
+}
+
+TEST(KeymapTest, OutgoingNumpadNormalizationG6e088) {
+  const std::array<int32_t, 12> expected = {8, 9, 10, 74, 5, 6, 7, 78, 2, 3, 4, 11};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    common::InputDeviceEvent ev{};
+    ev.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardUInput);
+    ev.keycode = static_cast<int32_t>(0x47 + i);
+    ev.SetDown(true);
+    NormalizeOutgoingKeyboardEvent(ev);
+    EXPECT_EQ(ev.keycode, expected[i]) << "Failed numpad normalize at offset " << i;
+  }
+
+  // Non-uinput events and non-numpad keycodes remain unchanged.
+  common::InputDeviceEvent mouse_ev{};
+  mouse_ev.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
+  mouse_ev.keycode = 0x47;
+  NormalizeOutgoingKeyboardEvent(mouse_ev);
+  EXPECT_EQ(mouse_ev.keycode, 0x47);
+}
+
+TEST(InputProcessorTest, IncomingInjectionAntiEchoCmdQAutoRepeatAndScroll) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+  proc.SetActiveDisplayGeometry(0.0, 0.0, 1920.0, 1080.0);
+
+  // Cmd/Super+Q suppression drops both keydown and paired keyup.
+  common::InputDeviceEvent meta_down{};
+  meta_down.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  meta_down.keycode = 117;  // META_LEFT -> 125
+  meta_down.SetDown(true);
+  proc.ProcessInputDeviceEvent(meta_down, 100);
+
+  common::InputDeviceEvent q_down{};
+  q_down.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  q_down.keycode = 45;  // Q -> 16
+  q_down.SetDown(true);
+  proc.ProcessInputDeviceEvent(q_down, 110);
+
+  common::InputDeviceEvent q_up = q_down;
+  q_up.SetDown(false);
+  proc.ProcessInputDeviceEvent(q_up, 120);
+
+  // Only Meta down should be injected (Q down & Q up suppressed!).
+  ASSERT_EQ(backend.Keys().size(), 1u);
+  EXPECT_EQ(backend.Keys()[0].evdev_code, 125u);
+  EXPECT_EQ(backend.Keys()[0].echo_tag, kAntiEchoTag);
+
+  // Release Meta, press 'A' (29 -> 30) and verify 500ms/100ms key-hold auto-repeat.
+  meta_down.SetDown(false);
+  proc.ProcessInputDeviceEvent(meta_down, 130);
+  backend.Clear();
+
+  common::InputDeviceEvent a_down{};
+  a_down.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  a_down.keycode = 29;
+  a_down.SetDown(true);
+  proc.ProcessInputDeviceEvent(a_down, 1000);
+  proc.TickKeyHoldRepeat(1400);  // < 500 ms -> no repeat yet
+  EXPECT_EQ(backend.Keys().size(), 1u);
+  proc.TickKeyHoldRepeat(1500);  // >= 500 ms -> repeat #1
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_TRUE(backend.Keys()[1].is_repeat);
+  proc.TickKeyHoldRepeat(1550);  // < 100 ms since last repeat
+  EXPECT_EQ(backend.Keys().size(), 2u);
+  proc.TickKeyHoldRepeat(1600);  // >= 100 ms -> repeat #2
+  EXPECT_EQ(backend.Keys().size(), 3u);
+
+  // Multi-click within 500 ms + click-echo dedup + discrete scroll 32.0f scale.
+  backend.Clear();
+  common::InputDeviceEvent lmb{};
+  lmb.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
+  lmb.keycode = 1;
+  lmb.SetDown(true);
+  proc.ProcessInputDeviceEvent(lmb, 2000);
+  proc.ProcessInputDeviceEvent(lmb, 2010);  // Deduped!
+  lmb.SetDown(false);
+  proc.ProcessInputDeviceEvent(lmb, 2050);
+  lmb.SetDown(true);
+  proc.ProcessInputDeviceEvent(lmb, 2200);  // Second click within 500ms -> click_count == 2
+  ASSERT_EQ(backend.Buttons().size(), 3u);
+  EXPECT_EQ(backend.Buttons()[0].click_count, 1u);
+  EXPECT_EQ(backend.Buttons()[2].click_count, 2u);
+  EXPECT_EQ(backend.Buttons()[0].echo_tag, kAntiEchoTag);
+
+  common::InputDeviceEvent scroll{};
+  scroll.SetDeviceTypeEnum(common::InputDeviceType::kMouse);
+  scroll.keycode = 0;
+  scroll.rel_z = 0.0F;  // discrete
+  scroll.abs_x = 1.0F;
+  scroll.abs_y = -2.0F;
+  proc.ProcessInputDeviceEvent(scroll, 2300);
+  ASSERT_EQ(backend.Scrolls().size(), 1u);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dx, 32.0);
+  EXPECT_DOUBLE_EQ(backend.Scrolls()[0].dy, -64.0);
+  EXPECT_EQ(backend.Scrolls()[0].echo_tag, kAntiEchoTag);
+}
+
+TEST(InputProcessorTest, OutgoingAntiEchoCoalescingDebounceKbdFixAndCursor) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  std::vector<common::InputDeviceEvent> outgoing;
+  std::vector<std::string> shortcuts;
+  std::vector<MouseCursorStyle> cursors;
+  std::vector<bool> show_cursor_events;
+
+  proc.SetCallbacks([&](const common::InputDeviceEvent& ev) { outgoing.push_back(ev); },
+                    [&](std::string_view sc) { shortcuts.emplace_back(sc); },
+                    [&](MouseCursorStyle st) { cursors.push_back(st); },
+                    [&](bool show) { show_cursor_events.push_back(show); });
+
+  // Activate with LeftShift (42) already held locally.
+  const std::array<uint16_t, 1> local_held = {42u};
+  proc.ActivateHmdControl(local_held);
+
+  // Events tagged with kAntiEchoTag (0x91C0) must NEVER be swallowed or echoed!
+  EXPECT_FALSE(proc.OnHostMouseDelta(10.0, 10.0, 100.0, 100.0, 1000, kAntiEchoTag));
+  EXPECT_FALSE(proc.OnHostKey(30u, true, kAntiEchoTag));
+  EXPECT_TRUE(outgoing.empty());
+
+  // Mouse delta coalescing: first flush immediately, tiny delta < 3px within 8ms buffered,
+  // flushes when >= 3px or > 8ms.
+  EXPECT_TRUE(proc.OnHostMouseDelta(1.0, 0.0, 10.0, 10.0, 1000));
+  ASSERT_EQ(outgoing.size(), 1u);
+  EXPECT_TRUE(proc.OnHostMouseDelta(1.0, 0.0, 11.0, 10.0, 1003));  // Buffered (<3px, <=8ms)
+  EXPECT_EQ(outgoing.size(), 1u);
+  EXPECT_TRUE(proc.OnHostMouseDelta(2.0, 0.0, 13.0, 10.0, 1005));  // |dx|=3 >= 3px -> flush!
+  ASSERT_EQ(outgoing.size(), 2u);
+  EXPECT_FLOAT_EQ(outgoing[1].rel_x, 3.0F);
+  EXPECT_EQ(outgoing[1].keycode, 100);
+
+  // 60 ms wheel coalescing.
+  outgoing.clear();
+  EXPECT_TRUE(proc.OnHostScroll(1.0, 0.0, false, 0, false, 2000));
+  ASSERT_EQ(outgoing.size(), 1u);
+  EXPECT_EQ(outgoing[0].keycode, 101);
+  EXPECT_TRUE(proc.OnHostScroll(2.0, 0.0, false, 0, false, 2020));  // Buffered (< 60ms)
+  EXPECT_EQ(outgoing.size(), 1u);
+  proc.TickOutgoingTimers(2065);  // >= 60ms -> flush!
+  ASSERT_EQ(outgoing.size(), 2u);
+  EXPECT_FLOAT_EQ(outgoing[1].rel_x, 2.0F);
+
+  // 350 ms touchpad stop debounce.
+  outgoing.clear();
+  EXPECT_TRUE(proc.OnHostScroll(5.0, 0.0, true, 1, false, 3000));
+  ASSERT_EQ(outgoing.size(), 1u);
+  EXPECT_EQ(outgoing[0].keycode, 102);
+  EXPECT_TRUE(outgoing[0].IsDown());
+  EXPECT_TRUE(proc.OnHostScroll(0.0, 0.0, true, 8 /*Ended*/, false, 3050));
+  proc.TickOutgoingTimers(3399);
+  EXPECT_EQ(outgoing.size(), 1u);  // Not yet 350 ms
+  proc.TickOutgoingTimers(3400);   // 3050 + 350 -> emits down=0 stop!
+  ASSERT_EQ(outgoing.size(), 2u);
+  EXPECT_EQ(outgoing[1].keycode, 102);
+  EXPECT_FALSE(outgoing[1].IsDown());
+
+  // KBD_FIX: local held key (42) release passes through to host (returns false);
+  // forwarded key (KP7=71) normalized via g_6e088 to 8 and flushed on Deactivate!
+  outgoing.clear();
+  EXPECT_FALSE(proc.OnHostKey(42u, false));
+  EXPECT_TRUE(outgoing.empty());
+  EXPECT_TRUE(proc.OnHostKey(71u, true));  // KP7 -> 8
+  ASSERT_EQ(outgoing.size(), 1u);
+  EXPECT_EQ(outgoing[0].keycode, 8);
+  EXPECT_TRUE(outgoing[0].IsDown());
+
+  // Global shortcut Ctrl(29) + Meta(125) + K(37) emits "Control+Command+K".
+  (void)proc.OnHostKey(29u, true);
+  (void)proc.OnHostKey(125u, true);
+  (void)proc.OnHostKey(37u, true);
+  ASSERT_EQ(shortcuts.size(), 1u);
+  EXPECT_EQ(shortcuts[0], "Control+Command+K");
+
+  // Deactivate flushes all forwarded keys down + emits ResetKeyboard (type == 0).
+  outgoing.clear();
+  proc.DeactivateHmdControl();
+  ASSERT_GE(outgoing.size(), 2u);
+  EXPECT_EQ(outgoing.back().DeviceTypeEnum(), common::InputDeviceType::kNone);
+
+  // Cursor style polling (0..11) + 1000 ms DetectMouseLost restore.
+  proc.SetInDisplayRegion(true);
+  backend.SetCursorStyleForTest(MouseCursorStyle::kIBeam);
+  proc.TickCursorPoll(4000);
+  ASSERT_EQ(cursors.size(), 1u);
+  EXPECT_EQ(cursors[0], MouseCursorStyle::kIBeam);
+
+  MotionInputEvent motion{};
+  motion.x_ratio = 0.5F;
+  motion.y_ratio = 0.5F;
+  proc.ProcessMotionEvent(motion, 5000);
+  proc.TickMouseLostCheck(5900);
+  EXPECT_FALSE(proc.IsCursorVisible());
+  proc.TickMouseLostCheck(6001);  // > 1000 ms -> restores cursor visibility!
+  EXPECT_TRUE(proc.IsCursorVisible());
+  ASSERT_FALSE(show_cursor_events.empty());
+  EXPECT_TRUE(show_cursor_events.back());
+}
+
+TEST(InputProcessorTest, RemoteAndHostModifierStateAreIsolated) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  std::vector<std::string> shortcuts;
+  proc.SetCallbacks(nullptr, [&](std::string_view sc) { shortcuts.emplace_back(sc); }, nullptr,
+                    nullptr);
+  proc.ActivateHmdControl();
+
+  // 1. Remote HMD Meta + Host Ctrl+K must NOT trigger the host Control+Command+K shortcut.
+  common::InputDeviceEvent remote_meta{};
+  remote_meta.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  remote_meta.keycode = 117;  // AKEYCODE_META_LEFT -> evdev 125
+  remote_meta.SetDown(true);
+  proc.ProcessInputDeviceEvent(remote_meta, 100);
+
+  (void)proc.OnHostKey(29u, true);  // Host LeftCtrl down
+  (void)proc.OnHostKey(37u, true);  // Host K down (no host Meta held)
+  EXPECT_TRUE(shortcuts.empty());
+
+  (void)proc.OnHostKey(37u, false);
+  (void)proc.OnHostKey(29u, false);
+  remote_meta.SetDown(false);
+  proc.ProcessInputDeviceEvent(remote_meta, 120);
+
+  // 2. Host Ctrl+Meta survives incoming ResetKeyboard() and still triggers Control+Command+K.
+  (void)proc.OnHostKey(29u, true);   // Host LeftCtrl down
+  (void)proc.OnHostKey(125u, true);  // Host LeftMeta down
+  common::InputDeviceEvent reset_ev{};
+  reset_ev.SetDeviceTypeEnum(common::InputDeviceType::kNone);
+  proc.ProcessInputDeviceEvent(reset_ev, 200);
+  proc.ResetKeyboard();
+
+  (void)proc.OnHostKey(37u, true);  // Host K down
+  ASSERT_EQ(shortcuts.size(), 1u);
+  EXPECT_EQ(shortcuts[0], "Control+Command+K");
+
+  // 3. Host Meta alone must NOT suppress incoming remote HMD 'Q' as Cmd+Q!
+  backend.Clear();
+  common::InputDeviceEvent remote_q{};
+  remote_q.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  remote_q.keycode = 45;  // AKEYCODE_Q -> evdev 16
+  remote_q.SetDown(true);
+  proc.ProcessInputDeviceEvent(remote_q, 300);
+  remote_q.SetDown(false);
+  proc.ProcessInputDeviceEvent(remote_q, 310);
+
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_EQ(backend.Keys()[0].evdev_code, 16u);
+  EXPECT_TRUE(backend.Keys()[0].down);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 16u);
+  EXPECT_FALSE(backend.Keys()[1].down);
+}
+
+}  // namespace
+}  // namespace openpico::capture

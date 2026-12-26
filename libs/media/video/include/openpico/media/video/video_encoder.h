@@ -1,0 +1,110 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "openpico/common/enums.h"
+#include "openpico/common/result.h"
+
+namespace openpico::media::video {
+
+enum class EncoderBackendType : uint32_t {
+  kNvenc = 0,
+  kVaapi = 1,
+  kVulkanVideo = 2,
+  kSoftware = 3,
+  kMock = 4,
+};
+
+[[nodiscard]] std::string_view ToString(EncoderBackendType backend) noexcept;
+
+// Raw frame surface passed into IVideoEncoder::Encode (DESIGN-0001 §4.4).
+struct RawVideoSurface {
+  enum class Storage : uint32_t {
+    kDmaBufFd = 0,
+    kCpuBgra = 1,
+    kCpuNv12 = 2,
+    kCpuP010 = 3,
+  };
+
+  Storage storage = Storage::kCpuBgra;
+  int dma_buf_fd = -1;  // Non-owning borrowed FD valid during Encode()
+  uint64_t drm_modifier = 0;
+  uint32_t drm_fourcc = 0;
+  const uint8_t* plane_data[2] = {nullptr, nullptr};
+  uint32_t stride[2] = {0, 0};
+  uint32_t width = 0;
+  uint32_t height = 0;
+  int64_t timestamp_ns = 0;
+  uint32_t frame_index = 0;
+};
+
+// Compressed frame produced by IVideoEncoder::Encode.
+// Guaranteed 4-byte Annex-B (H.264/HEVC) or low-overhead OBU stream (AV1).
+struct EncodedVideoFrame {
+  std::vector<std::byte> bitstream;
+  uint32_t frame_index = 0;
+  int64_t encode_start_ms = 0;
+  int64_t encode_finish_ms = 0;
+  bool is_keyframe = false;
+  bool is_closed_rap = false;
+  int32_t full_range_flag = -1;  // -1 unknown, 0 limited, 1 full
+};
+
+// Encoder configuration matching WP-5 §4.3-4.4 & DESIGN-0001 §4.4.
+struct VideoEncoderParams {
+  common::VideoCodecType codec = common::VideoCodecType::kH264;
+  common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
+  uint32_t width = 1920;         // Desktop callers align to 64 px via AADTProcessorHelper
+  uint32_t height = 1080;
+  uint32_t fps = 60;
+  uint32_t target_kbps = 60000;  // Derived bounds: min = 0.95x, max = 1.20x
+  uint32_t min_kbps = 0;         // 0 -> auto target_kbps * 95 / 100
+  uint32_t max_kbps = 0;         // 0 -> auto target_kbps * 120 / 100
+  uint32_t gop_frames = 0;       // 0 = infinite / IDR-on-demand
+  std::string render_node;       // Optional preferred /dev/dri/renderD* node
+  bool low_latency = true;       // Enforces B-frames=0, closed GOP, disableCRA=1, repeat headers
+  bool full_range = false;       // VUI video_full_range_flag (0 = limited, 1 = full)
+  EncoderBackendType preferred_backend = EncoderBackendType::kNvenc;
+  bool allow_software_fallback = true;
+
+  [[nodiscard]] uint32_t EffectiveMinKbps() const noexcept {
+    return min_kbps > 0U ? min_kbps : (target_kbps * 95U) / 100U;
+  }
+  [[nodiscard]] uint32_t EffectiveMaxKbps() const noexcept {
+    return max_kbps > 0U ? max_kbps : (target_kbps * 120U) / 100U;
+  }
+};
+
+// Abstract Linux video encoder contract (DESIGN-0001 §4.4 & ADR-0003 §4.1).
+class IVideoEncoder {
+ public:
+  virtual ~IVideoEncoder() = default;
+
+  [[nodiscard]] virtual EncoderBackendType BackendType() const noexcept = 0;
+  [[nodiscard]] virtual std::string DeviceName() const = 0;
+
+  [[nodiscard]] virtual common::Result Initialize(const VideoEncoderParams& params) = 0;
+  [[nodiscard]] virtual std::expected<EncodedVideoFrame, common::Result> Encode(
+      const RawVideoSurface& input, bool force_idr) = 0;
+  virtual void RequestKeyframe() = 0;
+  [[nodiscard]] virtual common::Result UpdateBitrate(uint32_t target_kbps,
+                                                     uint32_t max_kbps = 0) = 0;
+  virtual void Flush() {}
+  virtual void Shutdown() = 0;
+};
+
+// Concrete backend factories.
+[[nodiscard]] std::unique_ptr<IVideoEncoder> CreateNvencEncoder();
+[[nodiscard]] std::unique_ptr<IVideoEncoder> CreateVaapiEncoder();
+[[nodiscard]] std::unique_ptr<IVideoEncoder> CreateVulkanVideoEncoder();
+[[nodiscard]] std::unique_ptr<IVideoEncoder> CreateSoftwareFallbackEncoder();
+
+// Selects the highest-priority working backend for params (respecting render_node affinity).
+[[nodiscard]] std::unique_ptr<IVideoEncoder> CreateBestEncoder(const VideoEncoderParams& params);
+
+}  // namespace openpico::media::video

@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+message ChangeHandTrackingStateEvent {
+  bool enable_flag = 1;
+}
+
+message HandInteractionInputState {
+  bool active = 1;
+  bool ready = 2;
+  bool pose_valid = 3;
+  float value = 4;
+  Pose pose = 5;
+}
+
+message HandInteractionState {
+  HandInteractionInputState pinch = 1;
+  HandInteractionInputState poke = 2;
+  HandInteractionInputState aim_activate = 3;
+  HandInteractionInputState grasp = 4;
+}
+
+message HandAimState {
+  reserved 9 to 12;
+  uint64 status = 1;
+  Pose aim_pose = 2;
+  float pinch_strength_index = 4;
+  float pinch_strength_middle = 5;
+  float pinch_strength_ring = 6;
+  float pinch_strength_little = 7;
+  float click_strength = 8;
+}
+
+message HandJointLocation {
+  uint64 location_flags = 1;
+  Pose pose = 2;
+  float radius = 3;
+}
+
+message HandJointVelocity {
+  uint64 velocity_flags = 1;
+  Vector linear_velocity = 2;
+  Vector angular_velocity = 3;
+}
+
+message HandJointLocations {
+  SideType side_type = 1001;
+  int64 timestamp_ns = 1002;
+  bool is_active = 1;
+  repeated HandJointLocation joint_locations = 2;
+  repeated HandJointVelocity joint_velocities = 3;
+  HandAimState aim_state = 4;
+  HandInteractionState interaction_state = 5;
+}
+
+message HandJointLocationsEvent {
+  repeated HandJointLocations hand_joints = 1;
+}

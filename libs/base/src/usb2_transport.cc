@@ -1,0 +1,1011 @@
+#include "openpico/base/usb2_transport.h"
+
+#include <sys/time.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <utility>
+
+#include "openpico/base/log.h"
+
+namespace openpico::base {
+
+// Stable libusb-1.0 C ABI structures (runtime dlopen, zero static LGPL, zero -dev dep).
+namespace {
+
+constexpr uint8_t kLibusbTransferTypeBulk = 2U;
+constexpr uint8_t kLibusbEndpointDirMask = 0x80U;
+constexpr uint8_t kLibusbEndpointIn = 0x80U;
+
+constexpr int kLibusbTransferCompleted = 0;
+constexpr int kLibusbTransferError = 1;
+constexpr int kLibusbTransferTimedOut = 2;
+constexpr int kLibusbTransferCancelled = 3;
+constexpr int kLibusbTransferStall = 4;
+constexpr int kLibusbTransferNoDevice = 5;
+constexpr int kLibusbTransferOverflow = 6;
+
+struct LibusbContext;
+struct LibusbDevice;
+struct LibusbDeviceHandle;
+struct LibusbTransfer;
+
+using LibusbTransferCbFn = void (*)(LibusbTransfer* transfer);
+
+struct LibusbDeviceDescriptor {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint16_t bcdUSB;
+  uint8_t bDeviceClass;
+  uint8_t bDeviceSubClass;
+  uint8_t bDeviceProtocol;
+  uint8_t bMaxPacketSize0;
+  uint16_t idVendor;
+  uint16_t idProduct;
+  uint16_t bcdDevice;
+  uint8_t iManufacturer;
+  uint8_t iProduct;
+  uint8_t iSerialNumber;
+  uint8_t bNumConfigurations;
+};
+
+struct LibusbEndpointDescriptor {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint8_t bEndpointAddress;
+  uint8_t bmAttributes;
+  uint16_t wMaxPacketSize;
+  uint8_t bInterval;
+  uint8_t bRefresh;
+  uint8_t bSynchAddress;
+  const unsigned char* extra;
+  int extra_length;
+};
+
+struct LibusbInterfaceDescriptor {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint8_t bInterfaceNumber;
+  uint8_t bAlternateSetting;
+  uint8_t bNumEndpoints;
+  uint8_t bInterfaceClass;
+  uint8_t bInterfaceSubClass;
+  uint8_t bInterfaceProtocol;
+  uint8_t iInterface;
+  const LibusbEndpointDescriptor* endpoint;
+  const unsigned char* extra;
+  int extra_length;
+};
+
+struct LibusbInterface {
+  const LibusbInterfaceDescriptor* altsetting;
+  int num_altsetting;
+};
+
+struct LibusbConfigDescriptor {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint16_t wTotalLength;
+  uint8_t bNumInterfaces;
+  uint8_t bConfigurationValue;
+  uint8_t iConfiguration;
+  uint8_t bmAttributes;
+  uint8_t MaxPower;
+  const LibusbInterface* interface;
+  const unsigned char* extra;
+  int extra_length;
+};
+
+struct LibusbTransfer {
+  LibusbDeviceHandle* dev_handle;
+  uint8_t flags;
+  unsigned char endpoint;
+  unsigned char type;
+  unsigned int timeout;
+  int status;
+  int length;
+  int actual_length;
+  LibusbTransferCbFn callback;
+  void* user_data;
+  unsigned char* buffer;
+  int num_iso_packets;
+};
+
+struct BulkInCallbackCtx {
+  std::shared_ptr<TransportSessionUsb2> session;
+};
+
+struct BulkOutCallbackCtx {
+  std::shared_ptr<TransportSessionUsb2> session;
+  std::vector<std::byte> wire_bytes;
+};
+
+extern "C" void OnLibusbBulkInComplete(LibusbTransfer* transfer) {
+  if (transfer == nullptr || transfer->user_data == nullptr) {
+    return;
+  }
+  std::unique_ptr<BulkInCallbackCtx> ctx(static_cast<BulkInCallbackCtx*>(transfer->user_data));
+  transfer->user_data = nullptr;
+  auto session = std::move(ctx->session);
+  ctx.reset();
+  if (session != nullptr) {
+    session->HandleBulkInComplete(transfer->status, transfer,
+                                  reinterpret_cast<const std::byte*>(transfer->buffer),
+                                  transfer->actual_length);
+  }
+}
+
+extern "C" void OnLibusbBulkOutComplete(LibusbTransfer* transfer) {
+  if (transfer == nullptr || transfer->user_data == nullptr) {
+    return;
+  }
+  std::unique_ptr<BulkOutCallbackCtx> ctx(static_cast<BulkOutCallbackCtx*>(transfer->user_data));
+  transfer->user_data = nullptr;
+  auto session = std::move(ctx->session);
+  ctx.reset();
+  if (session != nullptr) {
+    session->HandleBulkOutComplete(transfer->status, transfer);
+  }
+}
+
+}  // namespace
+
+struct LibusbApi {
+  int (*init)(LibusbContext** ctx) = nullptr;
+  void (*exit)(LibusbContext* ctx) = nullptr;
+  ssize_t (*get_device_list)(LibusbContext* ctx, LibusbDevice*** list) = nullptr;
+  void (*free_device_list)(LibusbDevice** list, int unref_devices) = nullptr;
+  int (*get_device_descriptor)(LibusbDevice* dev, LibusbDeviceDescriptor* desc) = nullptr;
+  int (*get_active_config_descriptor)(LibusbDevice* dev,
+                                      LibusbConfigDescriptor** config) = nullptr;
+  void (*free_config_descriptor)(LibusbConfigDescriptor* config) = nullptr;
+  uint8_t (*get_bus_number)(LibusbDevice* dev) = nullptr;
+  uint8_t (*get_port_number)(LibusbDevice* dev) = nullptr;
+  int (*open)(LibusbDevice* dev, LibusbDeviceHandle** dev_handle) = nullptr;
+  void (*close)(LibusbDeviceHandle* dev_handle) = nullptr;
+  int (*get_string_descriptor_ascii)(LibusbDeviceHandle* dev_handle, uint8_t desc_index,
+                                     unsigned char* data, int length) = nullptr;
+  int (*set_auto_detach_kernel_driver)(LibusbDeviceHandle* dev_handle, int enable) = nullptr;
+  int (*claim_interface)(LibusbDeviceHandle* dev_handle, int interface_number) = nullptr;
+  int (*release_interface)(LibusbDeviceHandle* dev_handle, int interface_number) = nullptr;
+  int (*clear_halt)(LibusbDeviceHandle* dev_handle, unsigned char endpoint) = nullptr;
+  LibusbTransfer* (*alloc_transfer)(int iso_packets) = nullptr;
+  void (*free_transfer)(LibusbTransfer* transfer) = nullptr;
+  int (*submit_transfer)(LibusbTransfer* transfer) = nullptr;
+  int (*cancel_transfer)(LibusbTransfer* transfer) = nullptr;
+  int (*handle_events_timeout_completed)(LibusbContext* ctx, timeval* tv,
+                                         int* completed) = nullptr;
+  LibusbDevice* (*ref_device)(LibusbDevice* dev) = nullptr;
+  void (*unref_device)(LibusbDevice* dev) = nullptr;
+};
+
+struct LibusbBundle {
+  UniqueDlHandle handle;
+  LibusbApi api;
+};
+
+struct LibusbContextHolder {
+  std::shared_ptr<const LibusbApi> api;
+  LibusbContext* ctx = nullptr;
+
+  ~LibusbContextHolder() {
+    if (api != nullptr && ctx != nullptr) {
+      api->exit(ctx);
+      ctx = nullptr;
+    }
+  }
+};
+
+struct TransportSessionUsb2::DeviceState {
+  LibusbDeviceHandle* handle = nullptr;
+  uint16_t port_key = 0;
+  uint16_t vendor_id = 0;
+  uint16_t product_id = 0;
+  uint8_t interface_number = 0;
+  uint8_t ep_out = 0;
+  uint8_t ep_in = 0;
+  uint16_t max_packet_size = 512U;
+  std::string product_string;
+};
+
+bool MatchesUsbAllowlist(uint16_t vendor_id, uint16_t product_id,
+                         std::span<const UsbDeviceDescriptorInfo> allowlist,
+                         uint8_t* out_interface) noexcept {
+  for (const auto& entry : allowlist) {
+    if (entry.vendor_id == vendor_id && entry.product_id == product_id) {
+      if (out_interface != nullptr) {
+        *out_interface = entry.interface_number;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MatchesPicoProductString(std::string_view product_string) noexcept {
+  if (product_string.empty()) {
+    return false;
+  }
+  std::string lower;
+  lower.reserve(product_string.size());
+  for (char ch : product_string) {
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return lower.find("swan") != std::string::npos || lower.find("space") != std::string::npos;
+}
+
+int32_t MapLibusbTransferStatusToFault(int status, bool is_recv) noexcept {
+  switch (status) {
+    case kLibusbTransferCompleted:
+      return 0;
+    case kLibusbTransferError:
+      return is_recv ? kUsbFaultRecvError : kUsbFaultSendError;
+    case kLibusbTransferTimedOut:
+      return kUsbFaultTimeout;
+    case kLibusbTransferCancelled:
+      return is_recv ? kUsbFaultCancelled : 0;
+    case kLibusbTransferStall:
+      return kUsbFaultStall;
+    case kLibusbTransferNoDevice:
+      return kUsbFaultNoDevice;
+    case kLibusbTransferOverflow:
+      return kUsbFaultOverflow;
+    default:
+      return is_recv ? kUsbFaultRecvError : kUsbFaultSendError;
+  }
+}
+
+int32_t MapLibusbErrorToFault(int libusb_err) noexcept {
+  switch (libusb_err) {
+    case -1:  // LIBUSB_ERROR_IO
+      return kUsbFaultIo;
+    case -2:  // LIBUSB_ERROR_INVALID_PARAM
+      return kUsbFaultInvalidParam;
+    case -3:  // LIBUSB_ERROR_ACCESS
+      return kUsbFaultAccess;
+    case -4:  // LIBUSB_ERROR_NO_DEVICE
+      return kUsbFaultNoDevice;
+    case -5:  // LIBUSB_ERROR_NOT_FOUND
+      return kUsbFaultNotFound;
+    case -6:  // LIBUSB_ERROR_BUSY
+      return kUsbFaultBusy;
+    case -7:  // LIBUSB_ERROR_TIMEOUT
+      return kUsbFaultTimeout;
+    case -8:  // LIBUSB_ERROR_OVERFLOW
+      return kUsbFaultOverflow;
+    case -9:  // LIBUSB_ERROR_PIPE
+      return kUsbFaultStall;
+    default:
+      return kUsbFaultIo;
+  }
+}
+
+const LibusbApi* LibusbDynamicLoader::Api() const noexcept {
+  return bundle_ != nullptr ? &bundle_->api : nullptr;
+}
+
+std::shared_ptr<const LibusbApi> LibusbDynamicLoader::SharedApi() const noexcept {
+  if (bundle_ == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<const LibusbApi>(bundle_, &bundle_->api);
+}
+
+bool LibusbDynamicLoader::Load(const char* library_name) {
+  if (bundle_ != nullptr) {
+    return true;
+  }
+  auto handle = UniqueDlHandle::Open(library_name);
+  if (!handle.Valid()) {
+    return false;
+  }
+
+  auto bundle = std::make_shared<LibusbBundle>();
+  auto* api = &bundle->api;
+  api->init = handle.LoadSymbol<decltype(api->init)>("libusb_init");
+  api->exit = handle.LoadSymbol<decltype(api->exit)>("libusb_exit");
+  api->get_device_list =
+      handle.LoadSymbol<decltype(api->get_device_list)>("libusb_get_device_list");
+  api->free_device_list =
+      handle.LoadSymbol<decltype(api->free_device_list)>("libusb_free_device_list");
+  api->get_device_descriptor =
+      handle.LoadSymbol<decltype(api->get_device_descriptor)>("libusb_get_device_descriptor");
+  api->get_active_config_descriptor =
+      handle.LoadSymbol<decltype(api->get_active_config_descriptor)>(
+          "libusb_get_active_config_descriptor");
+  api->free_config_descriptor =
+      handle.LoadSymbol<decltype(api->free_config_descriptor)>("libusb_free_config_descriptor");
+  api->get_bus_number = handle.LoadSymbol<decltype(api->get_bus_number)>("libusb_get_bus_number");
+  api->get_port_number =
+      handle.LoadSymbol<decltype(api->get_port_number)>("libusb_get_port_number");
+  api->open = handle.LoadSymbol<decltype(api->open)>("libusb_open");
+  api->close = handle.LoadSymbol<decltype(api->close)>("libusb_close");
+  api->get_string_descriptor_ascii = handle.LoadSymbol<decltype(api->get_string_descriptor_ascii)>(
+      "libusb_get_string_descriptor_ascii");
+  api->set_auto_detach_kernel_driver =
+      handle.LoadSymbol<decltype(api->set_auto_detach_kernel_driver)>(
+          "libusb_set_auto_detach_kernel_driver");
+  api->claim_interface =
+      handle.LoadSymbol<decltype(api->claim_interface)>("libusb_claim_interface");
+  api->release_interface =
+      handle.LoadSymbol<decltype(api->release_interface)>("libusb_release_interface");
+  api->clear_halt = handle.LoadSymbol<decltype(api->clear_halt)>("libusb_clear_halt");
+  api->alloc_transfer = handle.LoadSymbol<decltype(api->alloc_transfer)>("libusb_alloc_transfer");
+  api->free_transfer = handle.LoadSymbol<decltype(api->free_transfer)>("libusb_free_transfer");
+  api->submit_transfer =
+      handle.LoadSymbol<decltype(api->submit_transfer)>("libusb_submit_transfer");
+  api->cancel_transfer =
+      handle.LoadSymbol<decltype(api->cancel_transfer)>("libusb_cancel_transfer");
+  api->handle_events_timeout_completed =
+      handle.LoadSymbol<decltype(api->handle_events_timeout_completed)>(
+          "libusb_handle_events_timeout_completed");
+  api->ref_device = handle.LoadSymbol<decltype(api->ref_device)>("libusb_ref_device");
+  api->unref_device = handle.LoadSymbol<decltype(api->unref_device)>("libusb_unref_device");
+
+  const bool all_ok = api->init && api->exit && api->get_device_list && api->free_device_list &&
+                      api->get_device_descriptor && api->get_active_config_descriptor &&
+                      api->free_config_descriptor && api->get_bus_number && api->get_port_number &&
+                      api->open && api->close && api->get_string_descriptor_ascii &&
+                      api->set_auto_detach_kernel_driver && api->claim_interface &&
+                      api->release_interface && api->clear_halt && api->alloc_transfer &&
+                      api->free_transfer && api->submit_transfer && api->cancel_transfer &&
+                      api->handle_events_timeout_completed;
+  if (!all_ok) {
+    return false;
+  }
+
+  bundle->handle = std::move(handle);
+  bundle_ = std::move(bundle);
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+// TransportSessionUsb2
+// -----------------------------------------------------------------------------
+
+TransportSessionUsb2::TransportSessionUsb2(std::shared_ptr<const LibusbApi> api,
+                                           std::shared_ptr<LibusbContextHolder> ctx_holder,
+                                           std::shared_ptr<DeviceState> device,
+                                           const TransportSessionConfig& config,
+                                           std::function<void(uint16_t)> on_removed)
+    : api_(std::move(api)),
+      ctx_holder_(std::move(ctx_holder)),
+      device_(std::move(device)),
+      config_(config),
+      on_removed_(std::move(on_removed)),
+      parser_(config.framing, kDefaultReceiverInitialCapacity),
+      bulk_in_buf_(static_cast<size_t>(std::max<uint16_t>(device_->max_packet_size, 64U)) * 4U) {}
+
+TransportSessionUsb2::~TransportSessionUsb2() {
+  closing_.store(true, std::memory_order_release);
+  running_.store(false, std::memory_order_release);
+  FinalizeCloseIfIdle();
+}
+
+NetworkEndpoint TransportSessionUsb2::LocalEndpoint() const {
+  return NetworkEndpoint{.host = "usb", .port = device_->port_key};
+}
+
+NetworkEndpoint TransportSessionUsb2::RemoteEndpoint() const {
+  return NetworkEndpoint{.host = device_->product_string, .port = device_->port_key};
+}
+
+uint16_t TransportSessionUsb2::PortKey() const noexcept {
+  return device_ ? device_->port_key : 0U;
+}
+
+void TransportSessionUsb2::SetObserver(std::weak_ptr<ITransportSessionObserver> observer) {
+  std::lock_guard<std::mutex> lock(observer_mutex_);
+  observer_ = std::move(observer);
+}
+
+bool TransportSessionUsb2::Start() {
+  bool expected = false;
+  if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    return false;
+  }
+  if (api_ == nullptr || device_ == nullptr || device_->handle == nullptr) {
+    running_.store(false, std::memory_order_release);
+    return false;
+  }
+
+  int32_t submit_fault = 0;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    bulk_in_transfer_ = api_->alloc_transfer(0);
+    if (bulk_in_transfer_ == nullptr) {
+      running_.store(false, std::memory_order_release);
+      return false;
+    }
+    submit_fault = SubmitBulkInLocked();
+  }
+  if (submit_fault != 0) {
+    BeginClose(submit_fault, "USB2 initial bulk IN submit failed");
+    return false;
+  }
+  return running_.load(std::memory_order_acquire);
+}
+
+void TransportSessionUsb2::Close() {
+  BeginClose(kUsbFaultSessionStop, "TransportSessionUsb2 stopped");
+}
+
+bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> payload,
+                                    const TransportMediaMetadata& /*meta*/) {
+  if (!running_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire) ||
+      api_ == nullptr || device_ == nullptr || device_->handle == nullptr) {
+    return false;
+  }
+
+  std::vector<std::byte> framed;
+  if (!EncodeFrame(config_.framing, channel_id, payload, framed)) {
+    return false;
+  }
+
+  int32_t fatal_fault = 0;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (closing_.load(std::memory_order_acquire) || device_->handle == nullptr) {
+      return false;
+    }
+
+    LibusbTransfer* xfer = api_->alloc_transfer(0);
+    if (xfer == nullptr) {
+      return false;
+    }
+
+    auto ctx = std::make_unique<BulkOutCallbackCtx>(BulkOutCallbackCtx{
+        .session = shared_from_this(),
+        .wire_bytes = std::move(framed),
+    });
+
+    xfer->dev_handle = device_->handle;
+    xfer->flags = 0;
+    xfer->endpoint = device_->ep_out;
+    xfer->type = kLibusbTransferTypeBulk;
+    xfer->timeout = config_.usb_send_timeout_ms;
+    xfer->length = static_cast<int>(ctx->wire_bytes.size());
+    xfer->callback = &OnLibusbBulkOutComplete;
+    xfer->buffer = reinterpret_cast<unsigned char*>(ctx->wire_bytes.data());
+    xfer->user_data = ctx.release();
+
+    inflight_transfers_.fetch_add(1, std::memory_order_acq_rel);
+    const int rc = api_->submit_transfer(xfer);
+    if (rc != 0) {
+      inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+      std::unique_ptr<BulkOutCallbackCtx> reclaim(
+          static_cast<BulkOutCallbackCtx*>(xfer->user_data));
+      xfer->user_data = nullptr;
+      reclaim.reset();
+      api_->free_transfer(xfer);
+      const int32_t fault = MapLibusbErrorToFault(rc);
+      if (fault == kUsbFaultNoDevice) {
+        no_device_ = true;
+        fatal_fault = fault;
+      } else if (fault == kUsbFaultStall) {
+        out_stalled_ = true;
+        fatal_fault = fault;
+      }
+      if (fatal_fault == 0) {
+        return false;
+      }
+    } else {
+      return true;
+    }
+  }
+  BeginClose(fatal_fault, "USB2 bulk OUT submit fatal error");
+  return false;
+}
+
+int32_t TransportSessionUsb2::SubmitBulkInLocked() {
+  if (closing_.load(std::memory_order_acquire) || bulk_in_transfer_ == nullptr ||
+      device_->handle == nullptr) {
+    return 0;
+  }
+
+  auto* xfer = static_cast<LibusbTransfer*>(bulk_in_transfer_);
+  auto ctx = std::make_unique<BulkInCallbackCtx>(BulkInCallbackCtx{.session = shared_from_this()});
+
+  xfer->dev_handle = device_->handle;
+  xfer->flags = 0;
+  xfer->endpoint = device_->ep_in;
+  xfer->type = kLibusbTransferTypeBulk;
+  xfer->timeout = kUsbBulkInTimeoutMs;
+  xfer->length = static_cast<int>(bulk_in_buf_.size());
+  xfer->callback = &OnLibusbBulkInComplete;
+  xfer->user_data = ctx.release();
+  xfer->buffer = reinterpret_cast<unsigned char*>(bulk_in_buf_.data());
+
+  bulk_in_inflight_ = true;
+  inflight_transfers_.fetch_add(1, std::memory_order_acq_rel);
+  const int rc = api_->submit_transfer(xfer);
+  if (rc != 0) {
+    bulk_in_inflight_ = false;
+    inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+    std::unique_ptr<BulkInCallbackCtx> reclaim(static_cast<BulkInCallbackCtx*>(xfer->user_data));
+    xfer->user_data = nullptr;
+    reclaim.reset();
+    const int32_t fault = MapLibusbErrorToFault(rc);
+    if (fault == kUsbFaultNoDevice) {
+      no_device_ = true;
+    } else if (fault == kUsbFaultStall) {
+      in_stalled_ = true;
+    }
+    return fault;
+  }
+  return 0;
+}
+
+void TransportSessionUsb2::HandleBulkInComplete(int status, void* transfer_ptr,
+                                                const std::byte* data, int actual_length) {
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    bulk_in_inflight_ = false;
+    if (closing_.load(std::memory_order_acquire)) {
+      if (bulk_in_transfer_ != nullptr && api_ != nullptr) {
+        api_->free_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
+        bulk_in_transfer_ = nullptr;
+      }
+      inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+      goto finalize_close;
+    }
+  }
+  (void)transfer_ptr;
+
+  if (status == kLibusbTransferCompleted) {
+    if (data != nullptr && actual_length > 0) {
+      std::shared_ptr<ITransportSessionObserver> obs;
+      {
+        std::lock_guard<std::mutex> lock(observer_mutex_);
+        obs = observer_.lock();
+      }
+      const NetworkEndpoint peer = RemoteEndpoint();
+      const bool parse_ok = parser_.Feed(
+          std::span<const std::byte>(data, static_cast<size_t>(actual_length)),
+          [&obs, &peer](uint8_t ch, std::span<const std::byte> payload) {
+            if (obs != nullptr) {
+              std::vector<std::byte> copy(payload.begin(), payload.end());
+              obs->OnReceiveData(ch, std::move(copy), peer);
+            }
+          });
+      if (!parse_ok) {
+        inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+        BeginClose(kUsbFaultRecvError, "USB2 framing parse error");
+        return;
+      }
+    }
+    int32_t submit_fault = 0;
+    bool was_closing = false;
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      if (closing_.load(std::memory_order_acquire)) {
+        was_closing = true;
+      } else {
+        submit_fault = SubmitBulkInLocked();
+      }
+      inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (was_closing) {
+      FinalizeCloseIfIdle();
+    } else if (submit_fault != 0) {
+      BeginClose(submit_fault, "USB2 bulk IN resubmit failed");
+    }
+    return;
+  }
+
+  // Upstream ReceiveCallback (0xabb38): TIMED_OUT (1000ms) is NON-FATAL and resubmits immediately!
+  if (status == kLibusbTransferTimedOut) {
+    int32_t submit_fault = 0;
+    bool was_closing = false;
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      if (closing_.load(std::memory_order_acquire)) {
+        was_closing = true;
+      } else {
+        submit_fault = SubmitBulkInLocked();
+      }
+      inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (was_closing) {
+      FinalizeCloseIfIdle();
+    } else if (submit_fault != 0) {
+      BeginClose(submit_fault, "USB2 bulk IN timeout resubmit failed");
+    }
+    return;
+  }
+
+  {
+    const int32_t fault = MapLibusbTransferStatusToFault(status, /*is_recv=*/true);
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      if (status == kLibusbTransferStall) {
+        in_stalled_ = true;
+      } else if (status == kLibusbTransferNoDevice) {
+        no_device_ = true;
+      }
+      inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    BeginClose(fault, "USB2 bulk IN transfer failed");
+    return;
+  }
+
+finalize_close:
+  FinalizeCloseIfIdle();
+}
+
+void TransportSessionUsb2::HandleBulkOutComplete(int status, void* transfer_ptr) {
+  if (transfer_ptr != nullptr && api_ != nullptr) {
+    api_->free_transfer(static_cast<LibusbTransfer*>(transfer_ptr));
+  }
+  inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+  if (closing_.load(std::memory_order_acquire)) {
+    FinalizeCloseIfIdle();
+    return;
+  }
+  if (status == kLibusbTransferCompleted || status == kLibusbTransferCancelled) {
+    return;
+  }
+
+  const int32_t fault = MapLibusbTransferStatusToFault(status, /*is_recv=*/false);
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (status == kLibusbTransferStall) {
+      out_stalled_ = true;
+    } else if (status == kLibusbTransferNoDevice) {
+      no_device_ = true;
+    }
+  }
+  if (status == kLibusbTransferStall || status == kLibusbTransferNoDevice) {
+    BeginClose(fault, "USB2 bulk OUT fatal transfer error");
+  }
+}
+
+void TransportSessionUsb2::BeginClose(int32_t fault_code, std::string_view reason) {
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    bool expected = false;
+    if (closing_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      pending_fault_code_ = fault_code;
+      pending_close_reason_ = std::string(reason);
+    }
+    running_.store(false, std::memory_order_release);
+    if (api_ != nullptr && bulk_in_transfer_ != nullptr && bulk_in_inflight_) {
+      (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
+    }
+  }
+  // Defer clear_halt/release_interface/close until inflight_transfers_ == 0 (WP-2 §4.5).
+  FinalizeCloseIfIdle();
+}
+
+void TransportSessionUsb2::FinalizeCloseIfIdle() {
+  int32_t fault_code = kUsbFaultSessionStop;
+  std::string reason;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (!closing_.load(std::memory_order_acquire) ||
+        inflight_transfers_.load(std::memory_order_acquire) > 0) {
+      return;
+    }
+    bool expected = false;
+    if (!finalized_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return;
+    }
+    fault_code = pending_fault_code_;
+    reason = pending_close_reason_;
+
+    if (api_ != nullptr && bulk_in_transfer_ != nullptr) {
+      api_->free_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
+      bulk_in_transfer_ = nullptr;
+    }
+    if (api_ != nullptr && device_ != nullptr && device_->handle != nullptr) {
+      if (!no_device_) {
+        if (out_stalled_ && device_->ep_out != 0U) {
+          (void)api_->clear_halt(device_->handle, device_->ep_out);
+        }
+        if (in_stalled_ && device_->ep_in != 0U) {
+          (void)api_->clear_halt(device_->handle, device_->ep_in);
+        }
+      }
+      (void)api_->release_interface(device_->handle, static_cast<int>(device_->interface_number));
+      api_->close(device_->handle);
+      device_->handle = nullptr;
+    }
+  }
+
+  if (on_removed_) {
+    on_removed_(PortKey());
+  }
+
+  std::shared_ptr<ITransportSessionObserver> obs;
+  {
+    std::lock_guard<std::mutex> lock(observer_mutex_);
+    obs = observer_.lock();
+  }
+  if (obs != nullptr) {
+    obs->OnClosed(fault_code, reason);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// TransportServerUsb2
+// -----------------------------------------------------------------------------
+
+TransportServerUsb2::TransportServerUsb2(const TransportServerConfig& config) : config_(config) {
+  if (config_.usb_allowlist.empty()) {
+    config_.usb_allowlist.assign(kDefaultUsbDeviceDescriptorInfoList.begin(),
+                                 kDefaultUsbDeviceDescriptorInfoList.end());
+  }
+}
+
+TransportServerUsb2::~TransportServerUsb2() {
+  Stop();
+}
+
+bool TransportServerUsb2::Start(std::weak_ptr<ITransportServerObserver> observer) {
+  bool expected = false;
+  if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(observer_mutex_);
+    observer_ = std::move(observer);
+  }
+
+  if (!loader_.Load()) {
+    OPENPICO_LOG_WARN("USB2 transport unavailable: dlopen(libusb-1.0.so.0) failed");
+    running_.store(false, std::memory_order_release);
+    return false;
+  }
+
+  LibusbContext* ctx = nullptr;
+  const int rc = loader_.Api()->init(&ctx);
+  if (rc != 0 || ctx == nullptr) {
+    OPENPICO_LOG_WARN("USB2 libusb_init failed (rc={})", rc);
+    running_.store(false, std::memory_order_release);
+    return false;
+  }
+  auto holder = std::make_shared<LibusbContextHolder>();
+  holder->api = loader_.SharedApi();
+  holder->ctx = ctx;
+  ctx_holder_ = std::move(holder);
+
+  event_thread_ = std::jthread([this](std::stop_token st) { EventLoop(std::move(st)); });
+  poll_thread_ = std::jthread([this](std::stop_token st) { PollLoop(std::move(st)); });
+  return true;
+}
+
+void TransportServerUsb2::Stop() {
+  bool expected = true;
+  if (!running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    return;
+  }
+
+  if (poll_thread_.joinable()) {
+    poll_thread_.request_stop();
+    poll_thread_.join();
+  }
+
+  std::vector<std::shared_ptr<TransportSessionUsb2>> sessions;
+  {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    for (auto& [key, sess] : active_sessions_) {
+      sessions.push_back(std::move(sess));
+    }
+    active_sessions_.clear();
+  }
+  for (auto& sess : sessions) {
+    sess->Close();
+  }
+
+  // Keep event_thread_ pumping libusb events briefly so cancelled transfers complete cleanly.
+  const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  while (std::chrono::steady_clock::now() < drain_deadline) {
+    bool any_inflight = false;
+    for (const auto& sess : sessions) {
+      if (sess->InflightTransfers() > 0) {
+        any_inflight = true;
+        break;
+      }
+    }
+    if (!any_inflight) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  if (event_thread_.joinable()) {
+    event_thread_.request_stop();
+    event_thread_.join();
+  }
+
+  sessions.clear();
+  ctx_holder_.reset();
+}
+
+NetworkEndpoint TransportServerUsb2::BoundEndpoint() const {
+  return NetworkEndpoint{.host = "usb", .port = 0U};
+}
+
+void TransportServerUsb2::PollLoop(std::stop_token stop_token) {
+  const uint32_t interval_ms =
+      config_.usb_poll_interval_ms > 0U ? config_.usb_poll_interval_ms : kUsbPollIntervalMs;
+  while (!stop_token.stop_requested() && running_.load(std::memory_order_acquire)) {
+    ScanDevices();
+    const auto wake_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
+    while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < wake_at) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+}
+
+void TransportServerUsb2::EventLoop(std::stop_token stop_token) {
+  auto holder = ctx_holder_;
+  if (holder == nullptr || holder->api == nullptr || holder->ctx == nullptr) {
+    return;
+  }
+  while (!stop_token.stop_requested()) {
+    timeval tv{.tv_sec = 0, .tv_usec = 50000};
+    int completed = 0;
+    (void)holder->api->handle_events_timeout_completed(holder->ctx, &tv, &completed);
+  }
+}
+
+void TransportServerUsb2::ScanDevices() {
+  auto holder = ctx_holder_;
+  if (holder == nullptr || holder->api == nullptr || holder->ctx == nullptr) {
+    return;
+  }
+  const auto* api = holder->api.get();
+  LibusbContext* ctx = holder->ctx;
+
+  LibusbDevice** list = nullptr;
+  const ssize_t count = api->get_device_list(ctx, &list);
+  if (count < 0 || list == nullptr) {
+    return;
+  }
+
+  for (ssize_t i = 0; i < count; ++i) {
+    LibusbDevice* dev = list[i];
+    if (dev == nullptr) {
+      continue;
+    }
+    LibusbDeviceDescriptor desc{};
+    if (api->get_device_descriptor(dev, &desc) != 0) {
+      continue;
+    }
+
+    uint8_t iface_num = 0;
+    if (!MatchesUsbAllowlist(desc.idVendor, desc.idProduct, config_.usb_allowlist, &iface_num)) {
+      continue;
+    }
+
+    const uint16_t port_key = static_cast<uint16_t>(
+        (static_cast<uint16_t>(api->get_bus_number(dev)) << 8U) |
+        static_cast<uint16_t>(api->get_port_number(dev)));
+
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      if (active_sessions_.contains(port_key)) {
+        continue;
+      }
+    }
+
+    LibusbDeviceHandle* handle = nullptr;
+    if (api->open(dev, &handle) != 0 || handle == nullptr) {
+      continue;
+    }
+
+    unsigned char prod_buf[256] = {};
+    int prod_len = 0;
+    if (desc.iProduct != 0U) {
+      prod_len = api->get_string_descriptor_ascii(handle, desc.iProduct, prod_buf,
+                                                  static_cast<int>(sizeof(prod_buf) - 1U));
+    }
+    const std::string prod_str =
+        prod_len > 0 ? std::string(reinterpret_cast<const char*>(prod_buf),
+                                   static_cast<size_t>(prod_len))
+                     : std::string{};
+    if (!MatchesPicoProductString(prod_str)) {
+      api->close(handle);
+      continue;
+    }
+
+    // Critical Linux fix (PIT-USB-01): auto-detach kernel driver before claiming interface.
+    (void)api->set_auto_detach_kernel_driver(handle, 1);
+    if (api->claim_interface(handle, static_cast<int>(iface_num)) != 0) {
+      api->close(handle);
+      continue;
+    }
+
+    uint8_t ep_out = 0;
+    uint8_t ep_in = 0;
+    uint16_t max_pkt = 512U;
+    LibusbConfigDescriptor* cfg = nullptr;
+    if (api->get_active_config_descriptor(dev, &cfg) == 0 && cfg != nullptr) {
+      for (uint8_t idx = 0; idx < cfg->bNumInterfaces; ++idx) {
+        const LibusbInterface& iface = cfg->interface[idx];
+        for (int alt = 0; alt < iface.num_altsetting; ++alt) {
+          const LibusbInterfaceDescriptor& idesc = iface.altsetting[alt];
+          if (idesc.bInterfaceNumber != iface_num) {
+            continue;
+          }
+          for (uint8_t e = 0; e < idesc.bNumEndpoints; ++e) {
+            const LibusbEndpointDescriptor& ep = idesc.endpoint[e];
+            if ((ep.bmAttributes & 0x03U) != kLibusbTransferTypeBulk) {
+              continue;
+            }
+            if ((ep.bEndpointAddress & kLibusbEndpointDirMask) == kLibusbEndpointIn) {
+              if (ep_in == 0U) {
+                ep_in = ep.bEndpointAddress;
+                max_pkt = ep.wMaxPacketSize;
+              }
+            } else if (ep_out == 0U) {
+              ep_out = ep.bEndpointAddress;
+            }
+          }
+        }
+      }
+      api->free_config_descriptor(cfg);
+    }
+
+    if (ep_in == 0U || ep_out == 0U) {
+      (void)api->release_interface(handle, static_cast<int>(iface_num));
+      api->close(handle);
+      continue;
+    }
+
+    auto state = std::make_shared<TransportSessionUsb2::DeviceState>();
+    state->handle = handle;
+    state->port_key = port_key;
+    state->vendor_id = desc.idVendor;
+    state->product_id = desc.idProduct;
+    state->interface_number = iface_num;
+    state->ep_out = ep_out;
+    state->ep_in = ep_in;
+    state->max_packet_size = max_pkt;
+    state->product_string = prod_str;
+
+    TransportSessionConfig sess_cfg{};
+    sess_cfg.type = TransportType::kUsb;
+    sess_cfg.framing = config_.session_framing;
+
+    // Owning aliasing shared_ptr + ctx_holder keep libusb_context & libusb-1.0.so.0 alive
+    // until every session closes its device handle, even if a session outlives the server.
+    std::shared_ptr<const LibusbApi> api_view = loader_.SharedApi();
+    std::weak_ptr<TransportServerUsb2> weak_srv = shared_from_this();
+    auto session = std::make_shared<TransportSessionUsb2>(
+        std::move(api_view), holder, std::move(state), sess_cfg, [weak_srv](uint16_t key) {
+          if (auto srv = weak_srv.lock()) {
+            srv->OnSessionRemoved(key);
+          }
+        });
+
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      active_sessions_[port_key] = session;
+    }
+
+    std::shared_ptr<ITransportServerObserver> obs;
+    {
+      std::lock_guard<std::mutex> lock(observer_mutex_);
+      obs = observer_.lock();
+    }
+    if (obs != nullptr) {
+      obs->OnSessionAccepted(std::move(session));
+    } else {
+      session->Close();
+    }
+  }
+
+  api->free_device_list(list, 1);
+}
+
+void TransportServerUsb2::OnSessionRemoved(uint16_t port_key) {
+  std::lock_guard<std::mutex> lock(sessions_mutex_);
+  active_sessions_.erase(port_key);
+}
+
+}  // namespace openpico::base

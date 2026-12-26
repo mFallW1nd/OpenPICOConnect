@@ -1,0 +1,59 @@
+# Build outputs
+/build/
+/out/
+/cmake-build-*/
+compile_commands.json
+
+# FetchContent / package caches
+/_deps/
+/vcpkg_installed/
+/node_modules/
+/ui/node_modules/
+/ui/dist/
+
+# Reverse-engineering & proprietary artifacts (NEVER commit)
+*.dmg
+*.pkg
+*.asar
+*.dylib
+*.node
+*.zword
+.zword/
+*.bndb
+*.i64
+*.idb
+extracted_dmg/
+
+# Packaging outputs
+*.deb
+*.tar.gz
+*.rpm
+*.AppImage
+
+# C/C++ build artifacts
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.d
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+
+# IDE / editor / OS files
+.vscode/
+.idea/
+.cache/
+.clangd/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Local runtime logs & configs
+*.log
+/tmp/

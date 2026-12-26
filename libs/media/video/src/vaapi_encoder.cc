@@ -1,0 +1,806 @@
+#include "openpico/media/video/video_encoder.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#if defined(OPENPICO_HAS_VAAPI)
+#include <va/va.h>
+#include <va/va_drm.h>
+#include <va/va_drmcommon.h>
+#include <va/va_enc_h264.h>
+#include <va/va_enc_hevc.h>
+#endif
+
+#include "bitstream_builders.h"
+#include "openpico/base/time_util.h"
+#include "openpico/common/error_codes.h"
+#include "openpico/media/video/bitstream_parser.h"
+#include "openpico/media/video/encoder_probe.h"
+
+namespace openpico::media::video {
+
+namespace {
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool kSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr bool kSanitizerBuild = true;
+#else
+constexpr bool kSanitizerBuild = false;
+#endif
+#else
+constexpr bool kSanitizerBuild = false;
+#endif
+
+#if defined(OPENPICO_HAS_VAAPI)
+
+std::string ResolveVaapiRenderNode(const std::string& preferred_node) {
+  if (!preferred_node.empty()) return preferred_node;
+  const auto caps = ProbeSystemEncoders();
+  for (const auto& cap : caps) {
+    if (cap.backend == EncoderBackendType::kVaapi && !cap.render_node.empty()) {
+      return cap.render_node;
+    }
+  }
+  return {};
+}
+
+class VaapiEncoder final : public IVideoEncoder {
+ public:
+  VaapiEncoder() = default;
+  ~VaapiEncoder() override { Shutdown(); }
+
+  EncoderBackendType BackendType() const noexcept override { return EncoderBackendType::kVaapi; }
+  std::string DeviceName() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return device_name_;
+  }
+
+  common::Result Initialize(const VideoEncoderParams& params) override {
+    if (kSanitizerBuild) {
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+    if (params.width < 16U || params.height < 16U || params.fps == 0U) {
+      return common::errors::service::kInvalidParam.ToResult();
+    }
+    if (params.codec != common::VideoCodecType::kH264 &&
+        params.codec != common::VideoCodecType::kH265) {
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    const bool ten_bit = (params.bit_depth == common::VideoBitDepth::k10Bit);
+    if (params.codec == common::VideoCodecType::kH264 && ten_bit) {
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    const std::string node = ResolveVaapiRenderNode(params.render_node);
+    if (node.empty()) {
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    ShutdownLocked();
+
+    drm_fd_ = open(node.c_str(), O_RDWR | O_CLOEXEC);
+    if (drm_fd_ < 0) {
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    dpy_ = vaGetDisplayDRM(drm_fd_);
+    if (dpy_ == nullptr) {
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    int maj = 0;
+    int min = 0;
+    if (vaInitialize(dpy_, &maj, &min) != VA_STATUS_SUCCESS) {
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    const char* vendor = vaQueryVendorString(dpy_);
+    device_name_ =
+        (vendor != nullptr && vendor[0] != '\0') ? std::string(vendor) : ("VA-API " + node);
+
+    VAProfile profile = VAProfileNone;
+    uint32_t rt_format = VA_RT_FORMAT_YUV420;
+    if (params.codec == common::VideoCodecType::kH264) {
+      profile = VAProfileH264High;
+    } else {
+      profile = ten_bit ? VAProfileHEVCMain10 : VAProfileHEVCMain;
+      rt_format = ten_bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    }
+
+    VAEntrypoint ep = VAEntrypointEncSlice;
+    const int max_eps = vaMaxNumEntrypoints(dpy_);
+    if (max_eps > 0) {
+      std::vector<VAEntrypoint> eps(static_cast<size_t>(max_eps));
+      int n_eps = 0;
+      if (vaQueryConfigEntrypoints(dpy_, profile, eps.data(), &n_eps) == VA_STATUS_SUCCESS) {
+        bool found_slice = false;
+        bool found_lp = false;
+        for (int i = 0; i < n_eps; ++i) {
+          if (eps[static_cast<size_t>(i)] == VAEntrypointEncSlice) found_slice = true;
+          if (eps[static_cast<size_t>(i)] == VAEntrypointEncSliceLP) found_lp = true;
+        }
+        if (!found_slice && found_lp) {
+          ep = VAEntrypointEncSliceLP;
+        } else if (!found_slice && !found_lp) {
+          ShutdownLocked();
+          return common::errors::engine::kNotSupported.ToResult();
+        }
+      }
+    }
+
+    VAConfigAttrib attrs[2] = {
+        {VAConfigAttribRTFormat, rt_format},
+        {VAConfigAttribRateControl, VA_RC_CBR},
+    };
+    if (vaCreateConfig(dpy_, profile, ep, attrs, 2, &config_id_) != VA_STATUS_SUCCESS) {
+      ShutdownLocked();
+      return common::errors::engine::kNotSupported.ToResult();
+    }
+
+    // 3 surfaces: [0] CPU upload input, [1..2] ping-pong reconstructed reference frames.
+    if (vaCreateSurfaces(dpy_, rt_format, params.width, params.height, surfaces_.data(),
+                         static_cast<unsigned int>(surfaces_.size()), nullptr,
+                         0U) != VA_STATUS_SUCCESS) {
+      ShutdownLocked();
+      return common::errors::engine::kMemoryError.ToResult();
+    }
+
+    if (vaCreateContext(dpy_, config_id_, static_cast<int>(params.width),
+                        static_cast<int>(params.height), VA_PROGRESSIVE, surfaces_.data(),
+                        static_cast<int>(surfaces_.size()), &context_id_) != VA_STATUS_SUCCESS) {
+      ShutdownLocked();
+      return common::errors::engine::kInvalidEncoder.ToResult();
+    }
+
+    const unsigned int coded_size =
+        std::max<unsigned int>(params.width * params.height * 2U, 262144U);
+    if (vaCreateBuffer(dpy_, context_id_, VAEncCodedBufferType, coded_size, 1U, nullptr,
+                       &coded_buf_) != VA_STATUS_SUCCESS) {
+      ShutdownLocked();
+      return common::errors::engine::kMemoryError.ToResult();
+    }
+
+    params_ = params;
+    rt_format_ = rt_format;
+    target_kbps_ = std::max(100U, params.target_kbps);
+    max_kbps_ = params.EffectiveMaxKbps();
+    bitrate_dirty_ = true;
+    frame_counter_ = 0U;
+    gop_frame_num_ = 0U;
+    recon_idx_ = 0U;
+    has_ref_ = false;
+    keyframe_requested_.store(true, std::memory_order_release);
+    initialized_ = true;
+    return common::Result::Ok();
+  }
+
+  std::expected<EncodedVideoFrame, common::Result> Encode(const RawVideoSurface& input,
+                                                          bool force_idr) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || dpy_ == nullptr) {
+      return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+    }
+
+    const int64_t start_ms = base::TimestampMs();
+    VASurfaceID input_surf = surfaces_[0];
+    VASurfaceID imported_dmabuf_surf = VA_INVALID_SURFACE;
+
+    if (input.storage == RawVideoSurface::Storage::kDmaBufFd) {
+      if (input.dma_buf_fd < 0) {
+        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+      }
+      if ((input.width != 0U && input.width != params_.width) ||
+          (input.height != 0U && input.height != params_.height)) {
+        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+      }
+      imported_dmabuf_surf = ImportDmaBufSurface(input);
+      if (imported_dmabuf_surf == VA_INVALID_SURFACE) {
+        return std::unexpected(common::errors::engine::kMemoryError.ToResult());
+      }
+      input_surf = imported_dmabuf_surf;
+    } else {
+      const common::Result upload_res = UploadCpuSurface(input, input_surf);
+      if (!upload_res.ok()) {
+        return std::unexpected(upload_res);
+      }
+    }
+
+    const bool req_kf = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
+    const bool gop_due =
+        (params_.gop_frames > 0U) && ((frame_counter_ % params_.gop_frames) == 0U);
+    const bool emit_idr = force_idr || (frame_counter_ == 0U) || !has_ref_ || gop_due || req_kf;
+
+    const VASurfaceID curr_recon = surfaces_[1U + recon_idx_];
+    const VASurfaceID prev_recon = surfaces_[1U + (recon_idx_ ^ 1U)];
+
+    std::vector<VABufferID> bufs;
+    if (bitrate_dirty_ || emit_idr) {
+      AddRateControlAndFpsBuffers(bufs);
+      bitrate_dirty_ = false;
+    }
+
+    if (params_.codec == common::VideoCodecType::kH264) {
+      if (!BuildH264Buffers(emit_idr, curr_recon, prev_recon, bufs)) {
+        DestroyBuffers(bufs);
+        if (imported_dmabuf_surf != VA_INVALID_SURFACE) {
+          vaDestroySurfaces(dpy_, &imported_dmabuf_surf, 1);
+        }
+        return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+      }
+    } else {
+      if (!BuildHevcBuffers(emit_idr, curr_recon, prev_recon, bufs)) {
+        DestroyBuffers(bufs);
+        if (imported_dmabuf_surf != VA_INVALID_SURFACE) {
+          vaDestroySurfaces(dpy_, &imported_dmabuf_surf, 1);
+        }
+        return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+      }
+    }
+
+    VAStatus st = vaBeginPicture(dpy_, context_id_, input_surf);
+    if (st == VA_STATUS_SUCCESS) {
+      st = vaRenderPicture(dpy_, context_id_, bufs.data(), static_cast<int>(bufs.size()));
+    }
+    if (st == VA_STATUS_SUCCESS) {
+      st = vaEndPicture(dpy_, context_id_);
+    }
+    if (st == VA_STATUS_SUCCESS) {
+      st = vaSyncSurface(dpy_, input_surf);
+    }
+    DestroyBuffers(bufs);
+    if (imported_dmabuf_surf != VA_INVALID_SURFACE) {
+      vaDestroySurfaces(dpy_, &imported_dmabuf_surf, 1);
+    }
+    if (st != VA_STATUS_SUCCESS) {
+      return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+    }
+
+    VACodedBufferSegment* seg = nullptr;
+    if (vaMapBuffer(dpy_, coded_buf_, reinterpret_cast<void**>(&seg)) != VA_STATUS_SUCCESS ||
+        seg == nullptr) {
+      return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+    }
+
+    std::vector<std::byte> hw_bytes;
+    for (VACodedBufferSegment* cur = seg; cur != nullptr;
+         cur = static_cast<VACodedBufferSegment*>(cur->next)) {
+      if (cur->buf != nullptr && cur->size > 0U) {
+        const auto* src = static_cast<const std::byte*>(cur->buf);
+        hw_bytes.insert(hw_bytes.end(), src, src + cur->size);
+      }
+    }
+    vaUnmapBuffer(dpy_, coded_buf_);
+
+    if (hw_bytes.empty()) {
+      return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
+    }
+
+    // Ensure valid Annex-B slice NAL header byte on Mesa drivers that emit a 0x00 placeholder
+    // when packed slice headers are omitted, and prepend inline parameter sets on keyframes.
+    if (params_.codec == common::VideoCodecType::kH264 && hw_bytes.size() >= 5U &&
+        std::memcmp(hw_bytes.data(), kAnnexBStartCode4.data(), 4U) == 0 &&
+        static_cast<uint8_t>(hw_bytes[4]) == 0x00U) {
+      hw_bytes[4] = emit_idr ? std::byte{0x65} : std::byte{0x41};
+    }
+
+    std::vector<std::byte> bitstream;
+    if (emit_idr && !IsClosedRandomAccessPoint(params_.codec, hw_bytes)) {
+      const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
+      std::vector<std::byte> param_sets =
+          (params_.codec == common::VideoCodecType::kH264)
+              ? detail::BuildH264SpsPps(params_.width, params_.height, params_.fps,
+                                        params_.full_range)
+              : detail::BuildHevcVpsSpsPps(params_.width, params_.height, ten_bit,
+                                           params_.full_range);
+      bitstream.reserve(param_sets.size() + hw_bytes.size());
+      bitstream.insert(bitstream.end(), param_sets.begin(), param_sets.end());
+      bitstream.insert(bitstream.end(), hw_bytes.begin(), hw_bytes.end());
+    } else {
+      bitstream = std::move(hw_bytes);
+    }
+
+    const int64_t finish_ms = base::TimestampMs();
+    ++frame_counter_;
+    gop_frame_num_ = emit_idr ? 1U : (gop_frame_num_ + 1U);
+    recon_idx_ ^= 1U;
+    has_ref_ = true;
+
+    EncodedVideoFrame out{};
+    out.frame_index = input.frame_index;
+    out.encode_start_ms = start_ms;
+    out.encode_finish_ms = finish_ms;
+    out.is_keyframe = IsKeyFrame(params_.codec, bitstream);
+    out.is_closed_rap = IsClosedRandomAccessPoint(params_.codec, bitstream);
+    out.full_range_flag = ParseVideoFullRange(params_.codec, bitstream);
+    out.bitstream = std::move(bitstream);
+    return out;
+  }
+
+  void RequestKeyframe() override { keyframe_requested_.store(true, std::memory_order_release); }
+
+  common::Result UpdateBitrate(uint32_t target_kbps, uint32_t max_kbps) override {
+    if (target_kbps == 0U) {
+      return common::errors::service::kInvalidParam.ToResult();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_) {
+      return common::errors::engine::kInvalidEncoder.ToResult();
+    }
+    target_kbps_ = target_kbps;
+    max_kbps_ = (max_kbps > 0U) ? max_kbps : (target_kbps * 120U) / 100U;
+    bitrate_dirty_ = true;
+    return common::Result::Ok();
+  }
+
+  void Shutdown() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ShutdownLocked();
+  }
+
+ private:
+  VASurfaceID ImportDmaBufSurface(const RawVideoSurface& input) {
+    const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
+    const uint32_t default_fourcc = ten_bit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+    const uint32_t fourcc = (input.drm_fourcc != 0U) ? input.drm_fourcc : default_fourcc;
+    const bool is_packed_rgb = (fourcc == VA_FOURCC_BGRA) || (fourcc == VA_FOURCC_BGRX) ||
+                               (fourcc == VA_FOURCC_RGBA) || (fourcc == VA_FOURCC_RGBX) ||
+                               (fourcc == VA_FOURCC_ARGB) || (fourcc == VA_FOURCC_XRGB);
+    const bool is_p010 = (fourcc == VA_FOURCC_P010);
+
+    VADRMPRIMESurfaceDescriptor desc{};
+    desc.fourcc = fourcc;
+    desc.width = params_.width;
+    desc.height = params_.height;
+    desc.num_objects = 1U;
+    desc.objects[0].fd = input.dma_buf_fd;
+    desc.objects[0].drm_format_modifier = input.drm_modifier;
+    desc.num_layers = 1U;
+    desc.layers[0].drm_format = fourcc;
+
+    if (is_packed_rgb) {
+      const uint32_t min_pitch = params_.width * 4U;
+      const uint32_t pitch0 = (input.stride[0] >= min_pitch) ? input.stride[0] : min_pitch;
+      desc.layers[0].num_planes = 1U;
+      desc.layers[0].object_index[0] = 0U;
+      desc.layers[0].offset[0] = 0U;
+      desc.layers[0].pitch[0] = pitch0;
+      desc.objects[0].size = pitch0 * params_.height;
+    } else {
+      const uint32_t min_pitch = params_.width * (is_p010 ? 2U : 1U);
+      const uint32_t pitch0 = (input.stride[0] >= min_pitch) ? input.stride[0] : min_pitch;
+      const uint32_t pitch1 = (input.stride[1] >= min_pitch) ? input.stride[1] : pitch0;
+      const uint32_t offset1 = pitch0 * params_.height;
+      const uint32_t chroma_rows = (params_.height + 1U) / 2U;
+      desc.layers[0].num_planes = 2U;
+      desc.layers[0].object_index[0] = 0U;
+      desc.layers[0].object_index[1] = 0U;
+      desc.layers[0].offset[0] = 0U;
+      desc.layers[0].pitch[0] = pitch0;
+      desc.layers[0].offset[1] = offset1;
+      desc.layers[0].pitch[1] = pitch1;
+      desc.objects[0].size = offset1 + pitch1 * chroma_rows;
+    }
+
+    VASurfaceAttrib attribs[2]{};
+    attribs[0].type = VASurfaceAttribMemoryType;
+    attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    attribs[0].value.type = VAGenericValueTypeInteger;
+    attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+    attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
+    attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    attribs[1].value.type = VAGenericValueTypePointer;
+    attribs[1].value.value.p = &desc;
+
+    VASurfaceID surf = VA_INVALID_SURFACE;
+    const uint32_t import_rt = is_packed_rgb ? VA_RT_FORMAT_RGB32 : rt_format_;
+    if (vaCreateSurfaces(dpy_, import_rt, params_.width, params_.height, &surf, 1U, attribs, 2U) !=
+        VA_STATUS_SUCCESS) {
+      return VA_INVALID_SURFACE;
+    }
+    return surf;
+  }
+
+  common::Result UploadCpuSurface(const RawVideoSurface& input, VASurfaceID surf) {
+    if (input.plane_data[0] != nullptr) {
+      if (input.width != params_.width || input.height != params_.height) {
+        return common::errors::service::kInvalidParam.ToResult();
+      }
+      const uint32_t min_stride0 =
+          (input.storage == RawVideoSurface::Storage::kCpuBgra)
+              ? (params_.width * 4U)
+              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (params_.width * 2U)
+                                                                       : params_.width);
+      if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
+        return common::errors::service::kInvalidParam.ToResult();
+      }
+      if (input.plane_data[1] != nullptr && input.stride[1] != 0U &&
+          input.stride[1] < min_stride0) {
+        return common::errors::service::kInvalidParam.ToResult();
+      }
+    }
+
+    VAImage img{};
+    if (vaDeriveImage(dpy_, surf, &img) != VA_STATUS_SUCCESS) {
+      return common::errors::engine::kMemoryError.ToResult();
+    }
+    void* mapped = nullptr;
+    if (vaMapBuffer(dpy_, img.buf, &mapped) != VA_STATUS_SUCCESS || mapped == nullptr) {
+      vaDestroyImage(dpy_, img.image_id);
+      return common::errors::engine::kMemoryError.ToResult();
+    }
+
+    auto* base = static_cast<uint8_t*>(mapped);
+    uint8_t* dst_y = base + img.offsets[0];
+    uint8_t* dst_uv = base + img.offsets[1];
+    const uint32_t y_pitch = img.pitches[0];
+    const uint32_t uv_pitch = img.pitches[1];
+    const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
+
+    if (input.storage == RawVideoSurface::Storage::kCpuBgra && input.plane_data[0] != nullptr) {
+      if (ten_bit) {
+        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], params_.width,
+                                  params_.height, dst_y, y_pitch, dst_uv, uv_pitch,
+                                  params_.full_range);
+      } else {
+        detail::ConvertBgraToNv12(input.plane_data[0], input.stride[0], params_.width,
+                                  params_.height, dst_y, y_pitch, dst_uv, uv_pitch,
+                                  params_.full_range);
+      }
+    } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
+               input.plane_data[0] != nullptr) {
+      const uint32_t sy = (input.stride[0] >= params_.width) ? input.stride[0] : params_.width;
+      for (uint32_t r = 0U; r < params_.height; ++r) {
+        std::memcpy(dst_y + static_cast<size_t>(r) * y_pitch,
+                    input.plane_data[0] + static_cast<size_t>(r) * sy, params_.width);
+      }
+      if (input.plane_data[1] != nullptr) {
+        const uint32_t suv = (input.stride[1] >= params_.width) ? input.stride[1] : params_.width;
+        for (uint32_t r = 0U; r < params_.height / 2U; ++r) {
+          std::memcpy(dst_uv + static_cast<size_t>(r) * uv_pitch,
+                      input.plane_data[1] + static_cast<size_t>(r) * suv, params_.width);
+        }
+      }
+    } else if (input.storage == RawVideoSurface::Storage::kCpuP010 && ten_bit &&
+               input.plane_data[0] != nullptr) {
+      const uint32_t rb = params_.width * 2U;
+      const uint32_t sy = (input.stride[0] >= rb) ? input.stride[0] : rb;
+      for (uint32_t r = 0U; r < params_.height; ++r) {
+        std::memcpy(dst_y + static_cast<size_t>(r) * y_pitch,
+                    input.plane_data[0] + static_cast<size_t>(r) * sy, rb);
+      }
+      if (input.plane_data[1] != nullptr) {
+        const uint32_t suv = (input.stride[1] >= rb) ? input.stride[1] : rb;
+        for (uint32_t r = 0U; r < params_.height / 2U; ++r) {
+          std::memcpy(dst_uv + static_cast<size_t>(r) * uv_pitch,
+                      input.plane_data[1] + static_cast<size_t>(r) * suv, rb);
+        }
+      }
+    } else {
+      std::memset(base, 128, img.data_size);
+    }
+
+    vaUnmapBuffer(dpy_, img.buf);
+    vaDestroyImage(dpy_, img.image_id);
+    return common::Result::Ok();
+  }
+
+  void AddRateControlAndFpsBuffers(std::vector<VABufferID>& bufs) {
+    {
+      std::vector<uint8_t> raw(sizeof(VAEncMiscParameterBuffer) +
+                               sizeof(VAEncMiscParameterRateControl),
+                               0U);
+      auto* hdr = reinterpret_cast<VAEncMiscParameterBuffer*>(raw.data());
+      hdr->type = VAEncMiscParameterTypeRateControl;
+      VAEncMiscParameterRateControl rc{};
+      const uint64_t denom_kbps = std::max<uint64_t>(1ULL, std::max(target_kbps_, max_kbps_));
+      const uint64_t max_bps_u64 =
+          std::min<uint64_t>(denom_kbps * 1000ULL, static_cast<uint64_t>(UINT32_MAX));
+      rc.bits_per_second = static_cast<uint32_t>(max_bps_u64);
+      const uint64_t pct = (static_cast<uint64_t>(target_kbps_) * 100ULL) / denom_kbps;
+      rc.target_percentage = static_cast<uint32_t>(std::clamp<uint64_t>(pct, 10ULL, 100ULL));
+      rc.window_size = 1000U;
+      rc.initial_qp = 26U;
+      rc.rc_flags.bits.disable_bit_stuffing = 1U;
+      rc.rc_flags.bits.disable_frame_skip = 1U;
+      std::memcpy(hdr->data, &rc, sizeof(rc));
+      VABufferID rc_id = VA_INVALID_ID;
+      if (vaCreateBuffer(dpy_, context_id_, VAEncMiscParameterBufferType,
+                         static_cast<unsigned int>(raw.size()), 1U, raw.data(),
+                         &rc_id) == VA_STATUS_SUCCESS) {
+        bufs.push_back(rc_id);
+      }
+    }
+
+    {
+      std::vector<uint8_t> raw(sizeof(VAEncMiscParameterBuffer) +
+                               sizeof(VAEncMiscParameterFrameRate),
+                               0U);
+      auto* hdr = reinterpret_cast<VAEncMiscParameterBuffer*>(raw.data());
+      hdr->type = VAEncMiscParameterTypeFrameRate;
+      VAEncMiscParameterFrameRate fps{};
+      fps.framerate = params_.fps;
+      std::memcpy(hdr->data, &fps, sizeof(fps));
+      VABufferID fps_id = VA_INVALID_ID;
+      if (vaCreateBuffer(dpy_, context_id_, VAEncMiscParameterBufferType,
+                         static_cast<unsigned int>(raw.size()), 1U, raw.data(),
+                         &fps_id) == VA_STATUS_SUCCESS) {
+        bufs.push_back(fps_id);
+      }
+    }
+  }
+
+  bool BuildH264Buffers(bool emit_idr, VASurfaceID curr_recon, VASurfaceID prev_recon,
+                        std::vector<VABufferID>& bufs) {
+    const uint32_t mb_w = (params_.width + 15U) / 16U;
+    const uint32_t mb_h = (params_.height + 15U) / 16U;
+    const uint32_t gop = (params_.gop_frames > 0U) ? params_.gop_frames : 300U;
+
+    if (emit_idr) {
+      VAEncSequenceParameterBufferH264 seq{};
+      seq.level_idc = 41U;
+      seq.intra_period = gop;
+      seq.intra_idr_period = gop;
+      seq.ip_period = 1U;  // Zero B-frames!
+      seq.bits_per_second = target_kbps_ * 1000U;
+      seq.max_num_ref_frames = 1U;
+      seq.picture_width_in_mbs = static_cast<uint16_t>(mb_w);
+      seq.picture_height_in_mbs = static_cast<uint16_t>(mb_h);
+      seq.seq_fields.bits.chroma_format_idc = 1U;
+      seq.seq_fields.bits.frame_mbs_only_flag = 1U;
+      seq.seq_fields.bits.direct_8x8_inference_flag = 1U;
+      seq.seq_fields.bits.log2_max_frame_num_minus4 = 0U;
+      seq.seq_fields.bits.pic_order_cnt_type = 0U;
+      seq.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 = 2U;
+      seq.vui_parameters_present_flag = 1U;
+      seq.vui_fields.bits.timing_info_present_flag = 1U;
+      seq.vui_fields.bits.fixed_frame_rate_flag = 1U;
+      seq.num_units_in_tick = 1U;
+      seq.time_scale = params_.fps * 2U;
+
+      VABufferID seq_id = VA_INVALID_ID;
+      if (vaCreateBuffer(dpy_, context_id_, VAEncSequenceParameterBufferType, sizeof(seq), 1U, &seq,
+                         &seq_id) != VA_STATUS_SUCCESS) {
+        return false;
+      }
+      bufs.push_back(seq_id);
+    }
+
+    const uint32_t cur_gop_num = emit_idr ? 0U : gop_frame_num_;
+    VAEncPictureParameterBufferH264 pic{};
+    pic.CurrPic.picture_id = curr_recon;
+    pic.CurrPic.frame_idx = cur_gop_num & 15U;
+    pic.CurrPic.TopFieldOrderCnt = static_cast<int32_t>((cur_gop_num & 31U) * 2U);
+    pic.CurrPic.BottomFieldOrderCnt = pic.CurrPic.TopFieldOrderCnt;
+    for (int i = 0; i < 16; ++i) pic.ReferenceFrames[i].picture_id = VA_INVALID_SURFACE;
+    if (!emit_idr) {
+      const uint32_t ref_gop_num = (cur_gop_num > 0U) ? (cur_gop_num - 1U) : 0U;
+      pic.ReferenceFrames[0].picture_id = prev_recon;
+      pic.ReferenceFrames[0].flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+      pic.ReferenceFrames[0].frame_idx = ref_gop_num & 15U;
+      pic.ReferenceFrames[0].TopFieldOrderCnt = static_cast<int32_t>((ref_gop_num & 31U) * 2U);
+      pic.ReferenceFrames[0].BottomFieldOrderCnt = pic.ReferenceFrames[0].TopFieldOrderCnt;
+    }
+    pic.coded_buf = coded_buf_;
+    pic.frame_num = cur_gop_num & 15U;
+    pic.pic_init_qp = 26U;
+    pic.pic_fields.bits.idr_pic_flag = emit_idr ? 1U : 0U;
+    pic.pic_fields.bits.reference_pic_flag = 1U;
+    pic.pic_fields.bits.entropy_coding_mode_flag = 1U;
+    pic.pic_fields.bits.transform_8x8_mode_flag = 1U;
+    pic.pic_fields.bits.deblocking_filter_control_present_flag = 1U;
+
+    VABufferID pic_id = VA_INVALID_ID;
+    if (vaCreateBuffer(dpy_, context_id_, VAEncPictureParameterBufferType, sizeof(pic), 1U, &pic,
+                       &pic_id) != VA_STATUS_SUCCESS) {
+      return false;
+    }
+    bufs.push_back(pic_id);
+
+    VAEncSliceParameterBufferH264 slc{};
+    slc.macroblock_address = 0U;
+    slc.num_macroblocks = mb_w * mb_h;
+    slc.slice_type = emit_idr ? 2U : 0U;  // 2=I, 0=P
+    slc.idr_pic_id = static_cast<uint16_t>(idr_counter_ & 0xFFFFU);
+    if (emit_idr) ++idr_counter_;
+    for (int i = 0; i < 32; ++i) {
+      slc.RefPicList0[i].picture_id = VA_INVALID_SURFACE;
+      slc.RefPicList1[i].picture_id = VA_INVALID_SURFACE;
+    }
+    if (!emit_idr) {
+      slc.RefPicList0[0] = pic.ReferenceFrames[0];
+    }
+
+    VABufferID slc_id = VA_INVALID_ID;
+    if (vaCreateBuffer(dpy_, context_id_, VAEncSliceParameterBufferType, sizeof(slc), 1U, &slc,
+                       &slc_id) != VA_STATUS_SUCCESS) {
+      return false;
+    }
+    bufs.push_back(slc_id);
+    return true;
+  }
+
+  bool BuildHevcBuffers(bool emit_idr, VASurfaceID curr_recon, VASurfaceID prev_recon,
+                        std::vector<VABufferID>& bufs) {
+    const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
+    const uint32_t gop = (params_.gop_frames > 0U) ? params_.gop_frames : 300U;
+    const uint32_t ctu_w = (params_.width + 63U) / 64U;
+    const uint32_t ctu_h = (params_.height + 63U) / 64U;
+
+    if (emit_idr) {
+      VAEncSequenceParameterBufferHEVC seq{};
+      seq.general_profile_idc = ten_bit ? 2U : 1U;
+      seq.general_level_idc = 120U;
+      seq.intra_period = gop;
+      seq.intra_idr_period = gop;
+      seq.ip_period = 1U;  // Zero B-frames!
+      seq.bits_per_second = target_kbps_ * 1000U;
+      seq.pic_width_in_luma_samples = static_cast<uint16_t>(params_.width);
+      seq.pic_height_in_luma_samples = static_cast<uint16_t>(params_.height);
+      seq.seq_fields.bits.chroma_format_idc = 1U;
+      seq.seq_fields.bits.bit_depth_luma_minus8 = ten_bit ? 2U : 0U;
+      seq.seq_fields.bits.bit_depth_chroma_minus8 = ten_bit ? 2U : 0U;
+      seq.seq_fields.bits.strong_intra_smoothing_enabled_flag = 1U;
+      seq.seq_fields.bits.sample_adaptive_offset_enabled_flag = 1U;
+      seq.log2_min_luma_coding_block_size_minus3 = 0U;
+      seq.log2_diff_max_min_luma_coding_block_size = 3U;
+      seq.log2_min_transform_block_size_minus2 = 0U;
+      seq.log2_diff_max_min_transform_block_size = 3U;
+      seq.max_transform_hierarchy_depth_inter = 2U;
+      seq.max_transform_hierarchy_depth_intra = 2U;
+
+      VABufferID seq_id = VA_INVALID_ID;
+      if (vaCreateBuffer(dpy_, context_id_, VAEncSequenceParameterBufferType, sizeof(seq), 1U, &seq,
+                         &seq_id) != VA_STATUS_SUCCESS) {
+        return false;
+      }
+      bufs.push_back(seq_id);
+    }
+
+    const uint32_t cur_gop_num = emit_idr ? 0U : gop_frame_num_;
+    VAEncPictureParameterBufferHEVC pic{};
+    pic.decoded_curr_pic.picture_id = curr_recon;
+    pic.decoded_curr_pic.pic_order_cnt = static_cast<int32_t>(cur_gop_num & 255U);
+    for (int i = 0; i < 15; ++i) pic.reference_frames[i].picture_id = VA_INVALID_SURFACE;
+    if (!emit_idr) {
+      const uint32_t ref_gop_num = (cur_gop_num > 0U) ? (cur_gop_num - 1U) : 0U;
+      pic.reference_frames[0].picture_id = prev_recon;
+      pic.reference_frames[0].pic_order_cnt = static_cast<int32_t>(ref_gop_num & 255U);
+      pic.reference_frames[0].flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+    }
+    pic.coded_buf = coded_buf_;
+    // IDR_W_RADL (19) on keyframes (NEVER CRA 21!), TRAIL_R (1) on P-frames.
+    pic.nal_unit_type = emit_idr ? 19U : 1U;
+    pic.pic_init_qp = 26U;
+    pic.pic_fields.bits.idr_pic_flag = emit_idr ? 1U : 0U;
+    pic.pic_fields.bits.coding_type = emit_idr ? 1U : 2U;  // 1=I, 2=P
+    pic.pic_fields.bits.reference_pic_flag = 1U;
+
+    VABufferID pic_id = VA_INVALID_ID;
+    if (vaCreateBuffer(dpy_, context_id_, VAEncPictureParameterBufferType, sizeof(pic), 1U, &pic,
+                       &pic_id) != VA_STATUS_SUCCESS) {
+      return false;
+    }
+    bufs.push_back(pic_id);
+
+    VAEncSliceParameterBufferHEVC slc{};
+    slc.slice_segment_address = 0U;
+    slc.num_ctu_in_slice = ctu_w * ctu_h;
+    slc.slice_type = emit_idr ? 2U : 1U;  // 2=I, 1=P
+    slc.slice_fields.bits.last_slice_of_pic_flag = 1U;
+    for (int i = 0; i < 15; ++i) {
+      slc.ref_pic_list0[i].picture_id = VA_INVALID_SURFACE;
+      slc.ref_pic_list1[i].picture_id = VA_INVALID_SURFACE;
+    }
+    if (!emit_idr) {
+      slc.ref_pic_list0[0] = pic.reference_frames[0];
+    }
+
+    VABufferID slc_id = VA_INVALID_ID;
+    if (vaCreateBuffer(dpy_, context_id_, VAEncSliceParameterBufferType, sizeof(slc), 1U, &slc,
+                       &slc_id) != VA_STATUS_SUCCESS) {
+      return false;
+    }
+    bufs.push_back(slc_id);
+    return true;
+  }
+
+  void DestroyBuffers(const std::vector<VABufferID>& bufs) noexcept {
+    for (VABufferID id : bufs) {
+      if (id != VA_INVALID_ID) vaDestroyBuffer(dpy_, id);
+    }
+  }
+
+  void ShutdownLocked() noexcept {
+    if (dpy_ != nullptr) {
+      if (coded_buf_ != VA_INVALID_ID) {
+        vaDestroyBuffer(dpy_, coded_buf_);
+        coded_buf_ = VA_INVALID_ID;
+      }
+      if (context_id_ != VA_INVALID_ID) {
+        vaDestroyContext(dpy_, context_id_);
+        context_id_ = VA_INVALID_ID;
+      }
+      if (surfaces_[0] != VA_INVALID_SURFACE) {
+        vaDestroySurfaces(dpy_, surfaces_.data(), static_cast<int>(surfaces_.size()));
+        surfaces_.fill(VA_INVALID_SURFACE);
+      }
+      if (config_id_ != VA_INVALID_ID) {
+        vaDestroyConfig(dpy_, config_id_);
+        config_id_ = VA_INVALID_ID;
+      }
+      vaTerminate(dpy_);
+      dpy_ = nullptr;
+    }
+    if (drm_fd_ >= 0) {
+      close(drm_fd_);
+      drm_fd_ = -1;
+    }
+    initialized_ = false;
+  }
+
+  mutable std::mutex mutex_;
+  VideoEncoderParams params_{};
+  std::string device_name_ = "VA-API";
+  int drm_fd_ = -1;
+  VADisplay dpy_ = nullptr;
+  VAConfigID config_id_ = VA_INVALID_ID;
+  VAContextID context_id_ = VA_INVALID_ID;
+  VABufferID coded_buf_ = VA_INVALID_ID;
+  std::array<VASurfaceID, 3> surfaces_{
+      VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
+  uint32_t rt_format_ = VA_RT_FORMAT_YUV420;
+  uint32_t target_kbps_ = 60000U;
+  uint32_t max_kbps_ = 72000U;
+  bool bitrate_dirty_ = true;
+  uint32_t frame_counter_ = 0U;
+  uint32_t gop_frame_num_ = 0U;
+  uint32_t idr_counter_ = 0U;
+  uint32_t recon_idx_ = 0U;
+  bool has_ref_ = false;
+  std::atomic<bool> keyframe_requested_{false};
+  bool initialized_ = false;
+};
+
+#else
+
+class VaapiEncoder final : public IVideoEncoder {
+ public:
+  EncoderBackendType BackendType() const noexcept override { return EncoderBackendType::kVaapi; }
+  std::string DeviceName() const override { return "VA-API (disabled at build)"; }
+  common::Result Initialize(const VideoEncoderParams&) override {
+    return common::errors::engine::kNotSupported.ToResult();
+  }
+  std::expected<EncodedVideoFrame, common::Result> Encode(const RawVideoSurface&, bool) override {
+    return std::unexpected(common::errors::engine::kNotSupported.ToResult());
+  }
+  void RequestKeyframe() override {}
+  common::Result UpdateBitrate(uint32_t, uint32_t) override {
+    return common::errors::engine::kNotSupported.ToResult();
+  }
+  void Shutdown() override {}
+};
+
+#endif
+
+}  // namespace
+
+std::unique_ptr<IVideoEncoder> CreateVaapiEncoder() { return std::make_unique<VaapiEncoder>(); }
+
+}  // namespace openpico::media::video

@@ -1,0 +1,217 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "openpico/common/models.h"
+#include "openpico/media/audio/audio_dsp.h"
+#include "openpico/media/audio/audio_statistic.h"
+
+namespace openpico::media::audio {
+
+// Injectable monotonic millisecond clock (defaults to openpico::base::TimestampMs).
+using AudioClockFn = std::function<int64_t()>;
+
+[[nodiscard]] common::AudioCodecConfig DefaultPcmCodecConfig() noexcept;
+
+// Exact clean-room port of ps_engine::PacketJitterEstimator (WP-6 §4.4, ps_server 0x1002de61c).
+class PacketJitterEstimator {
+ public:
+  static constexpr int32_t kStallResetThresholdMs = 301;    // 0x12d
+  static constexpr int32_t kWarmupSpikeThresholdMs = 101;   // 0x65
+  static constexpr uint64_t kWarmupMaxPacketCount = 50;     // 0x32
+
+  PacketJitterEstimator(int32_t window_size, int32_t min_jitter_ms, int32_t expected_interval_ms,
+                        AudioClockFn clock_fn = {});
+
+  void PacketArrived() noexcept;
+  void PacketArrivedAt(int64_t now_ms) noexcept;
+  void Reset() noexcept;
+
+  [[nodiscard]] int32_t GetJitterMs() const noexcept { return max_jitter_ms_; }
+  [[nodiscard]] int32_t MinJitterMs() const noexcept { return min_jitter_ms_; }
+  [[nodiscard]] uint64_t PacketCount() const noexcept { return packet_count_; }
+
+ private:
+  void RecomputeMaxJitter() noexcept;
+
+  int32_t window_size_ = 100;
+  int32_t min_jitter_ms_ = 10;
+  int32_t expected_interval_ms_ = 10;
+  AudioClockFn clock_fn_;
+
+  std::vector<int32_t> history_;
+  size_t write_index_ = 0;
+  size_t filled_count_ = 0;
+  size_t max_index_ = 0;
+  int32_t max_jitter_ms_ = 10;
+  int64_t last_arrival_ms_ = 0;
+  bool has_last_arrival_ = false;
+  uint64_t packet_count_ = 0;
+};
+
+// Packed high-32 fade status values verified in AudioJitterBufferSimple::PullAudioData.
+enum class AudioFadeStatus : uint32_t {
+  kNormal = 0,
+  kFadeIn = 1,
+  kFadeOut = 2,
+  kCrossfade = 3,
+  kMute = 4,
+};
+
+struct AudioPullResult {
+  uint32_t drop_count = 0;
+  AudioFadeStatus fade_status = AudioFadeStatus::kNormal;
+
+  // Exact uint64_t return packing verified at ps_server 0x1002da944: low32=drop, high32=fade.
+  [[nodiscard]] constexpr uint64_t Pack() const noexcept {
+    return static_cast<uint64_t>(drop_count) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(fade_status)) << 32u);
+  }
+};
+
+struct AudioJitterBufferConfig {
+  uint32_t max_buffer_size_ms = 100;
+  common::AudioCodecConfig codec = DefaultPcmCodecConfig();
+};
+
+// Exact clean-room port of ps_engine::AudioJitterBufferSimple (WP-6 §4.4, 0x1002d92a0).
+// Lock-free SPSC between InsertPacket() (network thread) and PullAudioData() (audio RT thread).
+class AudioJitterBufferSimple {
+ public:
+  static constexpr size_t kRingCapacityBytes = 0x100000u;  // 1 MiB
+  static constexpr size_t kRingMask = kRingCapacityBytes - 1u;
+  static constexpr int32_t kMinClampedTargetBaseMs = 30;
+  static constexpr int32_t kMaxClampedTargetBaseMs = 140;
+  static constexpr int32_t kTargetHeadroomMs = 10;  // final target in [40, 150] ms
+  static constexpr uint32_t kLogIntervalPulls = 1000;
+
+  explicit AudioJitterBufferSimple(AudioClockFn clock_fn = {});
+
+  AudioJitterBufferSimple(const AudioJitterBufferSimple&) = delete;
+  AudioJitterBufferSimple& operator=(const AudioJitterBufferSimple&) = delete;
+
+  [[nodiscard]] bool Init(const AudioJitterBufferConfig& config);
+  void Reset();
+
+  // Producer thread (network RX): appends raw S16LE PCM payload and updates net_jitter_.
+  [[nodiscard]] bool InsertPacket(std::span<const std::byte> data);
+  [[nodiscard]] bool InsertPacketAt(std::span<const std::byte> data, int64_t now_ms);
+
+  // Consumer thread (RT audio pull): adapts overrun threshold [40..150] ms, pulls PCM or runs PLC.
+  [[nodiscard]] AudioPullResult PullAudioData(std::span<std::byte> out);
+  [[nodiscard]] AudioPullResult PullAudioDataAt(std::span<std::byte> out, int64_t now_ms);
+
+  [[nodiscard]] bool CanApplyFade(size_t size_bytes) const noexcept;
+  [[nodiscard]] size_t MsToBufferSize(int32_t ms) const noexcept;
+  [[nodiscard]] uint64_t GetBufferReadableSizeMs() const noexcept;
+  [[nodiscard]] size_t ReadableBytes() const noexcept;
+  [[nodiscard]] int32_t LastTargetMs() const noexcept {
+    return last_target_ms_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] int32_t NetJitterMs() const noexcept {
+    return cached_net_jitter_ms_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] int32_t DeviceJitterMs() const noexcept {
+    return cached_dev_jitter_ms_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t PullCount() const noexcept {
+    return pull_count_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool Initialized() const noexcept { return initialized_; }
+
+ private:
+  static constexpr uint32_t kStateNormal = 1;
+  static constexpr uint32_t kStateFirstUnderrun = 2;
+  static constexpr uint32_t kStateContinuousUnderrun = 3;
+  static constexpr size_t kPreallocatedMaxFrames = 4096;
+
+  size_t ReadFromRing(std::span<std::byte> dst) noexcept;
+  bool ApplyFadeOutSmoothMute(std::span<std::byte> out) noexcept;
+  bool ApplyFadeInTrig(std::span<std::byte> out) noexcept;
+  bool ApplyCrossfadePrefixTrig(std::span<std::byte> out) noexcept;
+
+  AudioClockFn clock_fn_;
+  uint32_t max_buffer_size_ms_ = 0;
+  common::AudioCodecConfig codec_{};
+  size_t max_buffer_bytes_ = 0;
+  bool initialized_ = false;
+
+  std::unique_ptr<std::byte[]> ring_;
+  alignas(64) std::atomic<uint64_t> write_pos_{0};
+  alignas(64) std::atomic<uint64_t> read_pos_{0};
+
+  // Producer-owned network jitter estimator + lock-free atomic snapshot for consumer.
+  std::unique_ptr<PacketJitterEstimator> net_jitter_;
+  alignas(64) std::atomic<int32_t> cached_net_jitter_ms_{20};
+
+  // Consumer-owned device jitter estimator, pre-allocated RT PLC scratch buffers, and state.
+  std::unique_ptr<PacketJitterEstimator> dev_jitter_;
+  alignas(64) std::atomic<int32_t> cached_dev_jitter_ms_{10};
+  std::vector<std::byte> last_frame_buf_;
+  size_t last_frame_valid_bytes_ = 0;
+  std::vector<int16_t> fade_tmp_buf_;
+  std::vector<int16_t> scratch_prev_samples_;
+  std::vector<int16_t> scratch_curr_samples_;
+  SmoothMuteWorkspace smooth_mute_workspace_;
+  uint32_t last_state_ = kStateContinuousUnderrun;
+  uint32_t curr_state_ = kStateContinuousUnderrun;
+  std::atomic<uint64_t> pull_count_{0};
+  std::atomic<int32_t> last_target_ms_{40};
+};
+
+// Clean-room port of ps_engine::AudioSinkImpl (WP-6 §4.3: 1000 ms startup holdoff + jitter buffer).
+class AudioSink {
+ public:
+  static constexpr int64_t kStartupHoldoffMs = 1000;  // 0x3e8
+  static constexpr uint32_t kDefaultMaxDelayMs = 100;  // 0x64
+  static constexpr uint32_t kStatsLogInterval = 3000;  // 30 s @ 10 ms/chunk
+
+  explicit AudioSink(AudioClockFn clock_fn = {});
+
+  [[nodiscard]] bool Init(const common::AudioCodecConfig& codec = DefaultPcmCodecConfig(),
+                          uint32_t max_delay_ms = kDefaultMaxDelayMs);
+  void Start();
+  void Stop();
+  void Reset();
+
+  // Network thread ingress: discards packets while startup holdoff is active.
+  bool OnAudioData(std::span<const std::byte> pcm_data);
+
+  // Audio RT render pull: zeroes out and returns 0 during [0, 1000) ms holdoff;
+  // unlocks packet insertion at >= 1000 ms and pulls PCM from AudioJitterBufferSimple.
+  size_t PullRenderData(std::span<std::byte> out, AudioPullResult* out_pull_result = nullptr);
+
+  [[nodiscard]] bool IsStarted() const noexcept {
+    return started_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool IsHoldoffComplete() const noexcept {
+    return begin_pull_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] const common::AudioCodecConfig& CodecConfig() const noexcept { return codec_; }
+  [[nodiscard]] const AudioJitterBufferSimple& JitterBuffer() const noexcept {
+    return jitter_buffer_;
+  }
+  [[nodiscard]] const AudioStatistic& InputStats() const noexcept { return input_stats_; }
+  [[nodiscard]] const AudioStatistic& OutputStats() const noexcept { return output_stats_; }
+
+ private:
+  AudioClockFn clock_fn_;
+  common::AudioCodecConfig codec_{};
+  AudioJitterBufferSimple jitter_buffer_;
+  AudioStatistic input_stats_;
+  AudioStatistic output_stats_;
+
+  std::atomic<bool> started_{false};
+  std::atomic<bool> begin_pull_{false};
+  std::atomic<int64_t> start_time_ms_{0};
+  std::atomic<uint64_t> rx_packet_count_{0};
+  std::atomic<uint64_t> pull_callback_count_{0};
+};
+
+}  // namespace openpico::media::audio

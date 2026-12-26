@@ -1,0 +1,653 @@
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include "openpico/base/local_stream_transport.h"
+#include "openpico/base/task_queue.h"
+#include "openpico/base/transport.h"
+#include "openpico/cli/arg_parser.h"
+#include "openpico/cli/cli_app.h"
+#include "openpico/cli/doctor.h"
+#include "openpico/cli/ipc_commands.h"
+#include "openpico/protocol/rpc_cmd_ids.h"
+#include "openpico/protocol/rpc_endpoint.h"
+#include "openpico/protocol/rpc_framing.h"
+#include "ps_rpc/client.pb.h"
+#include "ps_rpc/event/event.pb.h"
+#include "ps_rpc/pico_connect/desktop.pb.h"
+#include "ps_rpc/pico_connect/pico_connect.pb.h"
+
+#if defined(__SANITIZE_THREAD__)
+extern "C" const char* __tsan_default_suppressions() {
+  // Uninstrumented system Mesa VA-API driver (radeonsi_drv_video.so) reuses stack barriers
+  // across internal shader-compiler threads during vaInitialize()/vaTerminate().
+  return "called_from_lib:radeonsi_drv_video.so\n";
+}
+#endif
+
+namespace openpico::cli {
+namespace {
+
+class MockLocalDaemonServer final
+    : public base::ITransportServerObserver,
+      public std::enable_shared_from_this<MockLocalDaemonServer> {
+ public:
+  struct RecordedEvent {
+    std::string event_type;
+    std::string contents;
+  };
+
+  explicit MockLocalDaemonServer(std::string socket_path)
+      : socket_path_(std::move(socket_path)),
+        task_queue_(std::make_shared<base::TaskQueue>("cli-mock", 2U)) {}
+
+  ~MockLocalDaemonServer() override { Stop(); }
+
+  bool Start() {
+    task_queue_->Start();
+    base::TransportServerConfig cfg{};
+    cfg.type = base::TransportType::kLocalStream;
+    cfg.local_addr.host = socket_path_;
+    cfg.session_framing.enable_packet = true;
+    cfg.session_framing.enable_channel = true;
+    server_ = std::make_shared<base::TransportServerLocalStream>(cfg, task_queue_);
+    return server_->Start(weak_from_this());
+  }
+
+  void Stop() {
+    if (server_ != nullptr) {
+      server_->Stop();
+      server_.reset();
+    }
+    std::vector<std::shared_ptr<protocol::RpcEndpoint>> rpcs;
+    std::vector<std::shared_ptr<base::ITransportSession>> sessions;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      rpcs.swap(rpcs_);
+      sessions.swap(sessions_);
+    }
+    for (auto& rpc : rpcs) {
+      rpc->DetachFromSession();
+      rpc->Stop();
+    }
+    for (auto& s : sessions) {
+      s->Close();
+    }
+    if (task_queue_ != nullptr) {
+      task_queue_->Stop();
+    }
+    std::error_code ec;
+    std::filesystem::remove(socket_path_, ec);
+  }
+
+  void OnSessionAccepted(std::shared_ptr<base::ITransportSession> session) override {
+    auto rpc = std::make_shared<protocol::RpcEndpoint>(task_queue_, session,
+                                                       base::kChannelControlRpc);
+    std::weak_ptr<MockLocalDaemonServer> weak_self = weak_from_this();
+    std::weak_ptr<protocol::RpcEndpoint> weak_rpc = rpc;
+
+    rpc->RegisterRequestHandler(
+        protocol::streaming_client_cmd::kConnectToService,
+        [weak_self, weak_rpc](uint32_t /*cmd_id*/, std::span<const std::byte> body,
+                              protocol::RpcReplyFn reply) {
+          ps_rpc::ConnectToServiceReq req;
+          (void)req.ParseFromArray(body.data(), static_cast<int>(body.size()));
+
+          ps_rpc::ConnectToServiceResp resp;
+          resp.mutable_result()->set_result_code(0);
+          resp.mutable_result()->set_description("Success");
+          resp.set_service_id("xre_mock0001");
+          resp.set_service_version("2.5.6.7");
+
+          std::string serialized;
+          resp.SerializeToString(&serialized);
+          std::vector<std::byte> out(serialized.size());
+          std::memcpy(out.data(), serialized.data(), serialized.size());
+          reply(0, std::move(out));
+
+          // Push ManualDetectInfoEvent after connect (matching upstream ps_server).
+          if (auto locked_rpc = weak_rpc.lock()) {
+            ps_rpc::pico_connect::ManualDetectInfoEvent manual;
+            manual.set_host("127.0.0.1");
+            manual.set_port(49152U);
+            if (const auto ev = protocol::MakeEventMessage(manual); ev.has_value()) {
+              (void)locked_rpc->SendNotify(
+                  protocol::streaming_client_cmd::kProcessNotifyEvent, *ev);
+            }
+          }
+        });
+
+    rpc->RegisterRequestHandler(
+        protocol::streaming_client_cmd::kDisconnectFromService,
+        [](uint32_t /*cmd_id*/, std::span<const std::byte> /*body*/,
+           protocol::RpcReplyFn reply) {
+          ps_rpc::DisconnectFromServiceResp resp;
+          resp.mutable_result()->set_result_code(0);
+          resp.mutable_result()->set_description("Success");
+          std::string serialized;
+          resp.SerializeToString(&serialized);
+          std::vector<std::byte> out(serialized.size());
+          std::memcpy(out.data(), serialized.data(), serialized.size());
+          reply(0, std::move(out));
+        });
+
+    rpc->RegisterNotifyHandler(
+        protocol::streaming_client_cmd::kProcessNotifyEvent,
+        [weak_self](uint16_t /*cmd_id*/, std::span<const std::byte> body) {
+          ps_rpc::EventMessage ev;
+          if (!ev.ParseFromArray(body.data(), static_cast<int>(body.size()))) {
+            return;
+          }
+          if (auto locked = weak_self.lock()) {
+            std::lock_guard<std::mutex> lock(locked->mutex_);
+            locked->events_.push_back(RecordedEvent{
+                .event_type = ev.event_type(),
+                .contents = ev.contents(),
+            });
+          }
+        });
+
+    rpc->AttachToSession();
+    rpc->Start();
+    (void)session->Start();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessions_.push_back(std::move(session));
+    rpcs_.push_back(std::move(rpc));
+  }
+
+  void OnServerError(int32_t /*error_code*/, std::string_view /*reason*/) override {}
+
+  [[nodiscard]] std::vector<RecordedEvent> RecordedEvents() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return events_;
+  }
+
+  void ClearEvents() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.clear();
+  }
+
+ private:
+  std::string socket_path_;
+  std::shared_ptr<base::TaskQueue> task_queue_;
+  std::shared_ptr<base::TransportServerLocalStream> server_;
+  mutable std::mutex mutex_;
+  std::vector<std::shared_ptr<base::ITransportSession>> sessions_;
+  std::vector<std::shared_ptr<protocol::RpcEndpoint>> rpcs_;
+  std::vector<RecordedEvent> events_;
+};
+
+std::string UniqueTempSocketPath(std::string_view tag) {
+  static std::atomic<uint32_t> counter{0U};
+  const uint32_t seq = counter.fetch_add(1U, std::memory_order_relaxed);
+  return "/tmp/openpico_cli_test_" + std::to_string(::getpid()) + "_" + std::string(tag) + "_" +
+         std::to_string(seq) + ".sock";
+}
+
+TEST(ArgParserTest, ParsesAllValidSubcommandsAndFlags) {
+  {
+    const std::vector<std::string_view> args{"version", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kVersion);
+    EXPECT_TRUE(res->json);
+  }
+  {
+    const std::vector<std::string_view> args{"--version"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kVersion);
+  }
+  {
+    const std::vector<std::string_view> args{"doctor", "--json", "--skip-hw-probe"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kDoctor);
+    EXPECT_TRUE(res->json);
+    EXPECT_TRUE(res->skip_hw_probe);
+  }
+  {
+    const std::vector<std::string_view> args{"status", "--tcp", "127.0.0.1:54000",
+                                             "--require-online", "--json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kStatus);
+    EXPECT_EQ(res->tcp_host, "127.0.0.1");
+    EXPECT_EQ(res->tcp_port, 54000U);
+    EXPECT_TRUE(res->require_online);
+  }
+  {
+    const std::vector<std::string_view> args{"connect", "--ip", "192.168.1.50", "--port",
+                                             "51234", "--token", "abc123"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kConnect);
+    EXPECT_EQ(res->ip, "192.168.1.50");
+    EXPECT_EQ(res->port, 51234U);
+    EXPECT_EQ(res->token, "abc123");
+  }
+  {
+    const std::vector<std::string_view> args{"pair", "reject", "--request-id", "req-7",
+                                             "--connection", "usb"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kPair);
+    EXPECT_EQ(res->pair_action, PairAction::kReject);
+    EXPECT_EQ(res->request_id, "req-7");
+    EXPECT_EQ(res->connection_type, "usb");
+  }
+  {
+    const std::vector<std::string_view> args{"stream", "start", "--display", "0", "--codec",
+                                             "avc", "--bitrate", "800", "--fps", "90"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kStream);
+    EXPECT_EQ(res->stream_action, StreamAction::kStart);
+    EXPECT_EQ(res->codec, "avc");
+    EXPECT_EQ(res->bitrate_mbps, 800);
+    EXPECT_EQ(res->fps, 90);
+  }
+  {
+    const std::vector<std::string_view> args{"audio", "--output", "both", "--mic", "on",
+                                             "--mic-volume", "80"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kAudio);
+    EXPECT_EQ(res->audio_output, "both");
+    EXPECT_EQ(res->audio_mic, true);
+    EXPECT_EQ(res->audio_mic_volume, 80);
+  }
+  {
+    const std::vector<std::string_view> args{"send-event", "--type",
+                                             "UnConnectJsonCommandEvent", "--payload",
+                                             "Control+Command+K"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kSendEvent);
+  }
+}
+
+TEST(ArgParserTest, RejectsInvalidFlagsAndValuesWithExitCode2) {
+  const std::vector<std::vector<std::string_view>> invalid_cases = {
+      {"unknown-cmd"},
+      {"--bogus-flag"},
+      {"version", "--unknown"},
+      {"connect"},
+      {"connect", "--ip", "not_an_ip"},
+      {"connect", "--ip", "192.168.1.1", "--port", "99999"},
+      {"pair"},
+      {"pair", "maybe", "--request-id", "1"},
+      {"pair", "confirm"},
+      {"stream"},
+      {"stream", "pause"},
+      {"stream", "start", "--codec", "vp9"},
+      {"stream", "start", "--codec", "hevc", "--bitrate", "750"},
+      {"stream", "start", "--fps", "500"},
+      {"audio"},
+      {"audio", "--output", "speaker"},
+      {"audio", "--mic", "maybe"},
+      {"audio", "--mic-volume", "101"},
+      {"send-event", "--type", "DynamicCommandEvent"},
+      {"send-event", "--type", "DynamicCommandEvent", "--payload", "{not-json"},
+      {"logs"},
+      {"logs", "export"},
+      {"status", "--tcp", "127.0.0.1:abc"},
+  };
+
+  for (const auto& args : invalid_cases) {
+    std::ostringstream out;
+    std::ostringstream err;
+    const int rc = RunCli(args, CliIo{&out, &err});
+    EXPECT_EQ(rc, kExitUsage) << "Expected exit code 2 for arg[0]=" << args[0];
+    EXPECT_FALSE(err.str().empty());
+  }
+}
+
+TEST(ConfigBuilderTest, BuildsExactWireAudioAndStreamJson) {
+  CliOptions audio_opts{};
+  audio_opts.audio_output = "both";
+  audio_opts.audio_mic = true;
+  audio_opts.audio_mic_volume = 75;
+  audio_opts.audio_change_default_mic = false;
+  const nlohmann::json audio_json = BuildAudioConfigJson(audio_opts);
+  ASSERT_TRUE(audio_json.contains("audio"));
+  EXPECT_EQ(audio_json["audio"]["output"], "both");
+  EXPECT_EQ(audio_json["audio"]["mic"], true);
+  EXPECT_EQ(audio_json["audio"]["micVolume"].get<int32_t>(), 75);
+  EXPECT_EQ(audio_json["audio"]["changeDefaultMic"], false);
+
+  CliOptions stream_opts{};
+  stream_opts.codec = "hevc10";
+  stream_opts.bitrate_mbps = 150;
+  const nlohmann::json stream_json = BuildStreamConfigJson(stream_opts);
+  EXPECT_EQ(stream_json["game"]["codec"], "hevc");
+  EXPECT_EQ(stream_json["game"]["bitDepth"], 10);
+  EXPECT_EQ(stream_json["game"]["bitrateMbps"], 150);
+}
+
+TEST(VersionAndHelpTest, EmitsValidJsonAndUsageText) {
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"version", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_EQ(doc["name"], "openpico-cli");
+    EXPECT_EQ(doc["protocol_target"], std::string(kProtocolTarget));
+    EXPECT_TRUE(doc["features"].is_object());
+  }
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"--help"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
+    EXPECT_NE(out.str().find("doctor"), std::string::npos);
+    EXPECT_NE(out.str().find("send-event"), std::string::npos);
+  }
+}
+
+TEST(DoctorLiveTest, ProducesValidJsonAndDetectsLiveHostHardware) {
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::string fake_pipe = UniqueTempSocketPath("doctor_offline");
+  const std::vector<std::string_view> args{"doctor", "--json", "--pipe", fake_pipe,
+                                           "--timeout-ms", "100"};
+
+  CliRuntimeConfig runtime{};
+  const std::filesystem::path repo_udev =
+      std::filesystem::path(OPENPICO_TEST_SOURCE_DIR) / "packaging/udev/99-pico-vr.rules";
+  if (std::filesystem::is_regular_file(repo_udev)) {
+    runtime.udev_rules_override = repo_udev.string();
+  }
+
+  const int rc = RunCli(args, CliIo{&out, &err}, runtime);
+  EXPECT_EQ(rc, kExitOk);
+
+  const auto doc = nlohmann::json::parse(out.str());
+  EXPECT_EQ(doc["protocol_target"], std::string(kProtocolTarget));
+  EXPECT_FALSE(doc["system"]["os_name"].get<std::string>().empty());
+  EXPECT_FALSE(doc["system"]["kernel_release"].get<std::string>().empty());
+  ASSERT_TRUE(doc["gpu"]["devices"].is_array());
+  EXPECT_FALSE(doc["gpu"]["devices"].empty());
+  ASSERT_TRUE(doc["encoders"].is_array());
+  EXPECT_FALSE(doc["encoders"].empty());
+  EXPECT_TRUE(doc["audio"]["pipewire_compiled"].is_boolean());
+  EXPECT_TRUE(doc["usb"]["libusb_loaded"].is_boolean());
+  if (!runtime.udev_rules_override.empty()) {
+    EXPECT_TRUE(doc["usb"]["udev_rules_installed"].get<bool>());
+    EXPECT_EQ(doc["usb"]["udev_rules_matched"].get<uint32_t>(), 30U);
+  }
+  EXPECT_FALSE(doc["daemon"]["online"].get<bool>());
+  EXPECT_TRUE(doc["checks"].is_array());
+  EXPECT_GT(doc["checks"].size(), 5U);
+
+  // Verify udev rule matcher ignores comments and cross-line VID/PID coincidences.
+  const auto fake_udev =
+      std::filesystem::temp_directory_path() /
+      ("openpico_fake_udev_" + std::to_string(::getpid()) + ".rules");
+  {
+    std::ofstream f(fake_udev);
+    f << "# SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2d40\", ATTR{idProduct}==\"00c0\"\n"
+      << "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2d40\"\n"
+      << "SUBSYSTEM==\"usb\", ATTR{idProduct}==\"00c1\"\n"
+      << "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2d40\", ATTR{idProduct}==\"00c2\"\n";
+  }
+  std::ostringstream out2;
+  std::ostringstream err2;
+  CliRuntimeConfig rt2{};
+  rt2.udev_rules_override = fake_udev.string();
+  const std::vector<std::string_view> args2{"doctor", "--json", "--skip-hw-probe", "--pipe",
+                                            fake_pipe, "--timeout-ms", "100"};
+  EXPECT_EQ(RunCli(args2, CliIo{&out2, &err2}, rt2), kExitOk);
+  const auto doc2 = nlohmann::json::parse(out2.str());
+  EXPECT_EQ(doc2["usb"]["udev_rules_matched"].get<uint32_t>(), 1U);
+  std::error_code rm_ec;
+  std::filesystem::remove(fake_udev, rm_ec);
+}
+
+TEST(LoopbackIpcTest, StatusAudioConnectPairStreamAndSendEventRoundTrip) {
+  const std::string sock_path = UniqueTempSocketPath("ipc");
+  auto server = std::make_shared<MockLocalDaemonServer>(sock_path);
+  ASSERT_TRUE(server->Start());
+
+  // 1. status --json (ONLINE)
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"status", "--pipe", sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["online"].get<bool>());
+    EXPECT_EQ(doc["service_id"], "xre_mock0001");
+    EXPECT_EQ(doc["service_version"], "2.5.6.7");
+    EXPECT_EQ(doc["manual_detect_port"].get<uint32_t>(), 49152U);
+    EXPECT_FALSE(doc["client_id"].get<std::string>().empty());
+  }
+
+  // 2. status --require-online against nonexistent socket -> exit code 1
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string missing_sock = UniqueTempSocketPath("missing");
+    const std::vector<std::string_view> args{"status", "--pipe", missing_sock,
+                                             "--timeout-ms", "100", "--require-online", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["online"].get<bool>());
+  }
+
+  // 3. audio --output both --mic off --mic-volume 80
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"audio", "--output", "both", "--mic", "off",
+                                             "--mic-volume", "80", "--pipe", sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].event_type, "ChangeConfigEvent");
+    ps_rpc::pico_connect::ChangeConfigEvent ev;
+    ASSERT_TRUE(ev.ParseFromString(events[0].contents));
+    const auto cfg = nlohmann::json::parse(ev.contents());
+    EXPECT_EQ(cfg["audio"]["output"], "both");
+    EXPECT_EQ(cfg["audio"]["mic"], false);
+    EXPECT_EQ(cfg["audio"]["micVolume"].get<int32_t>(), 80);
+  }
+
+  // 4. send-event --type DynamicCommandEvent --payload '{"command":"ping"}'
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"send-event", "--type", "DynamicCommandEvent",
+                                             "--payload", R"({"command":"ping"})", "--pipe",
+                                             sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].event_type, "DynamicCommandEvent");
+    ps_rpc::pico_connect::DynamicCommandEvent ev;
+    ASSERT_TRUE(ev.ParseFromString(events[0].contents));
+    EXPECT_EQ(ev.command(), "ping");
+  }
+
+  // 5. connect --ip 192.168.1.50 --port 51234 --token mytok
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"connect", "--ip", "192.168.1.50", "--port",
+                                             "51234", "--token", "mytok", "--pipe", sock_path,
+                                             "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].event_type, "ChangeConfigEvent");
+    EXPECT_EQ(events[1].event_type, "ConnectToExternalDeviceRequest");
+    ps_rpc::pico_connect::ChangeConfigEvent cfg_ev;
+    ASSERT_TRUE(cfg_ev.ParseFromString(events[0].contents));
+    const auto cfg = nlohmann::json::parse(cfg_ev.contents());
+    EXPECT_EQ(cfg["connect"]["verification"], true);
+    EXPECT_EQ(cfg["connect"]["token"], "mytok");
+
+    ps_rpc::pico_connect::ConnectToExternalDeviceRequest req;
+    ASSERT_TRUE(req.ParseFromString(events[1].contents));
+    EXPECT_EQ(req.peer_address(), "192.168.1.50:51234");
+  }
+
+  // 6. pair confirm --request-id req-42
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"pair", "confirm", "--request-id", "req-42",
+                                             "--pipe", sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].event_type, "ConnectToExternalDeviceResponse");
+    ps_rpc::pico_connect::ConnectToExternalDeviceResponse resp;
+    ASSERT_TRUE(resp.ParseFromString(events[0].contents));
+    EXPECT_EQ(resp.state_type(), ps_rpc::pico_connect::kPICOConnectStateConnected);
+  }
+
+  // 7. stream start & stream stop
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"stream", "start", "--display", "disp0", "--codec",
+                                             "hevc10", "--bitrate", "120", "--fps", "90",
+                                             "--pipe", sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].event_type, "ChangeConfigEvent");
+    EXPECT_EQ(events[1].event_type, "StartDisplayStreamingRequest");
+    ps_rpc::pico_connect::StartDisplayStreamingRequest req;
+    ASSERT_TRUE(req.ParseFromString(events[1].contents));
+    ASSERT_EQ(req.streaming_params_size(), 1);
+    EXPECT_EQ(req.streaming_params(0).display_id(), "disp0");
+    EXPECT_EQ(req.streaming_params(0).frame_rate(), 90);
+    EXPECT_EQ(req.streaming_params(0).bitrate_kbps(), 120000);
+  }
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"stream", "stop", "--display", "disp0", "--pipe",
+                                             sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].event_type, "StopDisplayStreamingRequest");
+  }
+
+  // 8. disconnect --device-id hmd_99
+  server->ClearEvents();
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"disconnect", "--device-id", "hmd_99", "--pipe",
+                                             sock_path, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto events = server->RecordedEvents();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].event_type, "DisconnectFromPeerDeviceRequest");
+    ps_rpc::pico_connect::DisconnectFromPeerDeviceRequest req;
+    ASSERT_TRUE(req.ParseFromString(events[0].contents));
+    EXPECT_EQ(req.hmd_device_info().device_id(), "hmd_99");
+  }
+
+  server->Stop();
+}
+
+TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() /
+      ("openpico_cli_logs_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+
+  const auto src_dir = base_tmp / "src";
+  const auto out_dir = base_tmp / "out_dir";
+  const auto out_tgz = base_tmp / "bundle-12:34:56.tar.gz";
+  const auto external_secret = base_tmp / "external_secret.txt";
+  ASSERT_TRUE(std::filesystem::create_directories(src_dir, ec));
+
+  {
+    std::ofstream f(src_dir / "openpico-server.log");
+    f << "sample daemon log line\n";
+  }
+  {
+    std::ofstream f(src_dir / "settings.json");
+    f << R"({"connect":{"verification":true,"token":"super_secret_value"}})" << "\n";
+  }
+  {
+    std::ofstream f(external_secret);
+    f << "do_not_exfiltrate\n";
+  }
+  std::filesystem::create_symlink(external_secret, src_dir / "escape_link.txt", ec);
+  ASSERT_FALSE(ec);
+
+  // Export to directory
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string src_str = src_dir.string();
+    const std::string dst_str = out_dir.string();
+    const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str, "--out",
+                                             dst_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_FALSE(doc["archive"].get<bool>());
+    EXPECT_EQ(doc["exported_files"].get<uint32_t>(), 3U);
+
+    // Verify symlinks are never followed/exfiltrated.
+    EXPECT_FALSE(std::filesystem::exists(out_dir / "logs" / "escape_link.txt"));
+
+    // Verify token redaction in exported JSON!
+    std::ifstream exported_cfg(out_dir / "logs" / "settings.json");
+    ASSERT_TRUE(exported_cfg.is_open());
+    const auto cfg_doc = nlohmann::json::parse(exported_cfg);
+    EXPECT_EQ(cfg_doc["connect"]["token"], "<REDACTED>");
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "manifest.json"));
+  }
+
+  // Export to .tar.gz with colons in filename (verifies tar --force-local + clean stderr)
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string src_str = src_dir.string();
+    const std::string tgz_str = out_tgz.string();
+    const std::vector<std::string_view> args{"logs", "export", "--source-dir", src_str, "--out",
+                                             tgz_str, "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["ok"].get<bool>());
+    EXPECT_TRUE(doc["archive"].get<bool>());
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_tgz));
+    EXPECT_GT(std::filesystem::file_size(out_tgz, ec), 0U);
+  }
+
+  std::filesystem::remove_all(base_tmp, ec);
+}
+
+}  // namespace
+}  // namespace openpico::cli

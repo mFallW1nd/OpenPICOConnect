@@ -1,0 +1,260 @@
+# OpenPICOConnect Engineering Pitfalls & Gotchas
+
+> **Living Troubleshooting Knowledge Base:** Seeded with verified Phase 1 findings and updated continuously with verified Phase 2–5 discoveries. Every non-obvious failure mode (RE, build, Linux multimedia, or wire interop) is logged as **Symptom -> Root Cause -> Mitigation**.
+
+---
+
+## 1. Reverse Engineering & `zword` Pitfalls (`VERIFIED_PHASE_1`)
+
+### PIT-RE-01: `zword` Default Store Pollutes the Git Repo & Causes Write Contention
+- **Symptom:** Running `zword` inside `/home/fallw1nd/orca/projects/OpenPICOConnect/` creates an untracked `./.zword/` directory; concurrent workers writing `sweep-run` or `annotate` to one store contend.
+- **Root Cause:** `zword 0.2.3` defaults to `--store ./.zword` and does **not** honor any `ZWORD_STORE` environment variable.
+- **Mitigation:** **ALWAYS** pass `--store "$ZSTORE"` explicitly pointing to a mode-`0700` scratch directory outside the repo. Give each writing worker its own isolated store (`$SCRATCH/zword_stores/<worker>`).
+
+### PIT-RE-02: `zword 0.2.3` CLI Flag & Compatibility Gotchas
+- **Symptom:** `zword decompile ... --emit-c` exits `2`; `zword decompile ... --text --evidence` exits `1`; `zword types-apply` rejects struct pointers.
+- **Root Cause:** `0.2.3` uses `--text` (not `0.2.4`'s `--emit-c`; never share stores across versions); `--text` and `--evidence` are mutually exclusive; `types-apply` requires `struct Name *` unless explicitly `typedef`'d.
+- **Mitigation:** Follow exact copy-paste recipes in [kb/00-re-methodology-and-zword.md](kb/00-re-methodology-and-zword.md). Always inspect `.status` even when exit code is `0` (`partial`, `preparing`, `not_found`, `ambiguous`).
+
+### PIT-RE-03: `zword` Huge-Function Graph Limit (`>2048` Blocks / `>8192` Instructions)
+- **Symptom:** `zword decompile` exits `1` with `stored graph exceeds load limits`.
+- **Root Cause:** Built-in CFG safety cap in `zword`.
+- **Mitigation:** Use `find-string`/`xrefs` -> exact `sites` VA -> `instructions-at`, or fall back to Binary Ninja CLI (`bn`).
+
+### PIT-RE-04: `umask 0002` Breaks `zword materialize-slice`
+- **Symptom:** `zword materialize-slice` refuses to write into a newly created directory.
+- **Root Cause:** Default Ubuntu `umask 0002` creates group-writable dirs (`0775`); `zword` rejects any group-writable non-sticky ancestor.
+- **Mitigation:** Always create output/store dirs with `mkdir -p -m 0700 <dir>`, or use zero-copy `--image arm64`/`x86_64`.
+
+### PIT-RE-05: Cross-Arch Lifting Artifacts (`__opaque(...)`) in Universal Mach-O
+- **Symptom:** One architecture slice (`arm64` default) emits `__opaque(...)` or `partial` FP/SIMD pseudocode.
+- **Mitigation:** Cross-check the identical symbol in `--image x86_64` (compiled from identical source).
+
+### PIT-RE-06: Duplicate Dylib Build-UUID Drift (`PICO Connect.app` vs `PICOStreamingService.pkg`) — `RESOLVED IN WP-1/WP-2`
+- **Symptom:** `libps_base.dylib` and `libps_common.dylib` ship in both `PICO Connect.app` (`20.6.7.5`) and `PICOStreamingService.pkg` (`20.6.7.3`) with distinct `LC_UUID`s and slight size deltas.
+- **Verified Root Cause (`VERIFIED_BINARY`):** Exhaustive diff in WP-1 and WP-2 proved **0 functional differences** — the delta is solely longer `__FILE__` CI checkout paths (`_deps/streaming_service-src/...` vs `streaming_service/...`). Linux OpenPICOConnect only needs one shared copy of each library.
+
+### PIT-RE-07: Renderer Bundle Bloat (98% Inline Base64 Images)
+- **Symptom:** `pages/app/index.*.js` (`17.64 MB`, 3 lines) chokes editors and grep tools.
+- **Root Cause:** `37` inline `data:image/*;base64,...` assets account for `17.28 MB` (`98.0%`; `app_037` login hero alone is `12.40 MB` decoded); only `354 KB` is JS.
+- **Mitigation:** Strip `data:image/*` literals into an asset index and beautify before analysis.
+
+---
+
+## 2. Host Build & Toolchain Pitfalls (`VERIFIED_PHASE_1..4`)
+
+### PIT-BUILD-01: Missing `libclang-dev` Breaks Rust `bindgen` Crates
+- **Symptom:** `pipewire-rs`, `ffmpeg-sys-next`, or `bindgen`-enabled `libusb1-sys` fail with `Unable to find libclang`.
+- **Mitigation:** Keep Rust strictly pure-Rust (`tokio`, `prost`, `nusb`, `mdns-sd`, `ashpd`, `zbus`, `evdev`) OR install `libclang-dev` via apt first.
+
+### PIT-BUILD-02: Runtime-Only `.so` Libraries Without `-dev` Headers
+- **Symptom:** `pkg-config`/CMake fail for FFmpeg (`libav*`), NVENC, `libusb-1.0`, `libopus`, `libavahi-client`, and Qt6/GTK4 despite `.so` files existing on host.
+- **Mitigation:** Use header-only `FFmpeg/nv-codec-headers` + `dlopen("libnvidia-encode.so.1")` for NVENC, D-Bus/`sd-bus` for Avahi, CMake `FetchContent` for GoogleTest/OpenXR, or install the optional apt dev pack ([kb/01-system-topology-and-linux-map.md](kb/01-system-topology-and-linux-map.md)).
+
+### PIT-BUILD-03: Local Static Protobuf 29.3 + Abseil Linkage & Version Skew
+- **Symptom:** Unresolved `absl::*` symbols or header mismatch with Ubuntu's `libprotobuf-dev` 3.21.
+- **Mitigation:** Pass `-DCMAKE_PREFIX_PATH=/home/fallw1nd/.local/share/protobuf-29.3` and link via imported `protobuf::libprotobuf`. Never mix `protoc 29.3` generated code with system Protobuf 3.21 headers.
+
+### PIT-BUILD-04: GCC 15 C++23 Header Strictness & Node Header Skew
+- **Symptom:** Missing indirect std headers on GCC 15.2; N-API builds picking up `/usr/include/nodejs` (v22) instead of `/usr/local/include/node` (v24).
+- **Mitigation:** Enforce explicit IWYU standard includes; pin Node headers to `/usr/local/include/node` if building N-API modules.
+
+### PIT-BUILD-05: Missing Local Linters (`clang-format`, `clang-tidy`, `clippy`, `rustfmt`)
+- **Mitigation:** Make local pre-commit hooks warn gracefully when optional linters are absent, enforce `g++ 15.2 -Werror` locally, and require full lint gates in CI ([CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md)).
+
+### PIT-BUILD-06: Boost `1.81.0` (Upstream) -> `1.90.0` (Host) Removed Asio APIs (`WP-10`)
+- **Symptom:** Code ported from upstream `Boost 1.81.0` Asio patterns fails to compile against Ubuntu 26.04's `libboost1.90-dev` (`io_service`, `ip::address::from_string`, `tcp::resolver::query`, `post(io_ctx, ...)`).
+- **Root Cause:** Boost 1.87–1.90 removed legacy deprecated Boost.Asio APIs.
+- **Mitigation:** Always write modern Boost 1.90 Asio (`boost::asio::io_context`, `boost::asio::ip::make_address`, `resolver.resolve(host, port)`, `boost::asio::post(ctx, fn)`). Also avoid static GPL `libx264`/`libx265` or static LGPL `libusb.a` ([kb/10-sca-oss-bom.md](kb/10-sca-oss-bom.md)).
+
+### PIT-BUILD-07: Non-ASan Static `libprotobuf.a` Triggers ASan `container-overflow` (`VERIFIED_PHASE_3`)
+- **Symptom:** Running `asan-ubsan` tests against `~/.local/share/protobuf-29.3/lib/libprotobuf.a` aborts inside `RepeatedField::Grow` during `AddDescriptors` (both at CTest discovery and test execution).
+- **Root Cause:** Mixing an ASan-instrumented binary with a prebuilt non-ASan static `libprotobuf.a` causes ASan's `std::vector` / container annotations to misfire on allocations created inside the uninstrumented archive.
+- **Mitigation:** Set `ASAN_OPTIONS=detect_container_overflow=0` in `CMakePresets.json` (`asan-ubsan` test preset) and use `DISCOVERY_MODE PRE_TEST` in `openpico_discover_tests()` so `gtest_discover_tests` does not run unconfigured binaries during build time.
+
+### PIT-BUILD-08: GCC 15.2 `-O3` False-Positive `-Wnull-dereference` in Boost 1.90 & CMake 4.2 Module Scan (`VERIFIED_PHASE_3`)
+- **Symptom:** Release builds (`-O3 -Werror`) fail with `-Wnull-dereference` inside Boost 1.90 system header `boost/asio/detail/impl/scheduler.ipp:339`; CMake 4.2 adds unnecessary C++20 module dependency scanning latency.
+- **Root Cause:** GCC 15.2 aggressive inlining at `-O3` emits a false-positive `-Wnull-dereference` inside `boost::asio::detail::scheduler`; CMake 4.2 enables `CMAKE_CXX_SCAN_FOR_MODULES` by default for C++23 targets.
+- **Mitigation:** Scope `-Wno-null-dereference` solely to GCC non-Debug builds (keeping full `-Wnull-dereference -Werror` in Debug/ASan and Clang) and set `CMAKE_CXX_SCAN_FOR_MODULES OFF` in top-level `CMakeLists.txt`.
+
+### PIT-BUILD-09: Root CMake `enable_testing()` Must Precede `add_subdirectory(...)` (`VERIFIED_PHASE_4` — `#76/#82`)
+- **Symptom:** Running top-level `ctest --test-dir build/<preset>` discovers `0` tests for subdirectories added before `enable_testing()`, forcing manual `-test-dir build/<preset>/libs/<mod>` invocations.
+- **Root Cause:** CMake only emits `add_test()` registrations into the root `CTestTestfile.cmake` for subdirectories processed **after** `enable_testing()` is called in the top-level `CMakeLists.txt`.
+- **Mitigation:** Place `enable_testing()` (and `include(CTest)`) **before** the first `add_subdirectory(...)` in root `CMakeLists.txt` so every `libs/*`, `daemons/*`, and `apps/*` test suite auto-discovers at top-level `ctest`.
+
+### PIT-BUILD-10: CPack Multi-Arg `set(CPACK_PACKAGE_DESCRIPTION "a" "b")` Semicolon Injection (`VERIFIED_PHASE_4` — `#73/#74`)
+- **Symptom:** Generated `CPackConfig.cmake` and Debian `DEBIAN/control` inject literal leading `;` characters at the start of lines 2–N (`;implementation...`, `;desktop...`).
+- **Root Cause:** Multi-argument `set(VAR "line1\n" "line2\n")` creates a `;`-delimited CMake list rather than a concatenated string.
+- **Mitigation:** Always build multi-line CPack/metadata strings with `string(CONCAT CPACK_PACKAGE_DESCRIPTION ...)` (or a single string literal) and verify `CPackConfig.cmake` contains zero stray `;` separators.
+
+---
+
+## 3. Linux Multimedia, Wayland, PipeWire & USB Pitfalls
+
+### PIT-GPU-01: Dual-GPU Node Mismatch (NVIDIA `renderD128` vs AMD `renderD129`) — `VERIFIED_ENV`
+- **Symptom:** VA-API fails on `/dev/dri/renderD128`; `av1_nvenc` / `av1_vaapi` fail; cross-GPU DMA-BUF import triggers slow PCIe readbacks.
+- **Root Cause:** On `devbox`, `renderD128` is NVIDIA RTX 3060 (NVENC + Vulkan Video H.264/HEVC only; no VA-API, no AV1) while `renderD129` is AMD iGPU (VA-API + Vulkan Video H.264/HEVC only; no AV1). GNOME renders on RTX 3060.
+- **Mitigation:** Probe per-device encoder entrypoints across all `/dev/dri/renderD*` nodes; match encoder GPU to compositor GPU; only advertise AV1/HEVC-10bit after live probe succeeds.
+
+### PIT-GPU-02: Low-Latency Hardware Encoder Bitstream Traps (HMD Decoder Compatibility) — `VERIFIED_BINARY`
+- **Symptom:** PICO HMD stalls after packet drops, shows high decode latency, or rejects keyframes during ABR recovery.
+- **Root Cause (verified in WP-5 `IsClosedRandomAccessPoint @0x1001a5308`):** HMD & ABR require **4-byte Annex-B `00 00 00 01`** (never AVCC/HVCC), **0 B-frames**, and **strict closed-RAP IDR** frames containing inline `SPS+PPS+IDR(5)` (H.264), `VPS+SPS+PPS+IDR(19/20)` (**HEVC CRA `21` is rejected!**), or `OBU_SEQUENCE_HEADER + strict KEY_FRAME` (AV1, within first 32 OBUs).
+- **Mitigation:** Force `B-frames = 0`, `closed_gop = 1`, `disableCRA = 1`, `repeat_headers = 1`, explicit VUI colorimetry & `video_full_range_flag`, and verify every keyframe against the closed-RAP check.
+
+### PIT-WAYLAND-01: GNOME Wayland `ScreenCast` Portal Persistence & Cursor Metadata
+- **Mitigation:** Store portal restore tokens (`persist_mode = 2`), align `cursor_mode` (`SPA_META_Cursor`) with WP-7 cursor polling to avoid double cursors, and handle damage-driven sparse frames with steady encoder cadence.
+
+### PIT-AUDIO-01: PipeWire Virtual Node Quantum, Clock Drift & Crash-Safe Default Restoration — `VERIFIED_BINARY`
+- **Root Cause:** Host PipeWire defaults to `quantum=1024` (`21.3 ms`) while PICO expects exact **10.00 ms (`1,920 B` = `480` frames @ 48 kHz/2ch/S16LE)** raw PCM chunks with 0-byte audio header (WP-6). Switching default sink without crash cleanup silences desktop speakers if daemon crashes.
+- **Mitigation:** Request `node.latency = "480/48000"` + SPSC repacketizer to emit exact `1,920 B` chunks; run `AudioJitterBufferSimple` (`[40..150] ms` + Hann/50 Hz HPF PLC); implement the 3-layer crash safety design in [kb/07-audio-pipeline-and-pipewire.md](kb/07-audio-pipeline-and-pipewire.md) §5.5 (explicit metadata restore, PipeWire auto-teardown on `SIGKILL`, and `$XDG_RUNTIME_DIR/openpicoconnect/audio_restore.json` startup recovery).
+
+### PIT-USB-01: Linux `libusb` Kernel Driver Detach, `udev` Permissions & Mandatory `iProduct` Filter — `VERIFIED_BINARY`
+- **Symptom:** `LIBUSB_ERROR_ACCESS` without `sudo`; `LIBUSB_ERROR_BUSY` claiming USB interface; valid PICO VID/PID device silently ignored.
+- **Root Cause (verified in WP-2):**
+  1. macOS `libps_base` does **NOT** use AOA (`TransportType::aoa=2` returns `nullptr`) and does **NOT** import `libusb_set_auto_detach_kernel_driver`. On Linux, kernel drivers/ADB contend for composite interfaces (`0x2d40`, `0x05c6`).
+  2. `UsbHostAsync::CheckInDevice` (`0xaece4`) requires BOTH a match in the 30-entry VID/PID allowlist (`0x2d40:0x00c0..0x00cb`, `0x00cd..0x00d8` [skipping `0x00cc`!], `0x00b4..0x00b7`; `0x05c6:0x9101..0x9102`) **AND** lowercased `iProduct` containing `"swan"` or `"space"`.
+  3. Bulk IN `LIBUSB_TRANSFER_TIMED_OUT` (1,000 ms) is **non-fatal** and must immediately resubmit!
+- **Mitigation:** Always call `libusb_set_auto_detach_kernel_driver(handle, 1)` before `libusb_claim_interface`, ship `udev` rules (`MODE="0660", TAG+="uaccess"`) for `2d40` & `05c6`, preserve the `"swan"`/`"space"` check, and treat bulk IN timeouts as non-fatal resubmits.
+
+### PIT-INPUT-01: Wayland Input Injection (`libei`) vs `/dev/uinput` Multi-Monitor Mapping
+- **Mitigation:** Prefer `RemoteDesktop` portal + `libei-1.0` on Wayland (`libei-dev 1.5.0` pre-installed), falling back to `/dev/uinput` or X11 `XTest`; use verified WP-7 keycode tables (note `ps_rpc` already defines `InputDeviceType::kInputDeviceKeyboardUInput = 4`).
+
+### PIT-NET-01: Active VPN / TUN Interfaces Breaking LAN Discovery (`VERIFIED_ENV`)
+- **Root Cause:** `devbox` runs active `FlClash` TUN (`198.18.0.1/30`) and Docker/LXC bridges alongside `wlp7s0` (`192.168.1.5/24`). Also note macOS `ps_base::GetLocalIps()` (`0x2ed2c`) is a broken stub that leaks `getifaddrs` and returns `{}`!
+- **Mitigation:** Implement clean `getifaddrs` + `freeifaddrs` filtering out loopback/TUN/point-to-point/container bridges by default when binding mDNS and UDP broadcast.
+
+---
+
+## 4. Wire Protocol & Upstream Compatibility Pitfalls (`VERIFIED_BINARY` / `VERIFIED_JS` — WP-1..10 ALL VERIFIED)
+
+### PIT-WIRE-01: `+1` Enum Numeric Shifts Between `ps_common` (C++) and `ps_rpc` (Protobuf) (`WP-1`)
+- **Symptom:** HMD misidentifies headset as controller, left as right, or rejects tracking origin / session state.
+- **Root Cause (`ps_rpc::cvt::Convert` in `ps_server`):** `ps_common::{DeviceType, SideType}` are 0-based with `-1 (0xffffffff)` = Undefined, while `ps_rpc::{DeviceType, SideType}` are 1-based with `0` = Undefined (`+1` shift). Same `+1` shift applies to `DeviceTrackingOrigin` and `SessionStateType`. (`ConnectionType`, `Direction`, `PackageType`, `Audio/VideoCodecType`, `VideoBitDepth`, `GraphicsImageType` are 1:1.)
+- **Mitigation:** Centralize all C++ <-> Protobuf enum conversions in one unit-tested converter module matching [kb/02-protobuf-and-wire-models.md](kb/02-protobuf-and-wire-models.md) §3. Also beware duplicate error code `0x1000042a` (`kConnectToOldVersionDevice` & `kAudioDeviceModuleNotInited`).
+
+### PIT-WIRE-02: Switch Channel (`ch=S`) Has NO `ps_rpc::Rpc` Header, While `ch=0` & EventStream (`ch=E`) DO (`WP-4`)
+- **Symptom:** HMD drops every Switch control message with parse error, or EventStream fails to dispatch poses/haptics.
+- **Root Cause:** Channel `0` uses `ps_rpc::Rpc` (`0x10`/`0x2000|cmd`/`0x30`/`0x40`) and EventStream (`ch = E`, reliable TCP3/USB2 — NOT UDP!) uses `ps_rpc::EventServer` (`0x20 0xC9` Notify), whereas Switch channels (`ch = S`) transmit **bare serialized `ps_rpc::EventMessage` protobufs with zero `ps_rpc::Rpc` header byte**. Furthermore, `EventMessage.event_type` MUST be the **unqualified** short message name (`Descriptor::name()`), NOT `full_name()`.
+- **Mitigation:** Enforce distinct framers per channel role (`ControlRpc` vs `BareSwitch` vs `EventStreamServer`) and validate `event_type` has no `.` package prefix.
+
+### PIT-WIRE-03: Mixed Endianness & `+0x38` Unit Bug in Video Headers (`WP-5`)
+- **Symptom:** Corrupted HMD 6DoF pose reprojection, NaN gaze coordinates, or 1,000,000× inflated GPU render latency in `PicoDynamicPacket`.
+- **Root Cause:**
+  1. Across `PicoDynamicPacket` (60 B) and all 7 `PICODynamicExtensionPacket` TLVs, every integer (`u16`/`u32`/`i64`/`u64`) is **big-endian**, while every `float` is raw **IEEE-754 little-endian**!
+  2. In `PicoDynamicPacket` (`PackageType = 3`) offset `+0x38`, upstream `VideoSenderDynamic` (`0x1001b04a0`) writes raw nanoseconds (`gpu_render_time_ns`), whereas `VideoReceiverDynamic` (`0x1001c78fc`) interprets `+0x38` as milliseconds (`* 1,000,000`).
+  3. `VideoReceiverExtension` strips `CodecInfo` (ext `3`) before forwarding frames to the decoder.
+- **Mitigation:** Write explicit endianness helpers (`write_be32`/`write_be64`/`write_f32_le`) with golden byte-vector unit tests; prefer `PackageType = 4` (`PICODynamicExtensionPacket`) where `TimeStatics` (`2`) carries unambiguous `be64` nanoseconds.
+
+### PIT-WIRE-04: macOS vs Linux `errno`, Socket Option & `SCM_RIGHTS` Constant Drift (`WP-2`)
+- **Symptom:** TCP3 transparent `PRC1` reconnect never triggers on Linux network glitches, TCP keepalive fails `setsockopt(EINVAL)`, or Domain FD passing fails `sendmsg`.
+- **Root Cause:** macOS binary hardcodes macOS numeric `errno` values (`ENETDOWN=50..ECANCELED=89` vs Linux `100..125`), macOS `TCP_KEEPALIVE=0x10` (Linux `TCP_KEEPIDLE=4`, `TCP_KEEPINTVL=5`, `TCP_KEEPCNT=6`), macOS `IP_TOS=3`/`IPV6_TCLASS=36` (Linux `1`/`67`), and macOS `MSG_NOSIGNAL=0x80000`/`SOL_SOCKET=0xFFFF` (Linux `0x4000`/`1`). Also note `TransportSession::Config` puts `packet_flag` (`+0x08`) **before** `channel_flag` (`+0x09`), and TCP3/LocalStream watchdogs synthesize literal `error_code(123, generic_category())` which MUST stay non-transient!
+- **Mitigation:** Always use symbolic POSIX/Linux `<cerrno>` / `<netinet/tcp.h>` / `<sys/socket.h>` constants (never copy raw macOS integer literals).
+
+### PIT-WIRE-05: Upstream `SharedSingleBufferImpl` & `Domain` Recv Bugs (`WP-2`)
+- **Root Cause:** `SharedSingleBufferImpl` (`Write`/`Read`) indexes `data[i]`/`buf[i]` instead of `[i - offset]` when `offset > 0`, and `ResetPrivate` calls `shm_unlink` instead of `sem_unlink` on `<name>_mtx` (unused on macOS). `TransportSessionDomain::ThreadMsgDataRecvProcess` never calls `recvmsg`.
+- **Mitigation:** Do not replicate upstream bugs in Linux clean-room code; fix indexing, use `sem_unlink` (or POSIX `memfd`/Unix sockets), and implement `recvmsg` + `MSG_CMSG_CLOEXEC` if FD passing is used.
+
+### PIT-WIRE-06: Upstream Frontend Renderer Quirks & Linux `platform()` Gaps (`WP-9`)
+- **Root Cause:** In `v20.6.7` renderer JS: (1) `gU("video")` compares `codec == "hevc"` vs default `"avc"` (Reset stuck enabled); (2) `gU("audio")` hardcodes `volume: 50` vs macOS `80`; (3) `feedback-result` expects `"freqency"` (typo); (4) `update-desktop-streaming-statistics` matches display IDs via `atob(stat.description).replace(/\0+$/g, "")` (base64 + NUL trim!); (5) `platform() === "linux"` hides Export Local Logs (`darwin || win32`), hides Game Perf Panel (`win32`), and crashes if `manifest.linux` is missing.
+- **Mitigation:** Fix all 5 UI bugs in OpenPICOConnect Linux UI and explicitly handle `platform === "linux"` across all feature gates ([kb/09-app-orchestration-and-ui-ipc.md](kb/09-app-orchestration-and-ui-ipc.md)).
+
+### PIT-WIRE-07: Asymmetric Discovery/Handshake — Outbound TCP3, HMD-Only `ConnectToPeerService` & USB Keep-Alive (`WP-3`)
+- **Symptom:** Linux host waits forever for HMD to connect over Wi-Fi; sending `ConnectToPeerService` (`0x65`) from PC breaks handshake; disconnecting USB forces physical replug.
+- **Root Cause (`VERIFIED_BINARY`):**
+  1. `ServiceDetectorImpl::CheckInTcpClient` (`0x10017bd18`) uses tie-breaker `remote_id < local_id`. Because HMD IDs start with `"hmd_"` and PC IDs start with **`"xre_"`** (`"hmd_" < "xre_"`), the **PC host MUST initiate outbound Wi-Fi TCP3** to the HMD (`DnssdServiceMac` is browse-only on `_picoxrss2._tcp`, ignoring TXT; UDP `61537` broadcasts raw `BroadcastMessage` with password `"PicoStreamingServiceDiscoveryBroadcast000"`).
+  2. `PeerServiceConnection::SendConnectRequest` (`0x10003e0d8`) gates on `service_type == 0` (**HMD ONLY**). PC (`service_type == 1`) MUST stay passive in `kStarted`, send `KeepAliveReq` (`0xBB9`) with non-empty `service_version`, and reply when HMD sends `ConnectPeerServiceReq` (`0x65`).
+  3. On USB (`type == 3`), `ApplyConnectPermissionRequest` **bypasses `connect.verification`**, active PC disconnect **keeps the USB transport alive** (unlike Wi-Fi `StopByLocalUser`), and `kUsbSessionOffline` triggers a **5,000 ms cumulative grace recovery** rebinding channels without restarting encoders.
+- **Mitigation:** Implement exact `"xre_<8>"` ID prefix, passive PC handshake responder, USB auth bypass + keep-alive + 5 s grace timer ([kb/04-discovery-pairing-clocksync.md](kb/04-discovery-pairing-clocksync.md)).
+
+### PIT-WIRE-08: `ClockSync` Uses Monotonic `CLOCK_MONOTONIC` Microseconds, NOT Unix Epoch (`WP-3`)
+- **Symptom:** Huge negative/garbage frame latency or rejected `ClockSync` samples.
+- **Root Cause (`VERIFIED_BINARY`):** `ps_base::TimeUtil::TimestampUs()` reads `std::chrono::steady_clock` (`CLOCK_MONOTONIC` us), NOT `system_clock` / Unix epoch; `ToRemoteTimeUs` uses raw `latest_sample_.offset_us` (`trunc_div2((t2-t1)+(t3-t4))`).
+- **Mitigation:** Use `std::chrono::steady_clock` microseconds exclusively for `ClockSync` (`cmd_id = 3002`, `100 ms` start / `1000 ms` period / `500 ms` timeout).
+
+### PIT-WIRE-09: Keycode Layout Overrides (German Y<->Z / Japanese JIS), Anti-Echo `0x91c0` & Outgoing Numpad Remap (`WP-7`)
+- **Symptom:** German QWERTZ users get swapped Y/Z keys, Japanese JIS keys break, remote input triggers infinite HMD<->PC echo loops, or PC->HMD numpad keys send wrong digits.
+- **Root Cause (`VERIFIED_BINARY`):**
+  1. `Keyboard::GermanPhysicalVk` (`0x65b84`) maps **`53 -> 0x06` (Y->Z)** and **`54 -> 0x10` (Z->Y)** (note index `0` = `53` returns before the jump table in BOTH German and Japanese `0x65a40`!).
+  2. All HMD->PC synthetic events MUST carry anti-echo tag (`0x91c0` on macOS; portal/seat separation on Linux) so `EventTap`/`InputCapture` never echoes them back.
+  3. Outgoing PC->HMD `InputDeviceEvent{type=4}` remaps evdev numpad `71..82` via `g_6e088 = {8, 9, 10, 74, 5, 6, 7, 78, 2, 3, 4, 11}`.
+- **Mitigation:** Reuse the verified 119+144+10+JP(14)/DE(6)/UK(1) tables and `g_6e088` remap in [kb/08-capture-display-input-clipboard.md](kb/08-capture-display-input-clipboard.md), composing Android->evdev in a single hop on Linux.
+
+### PIT-WIRE-10: Upstream `addon_arm64.node` & `libpico_connect_core` Bugs (Do Not Replicate!) (`WP-7`)
+- **Root Cause (`VERIFIED_BINARY`):**
+  1. `ConnSDK_SetOriginForDisplay` (`0x7ca0`) discards the core return value and **always returns `false`** (and throws a copy-paste `"SetPrivacyForDisplay"` error when null).
+  2. `OverlaySDK_InitOverlaySDK` (`0x8af4`) checks `connect_core_dll == 0` instead of `overlay_bridge_dll == 0`.
+  3. `CheckIfSupportSuchCodecType` unconditionally returns `true` on macOS.
+  4. `SystemInfo::GetSystemNetType` (`0xdb60`) returns `1` (not `-1`) when IP is not found, throwing `-1` ONLY on `getifaddrs()` failure; `GetSystemPowerType` always throws `-1` on macOS.
+- **Mitigation:** Fix all 4 defects cleanly in Linux `openpico_capture_core` and desktop shell ([kb/08-capture-display-input-clipboard.md](kb/08-capture-display-input-clipboard.md)).
+
+### PIT-WIRE-11: Main-Process Wire Transforms, Config Defaults & Upstream Main Bugs (`WP-8`)
+- **Symptom:** HMD rejects Wi-Fi pairing despite Guest Mode; video sharpening explodes (`75.0` instead of `0.75`); non-DPVR gamma looks washed out; `AddVirtualDisplay` floods HMD with conflicting topology events; `save-rate-info` silently does nothing.
+- **Root Cause (`VERIFIED_JS` / `VERIFIED_BINARY` — WP-8 cross-verified with WP-3/6/9):**
+  1. `ChangeConfigEvent` / `InitializePICOConnectInfoEvent` expect **flat** `connect: { autoConnect, verification: boolean, token: string, confirmWirelessConnect?, autoKmReverseControl? }` (matches WP-3 `0x1000bbdd8` — NEVER nest `verification` as an object!).
+  2. BOTH `game.sharpenRate` and `desktop.sharpenRate` (`0..100` in UI/`settings.json`) MUST normalize via **`val < 95 ? val / 100 : 0.95`** (capped at `0.95`) before sending to `ps_server`. Non-DPVR `gamma` scales by **`0.9 * game.gamma`**; `controllerSensitivity = Math.round(0.5 * val)`; `audio.volume` maps to `micVolume`.
+  3. Main default `T` (`SFI#82249`) sets `general.closeToTray: true` whereas renderer `zN` initializes `false`; `q()` (`SFI#82551`) has an upstream bug calling `P()` (`discovery.json`) instead of `G()` (`security.json`) when `security.json` is missing; `save-rate-info` has `0` main handlers (dead preload stub); `Info.plist` declares `picoconnectpcswan` while main registers `pico-connect-sw`.
+  4. `AddVirtualDisplay` triggers OS display-topology storms unless buffered/compacted (`SFI#84419`) so `AddVirtualDisplayResponse` arrives before compacted `UpdateDisplay*` events.
+- **Mitigation:** Implement exact flat `connect`, `sharpenRate <= 0.95`, `0.9 * gamma`, `micVolume`, and `AddVirtualDisplay` event coalescing in the Linux orchestrator; fix the `security.json` and `closeToTray` defaults ([kb/09-app-orchestration-and-ui-ipc.md](kb/09-app-orchestration-and-ui-ipc.md)).
+
+---
+
+## 5. Phase 4–5 Implementation, Concurrency & UI Pitfalls (`VERIFIED_PHASE_4..5`)
+
+### PIT-IMPL-01: `libusb_cancel_transfer` Async Close UB & `dlopen` Handle Lifetime (`#84/#89`)
+- **Symptom:** Closing a USB2 session while bulk IN transfers are active triggers use-after-free/UB inside `libusb`, leaks `bulk_in_transfer_`, or crashes if a `TransportSessionUsb2` outlives `TransportServerUsb2` and `dlclose("libusb-1.0.so.0")` runs prematurely.
+- **Root Cause:** `libusb_cancel_transfer()` completes asynchronously on the event-handling thread; calling `libusb_clear_halt()`/`libusb_release_interface()`/`libusb_close()` while `inflight_transfers_ > 0` violates libusb's teardown contract, and non-owning function-pointer views dangle after `dlclose`.
+- **Mitigation:** Enforce strict `Transfer -> DeviceHandle -> LibusbContext -> dlopen` ownership via a shared `LibusbBundle` (`std::shared_ptr` aliasing `const LibusbApi`), free cancelled transfers inside their completion callback, and defer `clear_halt`/`release_interface`/`close` until `inflight_transfers_ == 0`.
+
+### PIT-IMPL-02: Boost.Asio Destructor `shared_from_this()` Crash & `TaskQueue` Shutdown Ordering (`#84/#89`)
+- **Symptom:** Destroying a running `TransportServer*` or `TransportClient*` without calling `Stop()` first throws `std::bad_weak_ptr`, or races closing a socket while worker threads are executing async handlers; calling `SendData` during TCP3 reconnect sends payload before `PRC1` hello.
+- **Root Cause:** Calling `Stop()` -> `shared_from_this()` inside `~T()` is undefined (`std::bad_weak_ptr`) once the refcount hits `0`; closing sockets before joining the owned `TaskQueue` races with in-flight Asio completions; capturing raw `this` in long-lived recv loops (e.g. `FdRecvLoop`) can self-destroy mid-callback.
+- **Mitigation:** Never call `shared_from_this()` in destructors; always stop/join owned `TaskQueue` threads **before** closing sockets/acceptors; capture `weak_from_this()` in long-lived loops and lock a `shared_ptr` around callbacks; gate TCP3 sends behind `socket_connected_` set only after `PRC1` hello enqueue.
+
+### PIT-IMPL-03: Protobuf `ToProto` Non-Idempotency on Reused Messages & `NaN` Float-Cast-Overflow UB (`#77/#78`)
+- **Symptom:** Reusing a pooled `ps_rpc::SessionParam`/`VideoFrame`/`VideoFrameExtension`/`GraphicsImage`/`DevicePose` across frames appends duplicate repeated entries or leaves stale `oneof`/optional fields; passing `quiet_NaN()` to `CalculateCutVal(compression)` triggers UBSan `float-cast-overflow`.
+- **Root Cause:** Protobuf setters overwrite scalar fields but `add_*()` appends to repeated fields and omitted optional/`oneof` branches retain prior values; IEEE-754 `NaN` evaluates both `x < 0` and `x >= 1` as `false`, bypassing naive range guards.
+- **Mitigation:** Always clear repeated/optional/`oneof` fields (`Clear()` or `clear_*()`) at the start of every `ToProto(...)` converter and test reused-object idempotency; guard float bounds using negated inclusive form **`if (!(x >= 0.0F && x < 1.0F)) return 0;`** so `NaN`/`Inf` are always rejected.
+
+### PIT-IMPL-04: React 18 `<StrictMode>` Impure Updaters, Debounce Clobbering & WebKitGTK `openpico:` CSP (`#85/#86`)
+- **Symptom:** Under React 18 `<StrictMode>`, countdown timers invoke callbacks twice or emit cross-component `setState` warnings; rapidly editing two debounced settings (or two Swift bone toggles) within `500 ms` drops the first IPC update; WebKitGTK-4.1 blocks bundled JS/CSS served on `openpico://app/`.
+- **Root Cause:** Calling parent callbacks inside `setState(prev => ...)` violates React 18 updater purity; storing one shared `timerRef` cancels unrelated pending IPC updates; default `'self'` CSP directives can reject custom URI schemes in WebKitGTK-4.1.
+- **Mitigation:** Keep state updaters strictly pure (track countdown in local closure and fire side-effect outside `setState`); key debounce timers in per-field `Map<string, number>` cleared on unmount (syncing `settingsRef.current` synchronously); include explicit `openpico:` in `script-src` and `style-src` CSP directives in both `index.html` and `offscreen.html`.
+
+### PIT-IMPL-05: Boost.Asio `Close()`/`Stop()` Worker-Thread `~Transport*()` UAF & `owns_task_queue_` Move Bug (`#130/#135/#140`)
+- **Symptom:** Under `-O3` Release stress, synchronous `Close()`/`Stop()` triggers a segfault (`~Transport*()` running inside its own `TaskQueue` worker thread after `done.set_value()` unblocks the caller), or transports constructed with a caller-supplied `TaskQueue` steal ownership and call `Stop()` on the caller's queue.
+- **Root Cause:** Capturing a strong `shared_ptr<Self>` inside a barrier lambda posted to `TaskQueue` lets the worker drop the final reference right after `done.set_value()` (causing self-join/UAF); declaring `task_queue_` before `owns_task_queue_` initialized `owns_task_queue_` from a moved-from `task_queue_ == nullptr`!
+- **Mitigation:** Pin `self` on the **caller** stack across `try { fut.get(); } catch (const std::future_error&) {}` and capture raw `this` (never strong `self`) in synchronous barrier lambdas; use `weak_from_this()` in all async posts; declare `owns_task_queue_` **before** `task_queue_` in every transport class and guard destructors with `!IsCurrentThread()`.
+
+### PIT-IMPL-06: VA-API `uint32_t` RC Overflow (`>=43 Mbps`), Mid-Stream IDR POC Reset, AMD VCN CBR Stuffing & NVENC CUDA TLS (`#116/#118`)
+- **Symptom:** VA-API encoding breaks or produces corrupt bitrates at `>= 43 Mbps`; AMD VCN emits corrupt CBR filler at `60–100 Mbps`; mid-stream IDRs desync decoder POC/frame numbering; cross-thread NVENC `Encode()` fails CUDA context checks.
+- **Root Cause:** `target_kbps * 100U` overflows `uint32_t` near `42.95 Mbps` (`UINT32_MAX / 100`); AMD VCN CBR bit-stuffing pads frames aggressively unless `disable_bit_stuffing = 1`; reusing monotonic `frame_num`/POC across IDRs violates H.264/HEVC closed-GOP rules; leaving the CUDA context bound to the `Initialize()` thread breaks calls from a separate capture/encode thread.
+- **Mitigation:** Perform VA-API RC math in `uint64_t` (clamped to `UINT32_MAX`), set `disable_bit_stuffing = 1` & `disable_frame_skip = 1`, reset per-GOP `gop_frame_num_` / POC / `CurrPic.frame_idx` to `0` on every IDR, always `vaTerminate()` on failed `vaInitialize()`, and pop the CUDA context with `cuCtxPopCurrent_v2` at the end of `NvencEncoder::Initialize()` (pushing/popping cleanly per encode call).
+
+### PIT-IMPL-07: PipeWire `PW_STREAM_FLAG_RT_PROCESS` Real-Time Safety & Arbitrary-Quantum 10 ms Repacketizer (`#104/#108`)
+- **Symptom:** PipeWire RT audio callbacks stall/xrun or trip TSan/ASan under varying graph quanta (`1024`/`512`/`256`/`37` frames), or produce false underruns when PipeWire quantum != `480` frames (`10 ms`).
+- **Root Cause:** Any heap allocation, mutex lock, or logger string formatting inside `PW_STREAM_FLAG_RT_PROCESS` violates hard RT constraints; pulling variable quanta directly from `AudioJitterBufferSimple` breaks PICO's `1,920 B` (`480` stereo S16LE frames) 10 ms framing.
+- **Mitigation:** Pre-allocate all DSP/jitter scratch buffers (`SmoothMuteWorkspace`, `4096`-frame scratch) in `Init()`, swap `AudioSink` via `std::atomic<std::shared_ptr<AudioSink>>`, emit atomic counters only (zero logging) on RT threads, call `pw_stream_disconnect()` before `pw_stream_destroy()`, guard `SPA_CHUNK_FLAG_CORRUPTED`/bounds/4-byte alignment, and run a lock-free `AudioRenderRepacketizer` pulling exact `1,920 B` chunks regardless of PipeWire quantum.
+
+### PIT-IMPL-08: `CaptureSessionController` AB-BA Thread-Join Deadlock & `RealConnectCoreAdapter` Lock-Free Trampoline (`#120/#141`)
+- **Symptom:** Calling `StopCapture`/`StopAll`/`Finalize` hangs permanently on threaded capture backends (`X11ShmCapture`/`PortalPipeWireCapture`); incoming `AddVirtualDisplayRequest`/`SetPrivacyModeRequest` deadlocks `openpico-connect` immediately on the first call.
+- **Root Cause:** Holding `CaptureSessionController::mutex_` across `backend_->StopCapture()` (`thread.join()` / `pw_thread_loop_stop`) deadlocks when the capture thread invokes `on_error_stopped`/`on_size_change` acquiring `mutex_`; holding a non-recursive `g_callback_mutex` across C ABI trampolines deadlocks when the orchestrator synchronously calls back into `CoreHandler` on the same thread.
+- **Mitigation:** Split `CaptureSessionController` locking into `backend_op_mutex_` (serializing blocking `backend_->*` ops, never acquired by callbacks) + leaf `mutex_` (state maps only, never held across backend calls) with owning `shared_ptr` backend references; use `std::atomic<IConnectCoreCallbacks*>` in `RealConnectCoreAdapter` (clearing atomically before `::Finalize()` joins `CoreHandler` threads).
+
+### PIT-IMPL-09: Authoritative `ConnectionType()` Auth Check & Pre-Handshake Empty `KeepAlive` `connection_id` (`#126/#129`)
+- **Symptom:** A malicious Wi-Fi TCP peer spoofing `req.connection_type() == kConnectionUsb` could bypass token verification; valid HMDs sending pre-handshake `KeepAliveReq` (`0xBB9`) with empty `connection_id` get falsely rejected.
+- **Root Cause:** Trusting client-supplied `ApplyConnectPermissionRequest.connection_type` instead of the server's actual transport channel type opens a Wi-Fi auth bypass; upstream `ps_server` (`0x10003d128`) explicitly tolerates empty `connection_id` before `ConnectPeerServiceReq` (`0x65`) completes.
+- **Mitigation:** Always check the server session's authoritative `ConnectionType()` when deciding USB auth bypass, and accept empty `connection_id` in pre-handshake `KeepAliveReq`/`KeepAliveResp`.
+
+### PIT-IMPL-10: Cross-Layer Wire JSON Parity Traps (`micVolume`, `ChangeConfigEvent.contents`, Enums, `bitrateMbps`, `bodyTracker`) (`#141/#144/#150/#156/#157`)
+- **Symptom:** `PICOConnectExternal::JsonToProto` rejects outgoing events (`kParseJsonToMessageFailed` / `kInvalidEventType`), `openpico-server` aborts `ChangeAudioConfig` when `micVolume` is `80`, partial `ChangeConfigEvent` patches wipe `connect.token`, or CLI bitrate / overlay bone updates are ignored.
+- **Root Cause:** Five subtle upstream wire rules caught during cross-layer audit:
+  1. `ps_server` (`0x10015c524..0x10015c530`) expects wire JSON `audio.micVolume` in **`[0..100]`** and divides by **`100.0f`** before `SetMicrophoneVolume(0..1)`.
+  2. `ChangeConfigEvent.contents` is a Protobuf **`string`** (JSON-encoded string, NOT a nested JSON object), and partial patches MUST recursively merge onto cached config so `connect.{verification,token}` and `abr` keys are never erased.
+  3. `PICOConnectExternal::ProtoToJson` uses `always_print_enums_as_ints = false`, so incoming `connection_type` / `display_type` / `state` arrive as **string enum names** (`"kConnectionUsb"`, `"kConnectionTcp"`), and all `result` fields are `ps_rpc.Result` objects `{result_code, description}`.
+  4. Wire `ChangeConfigEvent.contents.game` uses **`"bitrateMbps"`** (not local `settings.json`'s `"bitrate"` map), and nests **`"bodyTracker"`** under `"game"`.
+- **Mitigation:** Enforce an automated `AllOutgoingJsonEventsPassClientSdkJsonToProto` test in `apps/desktop_shell`, divide JSON `micVolume` by `100.0f` in `AudioDeviceManager`, emit `0..100` `micVolume` and `game.bitrateMbps` in `apps/cli`, and recursively merge partial `ChangeConfigEvent` payloads in `daemons/server`.
+
+### PIT-IMPL-11: Async-Signal-Safe `fork()`, Double-Fork Daemon Spawn, `tar --force-local` & Symlink-Skip Traversal (`#144/#146`)
+- **Symptom:** Calling `fork()` inside multi-threaded C++ libraries deadlocks allocator locks; spawning `openpico-server` leaves zombie children; `logs export` fails on filenames containing `:` (ISO timestamps) or exfiltrates symlinked host files.
+- **Root Cause:** Building `std::vector`/`std::string` `argv` after `fork()` is async-signal-unsafe; single-`fork()` without reaping leaks zombies; GNU `tar` interprets `:` in archive paths as `host:file` without `--force-local`; `fs::is_regular_file()` follows symlinks and range-for `recursive_directory_iterator` throws on unreadable subdirs.
+- **Mitigation:** Build the entire `char* argv[]` array before `::fork()`, redirect child stdio to `/dev/null`, loop `waitpid` on `EINTR`, use double-fork for detached daemon launches, pass `--force-local` to `tar` with `0700` staging dirs, and traverse logs with `directory_options::skip_permission_denied`, explicit `entry.is_symlink(ec)` skips, and non-throwing `it.increment(ec)`.

@@ -1,0 +1,274 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+
+enum GraphicsImageType {
+  kRawMemory = 0;
+  kD3D11Texture2D = 10001;
+  kD3D11SharedHandle = 10002;
+  kD3D12Resource = 10003;
+  kOpenGLESTexture = 20001;
+  kVulkanMemoryFd = 20002;
+  kCoreVideoPixelBuffer = 30001;
+  kIOSurfaceID = 30002;
+}
+
+message Vector {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+message Quaternion {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  float w = 4;
+}
+
+message Pose {
+  Quaternion orientation = 1;
+  Vector position = 2;
+}
+
+message MotionParam {
+  Vector velocity = 1;
+  Vector acceleration = 2;
+}
+
+message DevicePose {
+  DeviceType device_type = 1;
+  optional SideType hand_side = 2;
+  bool active = 3;
+  int64 timestamp_ns = 4;
+  Vector position = 5;
+  Quaternion rotation = 6;
+  MotionParam linear = 7;
+  MotionParam angular = 8;
+  uint64 location_flags = 9;
+}
+
+message DevicePoseEvent {
+  repeated DevicePose pose_arr = 1;
+  int64 timestamp_ns = 2;
+}
+
+message ViewLocationsEvent {
+  repeated DevicePose pose_arr = 1;
+  int64 timestamp_ns = 2;
+}
+
+message ControllerButtonEvent {
+  int64 timestamp_ms = 1;
+  SideType hand_side = 2;
+  bool active = 3;
+  uint32 state = 4;
+  float joystick_x = 5;
+  float joystick_y = 6;
+  float trigger_value = 7;
+  float grip_value = 8;
+}
+
+message ControllerState {
+  SideType side_type = 1;
+  bool active = 2;
+  int32 battery_percent = 3;
+}
+
+message ControllerStateEvent {
+  repeated ControllerState states = 1;
+}
+
+message StreamingDebugOptionsEvent {
+  uint32 protocol_version = 1;
+  bool body_tracking = 2;
+  bool face_tracking = 3;
+  bool controller = 4;
+  bool per_frame_performance = 5;
+  int64 timestamp_ms = 6;
+  bool hand_tracking = 7;
+}
+
+message ControllerVibrationEvent {
+  SideType side_type = 1;
+  float amplitude = 2;
+  float duration = 3;
+  float frequency = 4;
+}
+
+message FovInfo {
+  SideType eye_side = 1;
+  float left = 2;
+  float right = 3;
+  float up = 4;
+  float down = 5;
+}
+
+message FovChangedEvent {
+  repeated FovInfo fov_infos = 1;
+}
+
+message IpdChangedEvent {
+  float ipd = 1;
+}
+
+message UpdateLocalSpaceHeightEvent {
+  float height = 1;
+}
+
+message DeviceTrackingOriginEvent {
+  enum TrackingOriginLevelType {
+    kUndefined = 0;
+    kEyeLevel = 1;
+    kFloorLevel = 2;
+    kStageLevel = 3;
+  }
+  DeviceTrackingOriginEvent.TrackingOriginLevelType level = 1;
+}
+
+message ImageProcessingParam {
+  float bright = 1;
+  float saturation = 2;
+  float contrast = 3;
+  float gamma = 4;
+  float sharpening = 1001;
+}
+
+message Bounds {
+  float u_min = 1;
+  float u_max = 2;
+  float v_min = 3;
+  float v_max = 4;
+}
+
+message PresentEvent {
+  int64 timestamp_ms = 1;
+  repeated int64 view_texture_handles = 2;
+  Pose pose = 3;
+  int64 pose_generated_timestamp_ns = 4;
+  int64 capture_start_timestamp_ns = 5;
+  int64 present_time_cost_ns = 6;
+  uint32 frame_index = 7;
+  repeated Bounds bounds = 8;
+}
+
+message FinishPresentEvent {
+  int64 timestamp_ms = 1;
+  int64 view_texture_handle = 2;
+  uint32 frame_index = 3;
+}
+
+message SyncManagerStatsEvent {
+  int64 predicted_display_time_ns = 1;
+  double avg_fps = 2;
+  int64 avg_latency_ns = 3;
+  int64 reserved_a = 4;
+}
+
+message DeviceBatteryVolume {
+  DeviceType device_type = 1;
+  optional SideType hand_side = 2;
+  bool active = 3;
+  int32 battery_percent = 4;
+}
+
+message DeviceBatteryVolumesEvent {
+  repeated DeviceBatteryVolume device_battery_volume = 1;
+}
+
+message GraphicsImage {
+  GraphicsImageType image_type = 1;
+  oneof image {
+    int64 d3d11_texture = 10001;
+    int64 d3d11_shared_handle = 10002;
+    int64 d3d12_resource = 10003;
+    uint32 opengles_texture = 20001;
+    int64 vulkan_memory_fd = 20002;
+    int64 core_video_pixel_buffer = 30001;
+    int64 io_surface_id = 30002;
+  }
+}
+
+message VideoFrameExtensionTimeStatics {
+  int64 pose_generated_timestamp_ns = 1;
+  int64 capture_start_timestamp_ns = 2;
+  int64 present_time_cost_ns = 3;
+  int64 gpu_render_time_ns = 4;
+}
+
+message VideoFrameExtensionLayerInfo {
+  int32 layer_index = 1;
+  Pose pose = 2;
+  int32 layer_frame_type = 3;
+  Bounds bounds = 4;
+  Pose left_eye_pose = 5;
+  Pose right_eye_pose = 6;
+}
+
+message VideoFrameExtensionDisplayInfo {
+  string display_id = 1;
+}
+
+message VideoFrameExtensionAlphaBlend {
+  int64 environment_blend_mode = 1;
+  int64 composition_layer_flags = 2;
+  bool use_alpha_blend_fb_extension = 3;
+}
+
+message VideoFrameExtensionPassthroughLayers {
+  repeated int64 passthroughlayer = 1;
+}
+
+message VideoFrameExtensionDepth {
+  float near_z = 1;
+  float far_z = 2;
+  float minz = 3;
+  float maxz = 4;
+  bytes rawdata = 5;
+}
+
+message VideoFrameExtensionExternalOffscreenFrameMetadata {
+  repeated float left_view_pose_matrix = 1 [packed = true];
+  repeated float right_view_pose_matrix = 2 [packed = true];
+  float center_x = 3;
+  float center_y = 4;
+  float center_z = 5;
+  float depth_meters = 6;
+  uint64 producer_version = 7;
+  int32 reprojection_mode_override = 8;
+  bool ptw_single_point_valid = 9;
+  Vector ptw_single_point_aabb_min_world_position = 10;
+  Vector ptw_single_point_aabb_max_world_position = 11;
+}
+
+message VideoFrameExtension {
+  oneof extension {
+    VideoFrameExtensionTimeStatics time_statics = 101;
+    VideoFrameExtensionLayerInfo layer_info = 102;
+    VideoFrameExtensionDisplayInfo display_info = 103;
+    VideoFrameExtensionAlphaBlend alpha_blend = 104;
+    VideoFrameExtensionPassthroughLayers passthroughlayers = 105;
+    VideoFrameExtensionDepth depth = 106;
+    VideoFrameExtensionExternalOffscreenFrameMetadata external_offscreen_frame_metadata = 107;
+  }
+}
+
+message VideoFrame {
+  GraphicsImage image = 101;
+  int64 timestamp_ms = 102;
+  uint32 frame_index = 103;
+  repeated VideoFrameExtension extensions = 104;
+}
+
+message SubmitVideoFramesEvent {
+  repeated VideoFrame video_frames = 1;
+}
+
+message Color {
+  float r = 1;
+  float g = 2;
+  float b = 3;
+  float a = 4;
+}
