@@ -522,7 +522,7 @@ describe('OpenPICOConnect Main Desktop App', () => {
       'High Definition (2208px)',
     );
     expect(screen.getByTestId('auto-opt-row-codec')).toHaveTextContent('HEVC 10-bit');
-    expect(screen.getByTestId('auto-opt-row-bitrate')).toHaveTextContent('80 Mbps');
+    expect(screen.getByTestId('auto-opt-row-bitrate')).toHaveTextContent('50 Mbps');
     expect(screen.getByTestId('auto-opt-row-refreshRate')).toHaveTextContent('90 Hz');
     expect(screen.getByTestId('auto-opt-row-sharpen')).toHaveTextContent('Image Sharpening');
     for (const label of document.querySelectorAll('.auto-opt-label')) {

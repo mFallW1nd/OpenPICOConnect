@@ -9,6 +9,7 @@
 
 #include "openpico/base/data_buffer.h"
 #include "openpico/base/log.h"
+#include "openpico/base/net_utils.h"
 #include "openpico/base/time_util.h"
 #include "openpico/common/desktop_stream_params.h"
 #include "openpico/common/error_codes.h"
@@ -56,6 +57,37 @@ void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_
 
 }  // namespace
 
+bool IsPcWiredLan(std::string_view local_ip) noexcept {
+  try {
+    const auto phys_ifaces = base::GetLocalInterfaces(/*include_virtual=*/false);
+    if (phys_ifaces.empty()) {
+      return false;
+    }
+    if (!local_ip.empty()) {
+      for (const auto& iface : phys_ifaces) {
+        if (iface.ipv4 == local_ip) {
+          return !iface.is_wireless;
+        }
+      }
+    }
+    const std::string default_iface = base::GetDefaultRouteInterface();
+    for (const auto& iface : phys_ifaces) {
+      if ((!default_iface.empty() && iface.name == default_iface) || iface.is_default_route) {
+        return !iface.is_wireless;
+      }
+    }
+    // When default route points to a VPN/TUN (e.g. FlClash), inspect active physical NICs.
+    for (const auto& iface : phys_ifaces) {
+      if (!iface.is_wireless) {
+        return true;
+      }
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 uint32_t NormalizeDesktopFps(int32_t raw_fps) noexcept {
   return common::NormalizeDesktopFps(raw_fps);
 }
@@ -66,10 +98,12 @@ std::pair<uint32_t, uint32_t> ClampDesktopResolution(uint32_t width, uint32_t he
 }
 
 uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps, common::ConnectionType conn_type,
-                                 std::string_view config_json) noexcept {
+                                 std::string_view config_json, bool pc_is_wired_lan) noexcept {
   const uint32_t base_kbps = (requested_kbps > 0U) ? requested_kbps : kDefaultDesktopBitrateKbps;
-  uint32_t cap_kbps = (conn_type == common::ConnectionType::kTcp) ? kMaxWifiDesktopBitrateKbps
-                                                                  : kMaxUsbDesktopBitrateKbps;
+  uint32_t cap_kbps = kMaxUsbDesktopBitrateKbps;
+  if (conn_type == common::ConnectionType::kTcp) {
+    cap_kbps = pc_is_wired_lan ? kMaxWifiDesktopBitrateKbps : kMaxDualWifiDesktopBitrateKbps;
+  }
 
   if (!config_json.empty()) {
     const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
@@ -119,17 +153,20 @@ media::video::AbrConfig ParseDesktopAbrConfig(std::string_view config_json,
                                               std::string_view description,
                                               common::ConnectionType conn_type,
                                               uint32_t max_stream_width,
-                                              uint32_t max_stream_height) noexcept {
+                                              uint32_t max_stream_height,
+                                              bool pc_is_wired_lan) noexcept {
   media::video::AbrConfig abr_cfg{};
   const bool is_wifi_desktop =
       (conn_type == common::ConnectionType::kTcp && description == "desktop");
   if (is_wifi_desktop) {
     // Smooth Wi-Fi desktop-text-friendly ABR defaults (applied BEFORE JSON overrides so explicit
     // settings still win, while leaving AbrController's standalone struct defaults untouched).
+    // hard_limit_ms=120 pairs with TCP_NOTSENT_LOWAT + TIOCOUTQ kernel backlog reporting for
+    // crisp backpressure without multi-second bufferbloat lag.
     abr_cfg.queue_congested_ms = 80;
     abr_cfg.queue_healthy_ms = 20;
-    abr_cfg.hard_limit_ms = 160;
-    abr_cfg.skip_encode_on_ms = 140;
+    abr_cfg.hard_limit_ms = 120;
+    abr_cfg.skip_encode_on_ms = 120;
     abr_cfg.skip_encode_off_ms = 50;
     abr_cfg.hard_backoff_ratio_percent = 70;
     abr_cfg.backoff_ratio_percent = 80;
@@ -138,15 +175,15 @@ media::video::AbrConfig ParseDesktopAbrConfig(std::string_view config_json,
     abr_cfg.rtt_trigger_delta_ms = 80;
     abr_cfg.hold_ms = 2000;
 
-    // Scale floor sanely for high-res (>= 2560px / QHD / 4K) desktop streams so text never drops
-    // into 15 Mbps blurry soup (e.g. 32 Mbps floor on an 80 Mbps 4K ceiling).
+    // Scale floor sanely for high-res (>= 2560px / QHD / 4K) desktop streams so text stays sharp:
+    // wired-PC -> 30 Mbps min (32 Mbps on 80 Mbps cap); dual-Wi-Fi -> 22 Mbps min on 50 Mbps cap.
     const uint32_t long_edge = std::max(max_stream_width, max_stream_height);
     const uint64_t pixel_area =
         static_cast<uint64_t>(max_stream_width) * static_cast<uint64_t>(max_stream_height);
     if (long_edge >= 2560U || pixel_area >= (2560ULL * 1440ULL)) {
       abr_cfg.floor_ratio_percent = 40;
-      abr_cfg.floor_min_kbps = 30000;
-      abr_cfg.floor_max_kbps = 60000;
+      abr_cfg.floor_min_kbps = pc_is_wired_lan ? 30000 : 22000;
+      abr_cfg.floor_max_kbps = pc_is_wired_lan ? 60000 : 40000;
     }
   }
 
@@ -294,7 +331,8 @@ void StreamingSessionRuntime::SetEventStreamNotifyCallback(EventStreamNotifyCall
 std::expected<StreamingSessionRuntime::BuiltVideoStreams, common::Result>
 StreamingSessionRuntime::BuildVideoStreams(
     const std::shared_ptr<protocol::ChannelMultiplexer>& mux, common::ConnectionType conn_type,
-    const std::vector<VideoDisplayRequest>& displays, std::string_view config_json) {
+    const std::vector<VideoDisplayRequest>& displays, std::string_view config_json,
+    bool pc_is_wired_lan) {
   BuiltVideoStreams built{};
   auto rollback_videos = [&]() {
     for (auto& ve : built.entries) {
@@ -441,7 +479,7 @@ StreamingSessionRuntime::BuildVideoStreams(
             media::video::AADTProcessorHelper::kDesktopCodecAlignment));
     const uint32_t effective_fps = NormalizeDesktopFps(static_cast<int32_t>(disp.fps));
     const uint32_t effective_kbps =
-        ClampDesktopBitrateKbps(disp.bitrate_kbps, conn_type, config_json);
+        ClampDesktopBitrateKbps(disp.bitrate_kbps, conn_type, config_json, pc_is_wired_lan);
 
     const std::string sid = "vid_" + protocol::GenerateRandomId(kDefaultIdLength);
     const std::string desc =
@@ -453,9 +491,18 @@ StreamingSessionRuntime::BuildVideoStreams(
           aligned_h);
     }
     if (disp.bitrate_kbps > 0U && effective_kbps != disp.bitrate_kbps) {
-      OPENPICO_LOG_INFO(
-          "Capped display '{}' bitrate from {} kbps to {} kbps (conn_type={})", desc,
-          disp.bitrate_kbps, effective_kbps, static_cast<int>(conn_type));
+      if (conn_type == common::ConnectionType::kTcp && !pc_is_wired_lan) {
+        OPENPICO_LOG_INFO(
+            "Capped display '{}' bitrate from {} kbps to {} kbps (conn_type={}, "
+            "pc_wired=false -> dual-Wi-Fi cap {} kbps)",
+            desc, disp.bitrate_kbps, effective_kbps, static_cast<int>(conn_type),
+            kMaxDualWifiDesktopBitrateKbps);
+      } else {
+        OPENPICO_LOG_INFO(
+            "Capped display '{}' bitrate from {} kbps to {} kbps (conn_type={}, pc_wired={})",
+            desc, disp.bitrate_kbps, effective_kbps, static_cast<int>(conn_type),
+            pc_is_wired_lan);
+      }
     }
 
     media::video::VideoEncoderParams effective_params{};
@@ -581,6 +628,8 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
 
   auto mux = conn->Multiplexer();
   const common::ConnectionType conn_type = conn->ConnectionType();
+  const bool pc_is_wired_lan = config_.pc_is_wired_lan_override.value_or(
+      IsPcWiredLan(conn->LocalEndpoint().host));
   common::SessionParam local_param{};
   local_param.session_id =
       options.session_id.empty() ? protocol::GenerateRandomId(kDefaultIdLength)
@@ -593,7 +642,8 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     displays.push_back(VideoDisplayRequest{.display_id = "display_0"});
   }
 
-  auto built_videos = BuildVideoStreams(mux, conn_type, displays, options.config_json);
+  auto built_videos =
+      BuildVideoStreams(mux, conn_type, displays, options.config_json, pc_is_wired_lan);
   if (!built_videos.has_value()) {
     return std::unexpected(built_videos.error());
   }
@@ -792,7 +842,8 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
 
   // Parse ABR config from top-level, nested "game", and nested "desktop" JSON sections.
   const media::video::AbrConfig abr_cfg = ParseDesktopAbrConfig(
-      options.config_json, options.description, conn_type, max_render_w, max_render_h);
+      options.config_json, options.description, conn_type, max_render_w, max_render_h,
+      pc_is_wired_lan);
 
   const int64_t pre_session_ka_ts = conn ? conn->LastKeepAliveMs() : -1;
   bool start_abr_timer = false;
@@ -820,6 +871,7 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->last_logged_skip_encode = false;
     state_->abr_timer_running = false;
     state_->hmd_screen_on = true;
+    state_->pc_is_wired_lan = pc_is_wired_lan;
     state_->abr_grace_until_ms = now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms);
     state_->last_consumed_ka_ts_ms = (pre_session_ka_ts > 0) ? pre_session_ka_ts : -1;
     state_->latest_qos_rx_kbps = 0;
@@ -837,9 +889,10 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
   }
 
   OPENPICO_LOG_INFO(
-      "ABR {} for '{}' session (conn_type={}, ceiling={} kbps, target={} kbps, floor={} kbps)",
+      "ABR {} for '{}' session (conn_type={}, pc_wired={}, ceiling={} kbps, target={} kbps, "
+      "floor={} kbps)",
       start_abr_timer ? "enabled" : "disabled", options.description, static_cast<int>(conn_type),
-      total_ceiling_kbps, abr_target_kbps, abr_floor_kbps);
+      pc_is_wired_lan, total_ceiling_kbps, abr_target_kbps, abr_floor_kbps);
 
   if (!options.config_json.empty()) {
     (void)ApplyAudioConfigJson(options.config_json);
@@ -872,7 +925,9 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
   }
 
   auto mux = conn->Multiplexer();
-  auto built = BuildVideoStreams(mux, conn_type, displays, config_json);
+  const bool pc_is_wired_lan = config_.pc_is_wired_lan_override.value_or(
+      IsPcWiredLan(conn->LocalEndpoint().host));
+  auto built = BuildVideoStreams(mux, conn_type, displays, config_json, pc_is_wired_lan);
   if (!built.has_value()) {
     return std::unexpected(built.error());
   }
@@ -904,8 +959,8 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
     }
   }
 
-  const media::video::AbrConfig abr_cfg =
-      ParseDesktopAbrConfig(config_json, session_desc, conn_type, max_render_w, max_render_h);
+  const media::video::AbrConfig abr_cfg = ParseDesktopAbrConfig(
+      config_json, session_desc, conn_type, max_render_w, max_render_h, pc_is_wired_lan);
 
   const int64_t pre_reconfig_ka_ts = conn ? conn->LastKeepAliveMs() : -1;
   std::vector<VideoStreamEntry> old_videos;
@@ -937,6 +992,7 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
     }
     // New video channels await remote channel ID binding from SetStreamingSessionParamResponse.
     state_->media_ready = false;
+    state_->pc_is_wired_lan = pc_is_wired_lan;
     state_->tcp_info_tracker.Reset();
     state_->last_logged_abr_state = media::video::AbrState::kNormal;
     state_->last_logged_skip_encode = false;
@@ -978,8 +1034,8 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
 
   OPENPICO_LOG_INFO(
       "Reconfigured {} video stream(s) in-place (preserving audio/EventStream/UDP probe; "
-      "ABR={}, ceiling={} kbps, target={} kbps, floor={} kbps)",
-      updated_param.video_streams.size(), abr_enabled ? "enabled" : "disabled",
+      "ABR={}, pc_wired={}, ceiling={} kbps, target={} kbps, floor={} kbps)",
+      updated_param.video_streams.size(), abr_enabled ? "enabled" : "disabled", pc_is_wired_lan,
       built->total_ceiling_kbps, abr_target_kbps, abr_floor_kbps);
 
   if (should_start_abr_timer) {
@@ -1438,6 +1494,7 @@ void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_conf
     }
     const common::ConnectionType conn_type = state_->connection->ConnectionType();
     const bool is_tcp = (conn_type == common::ConnectionType::kTcp);
+    const bool pc_is_wired_lan = state_->pc_is_wired_lan;
     uint32_t max_render_w = 0U;
     uint32_t max_render_h = 0U;
     uint64_t max_render_area = 0U;
@@ -1453,14 +1510,15 @@ void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_conf
       }
     }
     const media::video::AbrConfig new_abr_cfg = ParseDesktopAbrConfig(
-        merged_config_json, state_->local_param.description, conn_type, max_render_w, max_render_h);
+        merged_config_json, state_->local_param.description, conn_type, max_render_w, max_render_h,
+        pc_is_wired_lan);
 
     std::vector<std::pair<std::string, int32_t>> weights;
     weights.reserve(state_->video_streams.size());
     for (size_t i = 0; i < state_->video_streams.size(); ++i) {
       auto& ve = state_->video_streams[i];
-      const int32_t new_ceiling = static_cast<int32_t>(
-          ClampDesktopBitrateKbps(ve.requested_kbps, conn_type, merged_config_json));
+      const int32_t new_ceiling = static_cast<int32_t>(ClampDesktopBitrateKbps(
+          ve.requested_kbps, conn_type, merged_config_json, pc_is_wired_lan));
       if (new_ceiling != ve.ceiling_kbps) {
         ve.ceiling_kbps = new_ceiling;
         any_changed = true;

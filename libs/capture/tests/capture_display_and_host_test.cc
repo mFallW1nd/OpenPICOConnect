@@ -489,10 +489,11 @@ TEST(CapturePipelineTest, PixelFormatSwizzleFastBgraResizeAndPortalTokens) {
   ClearAllPortalRestoreTokens(token_file);
 }
 
-TEST(CapturePipelineTest, PortalCursorModeEmbeddedPreferredZeroAllocResizeAndCursorComposite) {
-  // Embedded (2) preferred over Metadata (4) over Hidden (1) so Wayland cursor is visible.
-  EXPECT_EQ(SelectPortalCursorMode(1u | 2u | 4u), 2u);
-  EXPECT_EQ(SelectPortalCursorMode(1u | 4u), 4u);
+TEST(CapturePipelineTest, PortalCursorModeMetadataPreferredZeroAllocResizeAndCursorComposite) {
+  // Metadata (4) preferred over Embedded (2) over Hidden (1) so SetShowCursor dynamically hides
+  // the OS cursor during HMD control (zero double-cursor ghosting) and composites it on mouse-lost.
+  EXPECT_EQ(SelectPortalCursorMode(1u | 2u | 4u), 4u);
+  EXPECT_EQ(SelectPortalCursorMode(1u | 2u), 2u);
   EXPECT_EQ(SelectPortalCursorMode(1u), 1u);
 
   // Reusable BgraResizeScratch avoids per-frame LUT & output buffer reallocations.

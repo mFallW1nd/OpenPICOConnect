@@ -89,7 +89,7 @@ struct TransportSessionConfig {
   bool broadcast_flag = false;
   NetworkEndpoint local_addr{};
   NetworkEndpoint remote_addr{};
-  uint32_t send_buffer_bytes = 2U * 1024U * 1024U;
+  uint32_t send_buffer_bytes = 262144U;
   uint32_t recv_buffer_bytes = 2U * 1024U * 1024U;
   uint8_t dscp_tos = 0x88U;                    // AF41 (DSCP 34) for TCP3 media
   uint32_t usb_send_timeout_ms = 2000U;        // 0 = use transport default (2000 ms)
@@ -103,7 +103,7 @@ struct TransportServerConfig {
   FramingMode session_framing{};
   bool fd_sharing_flag = false;
   uint32_t accept_buffer_bytes = 1U * 1024U * 1024U;
-  uint32_t session_send_buffer_bytes = 2U * 1024U * 1024U;
+  uint32_t session_send_buffer_bytes = 262144U;
   uint32_t session_recv_buffer_bytes = 2U * 1024U * 1024U;
   uint8_t dscp_tos = 0x88U;
   uint32_t socket_mode = 0600U;  // Applied on LocalStream sockets (ADR-0002)
@@ -117,7 +117,7 @@ struct TransportClientConfig {
   bool fd_sharing_flag = false;
   NetworkEndpoint remote_addr{};
   NetworkEndpoint local_addr{};
-  uint32_t send_buffer_bytes = 2U * 1024U * 1024U;
+  uint32_t send_buffer_bytes = 262144U;
   uint32_t recv_buffer_bytes = 2U * 1024U * 1024U;
   uint8_t dscp_tos = 0x88U;
 };

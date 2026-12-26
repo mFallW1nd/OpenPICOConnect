@@ -1279,7 +1279,8 @@ TEST(MockPICOHeadsetE2E, Desktop5400x3037At90000FpsCaptureResolutionAndOversized
     EXPECT_EQ(vs.video_codec_config.fps, 90);
     EXPECT_EQ(daemon.SessionRuntime()->ActiveEncoderDeviceName(), "StrictBoundsMockNVENC");
     EXPECT_TRUE(observed_full_range.load(std::memory_order_acquire));
-    EXPECT_GE(daemon.SessionRuntime()->AbrFloorKbps(), 30000);
+    EXPECT_EQ(daemon.SessionRuntime()->AbrFloorKbps(),
+              server::IsPcWiredLan() ? 30000 : 22000);
   }
 
   // 2. capture_resolution preference: resolution=5400x3037, capture_resolution=1280x720,
@@ -1630,11 +1631,15 @@ TEST(MockPICOHeadsetE2E, Rsi1ReconfigureAbrStatsDeviceListManualIpAndBroadcast) 
     return hmd.SessionParamNegotiated() && daemon.SessionRuntime()->IsMediaReady();
   }));
 
+  const int32_t expected_wifi_cap =
+      server::IsPcWiredLan() ? static_cast<int32_t>(server::kMaxWifiDesktopBitrateKbps)
+                             : static_cast<int32_t>(server::kMaxDualWifiDesktopBitrateKbps);
+
   const auto lp_before = daemon.SessionRuntime()->LocalSessionParam();
   ASSERT_EQ(lp_before.video_streams.size(), 1U);
-  EXPECT_EQ(lp_before.video_streams[0].video_codec_config.bitrate_kbps, 80000);
+  EXPECT_EQ(lp_before.video_streams[0].video_codec_config.bitrate_kbps, expected_wifi_cap);
   EXPECT_TRUE(daemon.SessionRuntime()->IsAbrEnabled());
-  EXPECT_EQ(daemon.SessionRuntime()->AbrCeilingKbps(), 80000);
+  EXPECT_EQ(daemon.SessionRuntime()->AbrCeilingKbps(), expected_wifi_cap);
   ASSERT_EQ(lp_before.audio_streams.size(), 2U);
   ASSERT_EQ(lp_before.event_streams.size(), 1U);
   ASSERT_TRUE(lp_before.has_udp_probe);
@@ -1731,7 +1736,7 @@ TEST(MockPICOHeadsetE2E, Rsi1ReconfigureAbrStatsDeviceListManualIpAndBroadcast) 
   {
     const auto lp_after = daemon.SessionRuntime()->LocalSessionParam();
     ASSERT_EQ(lp_after.video_streams.size(), 1U);
-    EXPECT_EQ(lp_after.video_streams[0].video_codec_config.bitrate_kbps, 80000);
+    EXPECT_EQ(lp_after.video_streams[0].video_codec_config.bitrate_kbps, expected_wifi_cap);
     EXPECT_EQ(lp_after.video_streams[0].video_codec_config.fps, 90);
     ASSERT_EQ(lp_after.audio_streams.size(), 2U);
     EXPECT_EQ(lp_after.audio_streams[0].connection_config.channel, aud0_ch_before);
@@ -1752,7 +1757,7 @@ TEST(MockPICOHeadsetE2E, Rsi1ReconfigureAbrStatsDeviceListManualIpAndBroadcast) 
     EXPECT_EQ(j.value("connect_state", ""), "connected");
     EXPECT_TRUE(j.value("session_active", false));
     EXPECT_TRUE(j.value("abr_enabled", false));
-    EXPECT_EQ(j.value("abr_target_kbps", 0), 80000);
+    EXPECT_EQ(j.value("abr_target_kbps", 0), expected_wifi_cap);
     ASSERT_TRUE(j.contains("peers") && j["peers"].is_array());
     ASSERT_EQ(j["peers"].size(), 1U);
     EXPECT_EQ(j["peers"][0].value("device_id", ""), "pico_manual_ip_hmd");
@@ -2039,7 +2044,10 @@ TEST(MockPICOHeadsetE2E, TwoProcessOpenPicoServerDesktopStreamingAndFfmpegPixelD
     EXPECT_TRUE(j.value("session_active", false));
     EXPECT_GE(j.value("frame_ipc_rx_frames", 0ULL), 3ULL);
     EXPECT_TRUE(j.value("abr_enabled", false));
-    EXPECT_EQ(j.value("abr_target_kbps", 0), 80000);
+    const int32_t expected_wifi_cap =
+        server::IsPcWiredLan() ? static_cast<int32_t>(server::kMaxWifiDesktopBitrateKbps)
+                               : static_cast<int32_t>(server::kMaxDualWifiDesktopBitrateKbps);
+    EXPECT_EQ(j.value("abr_target_kbps", 0), expected_wifi_cap);
     if (use_hw_encoder) {
       EXPECT_NE(j.value("encoder_backend", ""), "software");
       EXPECT_FALSE(j.value("encoder_device", "").empty());
@@ -2392,8 +2400,12 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
     hmd_stats.set_decode_time_cost(7);
     ASSERT_TRUE(hmd.SendSwitchProto(hmd_stats).ok());
   }
+  const int32_t expected_wifi_cap =
+      server::IsPcWiredLan() ? static_cast<int32_t>(server::kMaxWifiDesktopBitrateKbps)
+                             : static_cast<int32_t>(server::kMaxDualWifiDesktopBitrateKbps);
+  const std::string expected_cap_str = std::to_string(expected_wifi_cap);
   // Expect at least 2 UpdateDesktopStreamingStatisticsEvents (enriched HMD event + subsequent
-  // periodic PC timer tick), BOTH preserving decode_time_cost == 7 & ceiling == 80000!
+  // periodic PC timer tick), BOTH preserving decode_time_cost == 7 & ceiling == expected_wifi_cap!
   ASSERT_TRUE(WaitUntil([&]() {
     std::lock_guard<std::mutex> lock(cb_mutex);
     int matched = 0;
@@ -2403,7 +2415,7 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
         if (!j.is_discarded() && j.value("decode_time_cost", "") == "7" &&
             !j.value("gpu_device_type", "").empty() && j.contains("video_stream_stats") &&
             j["video_stream_stats"].is_array() && !j["video_stream_stats"].empty() &&
-            j["video_stream_stats"][0].value("bitrate_kbps", "") == "80000") {
+            j["video_stream_stats"][0].value("bitrate_kbps", "") == expected_cap_str) {
           ++matched;
         }
       }
@@ -2417,7 +2429,7 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
     ASSERT_TRUE(stale_proto.has_value());
     EXPECT_EQ(stale_proto->decode_time_cost(), 0);
     ASSERT_EQ(stale_proto->video_stream_stats_size(), 1);
-    EXPECT_EQ(stale_proto->video_stream_stats(0).bitrate_kbps(), 80000);
+    EXPECT_EQ(stale_proto->video_stream_stats(0).bitrate_kbps(), expected_wifi_cap);
   }
 
   // 3. HMD sleep/wake: screen OFF pauses video encode (even across ABR ticks); screen ON

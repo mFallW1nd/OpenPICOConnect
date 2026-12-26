@@ -650,5 +650,46 @@ TEST(InputProcessorTest, ScrollDetentParityAutoRepeatFixesAndLeftStickDebounce) 
   EXPECT_EQ(backend.Keys()[2].evdev_code, 103u);  // KEY_UP
 }
 
+TEST(InputProcessorTest, HmdMotionHidesOsCursorImmediatelyAndMouseLostPreservesHeldKeys) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  std::vector<bool> show_cursor_events;
+  proc.SetCallbacks(nullptr, nullptr, nullptr,
+                    [&](bool show) { show_cursor_events.push_back(show); });
+
+  // First HMD MotionEvent hides OS cursor immediately (no double-cursor ghosting from frame #1).
+  MotionInputEvent m{};
+  m.x_ratio = 0.5F;
+  m.y_ratio = 0.5F;
+  proc.ProcessMotionEvent(m, 1000);
+  ASSERT_EQ(show_cursor_events.size(), 1u);
+  EXPECT_FALSE(show_cursor_events[0]);
+
+  // Subsequent motion does not spam redundant SetShowCursor(false) calls.
+  proc.ProcessMotionEvent(m, 1020);
+  EXPECT_EQ(show_cursor_events.size(), 1u);
+
+  // Hold a Smart Type key while pointer stays idle > 1 s: TickMouseLostCheck restores OS cursor
+  // visibility WITHOUT unexpectedly releasing the user's held key!
+  common::InputDeviceEvent key_a{};
+  key_a.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  key_a.keycode = 29;  // AKEYCODE_A -> evdev 30
+  key_a.SetDown(true);
+  proc.ProcessInputDeviceEvent(key_a, 1500);
+  backend.Clear();
+
+  proc.TickMouseLostCheck(2100);
+  ASSERT_EQ(show_cursor_events.size(), 2u);
+  EXPECT_TRUE(show_cursor_events[1]);
+  EXPECT_TRUE(backend.Keys().empty());
+
+  // Resuming HMD pointer hides OS cursor again.
+  proc.ProcessMotionEvent(m, 2200);
+  ASSERT_EQ(show_cursor_events.size(), 3u);
+  EXPECT_FALSE(show_cursor_events[2]);
+}
+
 }  // namespace
 }  // namespace openpico::capture

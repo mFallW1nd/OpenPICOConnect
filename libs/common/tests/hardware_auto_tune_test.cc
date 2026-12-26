@@ -32,7 +32,7 @@ TEST(HardwareAutoTuneTest, Rtx3060DesktopOnWifiPcMatchesExpectedDevboxProfile) {
   EXPECT_EQ(rec.resolution_preset, "hd");
   EXPECT_EQ(rec.per_eye_width, 2208U);
   EXPECT_EQ(rec.codec_id, "hevc_10bit");
-  EXPECT_EQ(rec.bitrate_mbps, 80);
+  EXPECT_EQ(rec.bitrate_mbps, 50);
   EXPECT_TRUE(rec.auto_bitrate);
   EXPECT_EQ(rec.refresh_rate_hz, 90);
   EXPECT_TRUE(rec.video_buffer);
@@ -50,6 +50,22 @@ TEST(HardwareAutoTuneTest, Rtx3060DesktopOnWifiPcMatchesExpectedDevboxProfile) {
   EXPECT_TRUE(HasReason(rec.reason_codes, "codec_hevc_10bit"));
   EXPECT_TRUE(HasReason(rec.reason_codes, "wifi_pc_wireless_cap"));
   EXPECT_FALSE(HasReason(rec.reason_codes, "vram_guardrail"));
+
+  // Wired Ethernet PC on the same RTX 3060 unlocks 100 Mbps Wi-Fi ceiling.
+  HardwareProfileInput wired = profile;
+  wired.pc_wired_ethernet = true;
+  const OptimalStreamingRecommendation wired_rec = ComputeOptimalStreamingConfig(wired);
+  EXPECT_EQ(wired_rec.transport_profile, "wifi_wired_pc");
+  EXPECT_EQ(wired_rec.bitrate_mbps, 100);
+
+  // AVC fallback on wireless PC gets +15 Mbps headroom (50 + 15 = 65 Mbps).
+  HardwareProfileInput avc_wireless = profile;
+  avc_wireless.has_nvenc = false;
+  avc_wireless.has_vaapi = false;
+  avc_wireless.has_hevc_10bit = false;
+  const OptimalStreamingRecommendation avc_rec = ComputeOptimalStreamingConfig(avc_wireless);
+  EXPECT_EQ(avc_rec.codec_id, "avc");
+  EXPECT_EQ(avc_rec.bitrate_mbps, 65);
 }
 
 TEST(HardwareAutoTuneTest, Rtx4090UsbSelectsFlagshipAv1LowLatency) {
@@ -136,6 +152,9 @@ TEST(HardwareAutoTuneTest, LaptopMobileTierAdjustmentAndVendorClassification) {
     EXPECT_EQ(rec.refresh_rate_hz, 72);
     EXPECT_EQ(rec.bitrate_mbps, 80);
     EXPECT_TRUE(HasReason(rec.reason_codes, "gpu_mobile_tier_adjust"));
+
+    laptop.pc_wired_ethernet = false;
+    EXPECT_EQ(ComputeOptimalStreamingConfig(laptop).bitrate_mbps, 45);
   }
 
   // NVIDIA families & boundary ordering (Ti / Super / 50-series / GTX).
@@ -186,7 +205,7 @@ TEST(HardwareAutoTuneTest, IntegratedGpusResolveToEntryWithAsw) {
   EXPECT_EQ(rec.per_eye_width, 1728U);
   EXPECT_EQ(rec.refresh_rate_hz, 72);
   EXPECT_EQ(rec.codec_id, "hevc");
-  EXPECT_EQ(rec.bitrate_mbps, 60);
+  EXPECT_EQ(rec.bitrate_mbps, 40);
   EXPECT_TRUE(rec.asw);
   EXPECT_FALSE(rec.super_resolution);
   EXPECT_EQ(rec.hardware_summary, "AMD Radeon(TM) Graphics (2 GB) \xC2\xB7 VA-API");

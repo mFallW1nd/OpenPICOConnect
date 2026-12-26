@@ -295,7 +295,7 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
   function buildOptimalConfig(): OptimalConfigRecommendation {
     const targetRes = 'hd' as const;
     const targetCodec: CodecId = 'hevc_10bit';
-    const targetBitrate = 80;
+    const targetBitrate = 50;
     const targetAutoBitrate = true;
     const targetRefresh = 90;
     const targetVideoBuffer = true;

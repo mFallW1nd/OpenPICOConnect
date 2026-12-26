@@ -1857,7 +1857,7 @@ TEST_F(OrchestratorTest, Rsi2PrivacyModeSyncAndWaylandDeclineAndDrmProbe) {
 }
 
 TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
-  // 1) RTX 3060 12 GB on Wi-Fi PC -> hd (2208px) / hevc_10bit / 80 Mbps / 90 Hz / autoBitrate=true.
+  // 1) RTX 3060 12 GB on Wi-Fi PC -> hd (2208px) / hevc_10bit / 50 Mbps / 90 Hz / autoBitrate=true.
   const auto get1 = orch_->HandleInvoke("linux:get-optimal-config", json::array());
   ASSERT_TRUE(get1.ok);
   const json& rec1 = get1.value;
@@ -1865,7 +1865,7 @@ TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
   EXPECT_EQ(rec1["resolutionPreset"], "hd");
   EXPECT_EQ(rec1["perEyeWidth"], 2208);
   EXPECT_EQ(rec1["codecId"], "hevc_10bit");
-  EXPECT_EQ(rec1["bitrateMbps"], 80);
+  EXPECT_EQ(rec1["bitrateMbps"], 50);
   EXPECT_EQ(rec1["autoBitrate"], true);
   EXPECT_EQ(rec1["refreshRateHz"], 90);
   EXPECT_EQ(rec1["videoBuffer"], true);
@@ -1898,7 +1898,7 @@ TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
   EXPECT_EQ(cur["game"]["resolution"], "hd");
   EXPECT_EQ(cur["game"]["codec"], "hevc");
   EXPECT_EQ(cur["game"]["bitDepth"], 10);
-  EXPECT_EQ(cur["game"]["bitrate"]["hd"], 80);
+  EXPECT_EQ(cur["game"]["bitrate"]["hd"], 50);
   EXPECT_EQ(cur["game"]["refreshRate"], 90);
   EXPECT_EQ(cur["game"]["sharpenRate"], 50);
   EXPECT_EQ(cur["desktop"]["sharpenRate"], 25);
@@ -1910,7 +1910,7 @@ TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
   EXPECT_EQ(reloaded["game"]["resolution"], "hd");
   EXPECT_EQ(reloaded["game"]["codec"], "hevc");
   EXPECT_EQ(reloaded["game"]["bitDepth"], 10);
-  EXPECT_EQ(reloaded["game"]["bitrate"]["hd"], 80);
+  EXPECT_EQ(reloaded["game"]["bitrate"]["hd"], 50);
 
   // Emitted ChangeConfigEvent to daemon and set-settings-state to UI.
   ASSERT_FALSE(core_->sent_events_.empty());

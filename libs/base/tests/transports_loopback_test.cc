@@ -1,4 +1,6 @@
+#include <netinet/tcp.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,6 +17,8 @@
 #include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "openpico/base/domain_transport.h"
@@ -1038,6 +1042,297 @@ TEST(Usb2BackpressureTest, EnforcesEightMiBInflightCapAndRecoversAfterCompletion
   EXPECT_EQ(session->QueuedBytes(), 0U);
   EXPECT_EQ(session->InflightTransfers(), 0);
   EXPECT_TRUE(obs->WaitForClosed(std::chrono::milliseconds(100)));
+}
+
+TEST(Tcp3LoopbackTest, Tcp3PriorityQueueControlPreemptsBackloggedVideo) {
+  boost::asio::io_context raw_ioc;
+  boost::asio::ip::tcp::acceptor acc(
+      raw_ioc, boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0U));
+  const int small_rcv = 65536;
+  ASSERT_EQ(::setsockopt(acc.native_handle(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv)),
+            0);
+
+  // Verify ApplyTcp3SocketOptions sets TCP_NOTSENT_LOWAT=64KiB and bounds SO_SNDBUF.
+  {
+    boost::asio::ip::tcp::socket opt_sock(raw_ioc);
+    opt_sock.open(boost::asio::ip::tcp::v4());
+    ApplyTcp3SocketOptions(opt_sock.native_handle(), false, 4U * 1024U * 1024U, 2U * 1024U * 1024U,
+                           0x88U);
+#ifdef TCP_NOTSENT_LOWAT
+    int lowat = 0;
+    socklen_t lowat_len = sizeof(lowat);
+    ASSERT_EQ(::getsockopt(opt_sock.native_handle(), IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat,
+                           &lowat_len),
+              0);
+    EXPECT_EQ(lowat, static_cast<int>(kTcp3NotSentLowatBytes));
+#endif
+    int sndbuf = 0;
+    socklen_t snd_len = sizeof(sndbuf);
+    ASSERT_EQ(::getsockopt(opt_sock.native_handle(), SOL_SOCKET, SO_SNDBUF, &sndbuf, &snd_len), 0);
+    // Linux kernel doubles SO_SNDBUF internally; capped <= 2 * kTcp3MaxSendBufferBytes.
+    EXPECT_LE(sndbuf, static_cast<int>(kTcp3MaxSendBufferBytes * 2U));
+  }
+
+  auto tq = std::make_shared<TaskQueue>("tcp3-prio-test", 1U);
+  tq->Start();
+
+  TransportClientConfig cli_cfg{};
+  cli_cfg.type = TransportType::kTcp;
+  cli_cfg.remote_addr = {.host = "127.0.0.1", .port = acc.local_endpoint().port()};
+  cli_cfg.framing = {.enable_packet = true, .enable_channel = true};
+  cli_cfg.send_buffer_bytes = kTcp3MinSendBufferBytes;
+
+  auto client = std::make_shared<TransportClientTcp3>(cli_cfg, tq);
+  ASSERT_TRUE(client->Start());
+
+  boost::asio::ip::tcp::socket peer_sock(raw_ioc);
+  acc.accept(peer_sock);
+  ASSERT_EQ(
+      ::setsockopt(peer_sock.native_handle(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv)),
+      0);
+
+  // Drain the 17-byte PRC1 hello so the client is connected, then pause reading to induce backlog.
+  std::array<std::byte, 17> hello_buf{};
+  boost::asio::read(peer_sock, boost::asio::buffer(hello_buf));
+
+  constexpr int kVideoCount = 32;
+  constexpr size_t kVideoPayloadBytes = 64U * 1024U;
+  TransportMediaMetadata video_meta{
+      .media_type = 2U, .frame_index = 0U, .droppable = true, .is_closed_rap = false};
+  for (int i = 0; i < kVideoCount; ++i) {
+    std::vector<std::byte> payload(kVideoPayloadBytes, std::byte{0x56});
+    const std::string tag = "VID_" + std::to_string(i);
+    std::memcpy(payload.data(), tag.data(), tag.size());
+    video_meta.frame_index = static_cast<uint32_t>(i);
+    ASSERT_TRUE(client->SendData(3U, std::move(payload), video_meta));
+  }
+
+  // Wait briefly so the kernel send buffer fills and remaining video sits in video_send_queue_.
+  const auto backlog_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (client->QueuedBytes() < 1024U * 1024U &&
+         std::chrono::steady_clock::now() < backlog_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_GE(client->QueuedBytes(), 1024U * 1024U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  // Enqueue high-priority control packets behind the video backlog.
+  TransportMediaMetadata ctrl_meta{.media_type = 0U};
+  ASSERT_TRUE(client->SendData(0U, BytesFromString("CTRL_KA_1"), ctrl_meta));
+  ASSERT_TRUE(client->SendData(0U, BytesFromString("CTRL_INPUT_2"), ctrl_meta));
+
+  // Now drain peer_sock and parse every framed packet cleanly.
+  struct ReceivedFrame {
+    uint8_t ch = 0;
+    std::string tag;
+  };
+  std::vector<ReceivedFrame> received;
+  received.reserve(static_cast<size_t>(kVideoCount + 2));
+
+  PacketParser parser(FramingMode{.enable_packet = true, .enable_channel = true});
+  std::array<std::byte, 16384> rx_buf{};
+  while (received.size() < static_cast<size_t>(kVideoCount + 2)) {
+    const size_t n = peer_sock.read_some(boost::asio::buffer(rx_buf));
+    ASSERT_GT(n, 0U);
+    const bool ok = parser.Feed(
+        std::span<const std::byte>(rx_buf.data(), n),
+        [&received](uint8_t ch, std::span<const std::byte> payload) {
+          const size_t tag_len = std::min<size_t>(payload.size(), 16U);
+          std::string raw(reinterpret_cast<const char*>(payload.data()), tag_len);
+          if (ch == 3U) {
+            const size_t pad = raw.find('V', 4U);
+            if (pad != std::string::npos) {
+              raw.resize(pad);
+            }
+          }
+          received.push_back(ReceivedFrame{.ch = ch, .tag = std::move(raw)});
+        });
+    ASSERT_TRUE(ok);
+  }
+
+  ASSERT_EQ(received.size(), static_cast<size_t>(kVideoCount + 2));
+
+  int ctrl1_pos = -1;
+  int ctrl2_pos = -1;
+  int last_vid_pos = -1;
+  std::vector<int> video_ids;
+  video_ids.reserve(static_cast<size_t>(kVideoCount));
+  for (size_t i = 0; i < received.size(); ++i) {
+    if (received[i].ch == 0U && received[i].tag == "CTRL_KA_1") {
+      ctrl1_pos = static_cast<int>(i);
+    } else if (received[i].ch == 0U && received[i].tag == "CTRL_INPUT_2") {
+      ctrl2_pos = static_cast<int>(i);
+    } else if (received[i].ch == 3U) {
+      last_vid_pos = static_cast<int>(i);
+      ASSERT_EQ(received[i].tag.rfind("VID_", 0U), 0U);
+      video_ids.push_back(std::stoi(received[i].tag.substr(4U)));
+    }
+  }
+
+  ASSERT_GE(ctrl1_pos, 0);
+  ASSERT_GE(ctrl2_pos, 0);
+  EXPECT_LT(ctrl1_pos, ctrl2_pos);
+  // Both control frames MUST preempt the backlogged video queue.
+  EXPECT_LT(ctrl2_pos, last_vid_pos);
+
+  // Video lane remains strictly FIFO.
+  ASSERT_EQ(video_ids.size(), static_cast<size_t>(kVideoCount));
+  for (int i = 0; i < kVideoCount; ++i) {
+    EXPECT_EQ(video_ids[static_cast<size_t>(i)], i);
+  }
+
+  EXPECT_TRUE(WaitForQueueDrained(*client, std::chrono::milliseconds(2000)));
+  client->Close();
+  peer_sock.close();
+  acc.close();
+  tq->Stop();
+}
+
+TEST(Tcp3LoopbackTest, Tcp3DropQueuedMediaPreservesControlAndReportsKernelQueuedBytes) {
+  auto tq = std::make_shared<TaskQueue>("tcp3-drop-test", 1U);
+  tq->Start();
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kTcp;
+  srv_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  srv_cfg.session_framing = {.enable_packet = true, .enable_channel = true};
+  srv_cfg.session_send_buffer_bytes = kTcp3MinSendBufferBytes;
+
+  Tcp3TimingConfig timing{};
+  timing.first_byte_watchdog_ms = 0U;
+  auto server = std::make_shared<TransportServerTcp3>(srv_cfg, tq, timing);
+  auto srv_obs = std::make_shared<RecordingServerObserver>();
+  ASSERT_TRUE(server->Start(srv_obs));
+  const uint16_t port = server->BoundEndpoint().port;
+  ASSERT_GT(port, 0U);
+
+  boost::asio::io_context raw_ioc;
+  boost::asio::ip::tcp::socket raw_cli(raw_ioc);
+  raw_cli.open(boost::asio::ip::tcp::v4());
+  const int small_rcv = 65536;
+  ASSERT_EQ(
+      ::setsockopt(raw_cli.native_handle(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv)),
+      0);
+  raw_cli.connect(
+      boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+
+  // Send valid 17-byte PRC1 hello so server accepts the session immediately.
+  const auto hello = BuildPrc1Hello(/*enable_channel=*/true, 0x1122334455667788ULL);
+  boost::asio::write(raw_cli, boost::asio::buffer(hello));
+
+  ASSERT_TRUE(srv_obs->WaitForSessions(1U, std::chrono::milliseconds(1000)));
+  auto sess = srv_obs->Sessions()[0];
+  ASSERT_TRUE(sess->Start());
+
+  // Prime with one control message so strand applies socket options before pausing receiver.
+  ASSERT_TRUE(sess->SendData(0U, BytesFromString("PRIME")));
+  PacketParser parser(FramingMode{.enable_packet = true, .enable_channel = true});
+  std::array<std::byte, 16384> rx_buf{};
+  bool got_prime = false;
+  while (!got_prime) {
+    const size_t n = raw_cli.read_some(boost::asio::buffer(rx_buf));
+    ASSERT_GT(n, 0U);
+    ASSERT_TRUE(parser.Feed(std::span<const std::byte>(rx_buf.data(), n),
+                            [&got_prime](uint8_t ch, std::span<const std::byte> payload) {
+                              if (ch == 0U && StringFromBytes(payload) == "PRIME") {
+                                got_prime = true;
+                              }
+                            }));
+  }
+
+  // Stop reading on raw_cli and backlog 32 droppable P-frames + 1 IDR + 2 control/audio packets.
+  constexpr int kDroppableCount = 32;
+  constexpr size_t kFrameBytes = 64U * 1024U;
+  for (int i = 0; i < kDroppableCount; ++i) {
+    std::vector<std::byte> payload(kFrameBytes, std::byte{0x50});
+    const std::string tag = "P_" + std::to_string(i);
+    std::memcpy(payload.data(), tag.data(), tag.size());
+    TransportMediaMetadata p_meta{.media_type = 2U,
+                                  .frame_index = static_cast<uint32_t>(i),
+                                  .droppable = true,
+                                  .is_closed_rap = false};
+    ASSERT_TRUE(sess->SendData(3U, std::move(payload), p_meta));
+  }
+
+  std::vector<std::byte> idr_payload(4096U, std::byte{0x49});
+  std::memcpy(idr_payload.data(), "IDR_KEY", 7U);
+  TransportMediaMetadata idr_meta{
+      .media_type = 2U, .frame_index = 999U, .droppable = false, .is_closed_rap = true};
+  ASSERT_TRUE(sess->SendData(3U, std::move(idr_payload), idr_meta));
+
+  ASSERT_TRUE(sess->SendData(0U, BytesFromString("CTRL_PING"), {.media_type = 0U}));
+  ASSERT_TRUE(sess->SendData(2U, BytesFromString("AUDIO_PCM"), {.media_type = 0U}));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (sess->QueuedBytes() < 1024U * 1024U && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_GE(sess->QueuedBytes(), 1024U * 1024U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  EXPECT_GT(sess->OldestQueuedAgeMs(), 0U);
+
+  // DropQueuedMedia MUST drop queued droppable video frames ONLY and preserve control/audio/IDR.
+  const size_t dropped = sess->DropQueuedMedia(/*skip_front=*/true);
+  EXPECT_GT(dropped, 0U);
+  EXPECT_LE(dropped, static_cast<size_t>(kDroppableCount));
+
+  // Even after dropping backlogged userspace video, QueuedBytes() still reports kernel TIOCOUTQ +
+  // remaining queued frames.
+  EXPECT_GT(sess->QueuedBytes(), 4096U);
+
+  const size_t expected_total = static_cast<size_t>(kDroppableCount) - dropped + 3U;
+  bool got_ctrl = false;
+  bool got_audio = false;
+  bool got_idr = false;
+  int ctrl_idx = -1;
+  int idr_idx = -1;
+  std::vector<int> p_ids;
+  size_t total_received = 0U;
+
+  while (total_received < expected_total) {
+    const size_t n = raw_cli.read_some(boost::asio::buffer(rx_buf));
+    ASSERT_GT(n, 0U);
+    ASSERT_TRUE(parser.Feed(
+        std::span<const std::byte>(rx_buf.data(), n),
+        [&](uint8_t ch, std::span<const std::byte> payload) {
+          const int cur_idx = static_cast<int>(total_received);
+          total_received += 1U;
+          if (ch == 0U && StringFromBytes(payload) == "CTRL_PING") {
+            got_ctrl = true;
+            ctrl_idx = cur_idx;
+          } else if (ch == 2U && StringFromBytes(payload) == "AUDIO_PCM") {
+            got_audio = true;
+          } else if (ch == 3U && payload.size() >= 7U &&
+                     std::memcmp(payload.data(), "IDR_KEY", 7U) == 0) {
+            got_idr = true;
+            idr_idx = cur_idx;
+          } else if (ch == 3U && payload.size() >= 3U &&
+                     std::memcmp(payload.data(), "P_", 2U) == 0) {
+            const size_t tag_len = std::min<size_t>(payload.size(), 8U);
+            std::string raw(reinterpret_cast<const char*>(payload.data()), tag_len);
+            const size_t pad = raw.find('P', 2U);
+            if (pad != std::string::npos) {
+              raw.resize(pad);
+            }
+            p_ids.push_back(std::stoi(raw.substr(2U)));
+          }
+        }));
+  }
+
+  EXPECT_TRUE(got_ctrl);
+  EXPECT_TRUE(got_audio);
+  EXPECT_TRUE(got_idr);
+  EXPECT_LT(ctrl_idx, idr_idx);
+  EXPECT_EQ(p_ids.size(), static_cast<size_t>(kDroppableCount) - dropped);
+  for (size_t i = 1; i < p_ids.size(); ++i) {
+    EXPECT_LT(p_ids[i - 1U], p_ids[i]);
+  }
+  EXPECT_TRUE(WaitForQueueDrained(*sess, std::chrono::milliseconds(2000)));
+
+  sess->Close();
+  raw_cli.close();
+  server->Stop();
+  tq->Stop();
 }
 
 }  // namespace

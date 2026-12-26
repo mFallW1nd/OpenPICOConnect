@@ -562,8 +562,9 @@ void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t n
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (backend_ == nullptr) return;
+    const bool first_hmd_motion = (last_hmd_motion_ms_ == 0);
     last_hmd_motion_ms_ = now_ms;
-    if (cursor_visible_) {
+    if (cursor_visible_ || first_hmd_motion) {
       cursor_visible_ = false;
       show_cb = on_show_cursor_;
     }
@@ -782,7 +783,6 @@ void InputProcessor::TickMouseLostCheck(int64_t now_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (hmd_control_active_ || cursor_visible_ || last_hmd_motion_ms_ <= 0) return;
     if ((now_ms - last_hmd_motion_ms_) > kDetectMouseLostMs) {
-      ReleaseAllRemoteInputsLocked();
       cursor_visible_ = true;
       cb = on_show_cursor_;
     }

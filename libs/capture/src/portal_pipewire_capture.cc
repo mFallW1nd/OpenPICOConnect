@@ -820,8 +820,10 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         SPA_PARAM_BUFFERS_align, SPA_POD_Int(16), SPA_PARAM_BUFFERS_dataType,
         SPA_POD_Int(data_types)));
     const int32_t cursor_min = static_cast<int32_t>(sizeof(spa_meta_cursor));
-    const int32_t cursor_def = static_cast<int32_t>(sizeof(spa_meta_cursor) + 64u * 64u * 4u);
-    const int32_t cursor_max = static_cast<int32_t>(sizeof(spa_meta_cursor) + 256u * 256u * 4u);
+    const int32_t cursor_def = static_cast<int32_t>(sizeof(spa_meta_cursor) +
+                                                    sizeof(spa_meta_bitmap) + 128u * 128u * 4u);
+    const int32_t cursor_max = static_cast<int32_t>(sizeof(spa_meta_cursor) +
+                                                    sizeof(spa_meta_bitmap) + 256u * 256u * 4u);
     update_params[1] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
         SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size,
@@ -931,11 +933,15 @@ class PortalPipeWireCapture final : public ICaptureBackend {
               (cursor_meta->size - cursor->bitmap_offset) >= sizeof(spa_meta_bitmap)) {
             const auto* bmp = SPA_MEMBER(cursor, cursor->bitmap_offset, const spa_meta_bitmap);
             size_t bbytes = 0;
-            if (bmp != nullptr && spa_meta_bitmap_is_valid(bmp) &&
-                ValidateCursorBitmapMetaBounds(cursor_meta->size, sizeof(spa_meta_cursor),
-                                               cursor->bitmap_offset, sizeof(spa_meta_bitmap),
-                                               bmp->offset, bmp->size.width, bmp->size.height,
-                                               bmp->stride, &bbytes)) {
+            if (bmp != nullptr && (bmp->size.width == 0u || bmp->size.height == 0u)) {
+              ctx->cached_cursor_pixels.clear();
+              ctx->cached_cursor_id = 0u;
+            } else if (bmp != nullptr && spa_meta_bitmap_is_valid(bmp) &&
+                       ValidateCursorBitmapMetaBounds(cursor_meta->size, sizeof(spa_meta_cursor),
+                                                      cursor->bitmap_offset,
+                                                      sizeof(spa_meta_bitmap), bmp->offset,
+                                                      bmp->size.width, bmp->size.height,
+                                                      bmp->stride, &bbytes)) {
               const auto* bdata = SPA_MEMBER(bmp, bmp->offset, const uint8_t);
               ctx->cached_cursor_id = cursor->id;
               ctx->cached_cursor_w = bmp->size.width;
@@ -949,7 +955,8 @@ class PortalPipeWireCapture final : public ICaptureBackend {
               ctx->show_cursor_ptr == nullptr ||
               ctx->show_cursor_ptr->load(std::memory_order_acquire);
           if (have_frame_data && ctx->cursor_mode == kPortalCursorMetadata && want_cursor &&
-              !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty()) {
+              !frame.bgra_pixels.empty() && !ctx->cached_cursor_pixels.empty() &&
+              cursor->id == ctx->cached_cursor_id) {
             (void)CompositeCursorBitmapToBgra(
                 ctx->cached_cursor_pixels.data(), ctx->cached_cursor_w, ctx->cached_cursor_h,
                 ctx->cached_cursor_stride, ctx->cached_cursor_fmt, cursor->position.x,
@@ -1531,11 +1538,11 @@ bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w
 }
 
 uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept {
-  if ((available_modes & kPortalCursorEmbedded) != 0u) {
-    return kPortalCursorEmbedded;
-  }
   if ((available_modes & kPortalCursorMetadata) != 0u) {
     return kPortalCursorMetadata;
+  }
+  if ((available_modes & kPortalCursorEmbedded) != 0u) {
+    return kPortalCursorEmbedded;
   }
   return kPortalCursorHidden;
 }

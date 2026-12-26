@@ -1037,7 +1037,7 @@ TEST(OptimizeCommandTest, DryRunAtomicPatchPreserveKeysAndIdempotentRerun) {
     EXPECT_EQ(doc["resolutionPreset"], "hd");
     EXPECT_EQ(doc["perEyeWidth"].get<uint32_t>(), 2208U);
     EXPECT_EQ(doc["codecId"], "hevc_10bit");
-    EXPECT_EQ(doc["bitrateMbps"].get<int32_t>(), 80);
+    EXPECT_EQ(doc["bitrateMbps"].get<int32_t>(), 50);
     EXPECT_TRUE(doc["autoBitrate"].get<bool>());
     EXPECT_EQ(doc["refreshRateHz"].get<int32_t>(), 90);
     EXPECT_TRUE(doc["videoBuffer"].get<bool>());
@@ -1088,7 +1088,7 @@ TEST(OptimizeCommandTest, DryRunAtomicPatchPreserveKeysAndIdempotentRerun) {
     EXPECT_EQ(disk["game"]["resolution"], "hd");
     EXPECT_EQ(disk["game"]["codec"], "hevc");
     EXPECT_EQ(disk["game"]["bitDepth"].get<int32_t>(), 10);
-    EXPECT_EQ(disk["game"]["bitrate"]["hd"].get<int32_t>(), 80);
+    EXPECT_EQ(disk["game"]["bitrate"]["hd"].get<int32_t>(), 50);
     EXPECT_EQ(disk["game"]["refreshRate"].get<int32_t>(), 90);
     EXPECT_EQ(disk["game"]["sharpenRate"].get<int32_t>(), 50);
     EXPECT_EQ(disk["desktop"]["sharpenRate"].get<int32_t>(), 25);

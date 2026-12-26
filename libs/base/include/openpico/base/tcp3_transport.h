@@ -35,7 +35,14 @@ struct Tcp3TimingConfig {
   int keepalive_cnt = 3;
 };
 
-// Applies TCP_NODELAY, SO_SNDBUF/SO_RCVBUF, SO_KEEPALIVE (2s/1s/3), and DSCP AF41 (0x88).
+// Bounded TCP3 kernel send buffering to prevent multi-second Wi-Fi bufferbloat while
+// preserving full RX buffering and responsive KeepAlive/RPC/Input delivery.
+inline constexpr uint32_t kTcp3NotSentLowatBytes = 65536U;
+inline constexpr uint32_t kTcp3DefaultSendBufferBytes = 262144U;
+inline constexpr uint32_t kTcp3MinSendBufferBytes = 65536U;
+inline constexpr uint32_t kTcp3MaxSendBufferBytes = 524288U;
+
+// Applies TCP_NODELAY, TCP_NOTSENT_LOWAT, bounded SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, and DSCP.
 void ApplyTcp3SocketOptions(int fd, bool is_ipv6, uint32_t send_buffer_bytes,
                             uint32_t recv_buffer_bytes, uint8_t dscp_tos,
                             const Tcp3TimingConfig& timing = {});
@@ -107,9 +114,17 @@ class TransportSessionTcp3 : public ITransportSession,
   PacketParser parser_;
   std::vector<std::byte> recv_chunk_;
 
+  enum class ActiveSendLane : uint8_t {
+    kNone = 0,
+    kControl = 1,
+    kVideo = 2,
+  };
+
   mutable std::mutex queue_mutex_;
-  std::deque<TcpPendingSend> send_queue_;
+  std::deque<TcpPendingSend> control_send_queue_;
+  std::deque<TcpPendingSend> video_send_queue_;
   bool sending_ = false;
+  ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
   std::atomic<int64_t> oldest_queued_ts_ms_{0};
 
@@ -235,9 +250,17 @@ class TransportClientTcp3 : public ITransportClient,
   PacketParser parser_;
   std::vector<std::byte> recv_chunk_;
 
+  enum class ActiveSendLane : uint8_t {
+    kNone = 0,
+    kControl = 1,
+    kVideo = 2,
+  };
+
   mutable std::mutex queue_mutex_;
-  std::deque<TcpPendingSend> send_queue_;
+  std::deque<TcpPendingSend> control_send_queue_;
+  std::deque<TcpPendingSend> video_send_queue_;
   bool sending_ = false;
+  ActiveSendLane active_send_lane_ = ActiveSendLane::kNone;
   std::atomic<size_t> queued_bytes_{0};
   std::atomic<int64_t> oldest_queued_ts_ms_{0};
 

@@ -94,7 +94,8 @@ struct BgraResizeScratch {
                                                std::vector<uint8_t>* dst_bgra);
 
 // Selects XDG ScreenCast portal cursor_mode from AvailableCursorModes bitmask
-// (prefers Embedded=2 > Metadata=4 > Hidden=1 so the cursor is visible on Wayland).
+// (prefers Metadata=4 > Embedded=2 > Hidden=1 so SetShowCursor dynamically hides the OS cursor
+// during HMD control to eliminate double-cursor ghosting, while rendering it on mouse-lost).
 [[nodiscard]] uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept;
 
 // XDG ScreenCast portal restore token persistence helpers (atomic JSON write with fsync,

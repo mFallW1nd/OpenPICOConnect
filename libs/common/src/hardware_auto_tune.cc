@@ -466,17 +466,20 @@ OptimalStreamingRecommendation ComputeOptimalStreamingConfig(const HardwareProfi
     rec.video_buffer = true;
     switch (gpu.tier) {
       case HardwareGpuTier::kEntry:
-        rec.bitrate_mbps = 60;
+        rec.bitrate_mbps = 40;
         break;
       case HardwareGpuTier::kStandard:
-        rec.bitrate_mbps = 70;
+        rec.bitrate_mbps = 45;
         break;
       case HardwareGpuTier::kHigh:
       case HardwareGpuTier::kUltra:
       case HardwareGpuTier::kExtreme:
       case HardwareGpuTier::kFlagship:
-        rec.bitrate_mbps = 80;
+        rec.bitrate_mbps = 50;
         break;
+    }
+    if (rec.codec_id == "avc") {
+      rec.bitrate_mbps += 15;
     }
     rec.reason_codes.push_back("wifi_pc_wireless_cap");
   }

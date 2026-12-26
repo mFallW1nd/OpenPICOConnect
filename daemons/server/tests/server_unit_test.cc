@@ -764,16 +764,17 @@ TEST(StreamingSessionRuntimeTest, NormalizeDesktopFpsAndClampResolutionBounds) {
   EXPECT_EQ(ClampDesktopResolution(5120U, 1440U), (std::pair<uint32_t, uint32_t>{3840U, 1080U}));
   EXPECT_EQ(ClampDesktopResolution(3037U, 5400U), (std::pair<uint32_t, uint32_t>{2160U, 3840U}));
 
-  // Wi-Fi vs USB desktop bitrate clamping + explicit config override (#238).
-  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp), 80000U);
-  EXPECT_EQ(ClampDesktopBitrateKbps(25000U, common::ConnectionType::kTcp), 25000U);
+  // Wi-Fi (wired-PC 80 Mbps vs dual-Wi-Fi 50 Mbps) vs USB bitrate clamping + overrides (#360).
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp, "", true), 80000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp, "", false), 50000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(25000U, common::ConnectionType::kTcp, "", false), 25000U);
   EXPECT_EQ(ClampDesktopBitrateKbps(0U, common::ConnectionType::kTcp), 30000U);
-  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kUsb), 204800U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kUsb, "", false), 204800U);
   EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp,
-                                    R"({"desktop":{"bitrateMbps":100}})"),
+                                    R"({"desktop":{"bitrateMbps":100}})", false),
             100000U);
   EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp,
-                                    R"({"desktop":{"bitrateKbps":45000}})"),
+                                    R"({"desktop":{"bitrateKbps":45000}})", true),
             45000U);
 
   // Nested ABR config parsing (top-level, game, desktop) + desktop TCP auto-enable (#238).
@@ -873,15 +874,15 @@ TEST(StreamingServiceDaemonTest, PrimaryClientDisconnectResetsConnectClientInite
 }
 
 TEST(StreamingSessionRuntimeTest, WifiDesktop4kAbrThresholdsFloorAndJitterTolerance) {
-  const auto cfg_4k =
-      ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp, 3840U, 2160U);
+  const auto cfg_4k = ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp, 3840U,
+                                            2160U, /*pc_is_wired_lan=*/true);
   EXPECT_TRUE(cfg_4k.auto_bitrate);
   EXPECT_EQ(cfg_4k.floor_ratio_percent, 40);
   EXPECT_EQ(cfg_4k.floor_min_kbps, 30000);
   EXPECT_GE(cfg_4k.floor_max_kbps, 60000);
   EXPECT_EQ(cfg_4k.queue_congested_ms, 80);
-  EXPECT_EQ(cfg_4k.hard_limit_ms, 160);
-  EXPECT_EQ(cfg_4k.skip_encode_on_ms, 140);
+  EXPECT_EQ(cfg_4k.hard_limit_ms, 120);
+  EXPECT_EQ(cfg_4k.skip_encode_on_ms, 120);
   EXPECT_EQ(cfg_4k.skip_encode_off_ms, 50);
   EXPECT_EQ(cfg_4k.hard_backoff_ratio_percent, 70);
   EXPECT_EQ(cfg_4k.backoff_ratio_percent, 80);
@@ -889,7 +890,29 @@ TEST(StreamingSessionRuntimeTest, WifiDesktop4kAbrThresholdsFloorAndJitterTolera
   EXPECT_EQ(cfg_4k.rtt_trigger_delta_ms, 80);
   EXPECT_EQ(cfg_4k.hold_ms, 2000);
 
-  // 1080p stream preserves 15 Mbps default floor; 2560px+ scales floor >= 30 Mbps.
+  // Dual-Wi-Fi (wireless PC -> Wi-Fi HMD): 50 Mbps default cap, 22 Mbps 4K floor (#360).
+  const auto cfg_4k_dual_wifi = ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp,
+                                                      3840U, 2160U, /*pc_is_wired_lan=*/false);
+  EXPECT_TRUE(cfg_4k_dual_wifi.auto_bitrate);
+  EXPECT_EQ(cfg_4k_dual_wifi.floor_min_kbps, 22000);
+  EXPECT_EQ(cfg_4k_dual_wifi.hard_limit_ms, 120);
+  {
+    media::video::AbrController dual_abr(cfg_4k_dual_wifi);
+    dual_abr.SetEnabled(true, 50000, /*is_tcp=*/true, /*now_ms=*/1000);
+    EXPECT_EQ(dual_abr.FloorKbps(), 22000);
+    // HardLimitBytes at 50 Mbps & 120 ms = 750,000 B: passes normal P-frames & drops on bloat.
+    EXPECT_EQ(dual_abr.HardLimitBytes(), 750000);
+    base::TransportMediaMetadata p_meta{};
+    p_meta.media_type = 2U;
+    p_meta.droppable = true;
+    p_meta.is_closed_rap = false;
+    EXPECT_FALSE(dual_abr.ShouldDropAtEnqueue(200000, p_meta));
+    EXPECT_TRUE(dual_abr.ShouldDropAtEnqueue(750000, p_meta));
+    p_meta.is_closed_rap = true;
+    EXPECT_FALSE(dual_abr.ShouldDropAtEnqueue(1500000, p_meta));
+  }
+
+  // 1080p stream preserves 15 Mbps default floor; 2560px+ scales floor >= 30/22 Mbps.
   const auto cfg_1080p =
       ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp, 1920U, 1080U);
   EXPECT_EQ(cfg_1080p.floor_min_kbps, 15000);
@@ -1004,6 +1027,7 @@ TEST(StreamingSessionRuntimeTest, ReconfigureFlushesStaleQueueGraceWindowAndFull
   rt_cfg.enable_udp_probe = false;
   rt_cfg.abr_tick_interval_ms = 20U;
   rt_cfg.abr_startup_grace_ms = 400;
+  rt_cfg.pc_is_wired_lan_override = true;
   rt_cfg.audio_device_options.restore_state_path =
       UniqueTempPath("openpico_abr_restore", ".json");
   rt_cfg.custom_encoder_factory = [&](const media::video::VideoEncoderParams& p) {
@@ -1087,6 +1111,20 @@ TEST(StreamingSessionRuntimeTest, ReconfigureFlushesStaleQueueGraceWindowAndFull
   EXPECT_GE(runtime.AbrTargetKbps(), 32000);
 
   runtime.Shutdown();
+
+  // 4. Dual-Wi-Fi runtime mode (pc_is_wired_lan = false): 50 Mbps default cap & 22 Mbps 4K floor.
+  SessionRuntimeConfig dual_cfg = rt_cfg;
+  dual_cfg.pc_is_wired_lan_override = false;
+  StreamingSessionRuntime dual_rt(dual_cfg, tq);
+  ASSERT_TRUE(dual_rt.Init().ok());
+  mock_session->SetQueueState(0U, 0U, 0U, 0U);
+  const auto dual_start = dual_rt.StartSession(conn, start_opts);
+  ASSERT_TRUE(dual_start.has_value());
+  EXPECT_EQ(dual_rt.AbrCeilingKbps(), 50000);
+  EXPECT_EQ(dual_rt.AbrFloorKbps(), 22000);
+  EXPECT_EQ(dual_rt.AbrTargetKbps(), 50000);
+  dual_rt.Shutdown();
+
   tq->Stop();
   std::error_code ec;
   std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
