@@ -24,6 +24,7 @@
 #include "openpico/base/task_queue.h"
 #include "openpico/base/transport.h"
 #include "openpico/base/unique_handle.h"
+#include "openpico/capture/system_info.h"
 #include "openpico/cli/arg_parser.h"
 #include "openpico/cli/cli_app.h"
 #include "openpico/cli/control_shim_client.h"
@@ -503,7 +504,9 @@ TEST(DoctorLiveTest, ProducesValidJsonAndDetectsLiveHostHardware) {
   EXPECT_FALSE(doc["system"]["os_name"].get<std::string>().empty());
   EXPECT_FALSE(doc["system"]["kernel_release"].get<std::string>().empty());
   ASSERT_TRUE(doc["gpu"]["devices"].is_array());
-  EXPECT_FALSE(doc["gpu"]["devices"].empty());
+  if (!capture::SystemInfo::GetGpus().empty()) {
+    EXPECT_FALSE(doc["gpu"]["devices"].empty());
+  }
   ASSERT_TRUE(doc["encoders"].is_array());
   EXPECT_FALSE(doc["encoders"].empty());
   for (const auto& enc : doc["encoders"]) {

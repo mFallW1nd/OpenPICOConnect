@@ -96,6 +96,7 @@ function(openpico_configure_target target_name)
     openpico_e2e_test
     proto_smoke_test
     openpico_media_video_test
+    openpico_capture_objs
     openpico_desktop_orchestrator
     openpico_cli_lib
   )

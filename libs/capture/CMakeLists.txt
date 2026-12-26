@@ -57,6 +57,11 @@ if(OPENPICO_HAS_LIBEVDEV)
   target_compile_definitions(openpico_capture_objs PRIVATE OPENPICO_HAS_LIBEVDEV=1)
 endif()
 
+if(OPENPICO_HAS_WAYLAND)
+  target_link_libraries(openpico_capture_objs PRIVATE PkgConfig::WAYLAND)
+  target_compile_definitions(openpico_capture_objs PRIVATE OPENPICO_HAS_WAYLAND=1)
+endif()
+
 if(OPENPICO_HAS_X11 AND OPENPICO_HAS_XEXT AND OPENPICO_HAS_XRANDR AND OPENPICO_HAS_XDAMAGE AND OPENPICO_HAS_XTST)
   target_link_libraries(openpico_capture_objs PRIVATE
     PkgConfig::X11

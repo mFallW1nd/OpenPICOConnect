@@ -1225,6 +1225,41 @@ TEST(CapturePortabilityTest, OsReleaseSingleDoubleQuotingAndUinputHints) {
   EXPECT_TRUE(detail::FormatUinputFailureHint(0).empty());
 }
 
+TEST(ClipboardTransportModeTest, AvoidsFocusStealingWlPasteOnGnomeWayland) {
+  // wlroots / KDE Plasma 6 / Hyprland / Sway expose zwlr_data_control_manager_v1 -> focus-safe.
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/true,
+                                                 /*has_wayland_data_control=*/true,
+                                                 /*has_x11_display=*/true),
+            detail::ClipboardTransportMode::kWaylandDataControl);
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/true,
+                                                 /*has_wayland_data_control=*/true,
+                                                 /*has_x11_display=*/false),
+            detail::ClipboardTransportMode::kWaylandDataControl);
+
+  // GNOME Mutter lacks zwlr_data_control_manager_v1: MUST route via XWayland bridge (never
+  // focus-stealing wl-paste xdg_toplevel popups that force IBus/Fcitx5 IME commits!).
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/true,
+                                                 /*has_wayland_data_control=*/false,
+                                                 /*has_x11_display=*/true),
+            detail::ClipboardTransportMode::kX11);
+
+  // Pure GNOME Wayland without XWayland: disable OS clipboard polling rather than stealing focus.
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/true,
+                                                 /*has_wayland_data_control=*/false,
+                                                 /*has_x11_display=*/false),
+            detail::ClipboardTransportMode::kNone);
+
+  // Native X11 and headless environments.
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/false,
+                                                 /*has_wayland_data_control=*/false,
+                                                 /*has_x11_display=*/true),
+            detail::ClipboardTransportMode::kX11);
+  EXPECT_EQ(detail::SelectClipboardTransportMode(/*has_wayland=*/false,
+                                                 /*has_wayland_data_control=*/false,
+                                                 /*has_x11_display=*/false),
+            detail::ClipboardTransportMode::kNone);
+}
+
 TEST(LiveHostProbeTest, SystemInfoGpuMonitorAndHardwareCodecProbe) {
   const std::string os_name = SystemInfo::GetOsName();
   const std::string os_ver = SystemInfo::GetOsVersion();
@@ -1236,26 +1271,27 @@ TEST(LiveHostProbeTest, SystemInfoGpuMonitorAndHardwareCodecProbe) {
   const auto codecs = SystemInfo::ProbeHardwareCodecs();
 
   EXPECT_FALSE(os_name.empty());
-  EXPECT_FALSE(gpus.empty());
   EXPECT_GE(power, 0);  // Desktop host should report AC (1) or Battery (0), never error (-1)
   // WP-7 §8.1 row 36: loopback & missing IP return 1 (not -1!).
   EXPECT_EQ(net_lo, kNetTypeOtherOrWifi);
   EXPECT_EQ(net_missing, kNetTypeOtherOrWifi);
 
-  // Live GPU monitor probe on this host.
+  // Live GPU monitor probe on this host (headless CI VMs/containers may expose 0 DRM GPUs).
   auto gpu_backend = CreateBestGpuMonitorBackend();
   ASSERT_NE(gpu_backend, nullptr);
   const auto sample = gpu_backend->QueryMetrics();
-  EXPECT_TRUE(sample.valid);
-  EXPECT_FALSE(sample.gpu_name.empty());
-  EXPECT_GE(sample.percent_3d, 0.0);
-  EXPECT_LE(sample.percent_3d, 100.0);
+  if (!gpus.empty()) {
+    EXPECT_TRUE(sample.valid);
+    EXPECT_FALSE(sample.gpu_name.empty());
+    EXPECT_GE(sample.percent_3d, 0.0);
+    EXPECT_LE(sample.percent_3d, 100.0);
+  }
   gpu_backend->Shutdown();
 
   std::cout << "[LiveHostProbe] OS=" << os_name << " (" << os_ver << ") | GPUs=" << gpus.size()
-            << " [0]=" << gpus[0] << " | Driver=" << driver << " | Power=" << power
-            << " | Monitor=" << gpu_backend->Name() << " (" << sample.gpu_name
-            << ", 3d=" << sample.percent_3d << "%, enc=" << sample.percent_encode
+            << " [0]=" << (gpus.empty() ? std::string("none") : gpus[0]) << " | Driver=" << driver
+            << " | Power=" << power << " | Monitor=" << gpu_backend->Name() << " ("
+            << sample.gpu_name << ", 3d=" << sample.percent_3d << "%, enc=" << sample.percent_encode
             << "%, mem=" << sample.percent_memory << "%) | Codecs: " << codecs.summary << "\n";
 }
 

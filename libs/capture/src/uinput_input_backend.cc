@@ -231,7 +231,10 @@ class UinputInputBackend final : public IInputBackend {
   bool InjectKey(uint16_t evdev_code, bool down, bool is_repeat, uint32_t /*echo_tag*/) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (kbd_uinput_ == nullptr || !IsValidKeyboardEvdevCode(evdev_code)) return false;
-    const int val = down ? (is_repeat ? 2 : 1) : 0;
+    // Linux Wayland/X11 compositors natively auto-repeat held uinput keys while EV_KEY=1 is down;
+    // suppress synthetic software repeats (matching XTestInputBackend) to prevent duplicate keys.
+    if (down && is_repeat) return true;
+    const int val = down ? 1 : 0;
     libevdev_uinput_write_event(kbd_uinput_, EV_KEY, evdev_code, val);
     libevdev_uinput_write_event(kbd_uinput_, EV_SYN, SYN_REPORT, 0);
     return true;

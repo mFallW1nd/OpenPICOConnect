@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
   <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
-  <img src="https://img.shields.io/badge/Tests-405%20Passing-08CB6D.svg" alt="Tests: 405 Passing" />
+  <img src="https://img.shields.io/badge/Tests-406%20Passing-08CB6D.svg" alt="Tests: 406 Passing" />
 </p>
 
 ---
@@ -193,7 +193,7 @@ cmake --build build/pkg -j"$(nproc)"
 (cd build/pkg && cpack -G "RPM")       # Fedora / openSUSE（需安装 rpm-build）
 ```
 
-#### 6. 全套测试、Sanitizer 与静态检查（`405` 项自动化测试）
+#### 6. 全套测试、Sanitizer 与静态检查（`406` 项自动化测试）
 ```bash
 # 统一本地 CI 门禁（--quick: lint + debug + UI；--full: lint + 4 套 C++ 预设 + UI + 烟测 + CPack）
 ./scripts/ci.sh --quick

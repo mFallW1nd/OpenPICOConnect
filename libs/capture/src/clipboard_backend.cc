@@ -11,9 +11,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(OPENPICO_HAS_WAYLAND)
+#include <wayland-client.h>
+#endif
 
 #include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
@@ -94,6 +99,51 @@ uint64_t HashBytesFnv1a(std::span<const uint8_t> data) noexcept {
 bool HasNonEmptyEnv(const char* name) noexcept {
   const char* val = std::getenv(name);
   return val != nullptr && *val != '\0';
+}
+
+#if defined(OPENPICO_HAS_WAYLAND)
+struct WaylandDataControlProbe {
+  bool has_zwlr_data_control = false;
+};
+
+void OnWaylandRegistryGlobal(void* data, wl_registry* /*registry*/, uint32_t /*name*/,
+                             const char* interface, uint32_t /*version*/) {
+  auto* probe = static_cast<WaylandDataControlProbe*>(data);
+  if (probe != nullptr && interface != nullptr &&
+      std::strcmp(interface, "zwlr_data_control_manager_v1") == 0) {
+    probe->has_zwlr_data_control = true;
+  }
+}
+
+void OnWaylandRegistryGlobalRemove(void* /*data*/, wl_registry* /*registry*/, uint32_t /*name*/) {}
+
+bool ProbeWaylandDataControlSupport() noexcept {
+  wl_display* display = wl_display_connect(nullptr);
+  if (display == nullptr) return false;
+
+  WaylandDataControlProbe probe{};
+  static constexpr wl_registry_listener kRegistryListener = {
+      &OnWaylandRegistryGlobal,
+      &OnWaylandRegistryGlobalRemove,
+  };
+  wl_registry* registry = wl_display_get_registry(display);
+  if (registry != nullptr) {
+    (void)wl_registry_add_listener(registry, &kRegistryListener, &probe);
+    (void)wl_display_roundtrip(display);
+    wl_registry_destroy(registry);
+  }
+  wl_display_disconnect(display);
+  return probe.has_zwlr_data_control;
+}
+#else
+bool ProbeWaylandDataControlSupport() noexcept {
+  return false;
+}
+#endif
+
+bool CachedHasWaylandDataControl() noexcept {
+  static const bool kSupported = ProbeWaylandDataControlSupport();
+  return kSupported;
 }
 
 bool RunSubprocessRead(const char* const argv[], int timeout_ms, size_t max_bytes,
@@ -281,28 +331,46 @@ class LinuxClipboardBackend final : public IClipboardBackend {
     std::lock_guard<std::mutex> lock(mutex_);
 
     const std::string mime_str(mime);
+    const bool has_wayland = HasNonEmptyEnv("WAYLAND_DISPLAY");
+    const bool has_x11 = HasNonEmptyEnv("DISPLAY");
+    const bool has_data_control = has_wayland && CachedHasWaylandDataControl();
+    const detail::ClipboardTransportMode mode =
+        detail::SelectClipboardTransportMode(has_wayland, has_data_control, has_x11);
+
     bool os_attempted = false;
     bool os_ok = true;
-    if (HasNonEmptyEnv("WAYLAND_DISPLAY")) {
+    if (mode == detail::ClipboardTransportMode::kWaylandDataControl) {
       os_attempted = true;
       const char* const argv[] = {"wl-copy", "--type", mime_str.c_str(), nullptr};
       os_ok = RunSubprocessWrite(argv, data, kClipboardWriteTimeoutMs, kClipboardWriteExitGraceMs);
-    } else if (HasNonEmptyEnv("DISPLAY")) {
+    } else if (mode == detail::ClipboardTransportMode::kX11) {
       os_attempted = true;
-      const char* const argv_xclip[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
-      os_ok = RunSubprocessWrite(argv_xclip, data, kClipboardWriteTimeoutMs,
+      const char* const argv_xclip_utf8[] = {"xclip", "-i", "-selection", "clipboard", "-t",
+                                             "UTF8_STRING", nullptr};
+      os_ok = RunSubprocessWrite(argv_xclip_utf8, data, kClipboardWriteTimeoutMs,
                                  kClipboardWriteExitGraceMs);
+      if (!os_ok) {
+        const char* const argv_xclip[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
+        os_ok = RunSubprocessWrite(argv_xclip, data, kClipboardWriteTimeoutMs,
+                                   kClipboardWriteExitGraceMs);
+      }
       if (!os_ok) {
         const char* const argv_xsel[] = {"xsel", "--clipboard", "--input", nullptr};
         os_ok = RunSubprocessWrite(argv_xsel, data, kClipboardWriteTimeoutMs,
                                    kClipboardWriteExitGraceMs);
       }
+    } else if (has_wayland && !logged_no_focus_safe_warn_) {
+      logged_no_focus_safe_warn_ = true;
+      OPENPICO_LOG_WARN(
+          "LinuxClipboardBackend: Wayland compositor lacks zwlr_data_control_manager_v1 and "
+          "XWayland DISPLAY is unavailable; skipping OS clipboard sync to avoid stealing keyboard "
+          "and IME focus");
     }
     if (os_attempted && !os_ok && !logged_write_warn_) {
       logged_write_warn_ = true;
       OPENPICO_LOG_WARN(
-          "LinuxClipboardBackend: OS clipboard write failed (ensure wl-clipboard, xclip, or "
-          "xsel is installed)");
+          "LinuxClipboardBackend: OS clipboard write failed (ensure xclip/xsel or wl-clipboard "
+          "is installed)");
     }
 
     cached_ = ClipboardContent{
@@ -324,7 +392,21 @@ class LinuxClipboardBackend final : public IClipboardBackend {
     const bool has_x11 = HasNonEmptyEnv("DISPLAY");
     if (!has_wayland && !has_x11) return;
 
-    // Brief grace window after WriteClipboard so wl-copy/xclip finishes claiming selection.
+    const bool has_data_control = has_wayland && CachedHasWaylandDataControl();
+    const detail::ClipboardTransportMode mode =
+        detail::SelectClipboardTransportMode(has_wayland, has_data_control, has_x11);
+    if (mode == detail::ClipboardTransportMode::kNone) {
+      if (has_wayland && !logged_no_focus_safe_warn_) {
+        logged_no_focus_safe_warn_ = true;
+        OPENPICO_LOG_WARN(
+            "LinuxClipboardBackend: Wayland compositor lacks zwlr_data_control_manager_v1 and "
+            "XWayland DISPLAY is unavailable; skipping background clipboard polling to avoid "
+            "stealing keyboard and IME focus");
+      }
+      return;
+    }
+
+    // Brief grace window after WriteClipboard so xclip/wl-copy finishes claiming selection.
     const int64_t now_ms = base::TimestampMs();
     if (last_write_ms_ > 0 && (now_ms - last_write_ms_) < kClipboardWriteGraceMs) {
       return;
@@ -332,7 +414,7 @@ class LinuxClipboardBackend final : public IClipboardBackend {
 
     std::vector<uint8_t> bytes;
     bool ok = false;
-    if (has_wayland) {
+    if (mode == detail::ClipboardTransportMode::kWaylandDataControl) {
       const char* const argv_utf8[] = {"wl-paste", "--no-newline", "--type",
                                        "text/plain;charset=utf-8", nullptr};
       ok = RunSubprocessRead(argv_utf8, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes, &bytes);
@@ -341,10 +423,16 @@ class LinuxClipboardBackend final : public IClipboardBackend {
         ok = RunSubprocessRead(argv_plain, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
                                &bytes);
       }
-    } else if (has_x11) {
-      const char* const argv_xclip[] = {"xclip", "-o", "-selection", "clipboard", nullptr};
-      ok =
-          RunSubprocessRead(argv_xclip, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes, &bytes);
+    } else if (mode == detail::ClipboardTransportMode::kX11) {
+      const char* const argv_xclip_utf8[] = {"xclip", "-o", "-selection", "clipboard", "-t",
+                                             "UTF8_STRING", nullptr};
+      ok = RunSubprocessRead(argv_xclip_utf8, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
+                             &bytes);
+      if (!ok) {
+        const char* const argv_xclip[] = {"xclip", "-o", "-selection", "clipboard", nullptr};
+        ok = RunSubprocessRead(argv_xclip, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
+                               &bytes);
+      }
       if (!ok) {
         const char* const argv_xsel[] = {"xsel", "--clipboard", "--output", nullptr};
         ok = RunSubprocessRead(argv_xsel, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
@@ -374,6 +462,7 @@ class LinuxClipboardBackend final : public IClipboardBackend {
   size_t last_os_size_ = 0;
   int64_t last_write_ms_ = 0;
   bool logged_write_warn_ = false;
+  bool logged_no_focus_safe_warn_ = false;
   std::optional<ClipboardContent> cached_;
 };
 
@@ -384,6 +473,18 @@ std::unique_ptr<IClipboardBackend> CreateLinuxClipboardBackend() {
 }
 
 namespace detail {
+
+ClipboardTransportMode SelectClipboardTransportMode(bool has_wayland,
+                                                    bool has_wayland_data_control,
+                                                    bool has_x11_display) noexcept {
+  if (has_wayland && has_wayland_data_control) {
+    return ClipboardTransportMode::kWaylandDataControl;
+  }
+  if (has_x11_display) {
+    return ClipboardTransportMode::kX11;
+  }
+  return ClipboardTransportMode::kNone;
+}
 
 bool RunClipboardSubprocessRead(const char* const argv[], int timeout_ms, size_t max_bytes,
                                 std::vector<uint8_t>* out) {

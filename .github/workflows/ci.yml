@@ -94,18 +94,18 @@ jobs:
             preset: asan-ubsan
             cc: gcc-14
             cxx: g++-14
-          - compiler: clang-18
+          - compiler: clang-19
             preset: debug
-            cc: clang-18
-            cxx: clang++-18
+            cc: clang-19
+            cxx: clang++-19
     steps:
       - uses: actions/checkout@v7
       - name: Install C++23 & Linux platform dependencies
         run: |
           sudo apt-get update
           extra_compiler_pkgs=()
-          if [[ "${{ matrix.compiler }}" == "clang-18" ]]; then
-            extra_compiler_pkgs+=(clang-18)
+          if [[ "${{ matrix.compiler }}" == "clang-19" ]]; then
+            extra_compiler_pkgs+=(clang-19)
           fi
           sudo apt-get install -y --no-install-recommends \
             g++-14 \

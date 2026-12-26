@@ -143,10 +143,10 @@ set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "pipewire, wireplumber, avahi-daemon, xdg-desktop-portal, libusb-1.0-0, wl-clipboard"
+  "pipewire, wireplumber, avahi-daemon, xdg-desktop-portal, libusb-1.0-0, wl-clipboard, xclip"
 )
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS
-  "libva-drm2, mesa-vulkan-drivers, xclip, xsel, ffmpeg"
+  "libva-drm2, mesa-vulkan-drivers, xsel, ffmpeg"
 )
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst;${CMAKE_CURRENT_SOURCE_DIR}/debian/postrm"
@@ -162,10 +162,10 @@ set(CPACK_RPM_PACKAGE_URL "${CPACK_PACKAGE_HOMEPAGE_URL}")
 set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
 set(CPACK_RPM_PACKAGE_AUTOREQ ON)
 set(CPACK_RPM_PACKAGE_RECOMMENDS
-  "pipewire, wireplumber, avahi, xdg-desktop-portal, libusb1, wl-clipboard"
+  "pipewire, wireplumber, avahi, xdg-desktop-portal, libusb1, wl-clipboard, xclip"
 )
 set(CPACK_RPM_PACKAGE_SUGGESTS
-  "libva, mesa-va-drivers, xclip, xsel, ffmpeg-free"
+  "libva, mesa-va-drivers, xsel, ffmpeg-free"
 )
 set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE
   "${CMAKE_CURRENT_SOURCE_DIR}/rpm/postinst.sh"

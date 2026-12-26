@@ -42,6 +42,18 @@ class IClipboardBackend {
 
 namespace detail {
 
+enum class ClipboardTransportMode : uint8_t {
+  kNone = 0,
+  kWaylandDataControl = 1,
+  kX11 = 2,
+};
+
+// Selects a focus-safe OS clipboard transport. Never selects wl-clipboard on Wayland compositors
+// lacking zwlr_data_control_manager_v1 (such as GNOME Mutter), because wl-paste/wl-copy create
+// transient xdg_toplevel windows that steal keyboard focus and force IME preedit commits.
+[[nodiscard]] ClipboardTransportMode SelectClipboardTransportMode(
+    bool has_wayland, bool has_wayland_data_control, bool has_x11_display) noexcept;
+
 [[nodiscard]] bool RunClipboardSubprocessRead(const char* const argv[], int timeout_ms,
                                               size_t max_bytes, std::vector<uint8_t>* out);
 [[nodiscard]] bool RunClipboardSubprocessWrite(const char* const argv[],
