@@ -163,6 +163,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
+          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
@@ -299,6 +300,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
+          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
@@ -441,6 +443,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
+          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist

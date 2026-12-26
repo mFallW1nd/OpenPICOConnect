@@ -312,8 +312,9 @@ std::string_view UnqualifiedTypeName(const google::protobuf::Descriptor* desc) {
   }
   std::lock_guard<std::mutex> lock(DescriptorLookupMutex());
   // Strictly Descriptor::name() (NOT full_name()) per WP-4 §2.5 / PIT-WIRE-02.
-  const std::string& name = desc->name();
-  return std::string_view(name.data(), name.size());
+  // Protobuf <= 29 returns const std::string&; Protobuf 30+ returns absl::string_view.
+  const std::string_view name = desc->name();
+  return name;
 }
 
 std::string_view UnqualifiedTypeName(const google::protobuf::Message& msg) {
@@ -322,8 +323,8 @@ std::string_view UnqualifiedTypeName(const google::protobuf::Message& msg) {
   if (desc == nullptr) {
     return {};
   }
-  const std::string& name = desc->name();
-  return std::string_view(name.data(), name.size());
+  const std::string_view name = desc->name();
+  return name;
 }
 
 bool IsUnqualifiedEventTypeName(std::string_view event_type) noexcept {

@@ -98,7 +98,7 @@ TEST(ProtoSmokeTest, SwitchEventMessageWrappingDesktopStreamingRequest) {
   ps_rpc::EventMessage envelope;
   envelope.set_event_id(7);
   // Per WP-4: Switch channels use unqualified Descriptor::name() as event_type.
-  envelope.set_event_type(start_req.GetDescriptor()->name());
+  envelope.set_event_type(std::string(start_req.GetDescriptor()->name()));
   envelope.set_contents(inner_wire);
 
   std::string outer_wire;
