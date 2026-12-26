@@ -19,8 +19,8 @@ struct PreloadConfig {
 
 // Builds the document-start JS preload script injected into WebKitGTK-4.1.
 // Exposes:
-//   - window.apis (111 upstream properties + ipcRendererSend helper)
-//   - window.openpicoLinux (Linux-native extension methods + window chrome helpers)
+//   - window.apis (strictly 111 upstream-compatible properties)
+//   - window.openpicoLinux (Linux-native extension methods + window chrome/IPC helpers)
 //   - window.__OPENPICO_LINUX__ ({ hasCustomTitlebar, startWindowDrag })
 //   - window.__openpicoResolve(id, ok, jsonPayload)
 //   - window.__openpicoEmit(channel, jsonArgs)

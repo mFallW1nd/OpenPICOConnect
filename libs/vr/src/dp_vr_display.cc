@@ -100,6 +100,9 @@ bool ParseDtd18(std::span<const uint8_t> d, EdidTiming* out) noexcept {
   const uint64_t pclk_hz = static_cast<uint64_t>(pclk_10khz) * 10000ULL;
   const double refresh =
       static_cast<double>(pclk_hz) / (static_cast<double>(h_total) * static_cast<double>(v_total));
+  if (!std::isfinite(refresh) || refresh <= 0.0 || refresh > 1000.0) {
+    return false;
+  }
 
   out->width = h_active;
   out->height = v_active;
@@ -109,6 +112,8 @@ bool ParseDtd18(std::span<const uint8_t> d, EdidTiming* out) noexcept {
   out->preferred = false;
   return true;
 }
+
+constexpr size_t kMaxEdidTimings = 256U;
 
 void ParseDisplayIdExtension(std::span<const uint8_t> ext, EdidInfo& info) {
   if (ext.size() < 128U || ext[0] != 0x70U || !VerifyChecksum128(ext)) {
@@ -132,7 +137,8 @@ void ParseDisplayIdExtension(std::span<const uint8_t> ext, EdidInfo& info) {
     if (tag == 0x03U || tag == 0x22U) {
       // DisplayID 1.3 Type I (0x03, 10 kHz clock) or DisplayID 2.0 Type VII (0x22, 1 kHz clock).
       const uint64_t clock_unit_hz = (tag == 0x22U) ? 1000ULL : 10000ULL;
-      for (size_t off = 0U; off + 20U <= block_len; off += 20U) {
+      for (size_t off = 0U; off + 20U <= block_len && info.timings.size() < kMaxEdidTimings;
+           off += 20U) {
         const uint8_t* b = ext.data() + pos + off;
         const uint32_t raw_clk = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8U) |
                                  (static_cast<uint32_t>(b[2]) << 16U);
@@ -152,13 +158,16 @@ void ParseDisplayIdExtension(std::span<const uint8_t> ext, EdidInfo& info) {
         if (h_total == 0ULL || v_total == 0ULL) {
           continue;
         }
+        const double refresh = static_cast<double>(pclk_hz) /
+                               (static_cast<double>(h_total) * static_cast<double>(v_total));
+        if (!std::isfinite(refresh) || refresh <= 0.0 || refresh > 1000.0) {
+          continue;
+        }
         EdidTiming timing{};
         timing.width = h_active;
         timing.height = v_active;
         timing.pixel_clock_hz = pclk_hz;
-        timing.refresh_hz = static_cast<float>(
-            static_cast<double>(pclk_hz) /
-            (static_cast<double>(h_total) * static_cast<double>(v_total)));
+        timing.refresh_hz = static_cast<float>(refresh);
         timing.from_displayid = true;
         timing.preferred = preferred;
         info.timings.push_back(timing);
@@ -176,7 +185,8 @@ void ParseCeaExtension(std::span<const uint8_t> ext, EdidInfo& info) {
   if (dtd_start < 4U || dtd_start > 127U) {
     return;
   }
-  for (size_t off = dtd_start; off + 18U <= 127U; off += 18U) {
+  for (size_t off = dtd_start; off + 18U <= 127U && info.timings.size() < kMaxEdidTimings;
+       off += 18U) {
     EdidTiming timing{};
     if (ParseDtd18(ext.subspan(off, 18U), &timing)) {
       info.timings.push_back(timing);
@@ -219,29 +229,45 @@ std::vector<uint8_t> ReadBinaryFile(const std::filesystem::path& path, size_t ma
 }
 
 bool ParseModeWxH(std::string_view mode, uint32_t* out_w, uint32_t* out_h) noexcept {
+  if (out_w == nullptr || out_h == nullptr) {
+    return false;
+  }
   const size_t xpos = mode.find('x');
   if (xpos == std::string_view::npos || xpos == 0U || xpos + 1U >= mode.size()) {
     return false;
   }
-  uint32_t w = 0U;
-  uint32_t h = 0U;
+  constexpr uint64_t kMaxModeDim = 65535U;
+  uint64_t w = 0U;
+  uint64_t h = 0U;
   for (size_t i = 0U; i < xpos; ++i) {
     if (!std::isdigit(static_cast<unsigned char>(mode[i]))) {
       return false;
     }
-    w = w * 10U + static_cast<uint32_t>(mode[i] - '0');
+    const auto digit = static_cast<uint64_t>(static_cast<unsigned char>(mode[i]) -
+                                             static_cast<unsigned char>('0'));
+    w = w * uint64_t{10} + digit;
+    if (w > kMaxModeDim) {
+      return false;
+    }
   }
+  bool saw_h_digit = false;
   for (size_t i = xpos + 1U; i < mode.size(); ++i) {
     if (!std::isdigit(static_cast<unsigned char>(mode[i]))) {
       break;
     }
-    h = h * 10U + static_cast<uint32_t>(mode[i] - '0');
+    saw_h_digit = true;
+    const auto digit = static_cast<uint64_t>(static_cast<unsigned char>(mode[i]) -
+                                             static_cast<unsigned char>('0'));
+    h = h * uint64_t{10} + digit;
+    if (h > kMaxModeDim) {
+      return false;
+    }
   }
-  if (w == 0U || h == 0U) {
+  if (!saw_h_digit || w == 0U || h == 0U) {
     return false;
   }
-  *out_w = w;
-  *out_h = h;
+  *out_w = static_cast<uint32_t>(w);
+  *out_h = static_cast<uint32_t>(h);
   return true;
 }
 
@@ -407,10 +433,10 @@ std::vector<DpVrConnectorInfo> DiscoverDpVrDisplays(const DpVrDiscoveryOptions& 
     return results;
   }
 
-  for (const auto& entry : std::filesystem::directory_iterator(options.sysfs_drm_root, ec)) {
-    if (ec) {
-      break;
-    }
+  std::filesystem::directory_iterator it(options.sysfs_drm_root, ec);
+  const std::filesystem::directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    const auto& entry = *it;
     const std::string name = entry.path().filename().string();
     if (!name.starts_with("card")) {
       continue;
@@ -502,17 +528,21 @@ struct DrmLeaseHandle::Impl {
     leased_fd.Reset();
 #if defined(OPENPICO_HAS_WAYLAND_DRM_LEASE) && OPENPICO_HAS_WAYLAND_DRM_LEASE
     if (lease != nullptr) {
+      wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(lease), nullptr);
       wp_drm_lease_v1_destroy(lease);
       lease = nullptr;
     }
     if (lease_device != nullptr) {
+      wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(lease_device), nullptr);
       wp_drm_lease_device_v1_release(lease_device);
       if (display != nullptr) {
         (void)wl_display_roundtrip(display);
       }
+      wp_drm_lease_device_v1_destroy(lease_device);
       lease_device = nullptr;
     }
     if (registry != nullptr) {
+      wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(registry), nullptr);
       wl_registry_destroy(registry);
       registry = nullptr;
     }
@@ -701,10 +731,17 @@ void OnLeaseFinished(void* data, wp_drm_lease_v1*) {
 const wp_drm_lease_v1_listener kLeaseListener{OnLeaseFd, OnLeaseFinished};
 
 void DestroyTemporaryDevices(WaylandLeaseClientState& state, wl_display* display,
-                             wp_drm_lease_device_v1* keep_device) noexcept {
+                             wl_registry* registry, wp_drm_lease_device_v1* keep_device) noexcept {
+  // Detach registry listener first so hotplug globals cannot bind new proxies during teardown.
+  if (registry != nullptr) {
+    wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(registry), nullptr);
+  }
+  std::vector<wp_drm_lease_device_v1*> releasing;
+  releasing.reserve(state.devices.size());
   for (auto& dev : state.devices) {
     for (auto& offer : dev->connectors) {
       if (offer->proxy != nullptr) {
+        wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(offer->proxy), nullptr);
         wp_drm_lease_connector_v1_destroy(offer->proxy);
         offer->proxy = nullptr;
       }
@@ -712,12 +749,34 @@ void DestroyTemporaryDevices(WaylandLeaseClientState& state, wl_display* display
     dev->connectors.clear();
     dev->non_master_drm_fd.Reset();
     if (dev->proxy != nullptr && dev->proxy != keep_device) {
+      // wp_drm_lease_device_v1.release is NOT a Wayland protocol destructor; wait for the
+      // compositor's `released` event via roundtrip and then destroy the client wl_proxy.
       wp_drm_lease_device_v1_release(dev->proxy);
+      releasing.push_back(dev->proxy);
       dev->proxy = nullptr;
     }
   }
   if (display != nullptr) {
     (void)wl_display_roundtrip(display);
+  }
+  // Destroy any late-arriving connector offers or DRM FDs delivered before `released`.
+  for (auto& dev : state.devices) {
+    for (auto& offer : dev->connectors) {
+      if (offer->proxy != nullptr) {
+        wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(offer->proxy), nullptr);
+        wp_drm_lease_connector_v1_destroy(offer->proxy);
+        offer->proxy = nullptr;
+      }
+    }
+    dev->connectors.clear();
+    dev->non_master_drm_fd.Reset();
+  }
+  for (wp_drm_lease_device_v1* proxy : releasing) {
+    wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(proxy), nullptr);
+    wp_drm_lease_device_v1_destroy(proxy);
+  }
+  if (keep_device != nullptr) {
+    wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(keep_device), nullptr);
   }
 }
 
@@ -759,7 +818,7 @@ WaylandDrmLeaseManager::EnumerateLeasableConnectors(std::string_view wayland_dis
   }
 
   const bool had_device = !state.devices.empty();
-  DestroyTemporaryDevices(state, display, nullptr);
+  DestroyTemporaryDevices(state, display, registry, nullptr);
   wl_registry_destroy(registry);
   wl_display_disconnect(display);
 
@@ -819,7 +878,7 @@ common::StatusOr<DrmLeaseHandle> WaylandDrmLeaseManager::AcquireLease(
 
   if (target_dev == nullptr || target_offer == nullptr) {
     const bool had_device = !state.devices.empty();
-    DestroyTemporaryDevices(state, display, nullptr);
+    DestroyTemporaryDevices(state, display, registry, nullptr);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
     return std::unexpected(common::Result(
@@ -831,7 +890,7 @@ common::StatusOr<DrmLeaseHandle> WaylandDrmLeaseManager::AcquireLease(
   const LeasableConnectorInfo chosen_info = target_offer->info;
   wp_drm_lease_request_v1* req = wp_drm_lease_device_v1_create_lease_request(target_dev->proxy);
   if (req == nullptr) {
-    DestroyTemporaryDevices(state, display, nullptr);
+    DestroyTemporaryDevices(state, display, registry, nullptr);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
     return std::unexpected(
@@ -839,14 +898,23 @@ common::StatusOr<DrmLeaseHandle> WaylandDrmLeaseManager::AcquireLease(
   }
   wp_drm_lease_request_v1_request_connector(req, target_offer->proxy);
   wp_drm_lease_v1* lease = wp_drm_lease_request_v1_submit(req);
+  if (lease == nullptr) {
+    DestroyTemporaryDevices(state, display, registry, nullptr);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return std::unexpected(
+        common::Result(common::kDomainEngine, 0x03EEU, "Failed to submit wp_drm_lease_request_v1"));
+  }
 
   LeaseOutcome outcome{};
   wp_drm_lease_v1_add_listener(lease, &kLeaseListener, &outcome);
   (void)wl_display_roundtrip(display);
+  // Detach stack-local LeaseOutcome pointer before leaving scope so late events cannot UAF.
+  wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(lease), nullptr);
 
   if (!outcome.leased_fd.Valid() || outcome.finished) {
     wp_drm_lease_v1_destroy(lease);
-    DestroyTemporaryDevices(state, display, nullptr);
+    DestroyTemporaryDevices(state, display, registry, nullptr);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
     return std::unexpected(
@@ -856,7 +924,7 @@ common::StatusOr<DrmLeaseHandle> WaylandDrmLeaseManager::AcquireLease(
   // Keep the owning Wayland display & lease proxy alive inside DrmLeaseHandle so the compositor
   // preserves the lease until the caller explicitly releases or destroys the handle.
   wp_drm_lease_device_v1* kept_device = target_dev->proxy;
-  DestroyTemporaryDevices(state, display, kept_device);
+  DestroyTemporaryDevices(state, display, registry, kept_device);
 
   auto impl = std::make_unique<DrmLeaseHandle::Impl>();
   impl->leased_fd = std::move(outcome.leased_fd);

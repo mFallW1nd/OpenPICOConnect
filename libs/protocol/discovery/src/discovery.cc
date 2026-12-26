@@ -72,8 +72,14 @@ struct ParsedMajorMinor {
   if (pos < ver.size()) {
     if (ver[pos] == '.') {
       ++pos;
-      if (ParseUintComponent(ver, pos, parsed.minor)) {
-        parsed.has_minor = true;
+      if (!ParseUintComponent(ver, pos, parsed.minor)) {
+        // Reject malformed minor components like "10." or "10.abc".
+        return ParsedMajorMinor{};
+      }
+      parsed.has_minor = true;
+      if (pos < ver.size() && ver[pos] != '.' && ver[pos] != '-' && ver[pos] != '+') {
+        // Reject garbage suffixes like "2.5garbage".
+        return ParsedMajorMinor{};
       }
     } else if (ver[pos] != '-' && ver[pos] != '+') {
       // Reject garbage suffixes like "10abc".

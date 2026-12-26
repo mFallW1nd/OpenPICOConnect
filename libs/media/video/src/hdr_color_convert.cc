@@ -101,6 +101,58 @@ inline uint32_t ReadU32Le(const uint8_t* p) noexcept {
   return v;
 }
 
+inline void StoreU16Le(uint8_t* dst, uint16_t v) noexcept {
+  std::memcpy(dst, &v, sizeof(v));
+}
+
+constexpr uint32_t kMaxConvertDim = 32768U;
+
+inline bool ValidateP010Params(const uint8_t* src, uint32_t width, uint32_t height,
+                               uint32_t src_stride, uint32_t src_bpp, uint8_t* y_dst,
+                               uint32_t y_stride, uint8_t* uv_dst, uint32_t uv_stride,
+                               uint32_t* out_eff_src_stride) noexcept {
+  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U ||
+      width > kMaxConvertDim || height > kMaxConvertDim) {
+    return false;
+  }
+  const uint64_t min_src_stride = static_cast<uint64_t>(width) * static_cast<uint64_t>(src_bpp);
+  if (src_stride != 0U && static_cast<uint64_t>(src_stride) < min_src_stride) {
+    return false;
+  }
+  const uint64_t min_y_stride = static_cast<uint64_t>(width) * 2ULL;
+  if (static_cast<uint64_t>(y_stride) < min_y_stride) {
+    return false;
+  }
+  if (height >= 2U && width >= 2U) {
+    const uint64_t min_uv_stride = static_cast<uint64_t>(width & ~1U) * 2ULL;
+    if (static_cast<uint64_t>(uv_stride) < min_uv_stride) {
+      return false;
+    }
+  }
+  *out_eff_src_stride =
+      (src_stride != 0U) ? src_stride : static_cast<uint32_t>(min_src_stride);
+  return true;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
+inline bool CpuHasAvx2() noexcept {
+  static const bool kHasAvx2 = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kHasAvx2;
+}
+
+inline bool CpuHasAvx2F16c() noexcept {
+  static const bool kHasAvx2F16c = []() noexcept {
+    __builtin_cpu_init();
+    return (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("f16c") != 0);
+  }();
+  return kHasAvx2F16c;
+}
+#endif
+
 // Log2-indexed piecewise-linear SMPTE ST 2084 PQ LUT over [2^-32, 1.0].
 // 32 octaves * 128 segments/octave = 4096 intervals (4098 entries so lut[idx + 1] is always valid).
 constexpr uint32_t kPqLutMinBits = 0x2F800000U;  // 2^-32 in IEEE-754 binary32
@@ -191,20 +243,20 @@ void ConvertRgb10PackedToP010ScalarImpl(const uint8_t* src, uint32_t width, uint
                                         uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                                         uint8_t* uv_dst, uint32_t uv_stride, bool full_range,
                                         bool bt2020) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 4U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
   const Yuv10Coeffs c = SelectYuv10Coeffs(full_range, bt2020);
 
   uint32_t y = 0U;
   for (; y + 1U < height; y += 2U) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
     const uint8_t* row1 = row0 + eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
-    auto* y_out1 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y + 1U) * y_stride);
-    auto* uv_out =
-        reinterpret_cast<uint16_t*>(uv_dst + static_cast<size_t>(y >> 1U) * uv_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
+    uint8_t* y_out1 = y_dst + static_cast<size_t>(y + 1U) * y_stride;
+    uint8_t* uv_out = uv_dst + static_cast<size_t>(y >> 1U) * uv_stride;
 
     uint32_t x = 0U;
     for (; x + 1U < width; x += 2U) {
@@ -227,15 +279,20 @@ void ConvertRgb10PackedToP010ScalarImpl(const uint8_t* src, uint32_t width, uint
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row1 + static_cast<size_t>(x + 1U) * 4U), &r11, &g11,
                                    &b11);
 
-      y_out0[x] = ComputeY10P010(r00, g00, b00, c);
-      y_out0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y_out1[x] = ComputeY10P010(r10, g10, b10, c);
-      y_out1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
 
       const int32_t r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
       const int32_t g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
       const int32_t b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-      ComputeUv10P010(r_avg, g_avg, b_avg, c, &uv_out[x], &uv_out[x + 1U]);
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
+      ComputeUv10P010(r_avg, g_avg, b_avg, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -246,19 +303,20 @@ void ConvertRgb10PackedToP010ScalarImpl(const uint8_t* src, uint32_t width, uint
       int32_t b1 = 0;
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row0 + static_cast<size_t>(x) * 4U), &r0, &g0, &b0);
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row1 + static_cast<size_t>(x) * 4U), &r1, &g1, &b1);
-      y_out0[x] = ComputeY10P010(r0, g0, b0, c);
-      y_out1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
   if (y < height) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
     for (uint32_t x = 0U; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row0 + static_cast<size_t>(x) * 4U), &r, &g, &b);
-      y_out0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -396,9 +454,6 @@ __attribute__((target("avx2"))) void ConvertRgb10PackedToP010Avx2(
       StoreUv4P010Avx2(r0, g0, b0, r1, g1, b1, st, uv_out + static_cast<size_t>(x) * 2U);
     }
 
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
-    auto* y16_1 = reinterpret_cast<uint16_t*>(y_out1);
-    auto* uv16 = reinterpret_cast<uint16_t*>(uv_out);
     for (; x + 1U < width; x += 2U) {
       int32_t r00 = 0;
       int32_t g00 = 0;
@@ -418,12 +473,17 @@ __attribute__((target("avx2"))) void ConvertRgb10PackedToP010Avx2(
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row1 + static_cast<size_t>(x) * 4U), &r10, &g10, &b10);
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row1 + static_cast<size_t>(x + 1U) * 4U), &r11, &g11,
                                    &b11);
-      y16_0[x] = ComputeY10P010(r00, g00, b00, c);
-      y16_0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y16_1[x] = ComputeY10P010(r10, g10, b10, c);
-      y16_1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
       ComputeUv10P010((r00 + r01 + r10 + r11 + 2) >> 2, (g00 + g01 + g10 + g11 + 2) >> 2,
-                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &uv16[x], &uv16[x + 1U]);
+                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -434,8 +494,9 @@ __attribute__((target("avx2"))) void ConvertRgb10PackedToP010Avx2(
       int32_t b1 = 0;
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row0 + static_cast<size_t>(x) * 4U), &r0, &g0, &b0);
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row1 + static_cast<size_t>(x) * 4U), &r1, &g1, &b1);
-      y16_0[x] = ComputeY10P010(r0, g0, b0, c);
-      y16_1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
 
@@ -450,13 +511,12 @@ __attribute__((target("avx2"))) void ConvertRgb10PackedToP010Avx2(
       UnpackRgb10x8Avx2<kArgbOrder>(row0 + static_cast<size_t>(x) * 4U, mask10, &r0, &g0, &b0);
       StoreY8P010Avx2(r0, g0, b0, st, y_out0 + static_cast<size_t>(x) * 2U);
     }
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
     for (; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackRgb10Pixel<kArgbOrder>(ReadU32Le(row0 + static_cast<size_t>(x) * 4U), &r, &g, &b);
-      y16_0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -505,9 +565,6 @@ __attribute__((target("avx2"))) void ConvertBgraToP010Bt2020Avx2(
       StoreUv4P010Avx2(r0, g0, b0, r1, g1, b1, st, uv_out + static_cast<size_t>(x) * 2U);
     }
 
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
-    auto* y16_1 = reinterpret_cast<uint16_t*>(y_out1);
-    auto* uv16 = reinterpret_cast<uint16_t*>(uv_out);
     for (; x + 1U < width; x += 2U) {
       int32_t r00 = 0;
       int32_t g00 = 0;
@@ -525,12 +582,17 @@ __attribute__((target("avx2"))) void ConvertBgraToP010Bt2020Avx2(
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x + 1U) * 4U, &r01, &g01, &b01);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x) * 4U, &r10, &g10, &b10);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x + 1U) * 4U, &r11, &g11, &b11);
-      y16_0[x] = ComputeY10P010(r00, g00, b00, c);
-      y16_0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y16_1[x] = ComputeY10P010(r10, g10, b10, c);
-      y16_1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
       ComputeUv10P010((r00 + r01 + r10 + r11 + 2) >> 2, (g00 + g01 + g10 + g11 + 2) >> 2,
-                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &uv16[x], &uv16[x + 1U]);
+                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -541,8 +603,9 @@ __attribute__((target("avx2"))) void ConvertBgraToP010Bt2020Avx2(
       int32_t b1 = 0;
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x) * 4U, &r0, &g0, &b0);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x) * 4U, &r1, &g1, &b1);
-      y16_0[x] = ComputeY10P010(r0, g0, b0, c);
-      y16_1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
 
@@ -557,13 +620,12 @@ __attribute__((target("avx2"))) void ConvertBgraToP010Bt2020Avx2(
       UnpackBgraToRgb10x8Avx2(row0 + static_cast<size_t>(x) * 4U, mask8, &r0, &g0, &b0);
       StoreY8P010Avx2(r0, g0, b0, st, y_out0 + static_cast<size_t>(x) * 2U);
     }
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
     for (; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x) * 4U, &r, &g, &b);
-      y16_0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -688,9 +750,6 @@ __attribute__((target("avx2,f16c"))) void ConvertRgba16FToP010Hdr10PqAvx2(
       StoreUv4P010Avx2(r0, g0, b0, r1, g1, b1, st, uv_out + static_cast<size_t>(x) * 2U);
     }
 
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
-    auto* y16_1 = reinterpret_cast<uint16_t*>(y_out1);
-    auto* uv16 = reinterpret_cast<uint16_t*>(uv_out);
     for (; x + 1U < width; x += 2U) {
       int32_t r00 = 0;
       int32_t g00 = 0;
@@ -712,12 +771,17 @@ __attribute__((target("avx2,f16c"))) void ConvertRgba16FToP010Hdr10PqAvx2(
                                      src_is_bt2020, lut, &r10, &g10, &b10);
       UnpackRgba16FPixelToPq10Scalar(row1 + static_cast<size_t>(x + 1U) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r11, &g11, &b11);
-      y16_0[x] = ComputeY10P010(r00, g00, b00, c);
-      y16_0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y16_1[x] = ComputeY10P010(r10, g10, b10, c);
-      y16_1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
       ComputeUv10P010((r00 + r01 + r10 + r11 + 2) >> 2, (g00 + g01 + g10 + g11 + 2) >> 2,
-                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &uv16[x], &uv16[x + 1U]);
+                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -730,8 +794,9 @@ __attribute__((target("avx2,f16c"))) void ConvertRgba16FToP010Hdr10PqAvx2(
                                      src_is_bt2020, lut, &r0, &g0, &b0);
       UnpackRgba16FPixelToPq10Scalar(row1 + static_cast<size_t>(x) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r1, &g1, &b1);
-      y16_0[x] = ComputeY10P010(r0, g0, b0, c);
-      y16_1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
 
@@ -747,14 +812,13 @@ __attribute__((target("avx2,f16c"))) void ConvertRgba16FToP010Hdr10PqAvx2(
                                 lut, &r0, &g0, &b0);
       StoreY8P010Avx2(r0, g0, b0, st, y_out0 + static_cast<size_t>(x) * 2U);
     }
-    auto* y16_0 = reinterpret_cast<uint16_t*>(y_out0);
     for (; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackRgba16FPixelToPq10Scalar(row0 + static_cast<size_t>(x) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r, &g, &b);
-      y16_0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -831,13 +895,14 @@ void ConvertAbgr2101010ToP010(const uint8_t* src, uint32_t width, uint32_t heigh
                               uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                               uint8_t* uv_dst, uint32_t uv_stride, bool full_range,
                               bool bt2020) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 4U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2")) {
+  if (CpuHasAvx2()) {
     ConvertRgb10PackedToP010Avx2<false>(src, width, height, eff_stride, y_dst, y_stride, uv_dst,
                                         uv_stride, full_range, bt2020);
     return;
@@ -859,13 +924,14 @@ void ConvertArgb2101010ToP010(const uint8_t* src, uint32_t width, uint32_t heigh
                               uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                               uint8_t* uv_dst, uint32_t uv_stride, bool full_range,
                               bool bt2020) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 4U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2")) {
+  if (CpuHasAvx2()) {
     ConvertRgb10PackedToP010Avx2<true>(src, width, height, eff_stride, y_dst, y_stride, uv_dst,
                                        uv_stride, full_range, bt2020);
     return;
@@ -879,13 +945,15 @@ void ConvertRgba16FToP010Hdr10PqScalar(const uint8_t* src, uint32_t width, uint3
                                        uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                                        uint8_t* uv_dst, uint32_t uv_stride, bool full_range,
                                        bool src_is_bt2020, float reference_white_nits) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 8U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 8U) ? src_stride : width * 8U;
   const float safe_white =
-      (reference_white_nits > 0.0F && std::isfinite(reference_white_nits)) ? reference_white_nits
-                                                                           : 80.0F;
+      (reference_white_nits > 0.0F && std::isfinite(reference_white_nits))
+          ? std::min(reference_white_nits, 1000000.0F)
+          : 80.0F;
   const float scale_to_10k = safe_white / 10000.0F;
   const Yuv10Coeffs c = SelectYuv10Coeffs(full_range, /*bt2020=*/true);
   const float* lut = GetPqSt2084Lut().data();
@@ -894,10 +962,9 @@ void ConvertRgba16FToP010Hdr10PqScalar(const uint8_t* src, uint32_t width, uint3
   for (; y + 1U < height; y += 2U) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
     const uint8_t* row1 = row0 + eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
-    auto* y_out1 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y + 1U) * y_stride);
-    auto* uv_out =
-        reinterpret_cast<uint16_t*>(uv_dst + static_cast<size_t>(y >> 1U) * uv_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
+    uint8_t* y_out1 = y_dst + static_cast<size_t>(y + 1U) * y_stride;
+    uint8_t* uv_out = uv_dst + static_cast<size_t>(y >> 1U) * uv_stride;
 
     uint32_t x = 0U;
     for (; x + 1U < width; x += 2U) {
@@ -921,12 +988,17 @@ void ConvertRgba16FToP010Hdr10PqScalar(const uint8_t* src, uint32_t width, uint3
                                      src_is_bt2020, lut, &r10, &g10, &b10);
       UnpackRgba16FPixelToPq10Scalar(row1 + static_cast<size_t>(x + 1U) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r11, &g11, &b11);
-      y_out0[x] = ComputeY10P010(r00, g00, b00, c);
-      y_out0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y_out1[x] = ComputeY10P010(r10, g10, b10, c);
-      y_out1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
       ComputeUv10P010((r00 + r01 + r10 + r11 + 2) >> 2, (g00 + g01 + g10 + g11 + 2) >> 2,
-                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &uv_out[x], &uv_out[x + 1U]);
+                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -939,20 +1011,21 @@ void ConvertRgba16FToP010Hdr10PqScalar(const uint8_t* src, uint32_t width, uint3
                                      src_is_bt2020, lut, &r0, &g0, &b0);
       UnpackRgba16FPixelToPq10Scalar(row1 + static_cast<size_t>(x) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r1, &g1, &b1);
-      y_out0[x] = ComputeY10P010(r0, g0, b0, c);
-      y_out1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
   if (y < height) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
     for (uint32_t x = 0U; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackRgba16FPixelToPq10Scalar(row0 + static_cast<size_t>(x) * 8U, scale_to_10k,
                                      src_is_bt2020, lut, &r, &g, &b);
-      y_out0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -961,17 +1034,19 @@ void ConvertRgba16FToP010Hdr10Pq(const uint8_t* src, uint32_t width, uint32_t he
                                  uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                                  uint8_t* uv_dst, uint32_t uv_stride, bool full_range,
                                  bool src_is_bt2020, float reference_white_nits) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 8U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 8U) ? src_stride : width * 8U;
   const float safe_white =
-      (reference_white_nits > 0.0F && std::isfinite(reference_white_nits)) ? reference_white_nits
-                                                                           : 80.0F;
+      (reference_white_nits > 0.0F && std::isfinite(reference_white_nits))
+          ? std::min(reference_white_nits, 1000000.0F)
+          : 80.0F;
   const float scale_to_10k = safe_white / 10000.0F;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c")) {
+  if (CpuHasAvx2F16c()) {
     ConvertRgba16FToP010Hdr10PqAvx2(src, width, height, eff_stride, y_dst, y_stride, uv_dst,
                                     uv_stride, full_range, src_is_bt2020, scale_to_10k);
     return;
@@ -984,20 +1059,20 @@ void ConvertRgba16FToP010Hdr10Pq(const uint8_t* src, uint32_t width, uint32_t he
 void ConvertBgraToP010Bt2020Scalar(const uint8_t* src, uint32_t width, uint32_t height,
                                    uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                                    uint8_t* uv_dst, uint32_t uv_stride, bool full_range) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 4U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
   const Yuv10Coeffs c = SelectYuv10Coeffs(full_range, /*bt2020=*/true);
 
   uint32_t y = 0U;
   for (; y + 1U < height; y += 2U) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
     const uint8_t* row1 = row0 + eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
-    auto* y_out1 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y + 1U) * y_stride);
-    auto* uv_out =
-        reinterpret_cast<uint16_t*>(uv_dst + static_cast<size_t>(y >> 1U) * uv_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
+    uint8_t* y_out1 = y_dst + static_cast<size_t>(y + 1U) * y_stride;
+    uint8_t* uv_out = uv_dst + static_cast<size_t>(y >> 1U) * uv_stride;
 
     uint32_t x = 0U;
     for (; x + 1U < width; x += 2U) {
@@ -1017,12 +1092,17 @@ void ConvertBgraToP010Bt2020Scalar(const uint8_t* src, uint32_t width, uint32_t 
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x + 1U) * 4U, &r01, &g01, &b01);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x) * 4U, &r10, &g10, &b10);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x + 1U) * 4U, &r11, &g11, &b11);
-      y_out0[x] = ComputeY10P010(r00, g00, b00, c);
-      y_out0[x + 1U] = ComputeY10P010(r01, g01, b01, c);
-      y_out1[x] = ComputeY10P010(r10, g10, b10, c);
-      y_out1[x + 1U] = ComputeY10P010(r11, g11, b11, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r00, g00, b00, c));
+      StoreU16Le(y_out0 + x_off + 2U, ComputeY10P010(r01, g01, b01, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r10, g10, b10, c));
+      StoreU16Le(y_out1 + x_off + 2U, ComputeY10P010(r11, g11, b11, c));
+      uint16_t u16 = 0U;
+      uint16_t v16 = 0U;
       ComputeUv10P010((r00 + r01 + r10 + r11 + 2) >> 2, (g00 + g01 + g10 + g11 + 2) >> 2,
-                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &uv_out[x], &uv_out[x + 1U]);
+                      (b00 + b01 + b10 + b11 + 2) >> 2, c, &u16, &v16);
+      StoreU16Le(uv_out + x_off, u16);
+      StoreU16Le(uv_out + x_off + 2U, v16);
     }
     if (x < width) {
       int32_t r0 = 0;
@@ -1033,19 +1113,20 @@ void ConvertBgraToP010Bt2020Scalar(const uint8_t* src, uint32_t width, uint32_t 
       int32_t b1 = 0;
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x) * 4U, &r0, &g0, &b0);
       UnpackBgraToRgb10(row1 + static_cast<size_t>(x) * 4U, &r1, &g1, &b1);
-      y_out0[x] = ComputeY10P010(r0, g0, b0, c);
-      y_out1[x] = ComputeY10P010(r1, g1, b1, c);
+      const size_t x_off = static_cast<size_t>(x) * 2U;
+      StoreU16Le(y_out0 + x_off, ComputeY10P010(r0, g0, b0, c));
+      StoreU16Le(y_out1 + x_off, ComputeY10P010(r1, g1, b1, c));
     }
   }
   if (y < height) {
     const uint8_t* row0 = src + static_cast<size_t>(y) * eff_stride;
-    auto* y_out0 = reinterpret_cast<uint16_t*>(y_dst + static_cast<size_t>(y) * y_stride);
+    uint8_t* y_out0 = y_dst + static_cast<size_t>(y) * y_stride;
     for (uint32_t x = 0U; x < width; ++x) {
       int32_t r = 0;
       int32_t g = 0;
       int32_t b = 0;
       UnpackBgraToRgb10(row0 + static_cast<size_t>(x) * 4U, &r, &g, &b);
-      y_out0[x] = ComputeY10P010(r, g, b, c);
+      StoreU16Le(y_out0 + static_cast<size_t>(x) * 2U, ComputeY10P010(r, g, b, c));
     }
   }
 }
@@ -1053,13 +1134,14 @@ void ConvertBgraToP010Bt2020Scalar(const uint8_t* src, uint32_t width, uint32_t 
 void ConvertBgraToP010Bt2020(const uint8_t* src, uint32_t width, uint32_t height,
                              uint32_t src_stride, uint8_t* y_dst, uint32_t y_stride,
                              uint8_t* uv_dst, uint32_t uv_stride, bool full_range) noexcept {
-  if (src == nullptr || y_dst == nullptr || uv_dst == nullptr || width == 0U || height == 0U) {
+  uint32_t eff_stride = 0U;
+  if (!ValidateP010Params(src, width, height, src_stride, 4U, y_dst, y_stride, uv_dst, uv_stride,
+                          &eff_stride)) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2")) {
+  if (CpuHasAvx2()) {
     ConvertBgraToP010Bt2020Avx2(src, width, height, eff_stride, y_dst, y_stride, uv_dst, uv_stride,
                                 full_range);
     return;

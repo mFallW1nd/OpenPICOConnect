@@ -48,19 +48,15 @@
 #include "ps_rpc/pico_connect/desktop.pb.h"
 #include "ps_rpc/pico_connect/pico_connect.pb.h"
 
-#if defined(__SANITIZE_ADDRESS__)
-extern "C" const char* __lsan_default_suppressions() {
-  // Upstream libs/vr/src/dp_vr_display.cc calls wp_drm_lease_device_v1_release() without
-  // wp_drm_lease_device_v1_destroy() on the temporary wl_proxy bound in OnRegistryGlobal().
-  return "leak:OnRegistryGlobal\n";
-}
-#endif
-
 #if defined(__SANITIZE_THREAD__)
 extern "C" const char* __tsan_default_suppressions() {
-  // Uninstrumented system Mesa VA-API driver (radeonsi_drv_video.so) reuses stack barriers
-  // across internal shader-compiler threads during vaInitialize()/vaTerminate().
-  return "called_from_lib:radeonsi_drv_video.so\n";
+  // Uninstrumented system libraries (Mesa VA-API shader threads and GLib/GIO's internal
+  // 'gdbus' worker thread spawned by XDG portal D-Bus probes) synchronize via internal
+  // futexes/atomics invisible to TSan.
+  return "called_from_lib:radeonsi_drv_video.so\n"
+         "called_from_lib:libglib-2.0.so\n"
+         "called_from_lib:libgobject-2.0.so\n"
+         "called_from_lib:libgio-2.0.so\n";
 }
 #endif
 
@@ -2317,6 +2313,84 @@ TEST(DoctorWave2ChecksTest, ReportsVirtualDisplayPchSteamVrDpVrAndHdr10Av1Checks
   EXPECT_EQ(statuses["dpvr_direct_mode"], "ok");
 
   std::filesystem::remove_all(root, ec);
+}
+
+TEST(CliHardeningTest, RejectsMalformedEndpointsControlCharsAndSurvivesExtremeOptimizeJson) {
+  // 1. Bracketed IPv6 --tcp endpoint succeeds; unbracketed multi-colon / bad ports / CRLF fail.
+  {
+    const std::vector<std::string_view> ok_v6{"status", "--tcp", "[::1]:54321"};
+    const auto parsed = ParseCliArgs(ok_v6);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->tcp_host, "::1");
+    EXPECT_EQ(parsed->tcp_port, 54321U);
+  }
+  const std::vector<std::vector<std::string_view>> bad_invocations = {
+      {"status", "--tcp", "::1:54000"},
+      {"status", "--tcp", "127.0.0.1:0"},
+      {"status", "--tcp", "127.0.0.1:65536"},
+      {"status", "--tcp", "127.0.0.1:80abc"},
+      {"status", "--tcp", "127.0.0.1\r\n:54000"},
+      {"status", "--pipe", "/tmp/bad\npipe"},
+      {"vrcft", "status", "--host", "127.0.0.1\r\nX-Inject: 1"},
+      {"vrcft", "status", "--port", "0"},
+      {"vrcft", "status", "--query-port", "70000"},
+      {"steamvr", "status", "--steamvr-dir", "/tmp/bad\rdir"},
+      {"logs", "export", "--out", "/tmp/bad\nout.tar.gz"},
+  };
+  for (const auto& argv : bad_invocations) {
+    const auto parsed = ParseCliArgs(argv);
+    EXPECT_FALSE(parsed.has_value()) << "Expected parse error for " << argv.back();
+  }
+
+  // 2. Optimize handles extreme float values in corrupt settings.json without UBSan overflow.
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("openpico_cli_opt_extreme_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(tmp, ec));
+  const auto cfg_path = tmp / "settings.json";
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << R"({
+      "game": {
+        "resolution": "sd",
+        "codec": "hevc",
+        "bitDepth": 1e300,
+        "refreshRate": -1e300,
+        "sharpenRate": 1e200,
+        "bitrate": { "sd": 1e300, "hd": -1e300 }
+      },
+      "desktop": { "sharpenRate": 1e250, "mipmapBias": -1e200 },
+      "audio": { "latency": 1e300 }
+    })";
+  }
+
+  CliRuntimeConfig rt{};
+  rt.hardware_profile_override = common::HardwareProfileInput{
+      .gpu_name = "NVIDIA GeForce RTX 3060",
+      .gpu_vram_mib = 12288U,
+      .cpu_cores = 16U,
+      .ram_mib = 32768U,
+      .has_nvenc = true,
+      .has_vaapi = false,
+      .has_hevc_10bit = true,
+      .has_av1 = false,
+      .pc_wired_ethernet = true,
+      .hmd_usb_connected = false,
+      .hmd_model = "PICO Space Pro",
+  };
+
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::string cfg_str = cfg_path.string();
+  const std::vector<std::string_view> args{"optimize", "--dry-run", "--json", "--config", cfg_str};
+  EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+  const auto doc = nlohmann::json::parse(out.str());
+  EXPECT_EQ(doc["applied"], false);
+  EXPECT_TRUE(doc["changes"].is_array());
+  EXPECT_FALSE(doc["changes"].empty());
+
+  std::filesystem::remove_all(tmp, ec);
 }
 
 }  // namespace

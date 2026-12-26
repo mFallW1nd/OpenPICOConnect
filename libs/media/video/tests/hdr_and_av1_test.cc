@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -922,6 +923,316 @@ TEST(LiveHdr10HevcEncodeAndFfprobeVuiTest, EncodesAbgr2101010AndRgba16FWithRealF
       EXPECT_EQ(va_av1->Initialize(av1_p), common::errors::engine::kNotSupported);
     }
   }
+}
+
+TEST(HdrColorConvertTest, AdversarialBoundsOddStridesNanInfAndSubnormalHalfs) {
+  // 1. Null pointers, zero dimensions, huge overflowing dimensions, and undersized strides must
+  //    return cleanly without touching any output sentinel bytes.
+  std::vector<uint8_t> src(64U, 0x7FU);
+  std::vector<uint8_t> y_out(64U, 0xCCU);
+  std::vector<uint8_t> uv_out(64U, 0x33U);
+  const std::vector<uint8_t> y_sentinel = y_out;
+  const std::vector<uint8_t> uv_sentinel = uv_out;
+
+  ConvertAbgr2101010ToP010(nullptr, 4U, 4U, 16U, y_out.data(), 8U, uv_out.data(), 8U, true, true);
+  ConvertAbgr2101010ToP010(src.data(), 0U, 4U, 16U, y_out.data(), 8U, uv_out.data(), 8U, true,
+                           true);
+  ConvertAbgr2101010ToP010(src.data(), 4U, 0U, 16U, y_out.data(), 8U, uv_out.data(), 8U, true,
+                           true);
+  ConvertAbgr2101010ToP010(src.data(), 65536U, 4U, 16U, y_out.data(), 8U, uv_out.data(), 8U, true,
+                           true);
+  ConvertAbgr2101010ToP010(src.data(), 4U, 4U, 12U, y_out.data(), 8U, uv_out.data(), 8U, true,
+                           true);
+  ConvertAbgr2101010ToP010(src.data(), 4U, 4U, 16U, y_out.data(), 6U, uv_out.data(), 8U, true,
+                           true);
+  ConvertAbgr2101010ToP010(src.data(), 4U, 4U, 16U, y_out.data(), 8U, uv_out.data(), 6U, true,
+                           true);
+  ConvertArgb2101010ToP010(src.data(), 4U, 4U, 12U, y_out.data(), 8U, uv_out.data(), 8U, false,
+                           false);
+  ConvertBgraToP010Bt2020(src.data(), 4U, 4U, 12U, y_out.data(), 8U, uv_out.data(), 8U, true);
+  ConvertRgba16FToP010Hdr10Pq(src.data(), 4U, 4U, 24U, y_out.data(), 8U, uv_out.data(), 8U, true,
+                              false, 80.0F);
+  ConvertRgba16FToP010Hdr10Pq(src.data(), 40000U, 2U, 320000U, y_out.data(), 80000U, uv_out.data(),
+                              80000U, true, false, 80.0F);
+  EXPECT_EQ(y_out, y_sentinel);
+  EXPECT_EQ(uv_out, uv_sentinel);
+
+  // 2. Odd (1-byte unaligned) y_stride & uv_stride must not trigger UBSan misaligned stores and
+  //    must match bit-exact between runtime AVX2 and scalar reference across all formats.
+  constexpr uint32_t kW = 19U;
+  constexpr uint32_t kH = 5U;
+  constexpr uint32_t kSrcStride4 = kW * 4U + 3U;
+  constexpr uint32_t kSrcStride8 = kW * 8U + 5U;
+  constexpr uint32_t kOddYStride = kW * 2U + 1U;
+  constexpr uint32_t kOddUvStride = (kW & ~1U) * 2U + 3U;
+
+  std::vector<uint8_t> abgr_unaligned(static_cast<size_t>(kSrcStride4) * kH + 1U, 0x5AU);
+  for (uint32_t y = 0U; y < kH; ++y) {
+    uint8_t* row = abgr_unaligned.data() + 1U + static_cast<size_t>(y) * kSrcStride4;
+    for (uint32_t x = 0U; x < kW; ++x) {
+      const uint32_t px = PackAbgr2101010((x * 53U + y * 97U) & 0x3FFU,
+                                          (x * 131U + y * 29U) & 0x3FFU,
+                                          (x * 71U + y * 173U) & 0x3FFU);
+      std::memcpy(row + static_cast<size_t>(x) * 4U, &px, sizeof(px));
+    }
+  }
+  std::vector<uint8_t> y_fast(static_cast<size_t>(kOddYStride) * kH + 1U, 0xA5U);
+  std::vector<uint8_t> uv_fast(static_cast<size_t>(kOddUvStride) * (kH / 2U) + 1U, 0x5AU);
+  std::vector<uint8_t> y_ref = y_fast;
+  std::vector<uint8_t> uv_ref = uv_fast;
+
+  ConvertAbgr2101010ToP010(abgr_unaligned.data() + 1U, kW, kH, kSrcStride4, y_fast.data() + 1U,
+                           kOddYStride, uv_fast.data() + 1U, kOddUvStride, true, true);
+  ConvertAbgr2101010ToP010Scalar(abgr_unaligned.data() + 1U, kW, kH, kSrcStride4, y_ref.data() + 1U,
+                                 kOddYStride, uv_ref.data() + 1U, kOddUvStride, true, true);
+  EXPECT_EQ(y_fast, y_ref);
+  EXPECT_EQ(uv_fast, uv_ref);
+
+  // 3. Adversarial IEEE-754 binary16 pixels (NaN, sNaN, +Inf, -Inf, -0.0, +/-subnormals, max half)
+  //    and adversarial reference_white_nits values (0, negative, NaN, +Inf, 1e38F).
+  const std::array<uint16_t, 12> kEdgeHalfs = {
+      0x0000U,  // +0.0
+      0x8000U,  // -0.0
+      0x0001U,  // smallest +subnormal
+      0x8001U,  // smallest -subnormal
+      0x03FFU,  // largest +subnormal
+      0x3C00U,  // +1.0
+      0xBC00U,  // -1.0
+      0x7BFFU,  // max finite +65504.0
+      0x7C00U,  // +Inf
+      0xFC00U,  // -Inf
+      0x7E00U,  // qNaN
+      0x7D01U,  // sNaN
+  };
+  std::vector<uint8_t> f16_buf(static_cast<size_t>(kSrcStride8) * kH + 1U, 0x00U);
+  for (uint32_t y = 0U; y < kH; ++y) {
+    uint8_t* row = f16_buf.data() + 1U + static_cast<size_t>(y) * kSrcStride8;
+    for (uint32_t x = 0U; x < kW; ++x) {
+      const size_t base = static_cast<size_t>(y * kW + x);
+      const std::array<uint16_t, 4> px = {
+          kEdgeHalfs[base % kEdgeHalfs.size()],
+          kEdgeHalfs[(base + 3U) % kEdgeHalfs.size()],
+          kEdgeHalfs[(base + 7U) % kEdgeHalfs.size()],
+          0x3C00U,
+      };
+      std::memcpy(row + static_cast<size_t>(x) * 8U, px.data(), sizeof(px));
+    }
+  }
+  const std::array<float, 6> kAdversarialWhites = {
+      0.0F,
+      -80.0F,
+      std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity(),
+      1.0e38F,
+      80.0F,
+  };
+  for (const float white : kAdversarialWhites) {
+    for (const bool src_bt2020 : {false, true}) {
+      std::fill(y_fast.begin(), y_fast.end(), 0xA5U);
+      std::fill(uv_fast.begin(), uv_fast.end(), 0x5AU);
+      y_ref = y_fast;
+      uv_ref = uv_fast;
+      ConvertRgba16FToP010Hdr10Pq(f16_buf.data() + 1U, kW, kH, kSrcStride8, y_fast.data() + 1U,
+                                  kOddYStride, uv_fast.data() + 1U, kOddUvStride, false, src_bt2020,
+                                  white);
+      ConvertRgba16FToP010Hdr10PqScalar(f16_buf.data() + 1U, kW, kH, kSrcStride8, y_ref.data() + 1U,
+                                        kOddYStride, uv_ref.data() + 1U, kOddUvStride, false,
+                                        src_bt2020, white);
+      ASSERT_EQ(y_fast, y_ref) << "white=" << white << " bt2020=" << src_bt2020;
+      ASSERT_EQ(uv_fast, uv_ref) << "white=" << white << " bt2020=" << src_bt2020;
+    }
+  }
+}
+
+TEST(BitstreamParserAv1Test, AdversarialFuzzAndRewriteHevcSpsVuiFfmpegTraceHeaders) {
+  // 1. Truncated HEVC SPS right after bit_depth_chroma_minus8 must return false AND keep
+  //    out_info->valid == false (regression guard for partial-write bug).
+  const auto valid_sps =
+      detail::BuildHevcSpsNal(1920U, 1080U, false, true, VideoColorSpace::kSdrBt709);
+  ASSERT_GT(valid_sps.size(), 26U);
+  for (size_t cut = 0U; cut < valid_sps.size(); ++cut) {
+    H265SpsInfo info{};
+    const auto slice = std::span<const std::byte>(valid_sps.data(), cut);
+    const bool ok = ParseH265SpsInfo(slice, &info);
+    if (!ok) {
+      EXPECT_FALSE(info.valid) << "Truncated HEVC SPS at cut=" << cut << " left info.valid=true";
+    }
+  }
+
+  // 2. Malformed HEVC SPS with chroma_format_idc = 5 (> 3) must be rejected.
+  {
+    detail::BitWriter bad;
+    bad.WriteBits(0U, 4U);
+    bad.WriteBits(0U, 3U);
+    bad.WriteBit(1U);
+    detail::WriteHevcProfileTierLevel(bad, 1U, 120U);
+    bad.WriteUe(0U);   // sps_seq_parameter_set_id
+    bad.WriteUe(5U);   // invalid chroma_format_idc
+    bad.WriteUe(64U);  // width
+    bad.WriteUe(64U);  // height
+    bad.WriteRbspTrailingBits();
+    std::vector<std::byte> bad_nal;
+    const std::array<uint8_t, 2> sps_hdr{static_cast<uint8_t>(33U << 1U), 0x01U};
+    detail::AppendAnnexBNal(bad_nal, sps_hdr, bad.Bytes());
+    H265SpsInfo info{};
+    EXPECT_FALSE(ParseH265SpsInfo(bad_nal, &info));
+    EXPECT_FALSE(info.valid);
+    EXPECT_TRUE(RewriteHevcSpsVui(bad_nal, 1U, 1U, 1U, true).empty());
+  }
+
+  // 3. Malformed AV1 OBUs: LEB128 > UINT32_MAX, invalid seq_profile=5, and deterministic fuzz.
+  {
+    // OBU_SEQUENCE_HEADER (type=1, has_size=1) with 5-byte LEB128 encoding 0x1'0000'0000 (> u32).
+    const std::array<std::byte, 7> huge_leb{std::byte{0x0A}, std::byte{0x80}, std::byte{0x80},
+                                            std::byte{0x80}, std::byte{0x80}, std::byte{0x10},
+                                            std::byte{0x00}};
+    Av1BitstreamInfo info{};
+    EXPECT_FALSE(ParseAv1BitstreamInfo(huge_leb, &info));
+    EXPECT_FALSE(info.has_sequence_header);
+
+    // Invalid seq_profile = 5 (> 2) inside OBU_SEQUENCE_HEADER.
+    std::vector<std::byte> bad_prof;
+    const std::array<uint8_t, 8> bad_seq_payload{0xA0U, 0x00U, 0x00U, 0x00U,
+                                                 0x00U, 0x00U, 0x00U, 0x00U};
+    detail::AppendAv1Obu(bad_prof, static_cast<uint8_t>(Av1ObuType::kSequenceHeader),
+                         bad_seq_payload);
+    Av1SequenceHeaderInfo seq_info{};
+    EXPECT_FALSE(ParseAv1SequenceHeader(bad_prof, &seq_info));
+    EXPECT_FALSE(seq_info.valid);
+
+    // Deterministic PRNG fuzz across H.264 / H.265 / AV1 parsers + RewriteHevcSpsVui.
+    uint32_t rng = 0xC0FFEE11U;
+    std::vector<std::byte> fuzz(128U);
+    for (int iter = 0; iter < 64; ++iter) {
+      const size_t len = static_cast<size_t>(iter % 96 + 1);
+      fuzz.resize(len);
+      for (size_t i = 0U; i < len; ++i) {
+        rng = rng * 1664525U + 1013904223U;
+        fuzz[i] = static_cast<std::byte>((rng >> 24U) & 0xFFU);
+      }
+      if (len >= 6U && (iter % 3 == 0)) {
+        fuzz[0] = std::byte{0x00};
+        fuzz[1] = std::byte{0x00};
+        fuzz[2] = std::byte{0x00};
+        fuzz[3] = std::byte{0x01};
+        fuzz[4] = static_cast<std::byte>(33U << 1U);
+        fuzz[5] = std::byte{0x01};
+      }
+      H265SpsInfo h265_info{};
+      (void)ParseH265SpsInfo(fuzz, &h265_info);
+      (void)RewriteHevcSpsVui(fuzz, 1U, 1U, 1U, true);
+      Av1BitstreamInfo av1_info{};
+      (void)ParseAv1BitstreamInfo(fuzz, &av1_info);
+      (void)ParseVideoFullRange(common::VideoCodecType::kH264, fuzz);
+      (void)ParseVideoFullRange(common::VideoCodecType::kH265, fuzz);
+      (void)ParseVideoFullRange(common::VideoCodecType::kAv1, fuzz);
+      (void)ConvertLengthPrefixedToAnnexB(fuzz);
+    }
+  }
+
+  // 4. Real-boundary ITU-T H.265 VUI compliance check using `/usr/bin/ffmpeg -nostdin` +
+  //    `-bsf:v trace_headers` + `ffprobe` on a real libx265 HEVC keyframe rewritten by
+  //    RewriteHevcSpsVui (both SDR BT.709 Full-Range and HDR10 BT.2020 PQ Limited-Range).
+  if (::access("/usr/bin/ffmpeg", X_OK) != 0 || ::access("/usr/bin/ffprobe", X_OK) != 0) {
+    GTEST_SKIP() << "/usr/bin/ffmpeg or /usr/bin/ffprobe not available";
+  }
+  const std::string tag = std::to_string(::getpid()) + "_vui_trace";
+  const std::filesystem::path src_hevc =
+      std::filesystem::temp_directory_path() / ("openpico_src_" + tag + ".hevc");
+  const std::filesystem::path rw_hevc =
+      std::filesystem::temp_directory_path() / ("openpico_rw_" + tag + ".hevc");
+  const std::filesystem::path err_log =
+      std::filesystem::temp_directory_path() / ("openpico_err_" + tag + ".log");
+  auto cleanup = [&]() {
+    std::error_code ec;
+    std::filesystem::remove(src_hevc, ec);
+    std::filesystem::remove(rw_hevc, ec);
+    std::filesystem::remove(err_log, ec);
+  };
+
+  const std::string gen_cmd =
+      "/usr/bin/ffmpeg -nostdin -y -v error -f lavfi -i color=c=blue:s=128x128:d=0.04 "
+      "-frames:v 1 -pix_fmt yuv420p -c:v libx265 -x265-params log-level=none -f hevc \"" +
+      src_hevc.string() + "\" 2>\"" + err_log.string() + "\"";
+  const int gen_rc = std::system(gen_cmd.c_str());
+  if (gen_rc != 0 || !std::filesystem::exists(src_hevc)) {
+    cleanup();
+    GTEST_SKIP() << "ffmpeg libx265 unavailable in this environment";
+  }
+
+  std::ifstream ifs(src_hevc, std::ios::binary);
+  const std::vector<char> raw_chars((std::istreambuf_iterator<char>(ifs)),
+                                    std::istreambuf_iterator<char>());
+  ASSERT_FALSE(raw_chars.empty());
+  std::vector<std::byte> orig_au(raw_chars.size());
+  std::memcpy(orig_au.data(), raw_chars.data(), raw_chars.size());
+
+  struct VuiCase {
+    uint8_t cp;
+    uint8_t tc;
+    uint8_t mc;
+    bool full_range;
+    const char* expect_primaries;
+    const char* expect_transfer;
+    const char* expect_space;
+    const char* expect_range;
+  };
+  const std::array<VuiCase, 2> kCases = {{
+      {1U, 1U, 1U, true, "bt709", "bt709", "bt709", "pc"},
+      {9U, 16U, 9U, false, "bt2020", "smpte2084", "bt2020nc", "tv"},
+  }};
+
+  for (const auto& tc : kCases) {
+    const auto rewritten = RewriteHevcSpsVui(orig_au, tc.cp, tc.tc, tc.mc, tc.full_range);
+    ASSERT_FALSE(rewritten.empty());
+
+    H265SpsInfo parsed{};
+    ASSERT_TRUE(ParseH265SpsInfo(rewritten, &parsed));
+    EXPECT_EQ(parsed.colour_primaries, tc.cp);
+    EXPECT_EQ(parsed.transfer_characteristics, tc.tc);
+    EXPECT_EQ(parsed.matrix_coeffs, tc.mc);
+    EXPECT_EQ(parsed.video_full_range_flag, tc.full_range ? 1 : 0);
+
+    {
+      std::ofstream ofs(rw_hevc, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(ofs.good());
+      ofs.write(reinterpret_cast<const char*>(rewritten.data()),
+                static_cast<std::streamsize>(rewritten.size()));
+    }
+
+    // 4a. trace_headers MUST parse rewritten SPS VUI with ZERO errors!
+    const std::string trace_cmd =
+        "/usr/bin/ffmpeg -nostdin -v error -f hevc -i \"" + rw_hevc.string() +
+        "\" -c copy -bsf:v trace_headers -f null - 2>\"" + err_log.string() + "\"";
+    EXPECT_EQ(std::system(trace_cmd.c_str()), 0);
+    {
+      std::ifstream efs(err_log);
+      const std::string err_text((std::istreambuf_iterator<char>(efs)),
+                                 std::istreambuf_iterator<char>());
+      EXPECT_TRUE(err_text.empty()) << "ffmpeg trace_headers reported errors: " << err_text;
+    }
+
+    // 4b. Full software HEVC decode MUST succeed with zero errors.
+    const std::string dec_cmd = "/usr/bin/ffmpeg -nostdin -v error -f hevc -i \"" +
+                                rw_hevc.string() + "\" -frames:v 1 -f null - 2>\"" +
+                                err_log.string() + "\"";
+    EXPECT_EQ(std::system(dec_cmd.c_str()), 0);
+    {
+      std::ifstream efs(err_log);
+      const std::string err_text((std::istreambuf_iterator<char>(efs)),
+                                 std::istreambuf_iterator<char>());
+      EXPECT_TRUE(err_text.empty()) << "ffmpeg HEVC decode reported errors: " << err_text;
+    }
+
+    // 4c. ffprobe MUST read back the exact rewritten ITU-T H.273 VUI fields.
+    FfprobeStreamVui probe{};
+    ASSERT_TRUE(ProbeStreamVuiWithFfprobe(common::VideoCodecType::kH265, rewritten, &probe));
+    EXPECT_EQ(probe.color_primaries, tc.expect_primaries);
+    EXPECT_EQ(probe.color_transfer, tc.expect_transfer);
+    EXPECT_EQ(probe.color_space, tc.expect_space);
+    EXPECT_EQ(probe.color_range, tc.expect_range);
+  }
+  cleanup();
 }
 
 }  // namespace

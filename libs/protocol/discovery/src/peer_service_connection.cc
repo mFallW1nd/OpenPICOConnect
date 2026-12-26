@@ -51,6 +51,9 @@ namespace {
 
 template <typename ProtoT>
 [[nodiscard]] bool ParseMessage(std::span<const std::byte> body, ProtoT* out) {
+  if (body.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
   const char* ptr = body.empty() ? "" : reinterpret_cast<const char*>(body.data());
   return out->ParseFromArray(ptr, static_cast<int>(body.size()));
 }

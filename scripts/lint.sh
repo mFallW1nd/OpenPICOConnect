@@ -146,6 +146,7 @@ fi
 # ------------------------------------------------------------------------------
 mapfile -t CPP_FILES < <(
   find "${REPO_ROOT}/libs" "${REPO_ROOT}/daemons" "${REPO_ROOT}/apps" "${REPO_ROOT}/tests" \
+    "${REPO_ROOT}/steamvr_driver" \
     -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cc' -o -name '*.cpp' \) 2>/dev/null | sort
 )
 
@@ -309,7 +310,18 @@ def is_test_path(rel_path: str) -> bool:
     return base.endswith(("_test.cc", "_test.cpp", ".test.ts", ".test.tsx"))
 
 # 5a. Forbidden proprietary / RE binary blobs anywhere outside build/
-forbidden_exts = (".dmg", ".pkg", ".asar", ".dylib", ".node", ".zword", ".bndb", ".i64", ".idb")
+forbidden_exts = (
+    ".dmg",
+    ".pkg",
+    ".asar",
+    ".dylib",
+    ".node",
+    ".zword",
+    ".bndb",
+    ".i64",
+    ".idb",
+    ".woff2",
+)
 for dp, dns, fns in os.walk(repo):
     dns[:] = [d for d in dns if d not in (".git", "build", "node_modules")]
     for fn in fns:
@@ -328,9 +340,11 @@ raw_delete_re = re.compile(r"(?<![A-Za-z0-9_>.:])delete(?:\s*\[\s*\]\s*|\s+)")
 placement_or_op_new_re = re.compile(r"\boperator\s+new\b|\bnew\s*\(")
 op_or_eq_delete_re = re.compile(r"\boperator\s+delete\b|=\s*delete\b")
 
-cpp_roots = ["libs", "daemons", "apps", "tests"]
+cpp_roots = ["libs", "daemons", "apps", "tests", "steamvr_driver"]
 checked_cpp = 0
 checked_prod_cpp = 0
+checked_vr_cpp = 0
+checked_steamvr_cpp = 0
 for sub in cpp_roots:
     base = os.path.join(repo, sub)
     if not os.path.isdir(base):
@@ -342,6 +356,11 @@ for sub in cpp_roots:
             checked_cpp += 1
             fp = os.path.join(dp, fn)
             rel = os.path.relpath(fp, repo)
+            norm_rel = rel.replace(os.sep, "/")
+            if norm_rel.startswith("libs/vr/"):
+                checked_vr_cpp += 1
+            elif norm_rel.startswith("steamvr_driver/"):
+                checked_steamvr_cpp += 1
             raw = open(fp, "rb").read()
             if b"\r\n" in raw:
                 errors.append(f"{rel}: CRLF line endings detected")
@@ -463,14 +482,51 @@ for fp in sorted(sh_files):
     if raw and not raw.endswith(b"\n"):
         errors.append(f"{rel}: missing final newline at EOF")
 
+# 5e. Nix flake & packaging clean-room hygiene gate (nix/** and flake.nix)
+nix_files = []
+flake_path = os.path.join(repo, "flake.nix")
+if os.path.isfile(flake_path):
+    nix_files.append(flake_path)
+nix_dir = os.path.join(repo, "nix")
+if os.path.isdir(nix_dir):
+    for dp, _, fns in os.walk(nix_dir):
+        for fn in sorted(fns):
+            if fn.endswith(".nix"):
+                nix_files.append(os.path.join(dp, fn))
+
+forbidden_cleanroom_re = re.compile(
+    r"(bytedance|@douyinfe|semi-ui|\.woff2|\.asar|\.dmg|pico_connect_private|"
+    r"libx264\.a|libx265\.a|libusb-1\.0\.a)",
+    re.IGNORECASE,
+)
+for fp in sorted(nix_files):
+    rel = os.path.relpath(fp, repo)
+    raw = open(fp, "rb").read()
+    if b"\r\n" in raw:
+        errors.append(f"{rel}: CRLF line endings detected")
+    if raw and not raw.endswith(b"\n"):
+        errors.append(f"{rel}: missing final newline at EOF")
+    text = raw.decode("utf-8")
+    if "SPDX-License-Identifier: Apache-2.0" not in text:
+        errors.append(f"{rel}: missing Apache-2.0 SPDX header")
+    for idx, line in enumerate(text.splitlines(), 1):
+        if "\t" in line:
+            errors.append(f"{rel}:{idx}: tab character in Nix file")
+        if line.endswith((" ", "\t")):
+            errors.append(f"{rel}:{idx}: trailing whitespace in Nix file")
+        if forbidden_cleanroom_re.search(line):
+            errors.append(f"{rel}:{idx}: forbidden proprietary/GPL reference in Nix file")
+
 if errors:
     for e in errors:
         print(f"  ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"  Verified {checked_cpp} C++ files ({checked_prod_cpp} prod, 0 stray TODOs, 0 raw new/delete), "
-    f"{checked_ui} UI TS files, {len(cmake_files)} CMake files, 0 forbidden blobs"
+    f"  Verified {checked_cpp} C++ files ({checked_prod_cpp} prod, {checked_vr_cpp} libs/vr, "
+    f"{checked_steamvr_cpp} steamvr_driver, 0 stray TODOs, 0 raw new/delete), "
+    f"{checked_ui} UI TS files, {len(cmake_files)} CMake files, {len(nix_files)} Nix files, "
+    "0 forbidden blobs"
 )
 PYEOF
 then

@@ -496,8 +496,9 @@ TEST(InputCapturePortalTest, EscapeComboStateMachineHeldKeyFlushAndWireConversio
   EXPECT_TRUE(esc.triggered_escape);
   EXPECT_FALSE(sm.IsCaptured());
   EXPECT_EQ(sm.HeldKeyCount(), 0u);
-  // 3 key-up events (29, 30, 56) + 1 kResetKeyboard!
-  ASSERT_EQ(esc.events_to_emit.size(), 4u);
+  EXPECT_EQ(sm.HeldButtonCount(), 0u);
+  // 3 key-up events (29, 30, 56) + 1 kResetKeyboard + 1 held BTN_RIGHT release!
+  ASSERT_EQ(esc.events_to_emit.size(), 5u);
   for (size_t i = 0; i < 3u; ++i) {
     EXPECT_EQ(esc.events_to_emit[i].kind, CapturedInputKind::kKeyboardKey);
     EXPECT_FALSE(esc.events_to_emit[i].down);
@@ -506,9 +507,25 @@ TEST(InputCapturePortalTest, EscapeComboStateMachineHeldKeyFlushAndWireConversio
   const auto wire_reset = ToInputDeviceEvent(esc.events_to_emit[3]);
   ASSERT_TRUE(wire_reset.has_value());
   EXPECT_EQ(wire_reset->DeviceTypeEnum(), common::InputDeviceType::kNone);
+  EXPECT_EQ(esc.events_to_emit[4].kind, CapturedInputKind::kPointerButton);
+  EXPECT_EQ(esc.events_to_emit[4].code, 0x111u);
+  EXPECT_FALSE(esc.events_to_emit[4].down);
 
-  // Re-activate and verify RightCtrl (97) + RightAlt (100) + Esc also triggers escape.
+  // Re-activate and verify RightCtrl (97) + RightAlt (100) + Esc also triggers escape,
+  // and OnDeactivated releases multiple held mouse buttons cleanly.
   sm.OnActivated(99u, 0.0, 0.0);
+  ASSERT_TRUE(sm.OnPointerButton(0x110u, true).has_value());
+  ASSERT_TRUE(sm.OnPointerButton(0x112u, true).has_value());
+  EXPECT_EQ(sm.HeldButtonCount(), 2u);
+  const auto deact_flush = sm.OnDeactivated();
+  EXPECT_EQ(sm.HeldButtonCount(), 0u);
+  ASSERT_EQ(deact_flush.size(), 2u);
+  EXPECT_EQ(deact_flush[0].kind, CapturedInputKind::kPointerButton);
+  EXPECT_FALSE(deact_flush[0].down);
+  EXPECT_EQ(deact_flush[1].kind, CapturedInputKind::kPointerButton);
+  EXPECT_FALSE(deact_flush[1].down);
+
+  sm.OnActivated(100u, 0.0, 0.0);
   (void)sm.OnKeyboardKey(97u, true);
   (void)sm.OnKeyboardKey(100u, true);
   const auto esc_r = sm.OnKeyboardKey(1u, true);
@@ -698,6 +715,42 @@ TEST(Hdr10PipeWireCaptureTest, TenBit210LeToBgra8AccuracyResizeToneMapAndPassthr
   ASSERT_TRUE(bridge.SubmitCapturedFrame(hdr_frame));
   ASSERT_EQ(bridge.SubmittedFrames().size(), 1u);
   EXPECT_EQ(bridge.SubmittedFrames()[0].bgra_bytes, 8u * 4u * 4u);
+}
+
+TEST(WaylandVirtualDisplayTest, RejectsCommandInjectionOutputNamesAndNanGeometry) {
+  // Sway output JSON with embedded compositor IPC command injection must be filtered out.
+  const std::string malicious_json = R"([
+    {"name": "HEADLESS-1; exec id"},
+    {"name": "HEADLESS-2,scale,1"},
+    {"name": "HEADLESS-3\nexec pwn"},
+    {"name": "HEADLESS-"},
+    {"name": "HEADLESS-4"}
+  ])";
+  const auto names = ExtractSwayHeadlessOutputNames(malicious_json);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_EQ(names[0], "HEADLESS-4");
+
+  // Command builders must reject unsafe names (empty argv -> never executed).
+  EXPECT_TRUE(BuildHyprctlCreateOutputArgs("PICO-VIRTUAL-0;exec").empty());
+  EXPECT_TRUE(BuildHyprctlMonitorRuleArgs("PICO-0,bad", 1920u, 1080u, 60u, 1.0).empty());
+  EXPECT_TRUE(BuildSwayResolutionArgs("HEADLESS-1; exec sh", 1920u, 1080u, 60u).empty());
+  EXPECT_TRUE(BuildSwayUnplugArgs("HEADLESS-1 $(id)").empty());
+
+  // NaN coordinates/dimensions must be rejected in geometry normalization & horizontal layout.
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<DisplayOrigin> bad_origins = {{1u, qnan, 0.0, 1920.0, 1080.0}};
+  EXPECT_FALSE(NormalizeDisplays({}, &bad_origins, 1.0, 1.0));
+  DisplayOrigin arr[2] = {{1u, 0.0, 0.0, qnan, 1080.0}, {2u, 1920.0, 0.0, 1920.0, 1080.0}};
+  EXPECT_FALSE(ArrangeDisplaysHorizontallyGeometry(arr, 2u));
+
+  // Invalid PixelFormat32 enum cast and overflowing 10-bit dims/strides must fail cleanly.
+  std::vector<uint8_t> small_buf(64u, 0u);
+  std::vector<uint8_t> out_buf;
+  const auto invalid_fmt = static_cast<PixelFormat32>(999u);
+  EXPECT_FALSE(NormalizeRowMajorToBgra(small_buf.data(), 2u, 2u, 8u, invalid_fmt, &out_buf));
+  EXPECT_FALSE(ConvertAndResizeToBgra(small_buf.data(), 2u, 2u, 8u, invalid_fmt, 4u, 4u, &out_buf));
+  EXPECT_FALSE(NormalizeRowMajorToBgraInto(small_buf.data(), 20000u, 2u, 4u,
+                                           PixelFormat32::kAbgr210Le, small_buf.data()));
 }
 
 }  // namespace

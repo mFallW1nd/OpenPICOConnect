@@ -895,5 +895,115 @@ TEST(DesktopFrameIpcTest, Large4MiBUnalignedBgraRoundTripExercisesFallocateAndSt
   EXPECT_EQ(server.DroppedTornFrames(), 0U);
 }
 
+TEST(DesktopFrameIpcTest, TenBitAndFp16LayoutValidationAndRoundTrip) {
+  // 1. Direct overflow & format-aware layout checks (AR24/AB30/AB4H/P010).
+  uint64_t min_stride = 0U;
+  uint64_t total_bytes = 0U;
+
+  // AB30 / XB30: 4 bytes/pixel.
+  ASSERT_TRUE(ComputeDesktopFrameLayout(64U, 32U, 64U * 4U, kFrameFourccAbgr2101010, &min_stride,
+                                        &total_bytes));
+  EXPECT_EQ(min_stride, 256ULL);
+  EXPECT_EQ(total_bytes, 8192ULL);
+  EXPECT_FALSE(ComputeDesktopFrameLayout(64U, 32U, 64U * 4U - 1U, kFrameFourccXbgr2101010));
+
+  // AB4H / XB4H (RGBA16F): 8 bytes/pixel — stride == width*4 MUST be rejected!
+  EXPECT_FALSE(ComputeDesktopFrameLayout(64U, 32U, 64U * 4U, kFrameFourccAbgr16161616F));
+  EXPECT_FALSE(ComputeDesktopFrameLayout(64U, 32U, 64U * 8U - 4U, kFrameFourccXbgr16161616F));
+  ASSERT_TRUE(ComputeDesktopFrameLayout(64U, 32U, 64U * 8U, kFrameFourccAbgr16161616F, &min_stride,
+                                        &total_bytes));
+  EXPECT_EQ(min_stride, 512ULL);
+  EXPECT_EQ(total_bytes, 16384ULL);
+
+  // P010 (10-bit 4:2:0 semi-planar): min_stride = width*2, total = stride * (h + (h+1)/2).
+  EXPECT_FALSE(ComputeDesktopFrameLayout(64U, 32U, 64U * 2U - 1U, kFrameFourccP010));
+  ASSERT_TRUE(
+      ComputeDesktopFrameLayout(64U, 33U, 64U * 2U, kFrameFourccP010, &min_stride, &total_bytes));
+  EXPECT_EQ(min_stride, 128ULL);
+  EXPECT_EQ(total_bytes, 128ULL * (33ULL + 17ULL));  // Y=33 rows + UV=17 rows
+
+  // Overflow guards on UINT32_MAX dimensions/strides.
+  EXPECT_FALSE(ComputeDesktopFrameLayout(0x40000000U, 2U, 0xFFFFFFFFU, kFrameFourccAbgr16161616F));
+  EXPECT_FALSE(ComputeDesktopFrameLayout(65536U, 65536U, 65536U * 8U, kFrameFourccAbgr16161616F));
+  EXPECT_FALSE(ComputeDesktopFrameLayout(65536U, 65536U, 65536U * 2U, kFrameFourccP010));
+
+  // 2. End-to-end sealed SHM round-trip for AB30, AB4H, and P010 + hostile raw rejections.
+  const std::string sock = MakeTempFrameSocket("tenbit_hdr");
+  std::mutex rec_mtx;
+  std::vector<std::pair<uint32_t, size_t>> received_formats;
+  DesktopFrameIpcServer server(sock);
+  ASSERT_TRUE(server.Start([&](const ReceivedDesktopFrame& frame) {
+    std::lock_guard<std::mutex> lock(rec_mtx);
+    received_formats.emplace_back(frame.fourcc, frame.bgra_view.size());
+  }));
+
+  DesktopFrameIpcClientConfig cfg;
+  cfg.socket_path = sock;
+  cfg.slot_count = 2U;
+  DesktopFrameIpcClient client(cfg);
+  ASSERT_TRUE(client.Connect());
+
+  // Client rejects under-strided AB4H and truncated P010 before sending.
+  std::vector<uint8_t> small_buf(32U * 16U * 4U, 0x11U);
+  EXPECT_FALSE(client.SubmitBgraFrame(1ULL, 10ULL, 1ULL, 32U, 16U, 32U * 4U, small_buf,
+                                      kFrameFourccAbgr16161616F));
+  EXPECT_FALSE(client.SubmitBgraFrame(1ULL, 11ULL, 2ULL, 32U, 16U, 32U * 2U,
+                                      std::span<const uint8_t>(small_buf.data(), 32U * 16U * 2U),
+                                      kFrameFourccP010));
+
+  // Valid AB30, AB4H, and P010 frames all deliver intact byte counts.
+  std::vector<uint8_t> ab30_buf(32U * 16U * 4U, 0x22U);
+  std::vector<uint8_t> ab4h_buf(32U * 16U * 8U, 0x33U);
+  std::vector<uint8_t> p010_buf(32U * (16U + 8U) * 2U, 0x44U);
+  ASSERT_TRUE(client.SubmitBgraFrame(1ULL, 20ULL, 3ULL, 32U, 16U, 32U * 4U, ab30_buf,
+                                     kFrameFourccAbgr2101010));
+  ASSERT_TRUE(client.SubmitBgraFrame(2ULL, 21ULL, 4ULL, 32U, 16U, 32U * 8U, ab4h_buf,
+                                     kFrameFourccAbgr16161616F));
+  ASSERT_TRUE(
+      client.SubmitBgraFrame(3ULL, 22ULL, 5ULL, 32U, 16U, 32U * 2U, p010_buf, kFrameFourccP010));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(rec_mtx);
+    return received_formats.size() == 3U;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(rec_mtx);
+    EXPECT_EQ(received_formats[0], (std::pair<uint32_t, size_t>{kFrameFourccAbgr2101010,
+                                                                ab30_buf.size()}));
+    EXPECT_EQ(received_formats[1], (std::pair<uint32_t, size_t>{kFrameFourccAbgr16161616F,
+                                                                ab4h_buf.size()}));
+    EXPECT_EQ(received_formats[2],
+              (std::pair<uint32_t, size_t>{kFrameFourccP010, p010_buf.size()}));
+  }
+
+  // Raw peer hostile checks: missing F_SEAL_GROW/F_SEAL_SEAL, under-strided AB4H pool, fourcc swap.
+  base::UniqueFd raw = ConnectRawSeqPacket(sock);
+  ASSERT_TRUE(raw.Valid());
+
+  RawTestPool shrink_only = CreateRawPool(2U, 1024U, true, F_SEAL_SHRINK);
+  ASSERT_TRUE(shrink_only.fd.Valid());
+  const auto reg_shrink_only = FrameIpcMessage::MakeRegisterShmPool(10U, 2U, 1024U, 16U, 16U, 64U);
+  ASSERT_TRUE(SendRawPacket(raw.Get(), &reg_shrink_only, sizeof(reg_shrink_only),
+                            shrink_only.fd.Get()));
+
+  RawTestPool bad_ab4h =
+      CreateRawPool(2U, 1024U, true, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+  ASSERT_TRUE(bad_ab4h.fd.Valid());
+  const auto reg_bad_ab4h = FrameIpcMessage::MakeRegisterShmPool(
+      11U, 2U, 1024U, 16U, 16U, 64U, kFrameFourccAbgr16161616F);
+  ASSERT_TRUE(SendRawPacket(raw.Get(), &reg_bad_ab4h, sizeof(reg_bad_ab4h), bad_ab4h.fd.Get()));
+
+  RawTestPool ok_ar24 =
+      CreateRawPool(2U, 1024U, true, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+  ASSERT_TRUE(ok_ar24.fd.Valid());
+  const auto reg_ar24 = FrameIpcMessage::MakeRegisterShmPool(12U, 2U, 1024U, 16U, 16U, 64U);
+  ASSERT_TRUE(SendRawPacket(raw.Get(), &reg_ar24, sizeof(reg_ar24), ok_ar24.fd.Get()));
+  const auto mismatch_ready = FrameIpcMessage::MakeShmSlotReady(
+      1U, 1U, 1U, 16U, 16U, 64U, 12U, 0U, kFrameFourccAbgr16161616F, 1024U);
+  ASSERT_TRUE(SendRawPacket(raw.Get(), &mismatch_ready, sizeof(mismatch_ready)));
+
+  ASSERT_TRUE(WaitUntil([&]() { return server.RejectedMessages() >= 3U; }));
+}
+
 }  // namespace
 }  // namespace openpico::common

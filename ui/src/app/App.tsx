@@ -247,6 +247,7 @@ export function App(): ReactElement {
   const [autoOptimizeRec, setAutoOptimizeRec] = useState<OptimalConfigRecommendation | null>(null);
 
   // Refs for per-key debounced/throttled settings updates and live closures
+  const mountedRef = useRef(true);
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
   const lastThrottleMapRef = useRef<Map<string, number>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
@@ -284,6 +285,7 @@ export function App(): ReactElement {
 
   // Subscribe to ALL 40 Main App ipcRendererOn channels cleanly (WP-9 §2.4A)
   useEffect(() => {
+    mountedRef.current = true;
     const mountState = { active: true };
     const bridge = getApis();
     const ext = getLinuxExtensions();
@@ -352,16 +354,25 @@ export function App(): ReactElement {
         systemSpecs: prev?.systemSpecs ?? { detectStatus: 'not-detected', detectItems: [] },
         steamvrInfo: steamvr,
       }));
-      setLinuxCapabilities((prev) =>
-        prev
-          ? {
-              ...prev,
-              steamvrInstalled: steamvr.installed,
-              steamvrPath: steamvr.path,
-              steamvrDriverRegistered: steamvr.driverRegistered ?? prev.steamvrDriverRegistered,
-            }
-          : prev,
-      );
+      setLinuxCapabilities((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const nextRegistered = steamvr.driverRegistered ?? prev.steamvrDriverRegistered;
+        if (
+          prev.steamvrInstalled === steamvr.installed &&
+          prev.steamvrPath === steamvr.path &&
+          prev.steamvrDriverRegistered === nextRegistered
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          steamvrInstalled: steamvr.installed,
+          steamvrPath: steamvr.path,
+          steamvrDriverRegistered: nextRegistered,
+        };
+      });
     });
     bridge.ipcRendererOn('steamvr-path-selected', (path) => {
       setDetectResults((prev) => ({
@@ -648,6 +659,7 @@ export function App(): ReactElement {
     })();
 
     return () => {
+      mountedRef.current = false;
       mountState.active = false;
       unsubDevices?.();
       unsubDisplays?.();
@@ -1006,71 +1018,127 @@ export function App(): ReactElement {
   );
 
   const handleInstallSteamvrDriver = useCallback(() => {
+    const isMounted = (): boolean => mountedRef.current;
     void (async () => {
       setSteamvrDriverBusy(true);
       try {
         const res = await installSteamvrDriver();
-        const caps = await getLinuxCapabilities();
-        setLinuxCapabilities(caps);
-        showToast(
-          res.ok ? 'success' : 'error',
-          res.ok
-            ? tRef.current('settings.steamvrDriverInstalledToast')
-            : res.message || tRef.current('settings.steamvrDriverActionFailed'),
-          3500,
-        );
+        if (!isMounted()) {
+          return;
+        }
+        try {
+          const caps = await getLinuxCapabilities();
+          if (isMounted()) {
+            setLinuxCapabilities(caps);
+          }
+        } catch {
+          if (isMounted()) {
+            setLinuxCapabilities((prev) =>
+              prev && prev.steamvrDriverRegistered !== res.registered
+                ? { ...prev, steamvrDriverRegistered: res.registered }
+                : prev,
+            );
+          }
+        }
+        if (isMounted()) {
+          showToast(
+            res.ok ? 'success' : 'error',
+            res.ok
+              ? tRef.current('settings.steamvrDriverInstalledToast')
+              : res.message || tRef.current('settings.steamvrDriverActionFailed'),
+            3500,
+          );
+        }
       } catch {
-        showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+        if (isMounted()) {
+          showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+        }
       } finally {
-        setSteamvrDriverBusy(false);
+        if (isMounted()) {
+          setSteamvrDriverBusy(false);
+        }
       }
     })();
   }, [showToast]);
 
   const handleUninstallSteamvrDriver = useCallback(() => {
+    const isMounted = (): boolean => mountedRef.current;
     void (async () => {
       setSteamvrDriverBusy(true);
       try {
         const res = await uninstallSteamvrDriver();
-        const caps = await getLinuxCapabilities();
-        setLinuxCapabilities(caps);
-        showToast(
-          res.ok ? 'success' : 'error',
-          res.ok
-            ? tRef.current('settings.steamvrDriverUninstalledToast')
-            : res.message || tRef.current('settings.steamvrDriverActionFailed'),
-          3500,
-        );
+        if (!isMounted()) {
+          return;
+        }
+        try {
+          const caps = await getLinuxCapabilities();
+          if (isMounted()) {
+            setLinuxCapabilities(caps);
+          }
+        } catch {
+          if (isMounted()) {
+            setLinuxCapabilities((prev) =>
+              prev && prev.steamvrDriverRegistered !== res.registered
+                ? { ...prev, steamvrDriverRegistered: res.registered }
+                : prev,
+            );
+          }
+        }
+        if (isMounted()) {
+          showToast(
+            res.ok ? 'success' : 'error',
+            res.ok
+              ? tRef.current('settings.steamvrDriverUninstalledToast')
+              : res.message || tRef.current('settings.steamvrDriverActionFailed'),
+            3500,
+          );
+        }
       } catch {
-        showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+        if (isMounted()) {
+          showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+        }
       } finally {
-        setSteamvrDriverBusy(false);
+        if (isMounted()) {
+          setSteamvrDriverBusy(false);
+        }
       }
     })();
   }, [showToast]);
 
   const handleProbeDpvr = useCallback(() => {
+    const isMounted = (): boolean => mountedRef.current;
     void (async () => {
       setDpvrProbing(true);
       try {
         const res = await probeDpvr();
+        if (!isMounted()) {
+          return;
+        }
         setDpConnected(res.detected);
-        setLinuxCapabilities((prev) =>
-          prev
-            ? {
-                ...prev,
-                dpvrDetected: res.detected,
-                dpvrDisplayName: res.displayName,
-              }
-            : prev,
-        );
+        setLinuxCapabilities((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          if (prev.dpvrDetected === res.detected && prev.dpvrDisplayName === res.displayName) {
+            return prev;
+          }
+          return {
+            ...prev,
+            dpvrDetected: res.detected,
+            dpvrDisplayName: res.displayName,
+          };
+        });
       } catch {
-        // Ignore probe errors cleanly
+        if (isMounted()) {
+          showToast('error', tRef.current('settings.dpvrProbeFailed'), 3500);
+        }
       } finally {
-        setDpvrProbing(false);
+        if (isMounted()) {
+          setDpvrProbing(false);
+        }
       }
     })();
-  }, []);
+  }, [showToast]);
 
   // Stabilized DiagnosticsView callbacks
   const handleRecheckAll = useCallback(() => {

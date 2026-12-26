@@ -53,8 +53,7 @@ std::vector<std::byte> EncodeBroadcastMessage(std::string_view service_id, uint1
 std::optional<ps_service::BroadcastMessage> DecodeAndValidateBroadcastMessage(
     std::span<const std::byte> datagram, std::string_view local_service_id,
     std::string_view expected_password) {
-  if (datagram.empty() ||
-      datagram.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+  if (datagram.empty() || datagram.size() > kMaxBroadcastDatagramBytes) {
     return std::nullopt;
   }
 
@@ -73,8 +72,15 @@ std::optional<ps_service::BroadcastMessage> DecodeAndValidateBroadcastMessage(
 
   const std::string& remote_id = msg.id();
   if (remote_id.size() < kBroadcastRolePrefixLength ||
+      remote_id.size() > kMaxBroadcastServiceIdLength ||
       local_service_id.size() < kBroadcastRolePrefixLength) {
     return std::nullopt;
+  }
+  for (const char raw_ch : remote_id) {
+    const auto ch = static_cast<unsigned char>(raw_ch);
+    if (ch < 0x21U || ch > 0x7EU) {
+      return std::nullopt;
+    }
   }
 
   // Exact upstream 3-character prefix role filter (BroadcastServer::NotifyReceiveData 0x10016c488):
@@ -290,9 +296,23 @@ bool BroadcastServer::Start(std::string local_service_id, uint16_t local_tcp_por
     });
   }
 
+  bool stopped_concurrently = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    udp_sessions_ = std::move(bound_sessions);
+    if (!running_.load(std::memory_order_acquire)) {
+      stopped_concurrently = true;
+    } else {
+      udp_sessions_ = std::move(bound_sessions);
+    }
+  }
+  if (stopped_concurrently) {
+    for (auto& bound : bound_sessions) {
+      if (bound.session != nullptr) {
+        bound.session->SetObserver({});
+        bound.session->Close();
+      }
+    }
+    return false;
   }
 
   SendBroadcastNow();

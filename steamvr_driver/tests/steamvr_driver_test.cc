@@ -2,11 +2,13 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -320,7 +322,7 @@ TEST(SteamVrDriverTest, LoadsSharedLibraryAndRunsDirectModeTrackingHandFallbackA
   ASSERT_NE(disp, nullptr);
   ASSERT_NE(dm, nullptr);
 
-  // Wait for server accept, then broadcast config & tracking (including bare-hand fallback on left).
+  // Wait for server accept, then broadcast config & tracking (with left bare-hand fallback).
   for (int i = 0; i < 50 && ipc_server.ConnectedClientCount() == 0U; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
@@ -370,7 +372,7 @@ TEST(SteamVrDriverTest, LoadsSharedLibraryAndRunsDirectModeTrackingHandFallbackA
   EXPECT_NEAR(input.scalar_values[std::to_string(left_container) + ":/input/trigger/value"], 0.92F,
               1.0e-4F);
 
-  // Exercise Direct Mode swapchain create -> next index -> SubmitLayer -> Present -> GetFrameTiming.
+  // Exercise Direct Mode swapchain: create -> next index -> SubmitLayer -> Present -> timing.
   abi::SwapTextureSetDesc_t desc{32U, 32U, 0x34325241U, 1U};
   abi::SwapTextureSet_t left_set{};
   abi::SwapTextureSet_t right_set{};
@@ -425,6 +427,111 @@ TEST(SteamVrDriverTest, LoadsSharedLibraryAndRunsDirectModeTrackingHandFallbackA
   dm->DestroyAllSwapTextureSets(1234U);
   provider->Cleanup();
   ipc_server.Stop();
+  ::unsetenv("OPENPICO_STEAMVR_SOCKET");
+}
+
+TEST(SteamVrDriverTest, HandlesDaemonDisconnectReconnectAndAdversarialPayloads) {
+  base::UniqueDlHandle lib = base::UniqueDlHandle::Open(OPENPICO_STEAMVR_DRIVER_SO);
+  ASSERT_TRUE(lib.Valid());
+  const auto factory = lib.LoadSymbol<HmdDriverFactoryFn>("HmdDriverFactory");
+  ASSERT_NE(factory, nullptr);
+  int rc = 0;
+  auto* provider = static_cast<abi::IServerTrackedDeviceProvider*>(
+      factory(abi::kIServerTrackedDeviceProviderVersion, &rc));
+  ASSERT_NE(provider, nullptr);
+
+  const std::string sock_path =
+      "/tmp/openpico_driver_reconn_" + std::to_string(::getpid()) + ".sock";
+  ::setenv("OPENPICO_STEAMVR_SOCKET", sock_path.c_str(), 1);
+
+  MockServerDriverHost host;
+  MockProperties props;
+  MockDriverInput input;
+  MockDriverLog log;
+  MockDriverContext ctx(&host, &props, &input, &log);
+
+  {
+    vr::SteamVrIpcServer srv1(sock_path);
+    ASSERT_TRUE(srv1.Start().ok());
+    ASSERT_EQ(provider->Init(&ctx), abi::VRInitError_None);
+    for (int i = 0; i < 50 && srv1.ConnectedClientCount() == 0U; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(srv1.ConnectedClientCount(), 1U);
+
+    // Feed adversarial NaN/Inf pose & controller scalars -> verify sanitized finite pose/scalars.
+    vr::SteamVrTrackingSnapshot snap{};
+    snap.sequence = 1ULL;
+    snap.hmd.connected = 1U;
+    snap.hmd.pose_valid = 1U;
+    snap.hmd.pos[0] = std::numeric_limits<float>::quiet_NaN();
+    snap.hmd.pos[1] = 1.65F;
+    snap.hmd.rot[0] = std::numeric_limits<float>::infinity();
+    snap.right_controller.pose.connected = 1U;
+    snap.right_controller.pose.pose_valid = 1U;
+    snap.right_controller.trigger_value = std::numeric_limits<float>::quiet_NaN();
+    snap.right_controller.joystick_x = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(srv1.BroadcastTracking(snap), 1U);
+
+    for (int i = 0; i < 20 && !host.latest_poses.contains(0U); ++i) {
+      provider->RunFrame();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(host.latest_poses.contains(0U));
+    EXPECT_TRUE(host.latest_poses[0U].deviceIsConnected);
+    EXPECT_TRUE(std::isfinite(host.latest_poses[0U].vecPosition[0]));
+    EXPECT_TRUE(std::isfinite(host.latest_poses[0U].qRotation.w));
+
+    // Oversized swapchain request must be rejected cleanly with zeroed handles.
+    auto* dm = static_cast<abi::IVRDriverDirectModeComponent*>(
+        host.devices[0].driver->GetComponent(abi::kIVRDriverDirectModeComponentVersion));
+    ASSERT_NE(dm, nullptr);
+    abi::SwapTextureSetDesc_t huge_desc{30000U, 30000U, 0x34325241U, 1U};
+    abi::SwapTextureSet_t bad_set{{1ULL, 2ULL, 3ULL}, 99U};
+    dm->CreateSwapTextureSet(42U, &huge_desc, &bad_set);
+    EXPECT_EQ(bad_set.rSharedTextureHandles[0], 0ULL);
+
+    // Stop daemon 1 -> driver must detect disconnect and mark HMD disconnected.
+    srv1.Stop();
+  }
+
+  for (int i = 0; i < 10 && host.latest_poses[0U].deviceIsConnected; ++i) {
+    provider->RunFrame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_FALSE(host.latest_poses[0U].deviceIsConnected);
+  EXPECT_FALSE(host.latest_poses[0U].poseIsValid);
+
+  // Start daemon 2 on same socket -> driver must reconnect after backoff & re-apply config.
+  vr::SteamVrIpcServer srv2(sock_path);
+  std::atomic<uint32_t> hello_count{0U};
+  srv2.SetClientHelloCallback([&](const vr::SteamVrClientHello&) { hello_count.fetch_add(1U); });
+  ASSERT_TRUE(srv2.Start().ok());
+
+  for (int i = 0; i < 40 && srv2.ConnectedClientCount() == 0U; ++i) {
+    provider->RunFrame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(srv2.ConnectedClientCount(), 1U);
+  for (int i = 0; i < 20 && hello_count.load() == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GE(hello_count.load(), 1U);
+
+  vr::SteamVrDisplayConfig cfg2{};
+  cfg2.render_eye_width = 2800U;
+  cfg2.render_eye_height = 2588U;
+  cfg2.refresh_rate_hz = 90.0F;
+  cfg2.ipd_meters = 0.064F;
+  EXPECT_EQ(srv2.BroadcastConfig(cfg2), 1U);
+  for (int i = 0; i < 20 && host.recommended_w != 2800U; ++i) {
+    provider->RunFrame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(host.recommended_w, 2800U);
+
+  provider->Cleanup();
+  srv2.Stop();
   ::unsetenv("OPENPICO_STEAMVR_SOCKET");
 }
 

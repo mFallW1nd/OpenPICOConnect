@@ -197,6 +197,7 @@ export const enUS = {
     dpvrDetected: 'Detected',
     dpvrNotDetected: 'Not Detected',
     dpvrProbeBtn: 'Probe',
+    dpvrProbeFailed: 'DP-VR display probe failed',
     controllerSensitivity: 'Controller Sensitivity',
     controllerSensitivityDesc: 'Adjust motion prediction and smoothing.',
     vstTitle: 'VST Passthrough',

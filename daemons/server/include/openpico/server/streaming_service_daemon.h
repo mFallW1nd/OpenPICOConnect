@@ -135,6 +135,10 @@ class StreamingServiceDaemon {
   [[nodiscard]] std::shared_ptr<protocol::RemoteConfigManager> RemoteConfig() const noexcept {
     return remote_config_manager_;
   }
+  bool InjectHmdVrTrackingEventForTest(const ps_rpc::EventMessage& event) {
+    bool unused_forward = false;
+    return HandleHmdVrTrackingEvent(event, &unused_forward);
+  }
 
  private:
   struct LocalClientSession {
@@ -191,6 +195,7 @@ class StreamingServiceDaemon {
 
   struct VrState {
     mutable std::mutex mutex;
+    bool stopping = false;
     std::shared_ptr<vr::SteamVrIpcServer> steamvr_ipc;
     std::shared_ptr<vr::VrcftOscServer> vrcft_osc;
     std::string resolved_steamvr_socket_path;

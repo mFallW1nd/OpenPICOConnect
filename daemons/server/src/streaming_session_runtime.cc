@@ -46,11 +46,18 @@ std::shared_ptr<media::audio::IAudioBackend> BuildAudioBackend(const SessionRunt
 
 void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
                           uint8_t* dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  constexpr uint32_t kMaxScaleDim = 16384U;
   if (src == nullptr || dst == nullptr || src_w == 0U || src_h == 0U || dst_w == 0U ||
-      dst_h == 0U) {
+      dst_h == 0U || src_w > kMaxScaleDim || src_h > kMaxScaleDim || dst_w > kMaxScaleDim ||
+      dst_h > kMaxScaleDim) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= src_w * 4U) ? src_stride : (src_w * 4U);
+  const uint64_t min_stride = static_cast<uint64_t>(src_w) * 4ULL;
+  if (src_stride != 0U && static_cast<uint64_t>(src_stride) < min_stride) {
+    return;
+  }
+  const size_t eff_stride =
+      (src_stride != 0U) ? static_cast<size_t>(src_stride) : static_cast<size_t>(min_stride);
 
   // Precompute horizontal nearest-neighbor LUT once per frame (zero inner-loop 64-bit divisions).
   std::array<uint32_t, 4096> stack_lut{};
@@ -89,11 +96,18 @@ void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_
 void DownscalePacked64Nearest(const uint8_t* src, uint32_t src_stride, uint32_t src_w,
                               uint32_t src_h, uint8_t* dst, uint32_t dst_w,
                               uint32_t dst_h) noexcept {
+  constexpr uint32_t kMaxScaleDim = 16384U;
   if (src == nullptr || dst == nullptr || src_w == 0U || src_h == 0U || dst_w == 0U ||
-      dst_h == 0U) {
+      dst_h == 0U || src_w > kMaxScaleDim || src_h > kMaxScaleDim || dst_w > kMaxScaleDim ||
+      dst_h > kMaxScaleDim) {
     return;
   }
-  const uint32_t eff_stride = (src_stride >= src_w * 8U) ? src_stride : (src_w * 8U);
+  const uint64_t min_stride = static_cast<uint64_t>(src_w) * 8ULL;
+  if (src_stride != 0U && static_cast<uint64_t>(src_stride) < min_stride) {
+    return;
+  }
+  const size_t eff_stride =
+      (src_stride != 0U) ? static_cast<size_t>(src_stride) : static_cast<size_t>(min_stride);
 
   std::array<uint32_t, 4096> stack_lut{};
   std::vector<uint32_t> heap_lut;
@@ -1663,9 +1677,18 @@ common::Result StreamingSessionRuntime::SubmitVideoFrame(
             render_h);
       }
     }
+    const uint64_t bpp = is_packed_64 ? 8ULL : 4ULL;
+    const uint64_t min_src_stride = static_cast<uint64_t>(surface.width) * bpp;
+    const uint64_t dst_stride_u64 = static_cast<uint64_t>(render_w) * bpp;
+    const uint64_t dst_bytes_u64 = dst_stride_u64 * static_cast<uint64_t>(render_h);
+    if (surface.width > 16384U || surface.height > 16384U || render_w > 16384U ||
+        render_h > 16384U || dst_stride_u64 > std::numeric_limits<uint32_t>::max() ||
+        dst_bytes_u64 == 0U || dst_bytes_u64 > (256ULL * 1024ULL * 1024ULL) ||
+        (surface.stride[0] != 0U && static_cast<uint64_t>(surface.stride[0]) < min_src_stride)) {
+      return common::errors::service::kInvalidParam.ToResult();
+    }
     std::lock_guard<std::mutex> slock(*scale_mutex);
-    const uint32_t bpp = is_packed_64 ? 8U : 4U;
-    const size_t dst_bytes = static_cast<size_t>(render_w) * render_h * bpp;
+    const size_t dst_bytes = static_cast<size_t>(dst_bytes_u64);
     scale_scratch->resize(dst_bytes);
     if (is_packed_64) {
       DownscalePacked64Nearest(surface.plane_data[0], surface.stride[0], surface.width,
@@ -1676,7 +1699,7 @@ common::Result StreamingSessionRuntime::SubmitVideoFrame(
     }
     media::video::RawVideoSurface scaled = surface;
     scaled.plane_data[0] = scale_scratch->data();
-    scaled.stride[0] = render_w * bpp;
+    scaled.stride[0] = static_cast<uint32_t>(dst_stride_u64);
     scaled.width = render_w;
     scaled.height = render_h;
     return sender->SubmitFrame(scaled, extensions, base::TimestampMs());
@@ -2049,8 +2072,15 @@ bool StreamingSessionRuntime::IsMediaReady() const noexcept {
 }
 
 std::string StreamingSessionRuntime::ActiveConnectionId() const {
-  std::lock_guard<std::mutex> lock(state_->mutex);
-  return (state_->active && state_->connection) ? state_->connection->ConnectionId() : "";
+  std::shared_ptr<protocol::PeerServiceConnection> conn;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active) {
+      return "";
+    }
+    conn = state_->connection;
+  }
+  return conn ? conn->ConnectionId() : "";
 }
 
 common::SessionParam StreamingSessionRuntime::LocalSessionParam() const {

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -34,15 +35,18 @@
 #include "openpico/protocol/broadcast_server.h"
 #include "openpico/protocol/rpc_framing.h"
 #include "ps_rpc/client.pb.h"
+#include "ps_rpc/openxr_runtime/openxr_runtime.pb.h"
 #include "ps_rpc/pico_connect/desktop.pb.h"
 #include "ps_rpc/pico_connect/steamvr.pb.h"
 #include "ps_rpc/service.pb.h"
 #include "ps_rpc/session.pb.h"
+#include "ps_rpc/streaming/body_tracking.pb.h"
 #include "ps_rpc/streaming/common.pb.h"
 #include "ps_rpc/streaming/eye_tracking.pb.h"
 #include "ps_rpc/streaming/face_tracking.pb.h"
 #include "ps_rpc/streaming/hand_tracking.pb.h"
 #include "ps_rpc/streaming/motion_tracking.pb.h"
+#include "ps_rpc/streaming/streaming.pb.h"
 
 namespace openpico::server {
 
@@ -53,6 +57,48 @@ constexpr size_t kDefaultSessionIdLen = 8U;
 constexpr uint32_t kLocalIpcBufBytes = 1U * 1024U * 1024U;
 constexpr auto kDisconnectClientTimeout = std::chrono::milliseconds{120};
 constexpr auto kDisconnectClientWaitLimit = std::chrono::milliseconds{200};
+
+constexpr int kMaxHandJointsPerHand = 31;
+constexpr int kMaxHandsPerEvent = 4;
+constexpr int kMaxFaceBlendshapes = 128;
+constexpr int kMaxFaceVisemes = 128;
+constexpr int kMaxPosesPerEvent = 64;
+constexpr int kMaxControllerStatesPerEvent = 16;
+constexpr int kMaxFovInfosPerEvent = 8;
+constexpr int kMaxTrackerLocationsPerEvent = 64;
+constexpr size_t kMaxPoseAdjustments = 32U;
+constexpr size_t kMaxTrackerAdjustments = 64U;
+constexpr size_t kMaxBodyTrackerEntries = 64U;
+constexpr size_t kMaxSteamVrRequestIdLen = 128U;
+constexpr float kMaxPoseCoordMeters = 10000.0F;
+constexpr float kMaxVelValue = 1000.0F;
+constexpr float kMaxFovMagnitude = 10.0F;
+constexpr float kMaxGazeCoordMagnitude = 10000.0F;
+constexpr double kMaxAdjustmentMeters = 10.0;
+constexpr double kMaxAdjustmentRadians = 6.283185307179586;
+
+void WarmUpProtoDescriptorsOnce() {
+  // Materialize protobuf DescriptorPool entries on the caller thread before worker threads start,
+  // eliminating first-RPC reflection latency and uninstrumented libprotobuf.a lazy-init TSan noise.
+  static std::once_flag once;
+  std::call_once(once, []() {
+    (void)ps_rpc::pico_connect::InitializePICOConnectInfoEvent::descriptor();
+    (void)ps_rpc::pico_connect::DisplayInfo::descriptor();
+    (void)ps_rpc::pico_connect::InitializeSteamVRDriverRequest::descriptor();
+    (void)ps_rpc::SubmitVideoFramesEvent::descriptor();
+    (void)ps_rpc::BodyJointLocationsEvent::descriptor();
+    (void)ps_rpc::LocateMotionTrackerData::descriptor();
+    (void)ps_rpc::EyeTrackingDataEvent::descriptor();
+    (void)ps_rpc::FacialSimulationDataEvent::descriptor();
+    (void)ps_rpc::HandJointLocationsEvent::descriptor();
+    (void)ps_rpc::SessionParam::descriptor();
+    (void)ps_rpc::DeviceInfo::descriptor();
+    (void)ps_rpc::EventMessage::descriptor();
+    (void)ps_rpc::ConnectToServiceReq::descriptor();
+    (void)ps_rpc::ConnectPeerServiceReq::descriptor();
+    (void)ps_rpc::openxr_runtime::StartOpenXRStreaming::descriptor();
+  });
+}
 
 std::string DetectHostname() {
   char buf[256]{};
@@ -231,6 +277,326 @@ float SanitizeFiniteFloat(float v, float fallback = 0.0F) noexcept {
   return std::isfinite(v) ? v : fallback;
 }
 
+float SanitizeUnitFloat(float v, float fallback = 0.0F) noexcept {
+  if (!std::isfinite(v)) {
+    return fallback;
+  }
+  return std::clamp(v, 0.0F, 1.0F);
+}
+
+float SanitizeClampedFloat(float v, float min_v, float max_v, float fallback = 0.0F) noexcept {
+  if (!std::isfinite(v)) {
+    return fallback;
+  }
+  return std::clamp(v, min_v, max_v);
+}
+
+double SanitizeClampedDouble(double v, double min_v, double max_v, double fallback = 0.0) noexcept {
+  if (!std::isfinite(v)) {
+    return fallback;
+  }
+  return std::clamp(v, min_v, max_v);
+}
+
+bool IsValidPoseVec3(float x, float y, float z) noexcept {
+  return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+         std::fabs(x) <= kMaxPoseCoordMeters && std::fabs(y) <= kMaxPoseCoordMeters &&
+         std::fabs(z) <= kMaxPoseCoordMeters;
+}
+
+bool IsValidQuat(float x, float y, float z, float w) noexcept {
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) {
+    return false;
+  }
+  if (std::fabs(x) > 1.0e6F || std::fabs(y) > 1.0e6F || std::fabs(z) > 1.0e6F ||
+      std::fabs(w) > 1.0e6F) {
+    return false;
+  }
+  const float norm_sq = x * x + y * y + z * z + w * w;
+  return std::isfinite(norm_sq) && norm_sq > 1.0e-12F;
+}
+
+int64_t SafeMsToNs(int64_t ts_ms) noexcept {
+  constexpr int64_t kMaxSafeMs = std::numeric_limits<int64_t>::max() / 1'000'000LL;
+  if (ts_ms > 0 && ts_ms <= kMaxSafeMs) {
+    return ts_ms * 1'000'000LL;
+  }
+  return base::TimestampMs() * 1'000'000LL;
+}
+
+int64_t SafeUintMsToNs(uint64_t ts_ms) noexcept {
+  constexpr uint64_t kMaxSafeMs =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1'000'000LL);
+  if (ts_ms > 0U && ts_ms <= kMaxSafeMs) {
+    return static_cast<int64_t>(ts_ms) * 1'000'000LL;
+  }
+  return base::TimestampMs() * 1'000'000LL;
+}
+
+std::string SanitizeRequestId(std::string_view raw) {
+  const size_t limit = std::min(raw.size(), kMaxSteamVrRequestIdLen);
+  std::string out;
+  out.reserve(limit);
+  for (size_t i = 0U; i < limit; ++i) {
+    const auto ch = static_cast<unsigned char>(raw[i]);
+    if (ch >= 0x20U && ch != 0x7FU) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+int SafeFloatDimensionForLog(float v) noexcept {
+  if (!std::isfinite(v)) {
+    return 0;
+  }
+  return static_cast<int>(std::clamp(v, -1000000.0F, 1000000.0F));
+}
+
+bool TryCopySanitizedPose(const ps_rpc::Pose& src, ps_rpc::Pose* dst) noexcept {
+  if (!src.has_position() && !src.has_orientation()) {
+    return false;
+  }
+  const float px = src.position().x();
+  const float py = src.position().y();
+  const float pz = src.position().z();
+  const float qx = src.orientation().x();
+  const float qy = src.orientation().y();
+  const float qz = src.orientation().z();
+  const float qw = src.orientation().w();
+  if (!IsValidPoseVec3(px, py, pz) || !IsValidQuat(qx, qy, qz, qw)) {
+    return false;
+  }
+  const vr::Quaternion q = vr::NormalizeOrIdentity({qx, qy, qz, qw});
+  dst->mutable_position()->set_x(px);
+  dst->mutable_position()->set_y(py);
+  dst->mutable_position()->set_z(pz);
+  dst->mutable_orientation()->set_x(q.x);
+  dst->mutable_orientation()->set_y(q.y);
+  dst->mutable_orientation()->set_z(q.z);
+  dst->mutable_orientation()->set_w(q.w);
+  return true;
+}
+
+void CopySanitizedHandInput(const ps_rpc::HandInteractionInputState& src,
+                            ps_rpc::HandInteractionInputState* dst) {
+  dst->set_active(src.active());
+  dst->set_ready(src.ready());
+  dst->set_value(SanitizeUnitFloat(src.value()));
+  if (src.pose_valid() && src.has_pose() &&
+      TryCopySanitizedPose(src.pose(), dst->mutable_pose())) {
+    dst->set_pose_valid(true);
+  } else {
+    dst->clear_pose();
+    dst->set_pose_valid(false);
+  }
+}
+
+ps_rpc::HandJointLocationsEvent SanitizeHandJointLocationsEvent(
+    const ps_rpc::HandJointLocationsEvent& raw) {
+  ps_rpc::HandJointLocationsEvent out;
+  const int hand_count = std::min(raw.hand_joints_size(), kMaxHandsPerEvent);
+  for (int h_idx = 0; h_idx < hand_count; ++h_idx) {
+    const auto& src = raw.hand_joints(h_idx);
+    const common::SideType side = common::cvt::FromProto(src.side_type());
+    if (side != common::SideType::kLeft && side != common::SideType::kRight) {
+      continue;
+    }
+    auto* dst = out.add_hand_joints();
+    dst->set_side_type(src.side_type());
+    dst->set_timestamp_ns(src.timestamp_ns() > 0 ? src.timestamp_ns() : 0);
+    dst->set_is_active(src.is_active());
+
+    const int joint_count = std::min(src.joint_locations_size(), kMaxHandJointsPerHand);
+    for (int j_idx = 0; j_idx < joint_count; ++j_idx) {
+      const auto& sj = src.joint_locations(j_idx);
+      auto* dj = dst->add_joint_locations();
+      dj->set_radius(SanitizeClampedFloat(sj.radius(), 0.0F, 1.0F));
+      if (sj.has_pose() && TryCopySanitizedPose(sj.pose(), dj->mutable_pose())) {
+        dj->set_location_flags(sj.location_flags());
+      } else {
+        dj->clear_pose();
+        dj->set_location_flags(1ULL);  // Invalid pose bitmask (< kJointPoseValidMask)
+      }
+    }
+
+    if (src.has_aim_state()) {
+      const auto& sa = src.aim_state();
+      auto* da = dst->mutable_aim_state();
+      da->set_status(sa.status());
+      if (sa.has_aim_pose() && !TryCopySanitizedPose(sa.aim_pose(), da->mutable_aim_pose())) {
+        da->clear_aim_pose();
+      }
+      da->set_pinch_strength_index(SanitizeUnitFloat(sa.pinch_strength_index()));
+      da->set_pinch_strength_middle(SanitizeUnitFloat(sa.pinch_strength_middle()));
+      da->set_pinch_strength_ring(SanitizeUnitFloat(sa.pinch_strength_ring()));
+      da->set_pinch_strength_little(SanitizeUnitFloat(sa.pinch_strength_little()));
+      da->set_click_strength(SanitizeUnitFloat(sa.click_strength()));
+    }
+
+    if (src.has_interaction_state()) {
+      const auto& si = src.interaction_state();
+      auto* di = dst->mutable_interaction_state();
+      if (si.has_pinch()) CopySanitizedHandInput(si.pinch(), di->mutable_pinch());
+      if (si.has_poke()) CopySanitizedHandInput(si.poke(), di->mutable_poke());
+      if (si.has_aim_activate()) {
+        CopySanitizedHandInput(si.aim_activate(), di->mutable_aim_activate());
+      }
+      if (si.has_grasp()) CopySanitizedHandInput(si.grasp(), di->mutable_grasp());
+    }
+  }
+  return out;
+}
+
+bool TryCopySanitizedGazeDir(const ps_rpc::Vector& src, ps_rpc::Vector* dst) noexcept {
+  const float x = src.x();
+  const float y = src.y();
+  const float z = src.z();
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+      std::fabs(x) > kMaxGazeCoordMagnitude || std::fabs(y) > kMaxGazeCoordMagnitude ||
+      std::fabs(z) > kMaxGazeCoordMagnitude) {
+    return false;
+  }
+  const float len_sq = x * x + y * y + z * z;
+  if (!std::isfinite(len_sq) || len_sq <= 1.0e-8F) {
+    return false;
+  }
+  dst->set_x(x);
+  dst->set_y(y);
+  dst->set_z(z);
+  return true;
+}
+
+bool TryCopySanitizedGazePos(const ps_rpc::Vector& src, ps_rpc::Vector* dst) noexcept {
+  if (!IsValidPoseVec3(src.x(), src.y(), src.z())) {
+    return false;
+  }
+  dst->set_x(src.x());
+  dst->set_y(src.y());
+  dst->set_z(src.z());
+  return true;
+}
+
+ps_rpc::EyeTrackingDataEvent SanitizeEyeTrackingDataEvent(
+    const ps_rpc::EyeTrackingDataEvent& raw) {
+  ps_rpc::EyeTrackingDataEvent out;
+  out.set_timestamp_ns(raw.timestamp_ns() > 0 ? raw.timestamp_ns() : 0);
+
+  if (raw.et_pico_available() && raw.has_et_pico()) {
+    const auto& sp = raw.et_pico();
+    auto* dp = out.mutable_et_pico();
+    out.set_et_pico_available(true);
+
+    if (sp.left_eye_pose_status() != 0 && sp.has_left_eye_gaze_vector() &&
+        TryCopySanitizedGazeDir(sp.left_eye_gaze_vector(), dp->mutable_left_eye_gaze_vector())) {
+      dp->set_left_eye_pose_status(sp.left_eye_pose_status());
+      if (sp.has_left_eye_gaze_position() &&
+          !TryCopySanitizedGazePos(sp.left_eye_gaze_position(),
+                                   dp->mutable_left_eye_gaze_position())) {
+        dp->clear_left_eye_gaze_position();
+      }
+    } else {
+      dp->clear_left_eye_gaze_vector();
+    }
+
+    if (sp.right_eye_pose_status() != 0 && sp.has_right_eye_gaze_vector() &&
+        TryCopySanitizedGazeDir(sp.right_eye_gaze_vector(), dp->mutable_right_eye_gaze_vector())) {
+      dp->set_right_eye_pose_status(sp.right_eye_pose_status());
+      if (sp.has_right_eye_gaze_position() &&
+          !TryCopySanitizedGazePos(sp.right_eye_gaze_position(),
+                                   dp->mutable_right_eye_gaze_position())) {
+        dp->clear_right_eye_gaze_position();
+      }
+    } else {
+      dp->clear_right_eye_gaze_vector();
+    }
+
+    if (sp.combined_eye_pose_status() != 0 && sp.has_combined_eye_gaze_vector() &&
+        TryCopySanitizedGazeDir(sp.combined_eye_gaze_vector(),
+                                dp->mutable_combined_eye_gaze_vector())) {
+      dp->set_combined_eye_pose_status(sp.combined_eye_pose_status());
+      if (sp.has_combined_eye_gaze_position() &&
+          !TryCopySanitizedGazePos(sp.combined_eye_gaze_position(),
+                                   dp->mutable_combined_eye_gaze_position())) {
+        dp->clear_combined_eye_gaze_position();
+      }
+    } else {
+      dp->clear_combined_eye_gaze_vector();
+    }
+
+    if (sp.foveated_gaze_tracking_state() > 0 && sp.has_foveated_gaze_direction() &&
+        TryCopySanitizedGazeDir(sp.foveated_gaze_direction(),
+                                dp->mutable_foveated_gaze_direction())) {
+      dp->set_foveated_gaze_tracking_state(sp.foveated_gaze_tracking_state());
+    } else {
+      dp->clear_foveated_gaze_direction();
+    }
+
+    dp->set_left_eye_openness(SanitizeUnitFloat(sp.left_eye_openness(), 1.0F));
+    dp->set_right_eye_openness(SanitizeUnitFloat(sp.right_eye_openness(), 1.0F));
+    dp->set_left_eye_pupil_dilation(
+        SanitizeClampedFloat(sp.left_eye_pupil_dilation(), 0.0F, 12.0F));
+    dp->set_right_eye_pupil_dilation(
+        SanitizeClampedFloat(sp.right_eye_pupil_dilation(), 0.0F, 12.0F));
+  }
+
+  if (raw.et_khr_available() && raw.has_et_khr()) {
+    const auto& sk = raw.et_khr();
+    const bool rot_ok =
+        sk.has_rotation() &&
+        IsValidQuat(sk.rotation().x(), sk.rotation().y(), sk.rotation().z(), sk.rotation().w());
+    if (rot_ok) {
+      out.set_et_khr_available(true);
+      auto* dk = out.mutable_et_khr();
+      const vr::Quaternion q = vr::NormalizeOrIdentity(
+          {sk.rotation().x(), sk.rotation().y(), sk.rotation().z(), sk.rotation().w()});
+      dk->mutable_rotation()->set_x(q.x);
+      dk->mutable_rotation()->set_y(q.y);
+      dk->mutable_rotation()->set_z(q.z);
+      dk->mutable_rotation()->set_w(q.w);
+      if (sk.has_position() &&
+          !TryCopySanitizedGazePos(sk.position(), dk->mutable_position())) {
+        dk->clear_position();
+      }
+    }
+  }
+
+  if (raw.has_gaze_data()) {
+    const auto& g = raw.gaze_data();
+    if (std::isfinite(g.left_eye_gaze_x()) && std::isfinite(g.left_eye_gaze_y()) &&
+        std::isfinite(g.right_eye_gaze_x()) && std::isfinite(g.right_eye_gaze_y())) {
+      auto* dg = out.mutable_gaze_data();
+      dg->set_left_eye_gaze_x(std::clamp(g.left_eye_gaze_x(), -1.0F, 1.0F));
+      dg->set_left_eye_gaze_y(std::clamp(g.left_eye_gaze_y(), -1.0F, 1.0F));
+      dg->set_right_eye_gaze_x(std::clamp(g.right_eye_gaze_x(), -1.0F, 1.0F));
+      dg->set_right_eye_gaze_y(std::clamp(g.right_eye_gaze_y(), -1.0F, 1.0F));
+    }
+  }
+  return out;
+}
+
+ps_rpc::FacialSimulationDataEvent SanitizeFacialSimulationDataEvent(
+    const ps_rpc::FacialSimulationDataEvent& raw) {
+  ps_rpc::FacialSimulationDataEvent out;
+  out.set_timestamp_ns(raw.timestamp_ns() > 0 ? raw.timestamp_ns() : 0);
+  out.set_is_active(raw.is_active());
+  out.set_upper_face_data_valid(raw.upper_face_data_valid());
+  out.set_lower_face_data_valid(raw.lower_face_data_valid());
+
+  const int bs_count = std::min(raw.face_expression_weight_size(), kMaxFaceBlendshapes);
+  out.mutable_face_expression_weight()->Reserve(bs_count);
+  for (int i = 0; i < bs_count; ++i) {
+    out.add_face_expression_weight(SanitizeUnitFloat(raw.face_expression_weight(i)));
+  }
+
+  const int lip_count = std::min(raw.lip_expression_data_size(), kMaxFaceVisemes);
+  out.mutable_lip_expression_data()->Reserve(lip_count);
+  for (int i = 0; i < lip_count; ++i) {
+    out.add_lip_expression_data(SanitizeUnitFloat(raw.lip_expression_data(i)));
+  }
+  return out;
+}
+
 vr::Quaternion EulerPitchYawRollToQuat(double pitch, double yaw, double roll) noexcept {
   if (!std::isfinite(pitch)) pitch = 0.0;
   if (!std::isfinite(yaw)) yaw = 0.0;
@@ -307,30 +673,24 @@ vr::SteamVrControllerSample HandEmulationToControllerSample(
 }
 
 media::video::RawVideoSurface::Storage ResolveSurfaceStorageFromFourcc(
-    uint32_t fourcc, uint32_t width, uint32_t* out_default_stride,
-    const char** out_name) noexcept {
-  constexpr uint32_t kFourccAbgr2101010 = common::MakeFrameFourcc('A', 'B', '3', '0');
-  constexpr uint32_t kFourccXbgr2101010 = common::MakeFrameFourcc('X', 'B', '3', '0');
-  constexpr uint32_t kFourccAbgr16161616F = common::MakeFrameFourcc('A', 'B', '4', 'H');
-  constexpr uint32_t kFourccXbgr16161616F = common::MakeFrameFourcc('X', 'B', '4', 'H');
-  constexpr uint32_t kFourccP010 = common::MakeFrameFourcc('P', '0', '1', '0');
-
-  if (fourcc == kFourccAbgr2101010 || fourcc == kFourccXbgr2101010) {
-    if (out_default_stride != nullptr) *out_default_stride = width * 4U;
+    uint32_t fourcc, uint64_t* out_bpp, const char** out_name) noexcept {
+  if (fourcc == common::kFrameFourccAbgr2101010 || fourcc == common::kFrameFourccXbgr2101010 ||
+      fourcc == common::kFrameFourccArgb2101010 || fourcc == common::kFrameFourccXrgb2101010) {
+    if (out_bpp != nullptr) *out_bpp = 4ULL;
     if (out_name != nullptr) *out_name = "ABGR2101010";
     return media::video::RawVideoSurface::Storage::kCpuAbgr2101010;
   }
-  if (fourcc == kFourccAbgr16161616F || fourcc == kFourccXbgr16161616F) {
-    if (out_default_stride != nullptr) *out_default_stride = width * 8U;
+  if (fourcc == common::kFrameFourccAbgr16161616F || fourcc == common::kFrameFourccXbgr16161616F) {
+    if (out_bpp != nullptr) *out_bpp = 8ULL;
     if (out_name != nullptr) *out_name = "RGBA16F";
     return media::video::RawVideoSurface::Storage::kCpuRgba16F;
   }
-  if (fourcc == kFourccP010) {
-    if (out_default_stride != nullptr) *out_default_stride = width * 2U;
+  if (fourcc == common::kFrameFourccP010) {
+    if (out_bpp != nullptr) *out_bpp = 2ULL;
     if (out_name != nullptr) *out_name = "P010";
     return media::video::RawVideoSurface::Storage::kCpuP010;
   }
-  if (out_default_stride != nullptr) *out_default_stride = width * 4U;
+  if (out_bpp != nullptr) *out_bpp = 4ULL;
   if (out_name != nullptr) *out_name = "BGRA";
   return media::video::RawVideoSurface::Storage::kCpuBgra;
 }
@@ -464,12 +824,12 @@ std::string FormatDisplayParamsForLog(
     const auto& p = params.Get(i);
     oss << "{id=" << p.display_id();
     if (p.has_resolution()) {
-      oss << " res=" << static_cast<int>(p.resolution().width()) << "x"
-          << static_cast<int>(p.resolution().height());
+      oss << " res=" << SafeFloatDimensionForLog(p.resolution().width()) << "x"
+          << SafeFloatDimensionForLog(p.resolution().height());
     }
     if (p.has_capture_resolution()) {
-      oss << " cap=" << static_cast<int>(p.capture_resolution().width()) << "x"
-          << static_cast<int>(p.capture_resolution().height());
+      oss << " cap=" << SafeFloatDimensionForLog(p.capture_resolution().width()) << "x"
+          << SafeFloatDimensionForLog(p.capture_resolution().height());
     }
     oss << " fps=" << p.frame_rate() << " kbps=" << p.bitrate_kbps();
     if (p.has_reason()) {
@@ -910,6 +1270,7 @@ void StreamingServiceDaemon::ReleaseInstanceLock() {
 }
 
 common::Result StreamingServiceDaemon::Start() {
+  WarmUpProtoDescriptorsOnce();
   std::lock_guard<std::mutex> life_lock(lifecycle_mutex_);
   if (running_.load(std::memory_order_acquire)) {
     return common::Result::Ok();
@@ -1034,24 +1395,6 @@ common::Result StreamingServiceDaemon::Start() {
     bound_tcp_ipc_port_.store(tcp_ipc_server_->BoundEndpoint().port, std::memory_order_release);
   }
 
-  if (!config_.control_shim_path.empty()) {
-    control_shim_ = std::make_shared<ControlShimServer>(
-        config_.control_shim_path, task_queue_, [this, weak_state]() -> std::string {
-          auto st = weak_state.lock();
-          if (!st) return "{}";
-          {
-            std::lock_guard<std::mutex> lock(st->mutex);
-            if (st->stopping) return "{}";
-          }
-          return StatusJson();
-        });
-    if (!control_shim_->Start()) {
-      OPENPICO_LOG_WARN("ControlShimServer failed on '{}'; continuing without shim",
-                        config_.control_shim_path);
-      control_shim_.reset();
-    }
-  }
-
   // Probe SteamVR installation and PICO Space Pro DP-VR connector (opt-in/configurable for tests).
   vr_dpvr_skipped_frames_.store(0U, std::memory_order_relaxed);
   vr_eye_frame_rx_count_.store(0U, std::memory_order_relaxed);
@@ -1075,6 +1418,7 @@ common::Result StreamingServiceDaemon::Start() {
       }
     }
     std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    vr_state_->stopping = false;
     vr_state_->steamvr_installed = steamvr_found;
     vr_state_->steamvr_state = steamvr_found ? ps_rpc::pico_connect::kSteamVRStateInstalled
                                              : ps_rpc::pico_connect::kSteamVRStateUndef;
@@ -1108,7 +1452,28 @@ common::Result StreamingServiceDaemon::Start() {
     }
   }
 
+  // Publish running_ BEFORE binding ControlShimServer so the first status query after socket
+  // creation always observes running=true and populated VR/IPC readiness.
   running_.store(true, std::memory_order_release);
+
+  if (!config_.control_shim_path.empty()) {
+    control_shim_ = std::make_shared<ControlShimServer>(
+        config_.control_shim_path, task_queue_, [this, weak_state]() -> std::string {
+          auto st = weak_state.lock();
+          if (!st) return "{}";
+          {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->stopping) return "{}";
+          }
+          return StatusJson();
+        });
+    if (!control_shim_->Start()) {
+      OPENPICO_LOG_WARN("ControlShimServer failed on '{}'; continuing without shim",
+                        config_.control_shim_path);
+      control_shim_.reset();
+    }
+  }
+
   return common::Result::Ok();
 }
 
@@ -1132,8 +1497,9 @@ void StreamingServiceDaemon::StopLocked() {
   std::shared_ptr<vr::VrcftOscServer> vrcft_osc_to_stop;
   {
     std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-    steamvr_ipc_to_stop = vr_state_->steamvr_ipc;
-    vrcft_osc_to_stop = vr_state_->vrcft_osc;
+    vr_state_->stopping = true;
+    steamvr_ipc_to_stop = std::move(vr_state_->steamvr_ipc);
+    vrcft_osc_to_stop = std::move(vr_state_->vrcft_osc);
   }
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
@@ -1285,7 +1651,7 @@ void StreamingServiceDaemon::StopLocked() {
   }
 
   if (!pipe_to_unlink.empty()) {
-    (void)::unlink(pipe_to_unlink.c_str());
+    (void)common::SafeUnlinkSocketIfStale(pipe_to_unlink);
   }
   ReleaseInstanceLock();
 }
@@ -3270,20 +3636,52 @@ void StreamingServiceDaemon::HandleIncomingDesktopFrame(
   media::video::RawVideoSurface surface{};
   const char* storage_name = "BGRA";
   if (!frame.bgra_view.empty()) {
-    uint32_t default_stride = frame.width * 4U;
-    surface.storage = ResolveSurfaceStorageFromFourcc(frame.fourcc, frame.width, &default_stride,
-                                                      &storage_name);
-    surface.plane_data[0] = frame.bgra_view.data();
-    surface.stride[0] = (frame.stride > 0U) ? frame.stride : default_stride;
-    if (surface.storage == media::video::RawVideoSurface::Storage::kCpuP010) {
-      const size_t y_bytes = static_cast<size_t>(surface.stride[0]) * frame.height;
-      const size_t uv_bytes = static_cast<size_t>(surface.stride[0]) * ((frame.height + 1U) / 2U);
-      if (frame.bgra_view.size() >= y_bytes + uv_bytes) {
-        surface.plane_data[1] = frame.bgra_view.data() + y_bytes;
-        surface.stride[1] = surface.stride[0];
+    uint64_t bpp = 4ULL;
+    surface.storage = ResolveSurfaceStorageFromFourcc(frame.fourcc, &bpp, &storage_name);
+    uint32_t effective_stride = frame.stride;
+    if (effective_stride == 0U) {
+      const uint64_t def_stride = static_cast<uint64_t>(frame.width) * bpp;
+      if (def_stride > std::numeric_limits<uint32_t>::max()) {
+        return;
       }
+      effective_stride = static_cast<uint32_t>(def_stride);
+    }
+    uint64_t required_bytes = 0U;
+    if (!common::ComputeDesktopFrameLayout(frame.width, frame.height, effective_stride,
+                                           frame.fourcc, nullptr, &required_bytes) ||
+        frame.bgra_view.size() < required_bytes) {
+      const uint64_t err_n = frame_ipc_err_count_.fetch_add(1U, std::memory_order_relaxed);
+      if (err_n < 3U || (err_n % 60U) == 0U) {
+        OPENPICO_LOG_WARN(
+            "DesktopFrameIpc rejected invalid CPU frame bounds #{}: {}x{} stride={} fourcc=0x{:x} "
+            "bytes={} required={}",
+            err_n + 1U, frame.width, frame.height, effective_stride, frame.fourcc,
+            frame.bgra_view.size(), required_bytes);
+      }
+      return;
+    }
+    surface.plane_data[0] = frame.bgra_view.data();
+    surface.stride[0] = effective_stride;
+    if (surface.storage == media::video::RawVideoSurface::Storage::kCpuP010) {
+      const size_t y_bytes = static_cast<size_t>(effective_stride) * frame.height;
+      surface.plane_data[1] = frame.bgra_view.data() + y_bytes;
+      surface.stride[1] = effective_stride;
     }
   } else if (frame.IsDmaBuf()) {
+    uint64_t required_bytes = 0U;
+    if (!common::ComputeDesktopFrameLayout(frame.width, frame.height, frame.stride, frame.fourcc,
+                                           nullptr, &required_bytes) ||
+        frame.size_bytes < required_bytes || frame.size_bytes > common::kMaxShmPoolBytes) {
+      const uint64_t err_n = frame_ipc_err_count_.fetch_add(1U, std::memory_order_relaxed);
+      if (err_n < 3U || (err_n % 60U) == 0U) {
+        OPENPICO_LOG_WARN(
+            "DesktopFrameIpc rejected invalid DMA-BUF frame bounds #{}: {}x{} stride={} "
+            "fourcc=0x{:x} bytes={} required={}",
+            err_n + 1U, frame.width, frame.height, frame.stride, frame.fourcc, frame.size_bytes,
+            required_bytes);
+      }
+      return;
+    }
     storage_name = "DMABUF";
     surface.storage = media::video::RawVideoSurface::Storage::kDmaBufFd;
     surface.dma_buf_fd = frame.dmabuf_fd;  // Borrowed FD valid during SubmitVideoFrame
@@ -3306,34 +3704,44 @@ void StreamingServiceDaemon::HandleIncomingDesktopFrame(
   surface.width = frame.width;
   surface.height = frame.height;
 
-  constexpr uint64_t kMaxSafeTimestampMs =
-      static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1'000'000LL);
-  const int64_t ts_ms = (frame.timestamp_ms > 0U && frame.timestamp_ms <= kMaxSafeTimestampMs)
-                            ? static_cast<int64_t>(frame.timestamp_ms)
-                            : base::TimestampMs();
-  const int64_t ts_ns = ts_ms * 1'000'000LL;
+  const int64_t ts_ns = SafeUintMsToNs(frame.timestamp_ms);
   surface.timestamp_ns = ts_ns;
   surface.frame_index = static_cast<uint32_t>(frame.frame_index);
 
-  const std::string display_id_str = std::to_string(frame.display_id);
+  // Reuse thread-local extension objects & display ID buffer to avoid per-frame heap allocations.
+  struct DesktopHotScratch {
+    common::VideoFrameExtensionList extensions;
+    common::VideoFrameExtensionDisplayInfo* disp_ext = nullptr;
+    common::VideoFrameExtensionTimeStatics* time_ext = nullptr;
 
-  common::VideoFrameExtensionList extensions;
-  auto disp_ext = std::make_unique<common::VideoFrameExtensionDisplayInfo>();
-  disp_ext->display_id = display_id_str;
-  extensions.Set(std::move(disp_ext));
+    DesktopHotScratch() {
+      auto d = std::make_unique<common::VideoFrameExtensionDisplayInfo>();
+      d->display_id.reserve(24U);
+      disp_ext = d.get();
+      extensions.Set(std::move(d));
+      auto t = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+      time_ext = t.get();
+      extensions.Set(std::move(t));
+    }
+  };
+  thread_local DesktopHotScratch scratch;
 
-  auto time_ext = std::make_unique<common::VideoFrameExtensionTimeStatics>();
-  time_ext->capture_start_timestamp_ns = ts_ns;
-  time_ext->pose_generated_timestamp_ns = ts_ns;
-  extensions.Set(std::move(time_ext));
+  char id_buf[24];
+  const auto id_res = std::to_chars(id_buf, id_buf + sizeof(id_buf), frame.display_id);
+  const std::string_view display_id_view(
+      id_buf, (id_res.ec == std::errc{}) ? static_cast<size_t>(id_res.ptr - id_buf) : 0U);
+  scratch.disp_ext->display_id.assign(display_id_view.data(), display_id_view.size());
+  scratch.time_ext->capture_start_timestamp_ns = ts_ns;
+  scratch.time_ext->pose_generated_timestamp_ns = ts_ns;
 
-  const auto res = session_runtime_->SubmitVideoFrame(display_id_str, surface, extensions);
+  const auto res =
+      session_runtime_->SubmitVideoFrame(display_id_view, surface, scratch.extensions);
   if (!res.ok()) {
     const uint64_t err_n = frame_ipc_err_count_.fetch_add(1U, std::memory_order_relaxed);
     if (err_n < 3U || (err_n % 60U) == 0U) {
       OPENPICO_LOG_WARN(
           "DesktopFrameIpc SubmitVideoFrame error #{}: display={} {}x{} frame={} err={}",
-          err_n + 1U, display_id_str, frame.width, frame.height, frame.frame_index,
+          err_n + 1U, display_id_view, frame.width, frame.height, frame.frame_index,
           res.ToString());
     }
   }
@@ -3484,6 +3892,9 @@ common::Result StreamingServiceDaemon::EnsureSteamVrIpcStarted() {
   std::shared_ptr<vr::SteamVrIpcServer> ipc;
   {
     std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    if (vr_state_->stopping) {
+      return common::errors::service::kInitDriverClientFailed.ToResult();
+    }
     if (vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->IsRunning()) {
       return common::Result::Ok();
     }
@@ -3497,20 +3908,33 @@ common::Result StreamingServiceDaemon::EnsureSteamVrIpcStarted() {
     ipc->SetEyeFrameCallback(nullptr);
     return start_res;
   }
+  std::shared_ptr<vr::SteamVrIpcServer> redundant_ipc;
+  bool was_stopping = false;
+  std::string resolved_path;
   {
     std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-    if (vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->IsRunning()) {
-      // Another caller raced and started first.
-      ipc->SetClientHelloCallback(nullptr);
-      ipc->SetHapticCallback(nullptr);
-      ipc->SetEyeFrameCallback(nullptr);
-      ipc->Stop();
-      return common::Result::Ok();
+    if (vr_state_->stopping) {
+      was_stopping = true;
+      redundant_ipc = std::move(ipc);
+    } else if (vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->IsRunning()) {
+      // Another caller raced and started first; stop our loser outside vr_state_->mutex to
+      // guarantee zero AB-BA deadlock with SteamVrIpcServer::WorkerLoop callbacks.
+      redundant_ipc = std::move(ipc);
+    } else {
+      resolved_path = ipc->SocketPath();
+      vr_state_->resolved_steamvr_socket_path = resolved_path;
+      vr_state_->steamvr_ipc = std::move(ipc);
     }
-    vr_state_->resolved_steamvr_socket_path = ipc->SocketPath();
-    vr_state_->steamvr_ipc = std::move(ipc);
   }
-  OPENPICO_LOG_INFO("SteamVrIpcServer listening on '{}'", ResolvedSteamVrSocketPath());
+  if (redundant_ipc) {
+    redundant_ipc->SetClientHelloCallback(nullptr);
+    redundant_ipc->SetHapticCallback(nullptr);
+    redundant_ipc->SetEyeFrameCallback(nullptr);
+    redundant_ipc->Stop();
+    return was_stopping ? common::errors::service::kInitDriverClientFailed.ToResult()
+                        : common::Result::Ok();
+  }
+  OPENPICO_LOG_INFO("SteamVrIpcServer listening on '{}'", resolved_path);
   return common::Result::Ok();
 }
 
@@ -3625,6 +4049,9 @@ void StreamingServiceDaemon::ApplyVrConfigFromJson(std::string_view config_json)
   vr::VrcftOscConfig next_cfg = config_.vr_config.vrcft_osc_config;
   {
     std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    if (vr_state_->stopping) {
+      return;
+    }
     const bool currently_running = vr_state_->vrcft_osc && vr_state_->vrcft_osc->IsRunning();
     const bool target_enabled = want_vrcft.value_or(currently_running);
     if (vr_state_->vrcft_osc) {
@@ -3648,8 +4075,19 @@ void StreamingServiceDaemon::ApplyVrConfigFromJson(std::string_view config_json)
   if (should_start_new) {
     new_osc = std::make_shared<vr::VrcftOscServer>(next_cfg);
     if (new_osc->Start().ok()) {
-      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      vr_state_->vrcft_osc = std::move(new_osc);
+      std::shared_ptr<vr::VrcftOscServer> displaced_osc;
+      {
+        std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+        if (vr_state_->stopping) {
+          displaced_osc = std::move(new_osc);
+        } else {
+          displaced_osc = std::move(vr_state_->vrcft_osc);
+          vr_state_->vrcft_osc = std::move(new_osc);
+        }
+      }
+      if (displaced_osc) {
+        displaced_osc->Stop();
+      }
     } else {
       OPENPICO_LOG_WARN("Failed to reconfigure VrcftOscServer on port {}", next_cfg.target_port);
     }
@@ -3688,7 +4126,7 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
         protocol::ParseEventMessage<ps_rpc::pico_connect::GetSteamVRStateRequest>(event);
     ps_rpc::pico_connect::GetSteamVRStateResponse resp;
     if (parsed.has_value()) {
-      resp.set_request_id(parsed->request_id());
+      resp.set_request_id(SanitizeRequestId(parsed->request_id()));
     }
     common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
     resp.set_state(CurrentSteamVrState());
@@ -3702,57 +4140,80 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     if (!parsed.has_value()) {
       return true;
     }
+    const std::string safe_req_id = SanitizeRequestId(parsed->request_id());
+    if (parsed->width() < 0 || parsed->height() < 0 || parsed->frame_rate() < 0) {
+      vr::SteamVrDisplayConfig cur_cfg{};
+      {
+        std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+        cur_cfg = vr_state_->display_config;
+      }
+      ps_rpc::pico_connect::InitializeSteamVRDriverResponse resp;
+      resp.set_request_id(safe_req_id);
+      common::cvt::ToProto(common::errors::service::kInvalidParam.ToResult(),
+                           resp.mutable_result());
+      resp.set_width(static_cast<int32_t>(cur_cfg.render_eye_width));
+      resp.set_height(static_cast<int32_t>(cur_cfg.render_eye_height));
+      resp.set_frame_rate(static_cast<int32_t>(std::lround(cur_cfg.refresh_rate_hz)));
+      resp.set_half_frame_rate_flag(false);
+      send_reply(resp);
+      return true;
+    }
     const common::Result ipc_res = EnsureSteamVrIpcStarted();
     vr::SteamVrDisplayConfig cfg_to_send{};
     std::shared_ptr<vr::SteamVrIpcServer> ipc;
     ps_rpc::pico_connect::SteamVRState new_state = ps_rpc::pico_connect::kSteamVRStateUndef;
     bool state_changed = false;
+    bool ok_to_apply = ipc_res.ok();
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      if (parsed->width() > 0) {
-        vr_state_->display_config.render_eye_width =
-            std::clamp<uint32_t>(static_cast<uint32_t>(parsed->width()), 64U, 8192U);
-      }
-      if (parsed->height() > 0) {
-        vr_state_->display_config.render_eye_height =
-            std::clamp<uint32_t>(static_cast<uint32_t>(parsed->height()), 64U, 8192U);
-      }
-      if (parsed->frame_rate() > 0) {
-        vr_state_->base_frame_rate_hz =
-            static_cast<float>(NormalizeDesktopFps(parsed->frame_rate()));
-      }
-      vr_state_->half_frame_rate_flag = parsed->half_frame_rate_flag();
-      vr_state_->display_config.refresh_rate_hz = vr_state_->half_frame_rate_flag
-                                                      ? (vr_state_->base_frame_rate_hz * 0.5F)
-                                                      : vr_state_->base_frame_rate_hz;
-      if (parsed->has_hmd_device_info()) {
-        if (!parsed->hmd_device_info().device_name().empty()) {
-          CopyCStringTruncated(vr_state_->display_config.model_name,
-                               parsed->hmd_device_info().device_name());
+      if (vr_state_->stopping) {
+        ok_to_apply = false;
+      } else {
+        if (parsed->width() > 0) {
+          vr_state_->display_config.render_eye_width =
+              std::clamp<uint32_t>(static_cast<uint32_t>(parsed->width()), 64U, 8192U);
         }
-        if (!parsed->hmd_device_info().device_id().empty()) {
-          CopyCStringTruncated(vr_state_->display_config.serial_number,
-                               parsed->hmd_device_info().device_id());
+        if (parsed->height() > 0) {
+          vr_state_->display_config.render_eye_height =
+              std::clamp<uint32_t>(static_cast<uint32_t>(parsed->height()), 64U, 8192U);
         }
-      }
-      if (ipc_res.ok() &&
-          (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef ||
-           vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateInstalled)) {
-        vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateConnected;
-        state_changed = true;
+        if (parsed->frame_rate() > 0) {
+          vr_state_->base_frame_rate_hz =
+              static_cast<float>(NormalizeDesktopFps(parsed->frame_rate()));
+        }
+        vr_state_->half_frame_rate_flag = parsed->half_frame_rate_flag();
+        vr_state_->display_config.refresh_rate_hz = vr_state_->half_frame_rate_flag
+                                                        ? (vr_state_->base_frame_rate_hz * 0.5F)
+                                                        : vr_state_->base_frame_rate_hz;
+        if (parsed->has_hmd_device_info()) {
+          if (!parsed->hmd_device_info().device_name().empty()) {
+            CopyCStringTruncated(vr_state_->display_config.model_name,
+                                 parsed->hmd_device_info().device_name());
+          }
+          if (!parsed->hmd_device_info().device_id().empty()) {
+            CopyCStringTruncated(vr_state_->display_config.serial_number,
+                                 parsed->hmd_device_info().device_id());
+          }
+        }
+        if (ok_to_apply &&
+            (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef ||
+             vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateInstalled)) {
+          vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateConnected;
+          state_changed = true;
+        }
+        ipc = vr_state_->steamvr_ipc;
       }
       new_state = vr_state_->steamvr_state;
       cfg_to_send = vr_state_->display_config;
-      ipc = vr_state_->steamvr_ipc;
     }
-    if (ipc_res.ok() && ipc) {
+    if (ok_to_apply && ipc) {
       (void)ipc->BroadcastConfig(cfg_to_send);
     }
 
     ps_rpc::pico_connect::InitializeSteamVRDriverResponse resp;
-    resp.set_request_id(parsed->request_id());
-    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
-                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+    resp.set_request_id(safe_req_id);
+    common::cvt::ToProto(ok_to_apply ? common::Result::Ok()
+                                     : common::errors::service::kInitDriverClientFailed.ToResult(),
                          resp.mutable_result());
     resp.set_width(static_cast<int32_t>(cfg_to_send.render_eye_width));
     resp.set_height(static_cast<int32_t>(cfg_to_send.render_eye_height));
@@ -3774,35 +4235,40 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     const common::Result ipc_res = EnsureSteamVrIpcStarted();
     vr::SteamVrDisplayConfig cfg_to_send{};
     std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool ok_to_start = ipc_res.ok();
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      if (parsed->has_hmd_device_info()) {
-        if (!parsed->hmd_device_info().device_name().empty()) {
-          CopyCStringTruncated(vr_state_->display_config.model_name,
-                               parsed->hmd_device_info().device_name());
+      if (vr_state_->stopping) {
+        ok_to_start = false;
+      } else {
+        if (parsed->has_hmd_device_info()) {
+          if (!parsed->hmd_device_info().device_name().empty()) {
+            CopyCStringTruncated(vr_state_->display_config.model_name,
+                                 parsed->hmd_device_info().device_name());
+          }
+          if (!parsed->hmd_device_info().device_id().empty()) {
+            CopyCStringTruncated(vr_state_->display_config.serial_number,
+                                 parsed->hmd_device_info().device_id());
+          }
         }
-        if (!parsed->hmd_device_info().device_id().empty()) {
-          CopyCStringTruncated(vr_state_->display_config.serial_number,
-                               parsed->hmd_device_info().device_id());
+        if (ok_to_start) {
+          vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
         }
+        cfg_to_send = vr_state_->display_config;
+        ipc = vr_state_->steamvr_ipc;
       }
-      if (ipc_res.ok()) {
-        vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
-      }
-      cfg_to_send = vr_state_->display_config;
-      ipc = vr_state_->steamvr_ipc;
     }
-    if (ipc_res.ok() && ipc) {
+    if (ok_to_start && ipc) {
       (void)ipc->BroadcastConfig(cfg_to_send);
     }
 
     ps_rpc::pico_connect::StartSteamVRDriverResponse resp;
-    resp.set_request_id(parsed->request_id());
-    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
-                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+    resp.set_request_id(SanitizeRequestId(parsed->request_id()));
+    common::cvt::ToProto(ok_to_start ? common::Result::Ok()
+                                     : common::errors::service::kInitDriverClientFailed.ToResult(),
                          resp.mutable_result());
     send_reply(resp);
-    if (ipc_res.ok()) {
+    if (ok_to_start) {
       EmitSteamVrStateEvent(ps_rpc::pico_connect::kSteamVRStateStreaming, source_peer_id);
     }
     return true;
@@ -3834,7 +4300,7 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     }
 
     ps_rpc::pico_connect::StopSteamVRDriverResponse resp;
-    resp.set_request_id(parsed->request_id());
+    resp.set_request_id(SanitizeRequestId(parsed->request_id()));
     common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
     send_reply(resp);
     EmitSteamVrStateEvent(next_state, source_peer_id);
@@ -3848,17 +4314,22 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
       return true;
     }
     const common::Result ipc_res = EnsureSteamVrIpcStarted();
-    if (ipc_res.ok()) {
+    bool ok_to_start = ipc_res.ok();
+    if (ok_to_start) {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
+      if (vr_state_->stopping) {
+        ok_to_start = false;
+      } else {
+        vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
+      }
     }
     ps_rpc::pico_connect::StartSteamVRStreamingResponse resp;
-    resp.set_request_id(parsed->request_id());
-    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
-                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+    resp.set_request_id(SanitizeRequestId(parsed->request_id()));
+    common::cvt::ToProto(ok_to_start ? common::Result::Ok()
+                                     : common::errors::service::kInitDriverClientFailed.ToResult(),
                          resp.mutable_result());
     send_reply(resp);
-    if (ipc_res.ok()) {
+    if (ok_to_start) {
       EmitSteamVrStateEvent(ps_rpc::pico_connect::kSteamVRStateStreaming, source_peer_id);
     }
     return true;
@@ -3883,7 +4354,7 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
       vr_state_->steamvr_state = next_state;
     }
     ps_rpc::pico_connect::StopSteamVRStreamingResponse resp;
-    resp.set_request_id(parsed->request_id());
+    resp.set_request_id(SanitizeRequestId(parsed->request_id()));
     common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
     send_reply(resp);
     EmitSteamVrStateEvent(next_state, source_peer_id);
@@ -3914,7 +4385,7 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     bool state_changed = false;
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      if (install.found) {
+      if (!vr_state_->stopping && install.found) {
         vr_state_->steamvr_installed = true;
         if (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef) {
           vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateInstalled;
@@ -3925,7 +4396,7 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     }
 
     ps_rpc::pico_connect::LaunchSteamVRResponse resp;
-    resp.set_request_id(parsed->request_id());
+    resp.set_request_id(SanitizeRequestId(parsed->request_id()));
     common::cvt::ToProto(launch_res, resp.mutable_result());
     send_reply(resp);
     if (state_changed) {
@@ -3945,6 +4416,9 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
           protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeDriverFrameRateEvent>(event);
       if (!parsed.has_value()) return true;
       raw_fps = parsed->frame_rate();
+    }
+    if (raw_fps <= 0) {
+      return true;
     }
     const float norm_fps = static_cast<float>(NormalizeDesktopFps(raw_fps));
     vr::SteamVrDisplayConfig cfg_to_send{};
@@ -4027,26 +4501,30 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     }
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      for (const auto& adj : parsed->data_arr()) {
+      const int limit = std::min(parsed->data_arr_size(), static_cast<int>(kMaxPoseAdjustments));
+      for (int i = 0; i < limit; ++i) {
+        const auto& adj = parsed->data_arr(i);
         const PoseAdjustmentKey key{
             .device_type = common::cvt::FromProto(adj.device_type()),
             .side_type = adj.has_hand_side() ? common::cvt::FromProto(adj.hand_side())
                                              : common::SideType::kUndefined,
         };
         const PoseAdjustmentOffset offset{
-            .x = std::isfinite(adj.x()) ? adj.x() : 0.0,
-            .y = std::isfinite(adj.y()) ? adj.y() : 0.0,
-            .z = std::isfinite(adj.z()) ? adj.z() : 0.0,
-            .pitch = std::isfinite(adj.pitch()) ? adj.pitch() : 0.0,
-            .yaw = std::isfinite(adj.yaw()) ? adj.yaw() : 0.0,
-            .roll = std::isfinite(adj.roll()) ? adj.roll() : 0.0,
+            .x = SanitizeClampedDouble(adj.x(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .y = SanitizeClampedDouble(adj.y(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .z = SanitizeClampedDouble(adj.z(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .pitch =
+                SanitizeClampedDouble(adj.pitch(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
+            .yaw = SanitizeClampedDouble(adj.yaw(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
+            .roll =
+                SanitizeClampedDouble(adj.roll(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
         };
         auto it = std::find_if(vr_state_->pose_adjustments.begin(),
                                vr_state_->pose_adjustments.end(),
                                [&](const auto& entry) { return entry.first == key; });
         if (it != vr_state_->pose_adjustments.end()) {
           it->second = offset;
-        } else {
+        } else if (vr_state_->pose_adjustments.size() < kMaxPoseAdjustments) {
           vr_state_->pose_adjustments.emplace_back(key, offset);
         }
       }
@@ -4063,14 +4541,23 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     }
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      for (const auto& adj : parsed->data_arr()) {
+      const int limit = std::min(parsed->data_arr_size(), static_cast<int>(kMaxTrackerAdjustments));
+      for (int i = 0; i < limit; ++i) {
+        const auto& adj = parsed->data_arr(i);
+        auto it = vr_state_->tracker_adjustments.find(adj.tracker_id());
+        if (it == vr_state_->tracker_adjustments.end() &&
+            vr_state_->tracker_adjustments.size() >= kMaxTrackerAdjustments) {
+          continue;
+        }
         vr_state_->tracker_adjustments[adj.tracker_id()] = PoseAdjustmentOffset{
-            .x = std::isfinite(adj.x()) ? adj.x() : 0.0,
-            .y = std::isfinite(adj.y()) ? adj.y() : 0.0,
-            .z = std::isfinite(adj.z()) ? adj.z() : 0.0,
-            .pitch = std::isfinite(adj.pitch()) ? adj.pitch() : 0.0,
-            .yaw = std::isfinite(adj.yaw()) ? adj.yaw() : 0.0,
-            .roll = std::isfinite(adj.roll()) ? adj.roll() : 0.0,
+            .x = SanitizeClampedDouble(adj.x(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .y = SanitizeClampedDouble(adj.y(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .z = SanitizeClampedDouble(adj.z(), -kMaxAdjustmentMeters, kMaxAdjustmentMeters),
+            .pitch =
+                SanitizeClampedDouble(adj.pitch(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
+            .yaw = SanitizeClampedDouble(adj.yaw(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
+            .roll =
+                SanitizeClampedDouble(adj.roll(), -kMaxAdjustmentRadians, kMaxAdjustmentRadians),
         };
       }
     }
@@ -4086,7 +4573,14 @@ bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source
     }
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      for (const auto& entry : parsed->config()) {
+      const int limit = std::min(parsed->config_size(), static_cast<int>(kMaxBodyTrackerEntries));
+      for (int i = 0; i < limit; ++i) {
+        const auto& entry = parsed->config(i);
+        auto it = vr_state_->body_tracker_config.find(entry.joint_type());
+        if (it == vr_state_->body_tracker_config.end() &&
+            vr_state_->body_tracker_config.size() >= kMaxBodyTrackerEntries) {
+          continue;
+        }
         vr_state_->body_tracker_config[entry.joint_type()] = entry.enable_flag();
       }
     }
@@ -4131,124 +4625,165 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     const bool flags_ok = (p.location_flags() == 0ULL) ||
                           ((p.location_flags() & vr::kJointPoseValidMask) ==
                            vr::kJointPoseValidMask);
-    vr::Vec3 pos{SanitizeFiniteFloat(p.position().x()), SanitizeFiniteFloat(p.position().y()),
-                 SanitizeFiniteFloat(p.position().z())};
-    vr::Quaternion rot = vr::NormalizeOrIdentity(
-        {SanitizeFiniteFloat(p.rotation().x()), SanitizeFiniteFloat(p.rotation().y()),
-         SanitizeFiniteFloat(p.rotation().z()), SanitizeFiniteFloat(p.rotation().w(), 1.0F)});
-    if (adj != nullptr) {
+    const float raw_px = p.position().x();
+    const float raw_py = p.position().y();
+    const float raw_pz = p.position().z();
+    const float raw_qx = p.rotation().x();
+    const float raw_qy = p.rotation().y();
+    const float raw_qz = p.rotation().z();
+    const float raw_qw = p.rotation().w();
+    const bool raw_pos_ok = IsValidPoseVec3(raw_px, raw_py, raw_pz);
+    const bool raw_rot_ok =
+        !p.has_rotation() || IsValidQuat(raw_qx, raw_qy, raw_qz, raw_qw);
+
+    vr::Vec3 pos = raw_pos_ok ? vr::Vec3{raw_px, raw_py, raw_pz} : vr::Vec3{0.0F, 0.0F, 0.0F};
+    vr::Quaternion rot =
+        (p.has_rotation() && raw_rot_ok)
+            ? vr::NormalizeOrIdentity({raw_qx, raw_qy, raw_qz, raw_qw})
+            : vr::Quaternion{0.0F, 0.0F, 0.0F, 1.0F};
+    if (raw_pos_ok && raw_rot_ok && adj != nullptr) {
       const vr::Vec3 delta = RotateVecByQuat(
           rot, {static_cast<float>(adj->x), static_cast<float>(adj->y),
                 static_cast<float>(adj->z)});
       pos = pos + delta;
       rot = MultiplyQuat(rot, EulerPitchYawRollToQuat(adj->pitch, adj->yaw, adj->roll));
     }
-    out.pos[0] = pos.x;
-    out.pos[1] = pos.y;
-    out.pos[2] = pos.z;
-    out.rot[0] = rot.x;
-    out.rot[1] = rot.y;
-    out.rot[2] = rot.z;
-    out.rot[3] = rot.w;
+    const bool final_ok = IsValidPoseVec3(pos.x, pos.y, pos.z) &&
+                          IsValidQuat(rot.x, rot.y, rot.z, rot.w);
+    if (final_ok) {
+      out.pos[0] = pos.x;
+      out.pos[1] = pos.y;
+      out.pos[2] = pos.z;
+      out.rot[0] = rot.x;
+      out.rot[1] = rot.y;
+      out.rot[2] = rot.z;
+      out.rot[3] = rot.w;
+    } else {
+      out.pos[0] = 0.0F;
+      out.pos[1] = 0.0F;
+      out.pos[2] = 0.0F;
+      out.rot[0] = 0.0F;
+      out.rot[1] = 0.0F;
+      out.rot[2] = 0.0F;
+      out.rot[3] = 1.0F;
+    }
     if (p.has_linear() && p.linear().has_velocity()) {
-      out.lin_vel[0] = SanitizeFiniteFloat(p.linear().velocity().x());
-      out.lin_vel[1] = SanitizeFiniteFloat(p.linear().velocity().y());
-      out.lin_vel[2] = SanitizeFiniteFloat(p.linear().velocity().z());
+      out.lin_vel[0] = SanitizeClampedFloat(p.linear().velocity().x(), -kMaxVelValue, kMaxVelValue);
+      out.lin_vel[1] = SanitizeClampedFloat(p.linear().velocity().y(), -kMaxVelValue, kMaxVelValue);
+      out.lin_vel[2] = SanitizeClampedFloat(p.linear().velocity().z(), -kMaxVelValue, kMaxVelValue);
     }
     if (p.has_angular() && p.angular().has_velocity()) {
-      out.ang_vel[0] = SanitizeFiniteFloat(p.angular().velocity().x());
-      out.ang_vel[1] = SanitizeFiniteFloat(p.angular().velocity().y());
-      out.ang_vel[2] = SanitizeFiniteFloat(p.angular().velocity().z());
+      out.ang_vel[0] =
+          SanitizeClampedFloat(p.angular().velocity().x(), -kMaxVelValue, kMaxVelValue);
+      out.ang_vel[1] =
+          SanitizeClampedFloat(p.angular().velocity().y(), -kMaxVelValue, kMaxVelValue);
+      out.ang_vel[2] =
+          SanitizeClampedFloat(p.angular().velocity().z(), -kMaxVelValue, kMaxVelValue);
     }
-    out.pose_valid = (p.active() && flags_ok) ? 1U : 0U;
+    out.pose_valid = (p.active() && flags_ok && raw_pos_ok && raw_rot_ok && final_ok) ? 1U : 0U;
     return out;
   };
 
   if (type == "DevicePoseEvent" || type == "ViewLocationsEvent") {
-    google::protobuf::RepeatedPtrField<ps_rpc::DevicePose> poses;
-    int64_t ts_ns = 0;
+    auto apply_poses = [&](const google::protobuf::RepeatedPtrField<ps_rpc::DevicePose>& poses,
+                           int64_t ts_ns) {
+      vr::SteamVrTrackingSnapshot snap{};
+      std::shared_ptr<vr::SteamVrIpcServer> ipc;
+      bool updated = false;
+      {
+        std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+        bool saw_head = false;
+        bool saw_left_view = false;
+        bool saw_right_view = false;
+        vr::SteamVrPoseSample left_view{};
+        vr::SteamVrPoseSample right_view{};
+        const int pose_limit = std::min(poses.size(), kMaxPosesPerEvent);
+        for (int i = 0; i < pose_limit; ++i) {
+          const auto& p = poses.Get(i);
+          const common::DeviceType dev = common::cvt::FromProto(p.device_type());
+          const common::SideType side = p.has_hand_side() ? common::cvt::FromProto(p.hand_side())
+                                                          : common::SideType::kUndefined;
+          const PoseAdjustmentOffset* adj = find_adjustment_locked(dev, side);
+          const vr::SteamVrPoseSample sample = convert_device_pose(p, adj);
+          if (ts_ns <= 0 && p.timestamp_ns() > 0) {
+            ts_ns = p.timestamp_ns();
+          }
+          if (dev == common::DeviceType::kHead || dev == common::DeviceType::kHeadBackup) {
+            vr_state_->tracking_snapshot.hmd = sample;
+            saw_head = true;
+            updated = true;
+          } else if (dev == common::DeviceType::kHandController) {
+            if (side == common::SideType::kLeft) {
+              vr_state_->tracking_snapshot.left_controller.pose = sample;
+              vr_state_->tracking_snapshot.left_controller.is_hand_emulated = 0U;
+              updated = true;
+            } else if (side == common::SideType::kRight) {
+              vr_state_->tracking_snapshot.right_controller.pose = sample;
+              vr_state_->tracking_snapshot.right_controller.is_hand_emulated = 0U;
+              updated = true;
+            }
+          } else if (dev == common::DeviceType::kView) {
+            if (side == common::SideType::kLeft) {
+              left_view = sample;
+              saw_left_view = true;
+            } else if (side == common::SideType::kRight) {
+              right_view = sample;
+              saw_right_view = true;
+            } else if (!saw_head) {
+              vr_state_->tracking_snapshot.hmd = sample;
+              updated = true;
+            }
+          }
+        }
+        if (!saw_head && (saw_left_view || saw_right_view)) {
+          if (saw_left_view && saw_right_view) {
+            if (left_view.pose_valid != 0U && right_view.pose_valid != 0U) {
+              vr::SteamVrPoseSample mid = left_view;
+              mid.pos[0] = 0.5F * (left_view.pos[0] + right_view.pos[0]);
+              mid.pos[1] = 0.5F * (left_view.pos[1] + right_view.pos[1]);
+              mid.pos[2] = 0.5F * (left_view.pos[2] + right_view.pos[2]);
+              mid.connected = 1U;
+              mid.pose_valid = 1U;
+              vr_state_->tracking_snapshot.hmd = mid;
+            } else if (left_view.pose_valid != 0U) {
+              vr_state_->tracking_snapshot.hmd = left_view;
+            } else if (right_view.pose_valid != 0U) {
+              vr_state_->tracking_snapshot.hmd = right_view;
+            } else {
+              vr::SteamVrPoseSample invalid_mid{};
+              invalid_mid.connected =
+                  (left_view.connected != 0U || right_view.connected != 0U) ? 1U : 0U;
+              invalid_mid.pose_valid = 0U;
+              vr_state_->tracking_snapshot.hmd = invalid_mid;
+            }
+          } else {
+            vr_state_->tracking_snapshot.hmd = saw_left_view ? left_view : right_view;
+          }
+          updated = true;
+        }
+        if (updated) {
+          vr_state_->tracking_snapshot.timestamp_ns =
+              (ts_ns > 0) ? ts_ns : (base::TimestampMs() * 1'000'000LL);
+          ++vr_state_->tracking_snapshot.sequence;
+          snap = vr_state_->tracking_snapshot;
+          ipc = vr_state_->steamvr_ipc;
+        }
+      }
+      if (updated && ipc) {
+        (void)ipc->BroadcastTracking(snap);
+      }
+    };
+
     if (type == "DevicePoseEvent") {
       auto parsed = protocol::ParseEventMessage<ps_rpc::DevicePoseEvent>(event);
-      if (!parsed.has_value()) return true;
-      poses = parsed->pose_arr();
-      ts_ns = parsed->timestamp_ns();
+      if (parsed.has_value()) {
+        apply_poses(parsed->pose_arr(), parsed->timestamp_ns());
+      }
     } else {
       auto parsed = protocol::ParseEventMessage<ps_rpc::ViewLocationsEvent>(event);
-      if (!parsed.has_value()) return true;
-      poses = parsed->pose_arr();
-      ts_ns = parsed->timestamp_ns();
-    }
-
-    vr::SteamVrTrackingSnapshot snap{};
-    std::shared_ptr<vr::SteamVrIpcServer> ipc;
-    bool updated = false;
-    {
-      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      bool saw_head = false;
-      bool saw_left_view = false;
-      bool saw_right_view = false;
-      vr::SteamVrPoseSample left_view{};
-      vr::SteamVrPoseSample right_view{};
-      for (const auto& p : poses) {
-        const common::DeviceType dev = common::cvt::FromProto(p.device_type());
-        const common::SideType side = p.has_hand_side() ? common::cvt::FromProto(p.hand_side())
-                                                        : common::SideType::kUndefined;
-        const PoseAdjustmentOffset* adj = find_adjustment_locked(dev, side);
-        const vr::SteamVrPoseSample sample = convert_device_pose(p, adj);
-        if (ts_ns <= 0 && p.timestamp_ns() > 0) {
-          ts_ns = p.timestamp_ns();
-        }
-        if (dev == common::DeviceType::kHead || dev == common::DeviceType::kHeadBackup) {
-          vr_state_->tracking_snapshot.hmd = sample;
-          saw_head = true;
-          updated = true;
-        } else if (dev == common::DeviceType::kHandController) {
-          if (side == common::SideType::kLeft) {
-            vr_state_->tracking_snapshot.left_controller.pose = sample;
-            vr_state_->tracking_snapshot.left_controller.is_hand_emulated = 0U;
-            updated = true;
-          } else if (side == common::SideType::kRight) {
-            vr_state_->tracking_snapshot.right_controller.pose = sample;
-            vr_state_->tracking_snapshot.right_controller.is_hand_emulated = 0U;
-            updated = true;
-          }
-        } else if (dev == common::DeviceType::kView) {
-          if (side == common::SideType::kLeft) {
-            left_view = sample;
-            saw_left_view = true;
-          } else if (side == common::SideType::kRight) {
-            right_view = sample;
-            saw_right_view = true;
-          } else if (!saw_head) {
-            vr_state_->tracking_snapshot.hmd = sample;
-            updated = true;
-          }
-        }
+      if (parsed.has_value()) {
+        apply_poses(parsed->pose_arr(), parsed->timestamp_ns());
       }
-      if (!saw_head && (saw_left_view || saw_right_view)) {
-        if (saw_left_view && saw_right_view) {
-          vr::SteamVrPoseSample mid = left_view;
-          mid.pos[0] = 0.5F * (left_view.pos[0] + right_view.pos[0]);
-          mid.pos[1] = 0.5F * (left_view.pos[1] + right_view.pos[1]);
-          mid.pos[2] = 0.5F * (left_view.pos[2] + right_view.pos[2]);
-          mid.connected = (left_view.connected != 0U || right_view.connected != 0U) ? 1U : 0U;
-          mid.pose_valid = (left_view.pose_valid != 0U || right_view.pose_valid != 0U) ? 1U : 0U;
-          vr_state_->tracking_snapshot.hmd = mid;
-        } else {
-          vr_state_->tracking_snapshot.hmd = saw_left_view ? left_view : right_view;
-        }
-        updated = true;
-      }
-      if (updated) {
-        vr_state_->tracking_snapshot.timestamp_ns =
-            (ts_ns > 0) ? ts_ns : (base::TimestampMs() * 1'000'000LL);
-        ++vr_state_->tracking_snapshot.sequence;
-        snap = vr_state_->tracking_snapshot;
-        ipc = vr_state_->steamvr_ipc;
-      }
-    }
-    if (updated && ipc) {
-      (void)ipc->BroadcastTracking(snap);
     }
     return true;
   }
@@ -4275,14 +4810,12 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
                                               : vr_state_->tracking_snapshot.right_controller;
       ctrl.pose.connected = parsed->active() ? 1U : 0U;
       ctrl.buttons_mask = parsed->state();
-      ctrl.trigger_value = std::clamp(SanitizeFiniteFloat(parsed->trigger_value()), 0.0F, 1.0F);
-      ctrl.grip_value = std::clamp(SanitizeFiniteFloat(parsed->grip_value()), 0.0F, 1.0F);
-      ctrl.joystick_x = std::clamp(SanitizeFiniteFloat(parsed->joystick_x()), -1.0F, 1.0F);
-      ctrl.joystick_y = std::clamp(SanitizeFiniteFloat(parsed->joystick_y()), -1.0F, 1.0F);
+      ctrl.trigger_value = SanitizeUnitFloat(parsed->trigger_value());
+      ctrl.grip_value = SanitizeUnitFloat(parsed->grip_value());
+      ctrl.joystick_x = SanitizeClampedFloat(parsed->joystick_x(), -1.0F, 1.0F);
+      ctrl.joystick_y = SanitizeClampedFloat(parsed->joystick_y(), -1.0F, 1.0F);
       ctrl.is_hand_emulated = 0U;
-      vr_state_->tracking_snapshot.timestamp_ns =
-          (parsed->timestamp_ms() > 0) ? (parsed->timestamp_ms() * 1'000'000LL)
-                                       : (base::TimestampMs() * 1'000'000LL);
+      vr_state_->tracking_snapshot.timestamp_ns = SafeMsToNs(parsed->timestamp_ms());
       ++vr_state_->tracking_snapshot.sequence;
       snap = vr_state_->tracking_snapshot;
       ipc = vr_state_->steamvr_ipc;
@@ -4303,7 +4836,9 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     bool updated = false;
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      for (const auto& cs : parsed->states()) {
+      const int limit = std::min(parsed->states_size(), kMaxControllerStatesPerEvent);
+      for (int i = 0; i < limit; ++i) {
+        const auto& cs = parsed->states(i);
         const common::SideType side = common::cvt::FromProto(cs.side_type());
         if (side == common::SideType::kLeft || side == common::SideType::kRight) {
           vr::SteamVrControllerSample& ctrl = (side == common::SideType::kLeft)
@@ -4332,17 +4867,21 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     if (!parsed.has_value()) {
       return true;
     }
+    const ps_rpc::HandJointLocationsEvent sanitized = SanitizeHandJointLocationsEvent(*parsed);
+    if (sanitized.hand_joints_size() == 0) {
+      return true;
+    }
     vr::SteamVrTrackingSnapshot snap{};
     std::shared_ptr<vr::SteamVrIpcServer> ipc;
     bool publish = false;
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
       if (vr_state_->hand_interactive_enabled) {
-        const vr::HandEmulationPair pair = vr_state_->hand_gesture_engine.ProcessEvent(*parsed);
+        const vr::HandEmulationPair pair = vr_state_->hand_gesture_engine.ProcessEvent(sanitized);
         bool saw_left = false;
         bool saw_right = false;
         int64_t ts_ns = 0;
-        for (const auto& h : parsed->hand_joints()) {
+        for (const auto& h : sanitized.hand_joints()) {
           const common::SideType s = common::cvt::FromProto(h.side_type());
           if (s == common::SideType::kLeft) saw_left = true;
           if (s == common::SideType::kRight) saw_right = true;
@@ -4377,6 +4916,7 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     if (!parsed.has_value()) {
       return true;
     }
+    const ps_rpc::EyeTrackingDataEvent sanitized = SanitizeEyeTrackingDataEvent(*parsed);
     vr::SteamVrTrackingSnapshot snap{};
     std::shared_ptr<vr::SteamVrIpcServer> ipc;
     std::shared_ptr<vr::VrcftOscServer> osc;
@@ -4387,12 +4927,14 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
       first_eye = !vr_state_->has_latest_eye;
-      eye_state = vr_state_->eye_tracking_processor.Process(*parsed);
+      eye_state = vr_state_->eye_tracking_processor.Process(sanitized);
       vr_state_->latest_eye_state = eye_state;
       vr_state_->has_latest_eye = eye_state.valid;
       vr_state_->tracking_snapshot.eye_gaze_valid = eye_state.valid ? 1U : 0U;
-      vr_state_->tracking_snapshot.eye_gaze_x = SanitizeFiniteFloat(eye_state.foveation_x);
-      vr_state_->tracking_snapshot.eye_gaze_y = SanitizeFiniteFloat(eye_state.foveation_y);
+      vr_state_->tracking_snapshot.eye_gaze_x =
+          SanitizeClampedFloat(eye_state.foveation_x, -1.0F, 1.0F);
+      vr_state_->tracking_snapshot.eye_gaze_y =
+          SanitizeClampedFloat(eye_state.foveation_y, -1.0F, 1.0F);
       vr_state_->tracking_snapshot.timestamp_ns =
           (eye_state.timestamp_ns > 0) ? eye_state.timestamp_ns
                                        : (base::TimestampMs() * 1'000'000LL);
@@ -4420,6 +4962,7 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     if (!parsed.has_value()) {
       return true;
     }
+    const ps_rpc::FacialSimulationDataEvent sanitized = SanitizeFacialSimulationDataEvent(*parsed);
     std::shared_ptr<vr::VrcftOscServer> osc;
     vr::EyeTrackingState eye_copy{};
     bool has_eye = false;
@@ -4427,7 +4970,7 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
       first_face = !vr_state_->has_latest_face;
-      vr_state_->latest_face_event = *parsed;
+      vr_state_->latest_face_event = sanitized;
       vr_state_->has_latest_face = true;
       osc = vr_state_->vrcft_osc;
       has_eye = vr_state_->has_latest_eye;
@@ -4436,7 +4979,7 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
       }
     }
     if (osc && osc->IsRunning()) {
-      (void)osc->Update(&(*parsed), has_eye ? &eye_copy : nullptr,
+      (void)osc->Update(&sanitized, has_eye ? &eye_copy : nullptr,
                         std::chrono::steady_clock::now(), /*force_flush=*/first_face);
     }
     return true;
@@ -4455,9 +4998,13 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     bool updated = false;
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
-      for (const auto& fi : parsed->fov_infos()) {
+      const int limit = std::min(parsed->fov_infos_size(), kMaxFovInfosPerEvent);
+      for (int i = 0; i < limit; ++i) {
+        const auto& fi = parsed->fov_infos(i);
         if (!std::isfinite(fi.left()) || !std::isfinite(fi.right()) || !std::isfinite(fi.up()) ||
-            !std::isfinite(fi.down())) {
+            !std::isfinite(fi.down()) || std::fabs(fi.left()) > kMaxFovMagnitude ||
+            std::fabs(fi.right()) > kMaxFovMagnitude || std::fabs(fi.up()) > kMaxFovMagnitude ||
+            std::fabs(fi.down()) > kMaxFovMagnitude) {
           continue;
         }
         const vr::SteamVrEyeFov fov{fi.left(), fi.right(), fi.up(), fi.down()};
@@ -4524,10 +5071,13 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
     {
       std::lock_guard<std::mutex> vlock(vr_state_->mutex);
       uint8_t count = 0U;
-      for (const auto& loc : parsed->tracker_locations()) {
+      const int limit =
+          std::min(parsed->tracker_locations_size(), kMaxTrackerLocationsPerEvent);
+      for (int i = 0; i < limit; ++i) {
         if (count >= vr::kMaxSteamVrTrackers) {
           break;
         }
+        const auto& loc = parsed->tracker_locations(i);
         auto cfg_it = vr_state_->body_tracker_config.find(static_cast<int32_t>(loc.tracker_id()));
         if (cfg_it != vr_state_->body_tracker_config.end() && !cfg_it->second) {
           continue;
@@ -4539,29 +5089,51 @@ bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage
         const bool flags_ok = (loc.location_flags() == 0ULL) ||
                               ((loc.location_flags() & vr::kJointPoseValidMask) ==
                                vr::kJointPoseValidMask);
-        dst.pose.pose_valid = flags_ok ? 1U : 0U;
-        vr::Vec3 pos{SanitizeFiniteFloat(loc.pose().position().x()),
-                     SanitizeFiniteFloat(loc.pose().position().y()),
-                     SanitizeFiniteFloat(loc.pose().position().z())};
-        vr::Quaternion rot = vr::NormalizeOrIdentity(
-            {SanitizeFiniteFloat(loc.pose().orientation().x()),
-             SanitizeFiniteFloat(loc.pose().orientation().y()),
-             SanitizeFiniteFloat(loc.pose().orientation().z()),
-             SanitizeFiniteFloat(loc.pose().orientation().w(), 1.0F)});
-        if (auto adj_it = vr_state_->tracker_adjustments.find(loc.tracker_id());
-            adj_it != vr_state_->tracker_adjustments.end()) {
-          const auto& adj = adj_it->second;
-          pos = pos + RotateVecByQuat(rot, {static_cast<float>(adj.x), static_cast<float>(adj.y),
-                                            static_cast<float>(adj.z)});
-          rot = MultiplyQuat(rot, EulerPitchYawRollToQuat(adj.pitch, adj.yaw, adj.roll));
+        const float raw_px = loc.pose().position().x();
+        const float raw_py = loc.pose().position().y();
+        const float raw_pz = loc.pose().position().z();
+        const float raw_qx = loc.pose().orientation().x();
+        const float raw_qy = loc.pose().orientation().y();
+        const float raw_qz = loc.pose().orientation().z();
+        const float raw_qw = loc.pose().orientation().w();
+        const bool raw_pos_ok = IsValidPoseVec3(raw_px, raw_py, raw_pz);
+        const bool raw_rot_ok =
+            !loc.pose().has_orientation() || IsValidQuat(raw_qx, raw_qy, raw_qz, raw_qw);
+
+        vr::Vec3 pos = raw_pos_ok ? vr::Vec3{raw_px, raw_py, raw_pz} : vr::Vec3{0.0F, 0.0F, 0.0F};
+        vr::Quaternion rot =
+            (loc.pose().has_orientation() && raw_rot_ok)
+                ? vr::NormalizeOrIdentity({raw_qx, raw_qy, raw_qz, raw_qw})
+                : vr::Quaternion{0.0F, 0.0F, 0.0F, 1.0F};
+        if (raw_pos_ok && raw_rot_ok) {
+          if (auto adj_it = vr_state_->tracker_adjustments.find(loc.tracker_id());
+              adj_it != vr_state_->tracker_adjustments.end()) {
+            const auto& adj = adj_it->second;
+            pos = pos + RotateVecByQuat(rot, {static_cast<float>(adj.x), static_cast<float>(adj.y),
+                                              static_cast<float>(adj.z)});
+            rot = MultiplyQuat(rot, EulerPitchYawRollToQuat(adj.pitch, adj.yaw, adj.roll));
+          }
         }
-        dst.pose.pos[0] = pos.x;
-        dst.pose.pos[1] = pos.y;
-        dst.pose.pos[2] = pos.z;
-        dst.pose.rot[0] = rot.x;
-        dst.pose.rot[1] = rot.y;
-        dst.pose.rot[2] = rot.z;
-        dst.pose.rot[3] = rot.w;
+        const bool final_ok = IsValidPoseVec3(pos.x, pos.y, pos.z) &&
+                              IsValidQuat(rot.x, rot.y, rot.z, rot.w);
+        dst.pose.pose_valid = (flags_ok && raw_pos_ok && raw_rot_ok && final_ok) ? 1U : 0U;
+        if (final_ok) {
+          dst.pose.pos[0] = pos.x;
+          dst.pose.pos[1] = pos.y;
+          dst.pose.pos[2] = pos.z;
+          dst.pose.rot[0] = rot.x;
+          dst.pose.rot[1] = rot.y;
+          dst.pose.rot[2] = rot.z;
+          dst.pose.rot[3] = rot.w;
+        } else {
+          dst.pose.pos[0] = 0.0F;
+          dst.pose.pos[1] = 0.0F;
+          dst.pose.pos[2] = 0.0F;
+          dst.pose.rot[0] = 0.0F;
+          dst.pose.rot[1] = 0.0F;
+          dst.pose.rot[2] = 0.0F;
+          dst.pose.rot[3] = 1.0F;
+        }
         ++count;
       }
       vr_state_->tracking_snapshot.tracker_count = count;
@@ -4676,6 +5248,17 @@ void StreamingServiceDaemon::HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&&
   media::video::RawVideoSurface surface{};
   const char* storage_name = "BGRA";
   if (frame.desc.is_dmabuf != 0U && frame.fd.Valid()) {
+    uint64_t required_bytes = 0U;
+    if (!common::ComputeDesktopFrameLayout(frame.desc.width, frame.desc.height, frame.desc.stride,
+                                           frame.desc.format, nullptr, &required_bytes) ||
+        frame.desc.size_bytes < required_bytes ||
+        frame.desc.size_bytes > common::kMaxShmPoolBytes) {
+      ack.status = common::errors::service::kInvalidParam.Code();
+      if (ipc) {
+        (void)ipc->BroadcastFrameAck(ack);
+      }
+      return;
+    }
     storage_name = "DMABUF";
     surface.storage = media::video::RawVideoSurface::Storage::kDmaBufFd;
     surface.dma_buf_fd = frame.fd.Get();
@@ -4683,20 +5266,37 @@ void StreamingServiceDaemon::HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&&
     surface.drm_fourcc = frame.desc.format;
     surface.stride[0] = frame.desc.stride;
   } else if (!frame.cpu_pixels.empty()) {
-    uint32_t default_stride = frame.desc.width * 4U;
-    surface.storage = ResolveSurfaceStorageFromFourcc(frame.desc.format, frame.desc.width,
-                                                      &default_stride, &storage_name);
+    uint64_t bpp = 4ULL;
+    surface.storage = ResolveSurfaceStorageFromFourcc(frame.desc.format, &bpp, &storage_name);
+    uint32_t effective_stride = frame.desc.stride;
+    if (effective_stride == 0U) {
+      const uint64_t def_stride = static_cast<uint64_t>(frame.desc.width) * bpp;
+      if (def_stride > std::numeric_limits<uint32_t>::max()) {
+        ack.status = common::errors::service::kInvalidParam.Code();
+        if (ipc) {
+          (void)ipc->BroadcastFrameAck(ack);
+        }
+        return;
+      }
+      effective_stride = static_cast<uint32_t>(def_stride);
+    }
+    uint64_t required_bytes = 0U;
+    if (!common::ComputeDesktopFrameLayout(frame.desc.width, frame.desc.height, effective_stride,
+                                           frame.desc.format, nullptr, &required_bytes) ||
+        frame.cpu_pixels.size() < required_bytes) {
+      ack.status = common::errors::service::kInvalidParam.Code();
+      if (ipc) {
+        (void)ipc->BroadcastFrameAck(ack);
+      }
+      return;
+    }
     surface.plane_data[0] = frame.cpu_pixels.data();
-    surface.stride[0] = (frame.desc.stride > 0U) ? frame.desc.stride : default_stride;
+    surface.stride[0] = effective_stride;
     surface.drm_fourcc = frame.desc.format;
     if (surface.storage == media::video::RawVideoSurface::Storage::kCpuP010) {
-      const size_t y_bytes = static_cast<size_t>(surface.stride[0]) * frame.desc.height;
-      const size_t uv_bytes =
-          static_cast<size_t>(surface.stride[0]) * ((frame.desc.height + 1U) / 2U);
-      if (frame.cpu_pixels.size() >= y_bytes + uv_bytes) {
-        surface.plane_data[1] = frame.cpu_pixels.data() + y_bytes;
-        surface.stride[1] = surface.stride[0];
-      }
+      const size_t y_bytes = static_cast<size_t>(effective_stride) * frame.desc.height;
+      surface.plane_data[1] = frame.cpu_pixels.data() + y_bytes;
+      surface.stride[1] = effective_stride;
     }
   } else {
     ack.status = common::errors::service::kInvalidParam.Code();
@@ -4711,27 +5311,65 @@ void StreamingServiceDaemon::HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&&
   surface.timestamp_ns = ack.predicted_display_time_ns;
   surface.frame_index = frame.desc.frame_index;
 
-  common::VideoFrameExtensionList extensions;
-  auto layer_ext = std::make_unique<common::VideoFrameExtensionLayerInfo>();
-  layer_ext->layer_index = (frame.desc.eye == 1U) ? 1 : 0;
-  layer_ext->pose.position = {frame.desc.pose.pos[0], frame.desc.pose.pos[1],
-                              frame.desc.pose.pos[2]};
-  layer_ext->pose.orientation = {frame.desc.pose.rot[0], frame.desc.pose.rot[1],
-                                 frame.desc.pose.rot[2], frame.desc.pose.rot[3]};
-  const auto& b = frame.desc.bounds[(frame.desc.eye == 1U) ? 1U : 0U];
-  layer_ext->bounds = {.u_min = b.u_min, .u_max = b.u_max, .v_min = b.v_min, .v_max = b.v_max};
-  extensions.Set(std::move(layer_ext));
+  // Pre-allocated thread-local extension bundles avoid per-eye heap allocations at 180 Hz stereo.
+  struct SteamVrHotScratch {
+    common::VideoFrameExtensionList ext_no_gaze;
+    common::VideoFrameExtensionLayerInfo* layer_no_gaze = nullptr;
+    common::VideoFrameExtensionTimeStatics* time_no_gaze = nullptr;
 
-  auto time_ext = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+    common::VideoFrameExtensionList ext_with_gaze;
+    common::VideoFrameExtensionLayerInfo* layer_with_gaze = nullptr;
+    common::VideoFrameExtensionTimeStatics* time_with_gaze = nullptr;
+    common::VideoFrameExtensionGazePoint2D* gaze_ext = nullptr;
+
+    SteamVrHotScratch() {
+      auto l0 = std::make_unique<common::VideoFrameExtensionLayerInfo>();
+      layer_no_gaze = l0.get();
+      ext_no_gaze.Set(std::move(l0));
+      auto t0 = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+      time_no_gaze = t0.get();
+      ext_no_gaze.Set(std::move(t0));
+
+      auto l1 = std::make_unique<common::VideoFrameExtensionLayerInfo>();
+      layer_with_gaze = l1.get();
+      ext_with_gaze.Set(std::move(l1));
+      auto t1 = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+      time_with_gaze = t1.get();
+      ext_with_gaze.Set(std::move(t1));
+      auto g1 = std::make_unique<common::VideoFrameExtensionGazePoint2D>();
+      gaze_ext = g1.get();
+      ext_with_gaze.Set(std::move(g1));
+    }
+  };
+  thread_local SteamVrHotScratch scratch;
+
+  const bool has_gaze = (frame.desc.eye_gaze_valid != 0U);
+  auto* layer_ext = has_gaze ? scratch.layer_with_gaze : scratch.layer_no_gaze;
+  auto* time_ext = has_gaze ? scratch.time_with_gaze : scratch.time_no_gaze;
+
+  layer_ext->layer_index = (frame.desc.eye == 1U) ? 1 : 0;
+  layer_ext->pose.position = {
+      SanitizeClampedFloat(frame.desc.pose.pos[0], -kMaxPoseCoordMeters, kMaxPoseCoordMeters),
+      SanitizeClampedFloat(frame.desc.pose.pos[1], -kMaxPoseCoordMeters, kMaxPoseCoordMeters),
+      SanitizeClampedFloat(frame.desc.pose.pos[2], -kMaxPoseCoordMeters, kMaxPoseCoordMeters),
+  };
+  const vr::Quaternion safe_rot = vr::NormalizeOrIdentity(
+      {SanitizeFiniteFloat(frame.desc.pose.rot[0]), SanitizeFiniteFloat(frame.desc.pose.rot[1]),
+       SanitizeFiniteFloat(frame.desc.pose.rot[2]),
+       SanitizeFiniteFloat(frame.desc.pose.rot[3], 1.0F)});
+  layer_ext->pose.orientation = {safe_rot.x, safe_rot.y, safe_rot.z, safe_rot.w};
+  const auto& b = frame.desc.bounds[(frame.desc.eye == 1U) ? 1U : 0U];
+  layer_ext->bounds = {
+      .u_min = SanitizeUnitFloat(b.u_min, 0.0F),
+      .u_max = SanitizeUnitFloat(b.u_max, 1.0F),
+      .v_min = SanitizeUnitFloat(b.v_min, 0.0F),
+      .v_max = SanitizeUnitFloat(b.v_max, 1.0F),
+  };
   time_ext->pose_generated_timestamp_ns = ack.predicted_display_time_ns;
   time_ext->capture_start_timestamp_ns = ack.predicted_display_time_ns;
-  extensions.Set(std::move(time_ext));
-
-  if (frame.desc.eye_gaze_valid != 0U) {
-    auto gaze_ext = std::make_unique<common::VideoFrameExtensionGazePoint2D>();
-    gaze_ext->x = SanitizeFiniteFloat(frame.desc.eye_gaze_x);
-    gaze_ext->y = SanitizeFiniteFloat(frame.desc.eye_gaze_y);
-    extensions.Set(std::move(gaze_ext));
+  if (has_gaze) {
+    scratch.gaze_ext->x = SanitizeClampedFloat(frame.desc.eye_gaze_x, -1.0F, 1.0F);
+    scratch.gaze_ext->y = SanitizeClampedFloat(frame.desc.eye_gaze_y, -1.0F, 1.0F);
   }
 
   const uint64_t rx_n = vr_eye_frame_rx_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -4747,8 +5385,8 @@ void StreamingServiceDaemon::HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&&
   } else if (frame.desc.eye == 1U) {
     stream_target = "right_eye";
   }
-  const common::Result sub_res =
-      session_runtime_->SubmitVideoFrame(stream_target, surface, extensions);
+  const common::Result sub_res = session_runtime_->SubmitVideoFrame(
+      stream_target, surface, has_gaze ? scratch.ext_with_gaze : scratch.ext_no_gaze);
   ack.status = sub_res.ok() ? 0U : sub_res.code();
   if (ipc) {
     (void)ipc->BroadcastFrameAck(ack);

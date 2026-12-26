@@ -2,9 +2,12 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -303,6 +306,102 @@ TEST(DpVrPackingTest, BitExact457BitMetadataAndSentinelScanlineRoundTrip) {
   const auto fallback_left = ReadMetadataFromSentinelRowsBgra(frame, kW, kH, kStride, false);
   ASSERT_TRUE(fallback_left.has_value());
   EXPECT_EQ(*fallback_left, left_meta);
+}
+
+TEST(DpVrDisplayTest, AdversarialEdidDisplayIdAndLiveWaylandLeaseZeroLeak) {
+  // 1. Every truncated base block length 0..127 must be rejected cleanly.
+  const auto valid_edid = BuildSyntheticEdid("PIR", 0x3241U, "PICO SpacePro", true);
+  for (size_t len = 0U; len < 128U; ++len) {
+    EXPECT_FALSE(ParseEdidBlock(std::span<const uint8_t>(valid_edid.data(), len)).has_value());
+  }
+
+  // 2. Claiming 255 extension blocks when only 128 bytes exist must NOT read out of bounds.
+  std::vector<uint8_t> overclaim(valid_edid.begin(), valid_edid.begin() + 128);
+  overclaim[126] = 255U;
+  overclaim[127] = ComputeBlockChecksum(std::span<const uint8_t>(overclaim.data(), 127U));
+  const auto parsed_overclaim = ParseEdidBlock(overclaim);
+  ASSERT_TRUE(parsed_overclaim.has_value());
+  EXPECT_EQ(parsed_overclaim->manufacturer_id, "PIR");
+
+  // 3. Adversarial DisplayID extensions: zero payload_len, overflowing payload_len, zero-len
+  // sub-block, and overflowing sub-block length.
+  for (const auto& [payload_len, sub_len] :
+       std::array<std::pair<uint8_t, uint8_t>, 4>{{{0U, 0U}, {255U, 20U}, {6U, 0U}, {10U, 250U}}}) {
+    std::vector<uint8_t> mal(256U, 0U);
+    std::copy_n(valid_edid.begin(), 128U, mal.begin());
+    mal[126] = 1U;
+    mal[127] = ComputeBlockChecksum(std::span<const uint8_t>(mal.data(), 127U));
+    uint8_t* ext = mal.data() + 128U;
+    ext[0] = 0x70U;
+    ext[1] = 0x20U;
+    ext[2] = payload_len;
+    ext[5] = 0x22U;
+    ext[6] = 0x00U;
+    ext[7] = sub_len;
+    ext[127] = ComputeBlockChecksum(std::span<const uint8_t>(ext, 127U));
+    const auto res = ParseEdidBlock(mal);
+    ASSERT_TRUE(res.has_value());
+  }
+
+  // 4. Invalid PNP manufacturer ID (all zeros) must be rejected.
+  std::vector<uint8_t> bad_pnp(valid_edid.begin(), valid_edid.begin() + 128);
+  bad_pnp[8] = 0U;
+  bad_pnp[9] = 0U;
+  bad_pnp[127] = ComputeBlockChecksum(std::span<const uint8_t>(bad_pnp.data(), 127U));
+  EXPECT_FALSE(ParseEdidBlock(bad_pnp).has_value());
+
+  // 5. Exercise live Wayland DRM lease enumeration when a Wayland session is active so ASan+LSan
+  // verifies zero wl_proxy / wp_drm_lease_device_v1 leaks on real compositors.
+  if (const char* wl = std::getenv("WAYLAND_DISPLAY"); wl != nullptr && wl[0] != '\0') {
+    (void)WaylandDrmLeaseManager::EnumerateLeasableConnectors();
+  }
+}
+
+TEST(DpVrPackingTest, Adversarial457BitNanInfAndInvertedAadtBounds) {
+  auto build_raw_bits_with_float = [](size_t float_index, float bad_val) {
+    DpVrEyeMetadata meta{};
+    meta.frame_index = 7U;
+    auto bits = EncodeDpVrMetadataBits(meta);
+    const uint32_t raw = std::bit_cast<uint32_t>(bad_val);
+    const size_t start = 8U + 32U + float_index * 32U;
+    for (size_t i = 0U; i < 32U; ++i) {
+      bits[start + i] = static_cast<uint8_t>((raw >> (31U - i)) & 1U);
+    }
+    uint32_t ones = 0U;
+    for (size_t i = 0U; i < 456U; ++i) {
+      ones += bits[i];
+    }
+    bits[456] = ((ones & 1U) == 0U) ? 1U : 0U;
+    return bits;
+  };
+
+  // Every float slot (fov 0..3, orientation 4..7, position 8..10, gaze 11..12) rejects NaN & Inf.
+  for (size_t slot = 0U; slot < 13U; ++slot) {
+    EXPECT_FALSE(DecodeDpVrMetadataBits(
+                     build_raw_bits_with_float(slot, std::numeric_limits<float>::quiet_NaN()))
+                     .has_value());
+    EXPECT_FALSE(DecodeDpVrMetadataBits(
+                     build_raw_bits_with_float(slot, std::numeric_limits<float>::infinity()))
+                     .has_value());
+    EXPECT_FALSE(DecodeDpVrMetadataBits(
+                     build_raw_bits_with_float(slot, -std::numeric_limits<float>::infinity()))
+                     .has_value());
+  }
+
+  // Inverted min_center > max_center and non-finite fields in AadtWarpParams must never trigger UB.
+  AadtWarpParams bad_params{};
+  bad_params.min_center = 0.9F;
+  bad_params.max_center = 0.1F;
+  bad_params.gaze_u = std::numeric_limits<float>::quiet_NaN();
+  bad_params.gaze_v = std::numeric_limits<float>::infinity();
+  bad_params.strength_x = std::numeric_limits<float>::quiet_NaN();
+  bad_params.strength_y = -5.0F;
+  const UvPoint fwd = AadtForwardUv({0.3F, 0.7F}, bad_params);
+  const UvPoint inv = AadtInverseUv(fwd, bad_params);
+  EXPECT_TRUE(std::isfinite(fwd.u) && fwd.u >= 0.0F && fwd.u <= 1.0F);
+  EXPECT_TRUE(std::isfinite(fwd.v) && fwd.v >= 0.0F && fwd.v <= 1.0F);
+  EXPECT_TRUE(std::isfinite(inv.u) && inv.u >= 0.0F && inv.u <= 1.0F);
+  EXPECT_TRUE(std::isfinite(inv.v) && inv.v >= 0.0F && inv.v <= 1.0F);
 }
 
 }  // namespace

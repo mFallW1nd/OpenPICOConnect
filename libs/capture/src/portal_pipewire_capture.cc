@@ -2176,9 +2176,13 @@ class PortalPipeWireCapture final : public ICaptureBackend {
           ctx->video_info.size.height > 0 ? ctx->video_info.size.height : ctx->target_height;
       const uint32_t out_w = ctx->target_width > 0 ? ctx->target_width : src_w;
       const uint32_t out_h = ctx->target_height > 0 ? ctx->target_height : src_h;
+      const bool dims_valid = src_w > 0u && src_h > 0u && out_w > 0u && out_h > 0u &&
+                              src_w <= kMaxSupportedDim && src_h <= kMaxSupportedDim &&
+                              out_w <= kMaxSupportedDim && out_h <= kMaxSupportedDim;
+      const uint64_t min_src_stride = static_cast<uint64_t>(src_w) * 4ULL;
       const uint32_t src_stride = (d.chunk != nullptr && d.chunk->stride > 0)
                                       ? static_cast<uint32_t>(d.chunk->stride)
-                                      : src_w * 4u;
+                                      : (dims_valid ? static_cast<uint32_t>(min_src_stride) : 0u);
       const PixelFormat32 pix_fmt = MapSpaVideoFormat(ctx->video_info.format);
       const bool is_hdr = IsHdr10BitFormat(pix_fmt);
 
@@ -2246,13 +2250,10 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       }
 
       bool have_frame_data = false;
-      if (d.data != nullptr && d.chunk != nullptr && d.chunk->size > 0 &&
+      if (dims_valid && d.data != nullptr && d.chunk != nullptr && d.chunk->size > 0 &&
           d.chunk->offset <= d.maxsize && d.chunk->size <= (d.maxsize - d.chunk->offset)) {
-        const uint64_t min_src_stride = static_cast<uint64_t>(src_w) * 4ULL;
         const uint64_t needed = static_cast<uint64_t>(src_stride) * static_cast<uint64_t>(src_h);
-        if (src_w > 0u && src_h > 0u && out_w > 0u && out_h > 0u && src_w <= kMaxSupportedDim &&
-            src_h <= kMaxSupportedDim && out_w <= kMaxSupportedDim && out_h <= kMaxSupportedDim &&
-            static_cast<uint64_t>(src_stride) >= min_src_stride &&
+        if (static_cast<uint64_t>(src_stride) >= min_src_stride &&
             needed <= static_cast<uint64_t>(d.chunk->size)) {
           const auto* base_ptr = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
           if (!need_cursor_composite && !is_hdr) {
@@ -2295,8 +2296,9 @@ class PortalPipeWireCapture final : public ICaptureBackend {
             have_frame_data = true;
           }
         }
-      } else if (d.type == SPA_DATA_DmaBuf && d.fd >= 0 && ctx->video_info.modifier == 0u &&
-                 src_w == out_w && src_h == out_h &&
+      } else if (dims_valid && d.type == SPA_DATA_DmaBuf && d.fd >= 0 &&
+                 ctx->video_info.modifier == 0u && src_w == out_w && src_h == out_h &&
+                 static_cast<uint64_t>(src_stride) >= min_src_stride &&
                  (pix_fmt == PixelFormat32::kBgra || pix_fmt == PixelFormat32::kBgrx || is_hdr)) {
         frame.bgra_pixels.clear();
         frame.width = src_w;
@@ -2813,13 +2815,28 @@ class PortalPipeWireCapture final : public ICaptureBackend {
 
 #endif
 
+bool IsValidPixelFormat32(PixelFormat32 fmt) noexcept {
+  switch (fmt) {
+    case PixelFormat32::kBgra:
+    case PixelFormat32::kBgrx:
+    case PixelFormat32::kRgba:
+    case PixelFormat32::kRgbx:
+    case PixelFormat32::kAbgr210Le:
+    case PixelFormat32::kXbgr210Le:
+    case PixelFormat32::kArgb210Le:
+    case PixelFormat32::kXrgb210Le:
+      return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool NormalizeRowMajorToBgraInto(const uint8_t* src, uint32_t width, uint32_t height,
                                  uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
                                  uint32_t dst_stride) {
   if (src == nullptr || dst == nullptr || width == 0 || height == 0 ||
-      width > kMaxSupportedDim || height > kMaxSupportedDim) {
+      width > kMaxSupportedDim || height > kMaxSupportedDim || !IsValidPixelFormat32(src_format)) {
     return false;
   }
   const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
@@ -2888,7 +2905,7 @@ bool NormalizeRowMajorToBgra(const uint8_t* src, uint32_t width, uint32_t height
                              uint32_t src_stride, PixelFormat32 src_format,
                              std::vector<uint8_t>* out_bgra) {
   if (src == nullptr || out_bgra == nullptr || width == 0 || height == 0 ||
-      width > kMaxSupportedDim || height > kMaxSupportedDim) {
+      width > kMaxSupportedDim || height > kMaxSupportedDim || !IsValidPixelFormat32(src_format)) {
     return false;
   }
   const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
@@ -2966,7 +2983,7 @@ bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width, uint32_t src
   if (src == nullptr || out_bgra == nullptr || src_width == 0 || src_height == 0 ||
       dst_width == 0 || dst_height == 0 || src_width > kMaxSupportedDim ||
       src_height > kMaxSupportedDim || dst_width > kMaxSupportedDim ||
-      dst_height > kMaxSupportedDim) {
+      dst_height > kMaxSupportedDim || !IsValidPixelFormat32(src_format)) {
     return false;
   }
   if (static_cast<uint64_t>(src_stride) < static_cast<uint64_t>(src_width) * 4ULL) {
@@ -3057,7 +3074,7 @@ bool NormalizeRowMajorToBgraScalarInto(const uint8_t* src, uint32_t width, uint3
                                        uint32_t src_stride, PixelFormat32 src_format, uint8_t* dst,
                                        uint32_t dst_stride) {
   if (src == nullptr || dst == nullptr || width == 0 || height == 0 ||
-      width > kMaxSupportedDim || height > kMaxSupportedDim) {
+      width > kMaxSupportedDim || height > kMaxSupportedDim || !IsValidPixelFormat32(src_format)) {
     return false;
   }
   const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
@@ -3180,6 +3197,7 @@ bool CompositeCursorBitmapToBgraRaw(const uint8_t* cursor_pixels, uint32_t curso
       src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || cursor_w > kMaxSupportedDim ||
       cursor_h > kMaxSupportedDim || src_w > kMaxSupportedDim || src_h > kMaxSupportedDim ||
       dst_w > kMaxSupportedDim || dst_h > kMaxSupportedDim ||
+      !IsValidPixelFormat32(cursor_format) ||
       static_cast<uint64_t>(cursor_stride) < static_cast<uint64_t>(cursor_w) * 4ULL) {
     return false;
   }

@@ -1000,5 +1000,12 @@ describe('OpenPICOConnect Main Desktop App', () => {
     });
     expect(screen.getByTestId('diag-dpvr-row')).toHaveTextContent('DP-VR 直连显示');
     expect(screen.getByTestId('diag-dpvr-status')).toHaveTextContent('已检测到');
+
+    // DP-VR probe failure surfaces an error toast instead of silently swallowing errors.
+    bridge.linux.probeDpvr = vi.fn().mockRejectedValue(new Error('DRM probe failed'));
+    fireEvent.click(screen.getByTestId('diag-dpvr-probe-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('app-toast')).toHaveTextContent('DP-VR 直连显示检测失败');
+    });
   });
 });

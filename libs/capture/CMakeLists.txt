@@ -119,6 +119,7 @@ set_target_properties(openpico_connect_core PROPERTIES
   OUTPUT_NAME "openpico_connect_core"
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
+  LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/openpico_connect_core.version"
 )
 target_include_directories(openpico_connect_core
   PUBLIC
@@ -132,6 +133,9 @@ target_link_libraries(openpico_connect_core
     openpico::proto
     nlohmann_json::nlohmann_json
     ${CMAKE_DL_LIBS}
+)
+target_link_options(openpico_connect_core PRIVATE
+  "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/openpico_connect_core.version"
 )
 openpico_configure_target(openpico_connect_core)
 

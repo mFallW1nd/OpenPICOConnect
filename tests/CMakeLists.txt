@@ -49,6 +49,7 @@ target_link_libraries(openpico_perf_bench
   PRIVATE
     openpico::desktop_orchestrator
     openpico::capture_core
+    openpico::vr
     openpico::media
     openpico::common
     openpico::base

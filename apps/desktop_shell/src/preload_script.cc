@@ -119,8 +119,7 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
      << "      let set = listeners.get(channel);\n"
      << "      if (!set) { set = new Set(); listeners.set(channel, set); }\n"
      << "      set.add(cb);\n"
-     << "    },\n"
-     << "    ipcRendererSend: (channel, ...args) => { sendNative(channel, args); },\n";
+     << "    },\n";
 
   // 20 invoke RPCs.
   for (const auto& entry : kInvokeChannels) {
@@ -153,6 +152,7 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
   js << "    hasCustomTitlebar: HAS_CUSTOM_TITLEBAR,\n"
      << "    startWindowDrag: () => { sendNative('window-start-drag', []); },\n"
      << "    setThemeBackground: (theme) => { sendNative('set-theme-background', [theme]); },\n"
+     << "    ipcRendererSend: (channel, ...args) => { sendNative(channel, args); },\n"
      << "    onDevicesUpdated: (cb) => subscribeLinux('devices-updated', cb),\n"
      << "    onDisplaysUpdated: (cb) => subscribeLinux('displays-updated', cb),\n"
      << "  };\n\n"

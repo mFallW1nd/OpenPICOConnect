@@ -6,9 +6,13 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -233,6 +237,132 @@ TEST(VrcftOscServerTest, LoopbackUdpDeltaDedupThrottleAndOscQueryHttp) {
   EXPECT_NE(bad_method.find("405 Method Not Allowed"), std::string::npos);
 
   server.Stop();
+  EXPECT_FALSE(server.IsRunning());
+}
+
+TEST(VrcftOscServerTest, AdversarialNanInfHttpBoundsSlowLorisAndRapidStartStop) {
+  // 1. Default config must bind strictly to loopback 127.0.0.1.
+  const VrcftOscConfig defaults{};
+  EXPECT_EQ(defaults.target_host, "127.0.0.1");
+  EXPECT_EQ(defaults.oscquery_bind_host, "127.0.0.1");
+
+  // 2. NaN/+Inf/-Inf inputs across face blendshapes, visemes, and eye state must sanitize cleanly.
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float pinf = std::numeric_limits<float>::infinity();
+  const float ninf = -std::numeric_limits<float>::infinity();
+  ps_rpc::FacialSimulationDataEvent bad_face;
+  bad_face.set_is_active(true);
+  bad_face.set_upper_face_data_valid(true);
+  bad_face.set_lower_face_data_valid(true);
+  for (size_t i = 0U; i < static_cast<size_t>(PicoFaceBlendShape::kCount); ++i) {
+    bad_face.add_face_expression_weight((i % 3U == 0U) ? qnan : ((i % 3U == 1U) ? pinf : ninf));
+  }
+  EyeTrackingState bad_eye{};
+  bad_eye.valid = true;
+  bad_eye.left_valid = true;
+  bad_eye.right_valid = true;
+  bad_eye.combined_valid = false;
+  bad_eye.left_gaze_2d_x = qnan;
+  bad_eye.right_gaze_2d_x = pinf;
+  bad_eye.left_gaze_2d_y = ninf;
+  bad_eye.right_gaze_2d_y = qnan;
+  bad_eye.foveation_x = pinf;
+  bad_eye.foveation_y = qnan;
+  bad_eye.left_openness = qnan;
+  bad_eye.right_openness = pinf;
+  bad_eye.left_pupil_dilation = pinf;
+  bad_eye.right_pupil_dilation = qnan;
+
+  const VrcftParameterFrame mapped = MapPicoToVrcftParameters(&bad_face, &bad_eye);
+  const auto catalog = VrcftParamCatalog();
+  for (size_t i = 0U; i < kVrcftParamCount; ++i) {
+    EXPECT_TRUE(std::isfinite(mapped.values[i]));
+    if (mapped.valid[i]) {
+      EXPECT_GE(mapped.values[i], catalog[i].min_value);
+      EXPECT_LE(mapped.values[i], catalog[i].max_value);
+    }
+  }
+
+  // Raw OSC wire packet containing NaN float32 must be sanitized to 0.0F on decode.
+  const OscMessage fin_msg{"/avatar/parameters/FT/v2/JawOpen", {0.5F}};
+  auto raw_bytes = EncodeOscMessage(fin_msg);
+  ASSERT_TRUE(raw_bytes.has_value());
+  ASSERT_GE(raw_bytes->size(), 4U);
+  const uint32_t nan_bits = std::bit_cast<uint32_t>(qnan);
+  const size_t n = raw_bytes->size();
+  (*raw_bytes)[n - 4U] = static_cast<uint8_t>((nan_bits >> 24U) & 0xFFU);
+  (*raw_bytes)[n - 3U] = static_cast<uint8_t>((nan_bits >> 16U) & 0xFFU);
+  (*raw_bytes)[n - 2U] = static_cast<uint8_t>((nan_bits >> 8U) & 0xFFU);
+  (*raw_bytes)[n - 1U] = static_cast<uint8_t>(nan_bits & 0xFFU);
+  const auto dec_nan = DecodeOscMessage(*raw_bytes);
+  ASSERT_TRUE(dec_nan.has_value());
+  ASSERT_EQ(dec_nan->arguments.size(), 1U);
+  EXPECT_FLOAT_EQ(std::get<float>(dec_nan->arguments[0]), 0.0F);
+
+  // 3. Oversized HTTP request (> 4096 B) -> 413 Payload Too Large; slow-loris does not stall Stop().
+  VrcftOscConfig cfg{};
+  cfg.target_host = "127.0.0.1";
+  cfg.target_port = 9000U;
+  cfg.oscquery_http_port = 0U;
+  VrcftOscServer server(cfg);
+  ASSERT_TRUE(server.Start().ok());
+  const uint16_t port = server.OscQueryPort();
+  ASSERT_GT(port, 0U);
+
+  {
+    base::UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(fd.Valid());
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(fd.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+    const std::string huge_req = "GET /" + std::string(5000U, 'A') + " HTTP/1.1\r\n\r\n";
+    (void)::send(fd.Get(), huge_req.data(), huge_req.size(), MSG_NOSIGNAL);
+    std::string resp;
+    std::array<char, 512> buf{};
+    for (;;) {
+      const ssize_t got = ::recv(fd.Get(), buf.data(), buf.size(), 0);
+      if (got <= 0) break;
+      resp.append(buf.data(), static_cast<size_t>(got));
+    }
+    EXPECT_NE(resp.find("413 Payload Too Large"), std::string::npos);
+  }
+
+  // Slow-loris client holding open socket without finishing headers.
+  base::UniqueFd slow_fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(slow_fd.Valid());
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  ASSERT_EQ(::connect(slow_fd.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  const char partial[] = "GET / HTTP/1.1\r\n";
+  (void)::send(slow_fd.Get(), partial, sizeof(partial) - 1U, MSG_NOSIGNAL);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  const auto stop_t0 = std::chrono::steady_clock::now();
+  server.Stop();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_t0)
+                           .count();
+  EXPECT_LT(stop_ms, 1000);
+  slow_fd.Reset();
+
+  // 4. Rapid concurrent Start/Stop + Update stress under TSan.
+  std::atomic<bool> done{false};
+  std::thread updater([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      (void)server.Update(&bad_face, &bad_eye);
+    }
+  });
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(server.Start().ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    server.Stop();
+  }
+  done.store(true, std::memory_order_release);
+  updater.join();
   EXPECT_FALSE(server.IsRunning());
 }
 

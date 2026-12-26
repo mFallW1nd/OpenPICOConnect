@@ -257,6 +257,7 @@ class VrcftOscServer {
 
   VrcftOscConfig config_{};
 
+  mutable std::mutex lifecycle_mutex_;
   mutable std::mutex state_mutex_;
   base::UniqueFd udp_fd_;
   std::array<uint8_t, 128> target_sockaddr_{};

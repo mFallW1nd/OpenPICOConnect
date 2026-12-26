@@ -535,27 +535,42 @@ class VaapiEncoder final : public IVideoEncoder {
     desc.layers[0].drm_format = fourcc;
 
     if (is_packed_rgb) {
-      const uint32_t min_pitch = params_.width * 4U;
-      const uint32_t pitch0 = (input.stride[0] >= min_pitch) ? input.stride[0] : min_pitch;
+      const uint64_t min_pitch = static_cast<uint64_t>(params_.width) * 4ULL;
+      const uint64_t pitch0 =
+          (static_cast<uint64_t>(input.stride[0]) >= min_pitch) ? input.stride[0] : min_pitch;
+      const uint64_t total_size = pitch0 * static_cast<uint64_t>(params_.height);
+      if (pitch0 > std::numeric_limits<uint32_t>::max() ||
+          total_size > std::numeric_limits<uint32_t>::max()) {
+        return VA_INVALID_SURFACE;
+      }
       desc.layers[0].num_planes = 1U;
       desc.layers[0].object_index[0] = 0U;
       desc.layers[0].offset[0] = 0U;
-      desc.layers[0].pitch[0] = pitch0;
-      desc.objects[0].size = pitch0 * params_.height;
+      desc.layers[0].pitch[0] = static_cast<uint32_t>(pitch0);
+      desc.objects[0].size = static_cast<uint32_t>(total_size);
     } else {
-      const uint32_t min_pitch = params_.width * (is_p010 ? 2U : 1U);
-      const uint32_t pitch0 = (input.stride[0] >= min_pitch) ? input.stride[0] : min_pitch;
-      const uint32_t pitch1 = (input.stride[1] >= min_pitch) ? input.stride[1] : pitch0;
-      const uint32_t offset1 = pitch0 * params_.height;
-      const uint32_t chroma_rows = (params_.height + 1U) / 2U;
+      const uint64_t min_pitch = static_cast<uint64_t>(params_.width) * (is_p010 ? 2ULL : 1ULL);
+      const uint64_t pitch0 =
+          (static_cast<uint64_t>(input.stride[0]) >= min_pitch) ? input.stride[0] : min_pitch;
+      const uint64_t pitch1 =
+          (static_cast<uint64_t>(input.stride[1]) >= min_pitch) ? input.stride[1] : pitch0;
+      const uint64_t offset1 = pitch0 * static_cast<uint64_t>(params_.height);
+      const uint64_t chroma_rows = (static_cast<uint64_t>(params_.height) + 1ULL) / 2ULL;
+      const uint64_t total_size = offset1 + pitch1 * chroma_rows;
+      if (pitch0 > std::numeric_limits<uint32_t>::max() ||
+          pitch1 > std::numeric_limits<uint32_t>::max() ||
+          offset1 > std::numeric_limits<uint32_t>::max() ||
+          total_size > std::numeric_limits<uint32_t>::max()) {
+        return VA_INVALID_SURFACE;
+      }
       desc.layers[0].num_planes = 2U;
       desc.layers[0].object_index[0] = 0U;
       desc.layers[0].object_index[1] = 0U;
       desc.layers[0].offset[0] = 0U;
-      desc.layers[0].pitch[0] = pitch0;
-      desc.layers[0].offset[1] = offset1;
-      desc.layers[0].pitch[1] = pitch1;
-      desc.objects[0].size = offset1 + pitch1 * chroma_rows;
+      desc.layers[0].pitch[0] = static_cast<uint32_t>(pitch0);
+      desc.layers[0].offset[1] = static_cast<uint32_t>(offset1);
+      desc.layers[0].pitch[1] = static_cast<uint32_t>(pitch1);
+      desc.objects[0].size = static_cast<uint32_t>(total_size);
     }
 
     VASurfaceAttrib attribs[2]{};
@@ -657,6 +672,21 @@ class VaapiEncoder final : public IVideoEncoder {
     }
     void* mapped = nullptr;
     if (vaMapBuffer(dpy_, img.buf, &mapped) != VA_STATUS_SUCCESS || mapped == nullptr) {
+      vaDestroyImage(dpy_, img.image_id);
+      return common::errors::engine::kMemoryError.ToResult();
+    }
+
+    const uint64_t min_dst_pitch = static_cast<uint64_t>(params_.width) * (ten_bit ? 2ULL : 1ULL);
+    const uint64_t y_plane_end = static_cast<uint64_t>(img.offsets[0]) +
+                                 static_cast<uint64_t>(img.pitches[0]) * params_.height;
+    const uint64_t uv_rows = (static_cast<uint64_t>(params_.height) + 1ULL) / 2ULL;
+    const uint64_t uv_plane_end =
+        static_cast<uint64_t>(img.offsets[1]) + static_cast<uint64_t>(img.pitches[1]) * uv_rows;
+    if (img.num_planes < 2U || static_cast<uint64_t>(img.pitches[0]) < min_dst_pitch ||
+        static_cast<uint64_t>(img.pitches[1]) < min_dst_pitch ||
+        y_plane_end > static_cast<uint64_t>(img.data_size) ||
+        uv_plane_end > static_cast<uint64_t>(img.data_size)) {
+      vaUnmapBuffer(dpy_, img.buf);
       vaDestroyImage(dpy_, img.image_id);
       return common::errors::engine::kMemoryError.ToResult();
     }

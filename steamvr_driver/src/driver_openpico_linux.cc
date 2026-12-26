@@ -31,6 +31,18 @@ namespace {
 namespace abi = openpico::steamvr::abi;
 
 constexpr const char* kDriverVersion = "2.0.0";
+constexpr uint32_t kMaxSwapchainDim = 16384U;
+constexpr size_t kMaxActiveSwapchains = 64U;
+constexpr auto kReconnectBackoff = std::chrono::milliseconds(50);
+
+float SanitizeFinite(float v, float fallback = 0.0F) noexcept {
+  return std::isfinite(v) ? v : fallback;
+}
+
+float SanitizeClamp(float v, float lo, float hi, float fallback = 0.0F) noexcept {
+  const float safe = std::isfinite(v) ? v : fallback;
+  return std::clamp(safe, lo, hi);
+}
 constexpr const char* kInterfaceVersions[] = {
     abi::kIServerTrackedDeviceProviderVersion,
     abi::kITrackedDeviceServerDriverVersion,
@@ -60,25 +72,25 @@ abi::DriverPose_t MakeDefaultPose(bool connected, bool valid) noexcept {
 
 abi::DriverPose_t ConvertPoseSample(const vr::SteamVrPoseSample& sample) noexcept {
   abi::DriverPose_t pose = MakeDefaultPose(sample.connected != 0U, sample.pose_valid != 0U);
-  pose.vecPosition[0] = static_cast<double>(sample.pos[0]);
-  pose.vecPosition[1] = static_cast<double>(sample.pos[1]);
-  pose.vecPosition[2] = static_cast<double>(sample.pos[2]);
+  pose.vecPosition[0] = static_cast<double>(SanitizeFinite(sample.pos[0]));
+  pose.vecPosition[1] = static_cast<double>(SanitizeFinite(sample.pos[1], 1.6F));
+  pose.vecPosition[2] = static_cast<double>(SanitizeFinite(sample.pos[2]));
 
-  const double qx = static_cast<double>(sample.rot[0]);
-  const double qy = static_cast<double>(sample.rot[1]);
-  const double qz = static_cast<double>(sample.rot[2]);
-  const double qw = static_cast<double>(sample.rot[3]);
+  const double qx = static_cast<double>(SanitizeFinite(sample.rot[0]));
+  const double qy = static_cast<double>(SanitizeFinite(sample.rot[1]));
+  const double qz = static_cast<double>(SanitizeFinite(sample.rot[2]));
+  const double qw = static_cast<double>(SanitizeFinite(sample.rot[3], 1.0F));
   const double norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
-  if (norm > 1.0e-6) {
+  if (std::isfinite(norm) && norm > 1.0e-6) {
     pose.qRotation = {qw / norm, qx / norm, qy / norm, qz / norm};
   }
 
-  pose.vecVelocity[0] = static_cast<double>(sample.lin_vel[0]);
-  pose.vecVelocity[1] = static_cast<double>(sample.lin_vel[1]);
-  pose.vecVelocity[2] = static_cast<double>(sample.lin_vel[2]);
-  pose.vecAngularVelocity[0] = static_cast<double>(sample.ang_vel[0]);
-  pose.vecAngularVelocity[1] = static_cast<double>(sample.ang_vel[1]);
-  pose.vecAngularVelocity[2] = static_cast<double>(sample.ang_vel[2]);
+  pose.vecVelocity[0] = static_cast<double>(SanitizeFinite(sample.lin_vel[0]));
+  pose.vecVelocity[1] = static_cast<double>(SanitizeFinite(sample.lin_vel[1]));
+  pose.vecVelocity[2] = static_cast<double>(SanitizeFinite(sample.lin_vel[2]));
+  pose.vecAngularVelocity[0] = static_cast<double>(SanitizeFinite(sample.ang_vel[0]));
+  pose.vecAngularVelocity[1] = static_cast<double>(SanitizeFinite(sample.ang_vel[1]));
+  pose.vecAngularVelocity[2] = static_cast<double>(SanitizeFinite(sample.ang_vel[2]));
   return pose;
 }
 
@@ -114,6 +126,7 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
   ~OpenPicoHmdDevice() = default;
 
   abi::EVRInitError Activate(uint32_t unObjectId) override {
+    std::lock_guard<std::mutex> lock(mutex_);
     object_id_ = unObjectId;
     if (props_ != nullptr) {
       container_ = props_->TrackedDeviceToPropertyContainer(unObjectId);
@@ -217,7 +230,12 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
   // IVRDriverDirectModeComponent_009
   void CreateSwapTextureSet(uint32_t unPid, const abi::SwapTextureSetDesc_t* pDesc,
                             abi::SwapTextureSet_t* pOutSet) override {
-    if (pDesc == nullptr || pOutSet == nullptr || pDesc->nWidth == 0U || pDesc->nHeight == 0U) {
+    if (pDesc == nullptr || pOutSet == nullptr) {
+      return;
+    }
+    *pOutSet = abi::SwapTextureSet_t{};
+    if (pDesc->nWidth == 0U || pDesc->nHeight == 0U || pDesc->nWidth > kMaxSwapchainDim ||
+        pDesc->nHeight > kMaxSwapchainDim) {
       return;
     }
     const uint64_t stride = static_cast<uint64_t>(pDesc->nWidth) * 4ULL;
@@ -226,7 +244,7 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
       return;
     }
 
-    auto set = std::make_unique<SwapTextureSetRecord>();
+    auto set = std::make_shared<SwapTextureSetRecord>();
     set->pid = unPid;
     set->width = pDesc->nWidth;
     set->height = pDesc->nHeight;
@@ -234,18 +252,23 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
     set->format = pDesc->nFormat;
     set->size_bytes = bytes;
 
+    for (size_t i = 0U; i < 3U; ++i) {
+      base::UniqueFd memfd(::memfd_create("openpico-swapchain", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+      if (!memfd || ::ftruncate(memfd.Get(), static_cast<off_t>(bytes)) != 0 ||
+          ::fcntl(memfd.Get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        return;
+      }
+      set->fds[i] = std::move(memfd);
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
+    if (swapchains_.size() >= kMaxActiveSwapchains) {
+      return;
+    }
     const uint64_t set_id = next_set_id_++;
     for (size_t i = 0U; i < 3U; ++i) {
       const abi::SharedTextureHandle_t handle = next_handle_++;
-      base::UniqueFd memfd(::memfd_create("openpico-swapchain", MFD_CLOEXEC | MFD_ALLOW_SEALING));
-      if (memfd && ::ftruncate(memfd.Get(), static_cast<off_t>(bytes)) == 0) {
-        (void)::fcntl(memfd.Get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
-      } else {
-        memfd.Reset();
-      }
       set->handles[i] = handle;
-      set->fds[i] = std::move(memfd);
       pOutSet->rSharedTextureHandles[i] = handle;
       handle_to_set_[handle] = {set_id, i};
     }
@@ -317,6 +340,7 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
 
   void Present(abi::SharedTextureHandle_t) override {
     vr::SteamVrSubmittedFrameDesc desc[2]{};
+    std::shared_ptr<SwapTextureSetRecord> pinned[2];
     int fds[2]{-1, -1};
     bool send_eye[2]{false, false};
     uint32_t submitted_count = 0U;
@@ -338,8 +362,15 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
         if (it == handle_to_set_.end()) {
           continue;
         }
-        const auto& rec = swapchains_.at(it->second.first);
+        const auto set_it = swapchains_.find(it->second.first);
+        if (set_it == swapchains_.end() || !set_it->second) {
+          continue;
+        }
+        const auto& rec = set_it->second;
         const size_t slot = it->second.second;
+        if (slot >= rec->fds.size() || !rec->fds[slot].Valid()) {
+          continue;
+        }
 
         desc[eye].frame_index = frame_index_;
         desc[eye].eye = static_cast<uint32_t>(eye);
@@ -358,6 +389,7 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
         desc[eye].eye_gaze_y = latest_eye_gaze_y_;
         desc[eye].eye_gaze_valid = latest_eye_gaze_valid_;
         desc[eye].is_dmabuf = 0U;
+        pinned[eye] = rec;
         fds[eye] = rec->fds[slot].Get();
         send_eye[eye] = true;
       }
@@ -393,23 +425,56 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
     pFrameTiming->m_nReprojectionFlags = 0U;
   }
 
-  void ApplyServerConfig(const vr::SteamVrDisplayConfig& cfg) {
+  void ApplyServerConfig(const vr::SteamVrDisplayConfig& raw_cfg) {
+    vr::SteamVrDisplayConfig cfg = raw_cfg;
+    cfg.render_eye_width = std::clamp(cfg.render_eye_width, 64U, kMaxSwapchainDim);
+    cfg.render_eye_height = std::clamp(cfg.render_eye_height, 64U, kMaxSwapchainDim);
+    cfg.refresh_rate_hz = SanitizeClamp(cfg.refresh_rate_hz, 30.0F, 240.0F, 90.0F);
+    cfg.ipd_meters = SanitizeClamp(cfg.ipd_meters, 0.045F, 0.085F, 0.063F);
+    cfg.seconds_from_vsync_to_photons =
+        SanitizeClamp(cfg.seconds_from_vsync_to_photons, 0.0F, 0.1F, 0.011F);
+    cfg.left_fov.left = SanitizeFinite(cfg.left_fov.left, -1.0F);
+    cfg.left_fov.right = SanitizeFinite(cfg.left_fov.right, 1.0F);
+    cfg.left_fov.top = SanitizeFinite(cfg.left_fov.top, 1.0F);
+    cfg.left_fov.bottom = SanitizeFinite(cfg.left_fov.bottom, -1.0F);
+    cfg.right_fov.left = SanitizeFinite(cfg.right_fov.left, -1.0F);
+    cfg.right_fov.right = SanitizeFinite(cfg.right_fov.right, 1.0F);
+    cfg.right_fov.top = SanitizeFinite(cfg.right_fov.top, 1.0F);
+    cfg.right_fov.bottom = SanitizeFinite(cfg.right_fov.bottom, -1.0F);
+
+    uint32_t obj_id = abi::kUnTrackedDeviceIndexInvalid;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       config_ = cfg;
       ApplyConfigPropertiesLocked();
+      obj_id = object_id_;
     }
-    if (host_ != nullptr && object_id_ != abi::kUnTrackedDeviceIndexInvalid) {
+    if (host_ != nullptr && obj_id != abi::kUnTrackedDeviceIndexInvalid) {
       const float half_ipd = cfg.ipd_meters * 0.5F;
-      host_->SetDisplayEyeToHead(object_id_, MakeEyeToHeadMatrix(-half_ipd),
+      host_->SetDisplayEyeToHead(obj_id, MakeEyeToHeadMatrix(-half_ipd),
                                  MakeEyeToHeadMatrix(half_ipd));
       const abi::HmdRect2_t left_rect{{cfg.left_fov.left, cfg.left_fov.top},
                                       {cfg.left_fov.right, cfg.left_fov.bottom}};
       const abi::HmdRect2_t right_rect{{cfg.right_fov.left, cfg.right_fov.top},
                                        {cfg.right_fov.right, cfg.right_fov.bottom}};
-      host_->SetDisplayProjectionRaw(object_id_, left_rect, right_rect);
-      host_->SetRecommendedRenderTargetSize(object_id_, cfg.render_eye_width,
-                                            cfg.render_eye_height);
+      host_->SetDisplayProjectionRaw(obj_id, left_rect, right_rect);
+      host_->SetRecommendedRenderTargetSize(obj_id, cfg.render_eye_width, cfg.render_eye_height);
+    }
+  }
+
+  void SetDisconnected() {
+    abi::DriverPose_t pose = MakeDefaultPose(false, false);
+    uint32_t obj_id = abi::kUnTrackedDeviceIndexInvalid;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      current_pose_ = pose;
+      latest_hmd_sample_ = {};
+      latest_eye_gaze_valid_ = 0U;
+      obj_id = object_id_;
+    }
+    if (host_ != nullptr && obj_id != abi::kUnTrackedDeviceIndexInvalid) {
+      host_->TrackedDevicePoseUpdated(obj_id, pose,
+                                      static_cast<uint32_t>(sizeof(abi::DriverPose_t)));
     }
   }
 
@@ -419,8 +484,8 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
     {
       std::lock_guard<std::mutex> lock(mutex_);
       latest_hmd_sample_ = snap.hmd;
-      latest_eye_gaze_x_ = snap.eye_gaze_x;
-      latest_eye_gaze_y_ = snap.eye_gaze_y;
+      latest_eye_gaze_x_ = SanitizeClamp(snap.eye_gaze_x, -1.0F, 1.0F);
+      latest_eye_gaze_y_ = SanitizeClamp(snap.eye_gaze_y, -1.0F, 1.0F);
       latest_eye_gaze_valid_ = snap.eye_gaze_valid;
       current_pose_ = ConvertPoseSample(snap.hmd);
       pose = current_pose_;
@@ -480,7 +545,7 @@ class OpenPicoHmdDevice final : public abi::ITrackedDeviceServerDriver,
 
   uint64_t next_set_id_ = 1ULL;
   abi::SharedTextureHandle_t next_handle_ = 100ULL;
-  std::unordered_map<uint64_t, std::unique_ptr<SwapTextureSetRecord>> swapchains_;
+  std::unordered_map<uint64_t, std::shared_ptr<SwapTextureSetRecord>> swapchains_;
   std::unordered_map<abi::SharedTextureHandle_t, std::pair<uint64_t, size_t>> handle_to_set_;
 
   std::array<abi::SubmitLayerPerEye_t, 2> pending_layers_{};
@@ -504,6 +569,7 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
   ~OpenPicoControllerDevice() = default;
 
   abi::EVRInitError Activate(uint32_t unObjectId) override {
+    std::lock_guard<std::mutex> lock(mutex_);
     object_id_ = unObjectId;
     if (props_ != nullptr) {
       container_ = props_->TrackedDeviceToPropertyContainer(unObjectId);
@@ -558,8 +624,22 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
   }
 
   void Deactivate() override {
+    std::lock_guard<std::mutex> lock(mutex_);
     object_id_ = abi::kUnTrackedDeviceIndexInvalid;
     container_ = abi::kUlInvalidPropertyContainer;
+    comp_system_ = abi::kUlInvalidInputComponentHandle;
+    comp_menu_ = abi::kUlInvalidInputComponentHandle;
+    comp_ax_ = abi::kUlInvalidInputComponentHandle;
+    comp_by_ = abi::kUlInvalidInputComponentHandle;
+    comp_trigger_click_ = abi::kUlInvalidInputComponentHandle;
+    comp_trigger_value_ = abi::kUlInvalidInputComponentHandle;
+    comp_grip_click_ = abi::kUlInvalidInputComponentHandle;
+    comp_grip_value_ = abi::kUlInvalidInputComponentHandle;
+    comp_joy_click_ = abi::kUlInvalidInputComponentHandle;
+    comp_joy_touch_ = abi::kUlInvalidInputComponentHandle;
+    comp_joy_x_ = abi::kUlInvalidInputComponentHandle;
+    comp_joy_y_ = abi::kUlInvalidInputComponentHandle;
+    comp_haptic_ = abi::kUlInvalidInputComponentHandle;
   }
 
   void EnterStandby() override {}
@@ -578,10 +658,25 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
 
   [[nodiscard]] bool MatchesHapticTarget(uint64_t container_handle,
                                          uint64_t component_handle) const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (component_handle != 0ULL && component_handle == comp_haptic_) {
       return true;
     }
     return container_handle != 0ULL && container_handle == container_;
+  }
+
+  void SetDisconnected() {
+    const abi::DriverPose_t pose = MakeDefaultPose(false, false);
+    uint32_t obj_id = abi::kUnTrackedDeviceIndexInvalid;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      current_pose_ = pose;
+      obj_id = object_id_;
+    }
+    if (host_ != nullptr && obj_id != abi::kUnTrackedDeviceIndexInvalid) {
+      host_->TrackedDevicePoseUpdated(obj_id, pose,
+                                      static_cast<uint32_t>(sizeof(abi::DriverPose_t)));
+    }
   }
 
   void UpdateFromTracking(const vr::SteamVrControllerSample& controller,
@@ -592,10 +687,36 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
 
     const abi::DriverPose_t pose = ConvertPoseSample(active.pose);
     uint32_t obj_id = abi::kUnTrackedDeviceIndexInvalid;
+    abi::PropertyContainerHandle_t container = abi::kUlInvalidPropertyContainer;
+    abi::VRInputComponentHandle_t c_system = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_menu = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_ax = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_by = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_trig_click = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_trig_val = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_grip_click = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_grip_val = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_joy_click = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_joy_touch = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_joy_x = abi::kUlInvalidInputComponentHandle;
+    abi::VRInputComponentHandle_t c_joy_y = abi::kUlInvalidInputComponentHandle;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       current_pose_ = pose;
       obj_id = object_id_;
+      container = container_;
+      c_system = comp_system_;
+      c_menu = comp_menu_;
+      c_ax = comp_ax_;
+      c_by = comp_by_;
+      c_trig_click = comp_trigger_click_;
+      c_trig_val = comp_trigger_value_;
+      c_grip_click = comp_grip_click_;
+      c_grip_val = comp_grip_value_;
+      c_joy_click = comp_joy_click_;
+      c_joy_touch = comp_joy_touch_;
+      c_joy_x = comp_joy_x_;
+      c_joy_y = comp_joy_y_;
     }
 
     if (host_ != nullptr && obj_id != abi::kUnTrackedDeviceIndexInvalid) {
@@ -603,31 +724,35 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
                                       static_cast<uint32_t>(sizeof(abi::DriverPose_t)));
     }
 
-    if (props_ != nullptr && container_ != abi::kUlInvalidPropertyContainer) {
+    if (props_ != nullptr && container != abi::kUlInvalidPropertyContainer) {
       const float batt =
           std::clamp(static_cast<float>(active.battery_percent) / 100.0F, 0.0F, 1.0F);
       const abi::PropertyHelper ph(props_);
-      (void)ph.SetFloat(container_, abi::Prop_DeviceBatteryPercentage_Float, batt);
+      (void)ph.SetFloat(container, abi::Prop_DeviceBatteryPercentage_Float, batt);
     }
 
-    if (input_ != nullptr) {
+    if (input_ != nullptr && container != abi::kUlInvalidPropertyContainer) {
       const uint32_t m = active.buttons_mask;
-      (void)input_->UpdateBooleanComponent(comp_system_, (m & vr::kVrButtonSystem) != 0U, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_menu_, (m & vr::kVrButtonMenu) != 0U, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_ax_, (m & vr::kVrButtonAX) != 0U, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_by_, (m & vr::kVrButtonBY) != 0U, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_trigger_click_,
-                                           (m & vr::kVrButtonTriggerClick) != 0U, 0.0);
-      (void)input_->UpdateScalarComponent(comp_trigger_value_, active.trigger_value, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_grip_click_, (m & vr::kVrButtonGripClick) != 0U,
+      (void)input_->UpdateBooleanComponent(c_system, (m & vr::kVrButtonSystem) != 0U, 0.0);
+      (void)input_->UpdateBooleanComponent(c_menu, (m & vr::kVrButtonMenu) != 0U, 0.0);
+      (void)input_->UpdateBooleanComponent(c_ax, (m & vr::kVrButtonAX) != 0U, 0.0);
+      (void)input_->UpdateBooleanComponent(c_by, (m & vr::kVrButtonBY) != 0U, 0.0);
+      (void)input_->UpdateBooleanComponent(c_trig_click, (m & vr::kVrButtonTriggerClick) != 0U,
                                            0.0);
-      (void)input_->UpdateScalarComponent(comp_grip_value_, active.grip_value, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_joy_click_,
-                                           (m & vr::kVrButtonJoystickClick) != 0U, 0.0);
-      (void)input_->UpdateBooleanComponent(comp_joy_touch_,
-                                           (m & vr::kVrButtonJoystickTouch) != 0U, 0.0);
-      (void)input_->UpdateScalarComponent(comp_joy_x_, active.joystick_x, 0.0);
-      (void)input_->UpdateScalarComponent(comp_joy_y_, active.joystick_y, 0.0);
+      (void)input_->UpdateScalarComponent(c_trig_val, SanitizeClamp(active.trigger_value, 0.0F,
+                                                                    1.0F),
+                                          0.0);
+      (void)input_->UpdateBooleanComponent(c_grip_click, (m & vr::kVrButtonGripClick) != 0U, 0.0);
+      (void)input_->UpdateScalarComponent(c_grip_val, SanitizeClamp(active.grip_value, 0.0F, 1.0F),
+                                          0.0);
+      (void)input_->UpdateBooleanComponent(c_joy_click, (m & vr::kVrButtonJoystickClick) != 0U,
+                                           0.0);
+      (void)input_->UpdateBooleanComponent(c_joy_touch, (m & vr::kVrButtonJoystickTouch) != 0U,
+                                           0.0);
+      (void)input_->UpdateScalarComponent(c_joy_x, SanitizeClamp(active.joystick_x, -1.0F, 1.0F),
+                                          0.0);
+      (void)input_->UpdateScalarComponent(c_joy_y, SanitizeClamp(active.joystick_y, -1.0F, 1.0F),
+                                          0.0);
     }
   }
 
@@ -637,7 +762,7 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
   abi::IVRProperties* props_ = nullptr;
   abi::IVRDriverInput* input_ = nullptr;
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   uint32_t object_id_ = abi::kUnTrackedDeviceIndexInvalid;
   abi::PropertyContainerHandle_t container_ = abi::kUlInvalidPropertyContainer;
   abi::DriverPose_t current_pose_ = MakeDefaultPose(false, false);
@@ -664,9 +789,11 @@ class OpenPicoControllerDevice final : public abi::ITrackedDeviceServerDriver {
 class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
  public:
   OpenPicoServerProvider() = default;
-  ~OpenPicoServerProvider() = default;
+  ~OpenPicoServerProvider() { Cleanup(); }
 
   abi::EVRInitError Init(abi::IVRDriverContext* pDriverContext) override {
+    std::lock_guard<std::mutex> lock(provider_mutex_);
+    CleanupLocked();
     if (pDriverContext == nullptr) {
       return abi::VRInitError_Driver_Failed;
     }
@@ -686,7 +813,7 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
         pDriverContext->GetGenericInterface(abi::kIVRDriverLogVersion, nullptr));
 
     ipc_ = std::make_unique<vr::SteamVrIpcClient>(ResolveSocketPath());
-    TryConnectAndGreet();
+    TryConnectAndGreetLocked(/*bypass_backoff=*/true);
 
     hmd_ = std::make_unique<OpenPicoHmdDevice>(host_, props_, ipc_.get());
     left_ctrl_ = std::make_unique<OpenPicoControllerDevice>(true, host_, props_, input_);
@@ -694,7 +821,7 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
 
     if (!host_->TrackedDeviceAdded("OPENPICO-SWAN-0001", abi::TrackedDeviceClass_HMD, hmd_.get())) {
       LogMessage("OpenPICOConnect: TrackedDeviceAdded failed for HMD");
-      Cleanup();
+      CleanupLocked();
       return abi::VRInitError_Driver_Failed;
     }
     (void)host_->TrackedDeviceAdded("OPENPICO-CTRL-L", abi::TrackedDeviceClass_Controller,
@@ -709,52 +836,49 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
-    if (ipc_ != nullptr) {
-      ipc_->Disconnect();
-    }
-    right_ctrl_.reset();
-    left_ctrl_.reset();
-    hmd_.reset();
-    ipc_.reset();
-    host_ = nullptr;
-    props_ = nullptr;
-    input_ = nullptr;
-    log_ = nullptr;
-    applied_config_ = false;
-    last_tracking_seq_ = 0ULL;
+    std::lock_guard<std::mutex> lock(provider_mutex_);
+    CleanupLocked();
   }
 
   const char* const* GetInterfaceVersions() override { return kInterfaceVersions; }
 
   void RunFrame() override {
+    std::lock_guard<std::mutex> lock(provider_mutex_);
     if (ipc_ != nullptr) {
       if (!ipc_->IsConnected()) {
-        TryConnectAndGreet();
+        if (was_connected_) {
+          HandleDaemonDisconnectLocked();
+        }
+        TryConnectAndGreetLocked(/*bypass_backoff=*/false);
       }
       if (ipc_->IsConnected()) {
         (void)ipc_->PollIncoming(0);
-        if (ipc_->HasConfig()) {
-          const vr::SteamVrDisplayConfig cfg = ipc_->LatestConfig();
-          if (!applied_config_ || std::memcmp(&cfg, &last_config_, sizeof(cfg)) != 0) {
-            last_config_ = cfg;
-            applied_config_ = true;
-            if (hmd_ != nullptr) {
-              hmd_->ApplyServerConfig(cfg);
+        if (!ipc_->IsConnected()) {
+          HandleDaemonDisconnectLocked();
+        } else {
+          if (ipc_->HasConfig()) {
+            const vr::SteamVrDisplayConfig cfg = ipc_->LatestConfig();
+            if (!applied_config_ || std::memcmp(&cfg, &last_config_, sizeof(cfg)) != 0) {
+              last_config_ = cfg;
+              applied_config_ = true;
+              if (hmd_ != nullptr) {
+                hmd_->ApplyServerConfig(cfg);
+              }
             }
           }
-        }
-        if (ipc_->HasTracking()) {
-          const vr::SteamVrTrackingSnapshot snap = ipc_->LatestTracking();
-          if (snap.sequence != last_tracking_seq_ || snap.sequence == 0ULL) {
-            last_tracking_seq_ = snap.sequence;
-            if (hmd_ != nullptr) {
-              hmd_->UpdateTracking(snap);
-            }
-            if (left_ctrl_ != nullptr) {
-              left_ctrl_->UpdateFromTracking(snap.left_controller, snap.left_hand_emulation);
-            }
-            if (right_ctrl_ != nullptr) {
-              right_ctrl_->UpdateFromTracking(snap.right_controller, snap.right_hand_emulation);
+          if (ipc_->HasTracking()) {
+            const vr::SteamVrTrackingSnapshot snap = ipc_->LatestTracking();
+            if (snap.sequence != last_tracking_seq_ || snap.sequence == 0ULL) {
+              last_tracking_seq_ = snap.sequence;
+              if (hmd_ != nullptr) {
+                hmd_->UpdateTracking(snap);
+              }
+              if (left_ctrl_ != nullptr) {
+                left_ctrl_->UpdateFromTracking(snap.left_controller, snap.left_hand_emulation);
+              }
+              if (right_ctrl_ != nullptr) {
+                right_ctrl_->UpdateFromTracking(snap.right_controller, snap.right_hand_emulation);
+              }
             }
           }
         }
@@ -780,10 +904,12 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
             matched = true;
           }
           if (matched) {
-            out.amplitude = std::clamp(vib.fAmplitude, 0.0F, 1.0F);
-            out.duration_sec = std::max(vib.fDurationSeconds, 0.0F);
-            out.frequency_hz = std::max(vib.fFrequency, 0.0F);
-            (void)ipc_->SendHaptic(out);
+            out.amplitude = SanitizeClamp(vib.fAmplitude, 0.0F, 1.0F);
+            out.duration_sec = SanitizeClamp(vib.fDurationSeconds, 0.0F, 10.0F);
+            out.frequency_hz = SanitizeClamp(vib.fFrequency, 0.0F, 2000.0F);
+            if (!ipc_->SendHaptic(out) && !ipc_->IsConnected()) {
+              HandleDaemonDisconnectLocked();
+            }
           }
         }
       }
@@ -795,10 +921,64 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
   void LeaveStandby() override {}
 
  private:
-  void TryConnectAndGreet() {
-    if (ipc_ == nullptr || !ipc_->Connect()) {
+  void CleanupLocked() {
+    if (ipc_ != nullptr) {
+      ipc_->Disconnect();
+    }
+    if (right_ctrl_ != nullptr) {
+      right_ctrl_->Deactivate();
+    }
+    if (left_ctrl_ != nullptr) {
+      left_ctrl_->Deactivate();
+    }
+    if (hmd_ != nullptr) {
+      hmd_->Deactivate();
+    }
+    right_ctrl_.reset();
+    left_ctrl_.reset();
+    hmd_.reset();
+    ipc_.reset();
+    host_ = nullptr;
+    props_ = nullptr;
+    input_ = nullptr;
+    log_ = nullptr;
+    applied_config_ = false;
+    was_connected_ = false;
+    has_connect_attempt_ = false;
+    last_tracking_seq_ = 0ULL;
+  }
+
+  void HandleDaemonDisconnectLocked() {
+    was_connected_ = false;
+    applied_config_ = false;
+    last_tracking_seq_ = 0ULL;
+    if (hmd_ != nullptr) {
+      hmd_->SetDisconnected();
+    }
+    if (left_ctrl_ != nullptr) {
+      left_ctrl_->SetDisconnected();
+    }
+    if (right_ctrl_ != nullptr) {
+      right_ctrl_->SetDisconnected();
+    }
+    LogMessage("OpenPICOConnect: daemon IPC disconnected; awaiting reconnect");
+  }
+
+  void TryConnectAndGreetLocked(bool bypass_backoff) {
+    if (ipc_ == nullptr) {
       return;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (!bypass_backoff && has_connect_attempt_ &&
+        (now - last_connect_attempt_) < kReconnectBackoff) {
+      return;
+    }
+    has_connect_attempt_ = true;
+    last_connect_attempt_ = now;
+    if (!ipc_->Connect()) {
+      return;
+    }
+    was_connected_ = true;
     vr::SteamVrClientHello hello{};
     hello.driver_abi_version = vr::kSteamVrDriverAbiVersion;
     hello.pid = static_cast<uint32_t>(::getpid());
@@ -812,6 +992,7 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
     }
   }
 
+  std::mutex provider_mutex_;
   abi::IVRServerDriverHost* host_ = nullptr;
   abi::IVRProperties* props_ = nullptr;
   abi::IVRDriverInput* input_ = nullptr;
@@ -823,6 +1004,9 @@ class OpenPicoServerProvider final : public abi::IServerTrackedDeviceProvider {
   std::unique_ptr<OpenPicoControllerDevice> right_ctrl_;
 
   bool applied_config_ = false;
+  bool was_connected_ = false;
+  bool has_connect_attempt_ = false;
+  std::chrono::steady_clock::time_point last_connect_attempt_{};
   vr::SteamVrDisplayConfig last_config_{};
   uint64_t last_tracking_seq_ = 0ULL;
 };

@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -26,15 +28,31 @@
 #include "openpico/media/audio/audio_jitter_buffer.h"
 #include "openpico/media/audio/audio_ring_buffer.h"
 #include "openpico/media/video/bitstream_parser.h"
+#include "openpico/media/video/hdr_color_convert.h"
 #include "openpico/media/video/video_encoder.h"
 #include "openpico/media/video/video_packetizer.h"
 #include "openpico/shell/asset_resolver.h"
+#include "openpico/vr/dp_vr_packing.h"
+#include "openpico/vr/eye_tracking_processor.h"
+#include "openpico/vr/hand_gesture_engine.h"
+#include "openpico/vr/one_euro_filter.h"
+#include "openpico/vr/vrcft_osc_server.h"
 
 #include "bitstream_builders.h"
 
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
+
+template <typename T>
+inline void DoNotOptimize(const T& value) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  asm volatile("" : : "r,m"(value) : "memory");
+#else
+  volatile const T* sink = &value;
+  (void)sink;
+#endif
+}
 
 struct BenchResult {
   std::string name;
@@ -47,18 +65,24 @@ struct BenchResult {
 
 template <typename Fn>
 BenchResult RunTimed(std::string name, size_t warmup, size_t iters, double work_units_per_iter,
-                     std::string unit, Fn&& fn) {
+                     std::string unit, Fn&& fn, size_t inner_batch = 1U) {
+  const size_t batch = std::max<size_t>(1U, inner_batch);
   for (size_t i = 0; i < warmup; ++i) {
-    fn();
+    for (size_t b = 0; b < batch; ++b) {
+      fn();
+    }
   }
   std::vector<double> samples;
   samples.reserve(iters);
   for (size_t i = 0; i < iters; ++i) {
     const auto t0 = SteadyClock::now();
-    fn();
+    for (size_t b = 0; b < batch; ++b) {
+      fn();
+    }
     const auto t1 = SteadyClock::now();
     const double us =
-        std::chrono::duration_cast<std::chrono::duration<double, std::micro>>(t1 - t0).count();
+        std::chrono::duration_cast<std::chrono::duration<double, std::micro>>(t1 - t0).count() /
+        static_cast<double>(batch);
     samples.push_back(us);
   }
   std::sort(samples.begin(), samples.end());
@@ -78,9 +102,118 @@ BenchResult RunTimed(std::string name, size_t warmup, size_t iters, double work_
 }
 
 void PrintResult(const BenchResult& r) {
-  std::printf("%-42s | mean=%8.1f us | p50=%8.1f us | p95=%8.1f us | %9.1f %s\n",
+  std::printf("%-42s | mean=%8.2f us | p50=%8.2f us | p95=%8.2f us | %10.1f %s\n",
               r.name.c_str(), r.mean_us, r.p50_us, r.p95_us, r.throughput_val,
               r.throughput_unit.c_str());
+}
+
+uint16_t FloatToHalfBits(float value) noexcept {
+  const uint32_t bits = std::bit_cast<uint32_t>(value);
+  const uint32_t sign = (bits >> 16U) & 0x8000U;
+  const int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127 + 15;
+  const uint32_t frac = bits & 0x007FFFFFU;
+  if (exp <= 0) {
+    return static_cast<uint16_t>(sign);
+  }
+  if (exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7BFFU);
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U) | (frac >> 13U));
+}
+
+std::vector<uint8_t> MakeAbgr2101010Pattern(uint32_t w, uint32_t h) {
+  std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+  auto* pixels = reinterpret_cast<uint32_t*>(buf.data());
+  for (uint32_t y = 0U; y < h; ++y) {
+    uint32_t* row = pixels + static_cast<size_t>(y) * w;
+    for (uint32_t x = 0U; x < w; ++x) {
+      const uint32_t r = (x * 5U + y * 3U) & 0x3FFU;
+      const uint32_t g = (y * 7U + x * 2U) & 0x3FFU;
+      const uint32_t b = ((x ^ y) * 11U) & 0x3FFU;
+      row[x] = r | (g << 10U) | (b << 20U) | (3U << 30U);
+    }
+  }
+  return buf;
+}
+
+std::vector<uint8_t> MakeRgba16FPattern(uint32_t w, uint32_t h) {
+  std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 8U);
+  auto* halves = reinterpret_cast<uint16_t*>(buf.data());
+  const uint16_t one_half = FloatToHalfBits(1.0F);
+  for (uint32_t y = 0U; y < h; ++y) {
+    uint16_t* row = halves + static_cast<size_t>(y) * w * 4U;
+    for (uint32_t x = 0U; x < w; ++x) {
+      const float r = static_cast<float>((x * 7U + y * 3U) % 512U) * (12.0F / 511.0F);
+      const float g = static_cast<float>((y * 5U + x * 2U) % 512U) * (8.0F / 511.0F);
+      const float b = static_cast<float>(((x ^ y) * 9U) % 512U) * (6.0F / 511.0F);
+      row[x * 4U + 0U] = FloatToHalfBits(r);
+      row[x * 4U + 1U] = FloatToHalfBits(g);
+      row[x * 4U + 2U] = FloatToHalfBits(b);
+      row[x * 4U + 3U] = one_half;
+    }
+  }
+  return buf;
+}
+
+uint64_t SamplePlaneChecksum(const std::vector<uint8_t>& y_plane,
+                             const std::vector<uint8_t>& uv_plane) noexcept {
+  uint64_t acc = 0ULL;
+  for (size_t i = 0U; i < y_plane.size(); i += 257U) {
+    acc = (acc * 1315423911ULL) ^ static_cast<uint64_t>(y_plane[i]);
+  }
+  for (size_t i = 0U; i < uv_plane.size(); i += 131U) {
+    acc = (acc * 2654435761ULL) ^ static_cast<uint64_t>(uv_plane[i]);
+  }
+  return acc;
+}
+
+ps_rpc::HandJointLocations MakeRealistic31BoneHand(int64_t ts_ns, uint32_t frame_idx) {
+  ps_rpc::HandJointLocations hand;
+  hand.set_side_type(ps_rpc::SideType::kSideRight);
+  hand.set_timestamp_ns(ts_ns);
+  hand.set_is_active(true);
+
+  const float phase = static_cast<float>(frame_idx) * 0.05F;
+  const float s = std::sin(phase);
+  const float c = std::cos(phase);
+  const float base_x = 0.18F + 0.015F * s;
+  const float base_y = 1.22F + 0.010F * c;
+  const float base_z = -0.35F + 0.008F * s;
+  const float half_yaw = 0.20F * s;
+  const float qy = std::sin(half_yaw);
+  const float qw = std::cos(half_yaw);
+
+  const size_t joint_count = static_cast<size_t>(openpico::vr::HandJointIndex::kPicoJointCount);
+  hand.mutable_joint_locations()->Reserve(static_cast<int>(joint_count));
+  for (size_t i = 0U; i < joint_count; ++i) {
+    auto* j = hand.add_joint_locations();
+    j->set_location_flags(openpico::vr::kJointPoseValidMask);
+    const float fi = static_cast<float>(i);
+    j->mutable_pose()->mutable_position()->set_x(base_x + fi * 0.004F);
+    j->mutable_pose()->mutable_position()->set_y(base_y + (fi * 0.003F) * c);
+    j->mutable_pose()->mutable_position()->set_z(base_z - fi * 0.005F);
+    j->mutable_pose()->mutable_orientation()->set_x(0.0F);
+    j->mutable_pose()->mutable_orientation()->set_y(qy);
+    j->mutable_pose()->mutable_orientation()->set_z(0.0F);
+    j->mutable_pose()->mutable_orientation()->set_w(qw);
+    j->set_radius(0.009F + fi * 0.0002F);
+  }
+
+  auto* aim = hand.mutable_aim_state();
+  aim->set_status(openpico::vr::kHandAimComputedBit | openpico::vr::kHandAimValidBit);
+  aim->mutable_aim_pose()->mutable_position()->set_x(base_x);
+  aim->mutable_aim_pose()->mutable_position()->set_y(base_y);
+  aim->mutable_aim_pose()->mutable_position()->set_z(base_z);
+  aim->mutable_aim_pose()->mutable_orientation()->set_y(qy);
+  aim->mutable_aim_pose()->mutable_orientation()->set_w(qw);
+  aim->set_pinch_strength_index(0.5F + 0.45F * s);
+  aim->set_click_strength(0.5F + 0.45F * s);
+
+  auto* grasp = hand.mutable_interaction_state()->mutable_grasp();
+  grasp->set_active(true);
+  grasp->set_ready(true);
+  grasp->set_value(0.5F + 0.4F * c);
+  return hand;
 }
 
 std::vector<uint8_t> Make4kTestPattern(uint32_t w, uint32_t h) {
@@ -458,6 +591,262 @@ int main(int argc, char** argv) {
     }
   }
 
+  uint64_t vr_hdr_checksum = 0ULL;
+
+  // 10. HDR10 10-bit Packed ABGR2101010 -> P010 (AVX2 vs Scalar at 4K 3840x2160)
+  {
+    const uint32_t hw = smoke ? 1280U : 3840U;
+    const uint32_t hh = smoke ? 720U : 2160U;
+    const double h_mpix = static_cast<double>(hw) * static_cast<double>(hh) / 1e6;
+    const size_t hdr_iters = smoke ? 2U : 25U;
+    const std::vector<uint8_t> src_abgr10 = MakeAbgr2101010Pattern(hw, hh);
+    std::vector<uint8_t> y_avx2(static_cast<size_t>(hw) * hh * 2U);
+    std::vector<uint8_t> uv_avx2(static_cast<size_t>(hw) * (hh / 2U) * 2U);
+    std::vector<uint8_t> y_scalar(y_avx2.size());
+    std::vector<uint8_t> uv_scalar(uv_avx2.size());
+
+    const BenchResult r_avx2 = RunTimed(
+        "hdr.abgr2101010_to_p010_avx2", 2U, hdr_iters, h_mpix, "MPix/s", [&]() {
+          openpico::media::video::ConvertAbgr2101010ToP010(
+              src_abgr10.data(), hw, hh, hw * 4U, y_avx2.data(), hw * 2U, uv_avx2.data(), hw * 2U,
+              true, true);
+          DoNotOptimize(y_avx2.data());
+          DoNotOptimize(uv_avx2.data());
+        });
+    const BenchResult r_scalar = RunTimed(
+        "hdr.abgr2101010_to_p010_scalar", 1U, hdr_iters, h_mpix, "MPix/s", [&]() {
+          openpico::media::video::ConvertAbgr2101010ToP010Scalar(
+              src_abgr10.data(), hw, hh, hw * 4U, y_scalar.data(), hw * 2U, uv_scalar.data(),
+              hw * 2U, true, true);
+          DoNotOptimize(y_scalar.data());
+          DoNotOptimize(uv_scalar.data());
+        });
+    PrintResult(r_avx2);
+    PrintResult(r_scalar);
+    const double speedup = (r_avx2.mean_us > 0.0) ? (r_scalar.mean_us / r_avx2.mean_us) : 0.0;
+    const uint64_t sum_avx2 = SamplePlaneChecksum(y_avx2, uv_avx2);
+    const uint64_t sum_scalar = SamplePlaneChecksum(y_scalar, uv_scalar);
+    vr_hdr_checksum ^= sum_avx2 ^ sum_scalar;
+    std::printf(
+        "  -> ConvertAbgr2101010ToP010 (%ux%u): avx2=%.3f ms/frame (%.1f MPix/s) vs "
+        "scalar=%.3f ms/frame (%.1f MPix/s) | speedup=%.2fx | match=%s\n",
+        hw, hh, r_avx2.mean_us / 1000.0, r_avx2.throughput_val, r_scalar.mean_us / 1000.0,
+        r_scalar.throughput_val, speedup, (sum_avx2 == sum_scalar) ? "exact" : "approx");
+  }
+
+  // 11. HDR10 Linear FP16 RGBA16F -> P010 ST.2084 PQ (AVX2+F16C vs Scalar at 1920x1080)
+  {
+    const uint32_t fw = smoke ? 640U : 1920U;
+    const uint32_t fh = smoke ? 360U : 1080U;
+    const double f_mpix = static_cast<double>(fw) * static_cast<double>(fh) / 1e6;
+    const size_t fp16_iters = smoke ? 2U : 25U;
+    const std::vector<uint8_t> src_fp16 = MakeRgba16FPattern(fw, fh);
+    std::vector<uint8_t> y_avx2(static_cast<size_t>(fw) * fh * 2U);
+    std::vector<uint8_t> uv_avx2(static_cast<size_t>(fw) * (fh / 2U) * 2U);
+    std::vector<uint8_t> y_scalar(y_avx2.size());
+    std::vector<uint8_t> uv_scalar(uv_avx2.size());
+
+    const BenchResult r_avx2 = RunTimed(
+        "hdr.rgba16f_to_p010_pq_avx2", 2U, fp16_iters, f_mpix, "MPix/s", [&]() {
+          openpico::media::video::ConvertRgba16FToP010Hdr10Pq(
+              src_fp16.data(), fw, fh, fw * 8U, y_avx2.data(), fw * 2U, uv_avx2.data(), fw * 2U,
+              true, false, 80.0F);
+          DoNotOptimize(y_avx2.data());
+          DoNotOptimize(uv_avx2.data());
+        });
+    const BenchResult r_scalar = RunTimed(
+        "hdr.rgba16f_to_p010_pq_scalar", 1U, fp16_iters, f_mpix, "MPix/s", [&]() {
+          openpico::media::video::ConvertRgba16FToP010Hdr10PqScalar(
+              src_fp16.data(), fw, fh, fw * 8U, y_scalar.data(), fw * 2U, uv_scalar.data(),
+              fw * 2U, true, false, 80.0F);
+          DoNotOptimize(y_scalar.data());
+          DoNotOptimize(uv_scalar.data());
+        });
+    PrintResult(r_avx2);
+    PrintResult(r_scalar);
+    const double speedup = (r_avx2.mean_us > 0.0) ? (r_scalar.mean_us / r_avx2.mean_us) : 0.0;
+    const uint64_t sum_avx2 = SamplePlaneChecksum(y_avx2, uv_avx2);
+    const uint64_t sum_scalar = SamplePlaneChecksum(y_scalar, uv_scalar);
+    vr_hdr_checksum ^= sum_avx2 ^ sum_scalar;
+    std::printf(
+        "  -> ConvertRgba16FToP010Hdr10Pq (%ux%u): avx2=%.3f ms/frame (%.1f MPix/s) vs "
+        "scalar=%.3f ms/frame (%.1f MPix/s) | speedup=%.2fx\n",
+        fw, fh, r_avx2.mean_us / 1000.0, r_avx2.throughput_val, r_scalar.mean_us / 1000.0,
+        r_scalar.throughput_val, speedup);
+  }
+
+  // 12. VR OneEuroFilter + 31-bone HandGestureEngine::ProcessHand
+  {
+    constexpr size_t kPrebuiltFrames = 64U;
+    std::array<ps_rpc::HandJointLocations, kPrebuiltFrames> hands{};
+    std::array<openpico::vr::Pose, kPrebuiltFrames> raw_poses{};
+    for (size_t i = 0U; i < kPrebuiltFrames; ++i) {
+      hands[i] = MakeRealistic31BoneHand(static_cast<int64_t>(i + 1U) * 11111111LL,
+                                         static_cast<uint32_t>(i));
+      const float a = static_cast<float>(i) * 0.06F;
+      raw_poses[i].position = {0.12F * std::sin(a), 1.55F + 0.02F * std::cos(a), -0.40F};
+      raw_poses[i].orientation = openpico::vr::NormalizeOrIdentity(
+          {0.05F * std::sin(a), std::sin(0.15F * a), 0.0F, std::cos(0.15F * a)});
+    }
+
+    openpico::vr::OneEuroFilterPose pose_filter;
+    openpico::vr::HandGestureEngine gesture_engine;
+    uint64_t step = 0ULL;
+    const size_t batch = smoke ? 8U : 64U;
+    const size_t iters = smoke ? 25U : 1000U;
+    const BenchResult r_hand = RunTimed(
+        "vr.one_euro_plus_31bone_hand", 5U, iters, 1.0, "frames/s",
+        [&]() {
+          const size_t idx = static_cast<size_t>(step % kPrebuiltFrames);
+          auto& hand = hands[idx];
+          hand.set_timestamp_ns(static_cast<int64_t>(step + 1ULL) * 11111111LL);
+          const openpico::vr::Pose filtered = pose_filter.Filter(raw_poses[idx], 1.0F / 90.0F);
+          const openpico::vr::HandControllerEmulation gs = gesture_engine.ProcessHand(hand);
+          vr_hdr_checksum ^=
+              static_cast<uint64_t>(std::bit_cast<uint32_t>(filtered.position.x)) ^
+              static_cast<uint64_t>(std::bit_cast<uint32_t>(gs.trigger_value)) ^
+              static_cast<uint64_t>(gs.valid_joint_count);
+          DoNotOptimize(filtered);
+          DoNotOptimize(gs);
+          ++step;
+        },
+        batch);
+    PrintResult(r_hand);
+  }
+
+  // 13. VR EyeTrackingProcessor + VRCFT Parameter Map + OSC #bundle Encode
+  {
+    constexpr size_t kEyeFrames = 64U;
+    std::array<ps_rpc::EyeTrackingDataEvent, kEyeFrames> eye_events{};
+    ps_rpc::FacialSimulationDataEvent face_event;
+    face_event.set_is_active(true);
+    face_event.set_upper_face_data_valid(true);
+    face_event.set_lower_face_data_valid(true);
+    for (size_t i = 0U; i < static_cast<size_t>(openpico::vr::PicoFaceBlendShape::kCount); ++i) {
+      face_event.add_face_expression_weight(0.15F + 0.01F * static_cast<float>(i % 17U));
+    }
+    for (size_t i = 0U; i < openpico::vr::kPicoVisemeCount; ++i) {
+      face_event.add_lip_expression_data(0.05F * static_cast<float>(i % 7U));
+    }
+    for (size_t i = 0U; i < kEyeFrames; ++i) {
+      auto& ev = eye_events[i];
+      const float a = static_cast<float>(i) * 0.08F;
+      const float gx = 0.28F * std::sin(a);
+      const float gy = 0.16F * std::cos(a);
+      ev.set_timestamp_ns(static_cast<int64_t>(i + 1U) * 11111111LL);
+      ev.set_et_pico_available(true);
+      auto* pico = ev.mutable_et_pico();
+      pico->set_left_eye_pose_status(3);
+      pico->set_right_eye_pose_status(3);
+      pico->set_combined_eye_pose_status(3);
+      pico->mutable_left_eye_gaze_vector()->set_x(gx);
+      pico->mutable_left_eye_gaze_vector()->set_y(gy);
+      pico->mutable_left_eye_gaze_vector()->set_z(-1.0F);
+      pico->mutable_right_eye_gaze_vector()->set_x(gx);
+      pico->mutable_right_eye_gaze_vector()->set_y(gy);
+      pico->mutable_right_eye_gaze_vector()->set_z(-1.0F);
+      pico->mutable_combined_eye_gaze_vector()->set_x(gx);
+      pico->mutable_combined_eye_gaze_vector()->set_y(gy);
+      pico->mutable_combined_eye_gaze_vector()->set_z(-1.0F);
+      pico->set_left_eye_openness(0.88F);
+      pico->set_right_eye_openness(0.86F);
+      pico->set_left_eye_pupil_dilation(4.2F);
+      pico->set_right_eye_pupil_dilation(4.1F);
+    }
+
+    openpico::vr::EyeTrackingProcessor eye_proc;
+    const auto catalog = openpico::vr::VrcftParamCatalog();
+    openpico::vr::OscBundle bundle;
+    bundle.timetag = 1ULL;
+    bundle.messages.reserve(catalog.size());
+    uint64_t step = 0ULL;
+    size_t last_pkt_bytes = 0U;
+    const size_t batch = smoke ? 4U : 32U;
+    const size_t iters = smoke ? 25U : 500U;
+    const BenchResult r_eye = RunTimed(
+        "vr.eye_tracking_plus_vrcft_osc", 5U, iters, 1.0, "packets/s",
+        [&]() {
+          const size_t idx = static_cast<size_t>(step % kEyeFrames);
+          auto& ev = eye_events[idx];
+          ev.set_timestamp_ns(static_cast<int64_t>(step + 1ULL) * 11111111LL);
+          const openpico::vr::EyeTrackingState eye_state = eye_proc.Process(ev);
+          const openpico::vr::VrcftParameterFrame frame =
+              openpico::vr::MapPicoToVrcftParameters(&face_event, &eye_state);
+          bundle.messages.clear();
+          for (size_t p = 0U; p < catalog.size(); ++p) {
+            if (frame.valid[p]) {
+              openpico::vr::OscMessage msg;
+              msg.address.assign(catalog[p].address);
+              msg.arguments.emplace_back(frame.values[p]);
+              bundle.messages.push_back(std::move(msg));
+            }
+          }
+          const auto encoded = openpico::vr::EncodeOscBundle(bundle);
+          if (encoded) {
+            last_pkt_bytes = encoded->size();
+            vr_hdr_checksum ^= static_cast<uint64_t>(encoded->size()) ^
+                               static_cast<uint64_t>(encoded->back());
+            DoNotOptimize(encoded->data());
+          }
+          ++step;
+        },
+        batch);
+    PrintResult(r_eye);
+    std::printf("  -> VRCFT OSC bundle: %zu params, %zu bytes/packet\n", bundle.messages.size(),
+                last_pkt_bytes);
+  }
+
+  // 14. VR DpVrPacking 457-bit DSC-Resilient Metadata Encode + Decode
+  {
+    openpico::vr::DpVrEyeMetadata meta{};
+    meta.frame_index = 1U;
+    meta.fov = {-1.02F, 0.94F, 0.98F, -0.96F};
+    meta.orientation = {0.01F, 0.25F, -0.02F, 0.9679F};
+    meta.position = {0.032F, 1.68F, -0.15F};
+    meta.gaze = {0.14F, -0.07F};
+
+    const size_t bit_batch = smoke ? 16U : 128U;
+    const size_t bit_iters = smoke ? 25U : 500U;
+    const BenchResult r_bits = RunTimed(
+        "vr.dpvr_457bit_encode_decode", 5U, bit_iters, 1.0, "frames/s",
+        [&]() {
+          meta.frame_index += 1U;
+          const auto bits = openpico::vr::EncodeDpVrMetadataBits(meta);
+          const auto decoded = openpico::vr::DecodeDpVrMetadataBits(bits);
+          if (decoded) {
+            vr_hdr_checksum ^= static_cast<uint64_t>(decoded->frame_index) ^
+                               static_cast<uint64_t>(std::bit_cast<uint32_t>(decoded->gaze[0]));
+            DoNotOptimize(*decoded);
+          }
+        },
+        bit_batch);
+    PrintResult(r_bits);
+
+    // Full sentinel-row BGRA write + read on PICO Space Pro stereo width (5176x2 sentinel slice)
+    constexpr uint32_t kStereoW = openpico::vr::kDpVrOutputWidth;
+    constexpr uint32_t kSentinelH = 2U;
+    constexpr uint32_t kStereoStride = kStereoW * 4U;
+    std::vector<uint8_t> sentinel_bgra(static_cast<size_t>(kStereoStride) * kSentinelH, 0U);
+    const size_t row_batch = smoke ? 4U : 32U;
+    const size_t row_iters = smoke ? 20U : 300U;
+    const BenchResult r_rows = RunTimed(
+        "vr.dpvr_457bit_sentinel_bgra_rw", 5U, row_iters, 1.0, "frames/s",
+        [&]() {
+          meta.frame_index += 1U;
+          const auto wres = openpico::vr::WriteMetadataToSentinelRowsBgra(
+              sentinel_bgra, kStereoW, kSentinelH, kStereoStride, false, meta);
+          const auto rres = openpico::vr::ReadMetadataFromSentinelRowsBgra(
+              sentinel_bgra, kStereoW, kSentinelH, kStereoStride, false);
+          if (wres.ok() && rres) {
+            vr_hdr_checksum ^= static_cast<uint64_t>(rres->frame_index);
+            DoNotOptimize(*rres);
+          }
+        },
+        row_batch);
+    PrintResult(r_rows);
+  }
+
+  DoNotOptimize(vr_hdr_checksum);
   (void)sink_size;
   return 0;
 }

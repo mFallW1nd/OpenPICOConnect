@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,40 @@ using nlohmann::json;
 
 double Round2Decimals(double value) noexcept {
   return std::round(value * 100.0) / 100.0;
+}
+
+bool HasControlOrWhitespace(std::string_view sv) noexcept {
+  for (const char ch : sv) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc <= 0x20U || uc == 0x7FU) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParseStrictUint64(std::string_view sv, uint64_t* out) noexcept {
+  if (sv.empty() || out == nullptr) {
+    return false;
+  }
+  uint64_t value = 0ULL;
+  const char* begin = sv.data();
+  const char* end = sv.data() + sv.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc{} || ptr != end) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseStrictPort(std::string_view sv, int32_t* out_port) noexcept {
+  uint64_t raw = 0ULL;
+  if (!ParseStrictUint64(sv, &raw) || raw == 0ULL || raw > 65535ULL) {
+    return false;
+  }
+  *out_port = static_cast<int32_t>(raw);
+  return true;
 }
 
 std::string CanonicalResolutionPresetForPixels(uint32_t per_eye_width,
@@ -947,14 +982,20 @@ json DesktopOrchestrator::CurrentSettings() const {
 
 InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
                                                const json& args_array) {
-  if (channel.starts_with("linux:")) {
-    return HandleLinuxExtensionInvoke(channel, args_array);
-  }
+  try {
+    if (channel.starts_with("linux:")) {
+      return HandleLinuxExtensionInvoke(channel, args_array);
+    }
 
-  if (channel == "get-language") {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return {true, settings_["general"]["language"], ""};
-  }
+    if (channel == "get-language") {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const json empty_obj = json::object();
+      const json& gen =
+          (settings_.contains("general") && settings_["general"].is_object())
+              ? settings_["general"]
+              : empty_obj;
+      return {true, JsonStringField(gen, "language", "zh-Hans-CN"), ""};
+    }
   if (channel == "get-app-version") {
     return {true, config_.app_version, ""};
   }
@@ -1159,7 +1200,12 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
     return {true, nullptr, ""};
   }
 
-  return {false, nullptr, "Unknown invoke channel: " + std::string(channel)};
+    return {false, nullptr, "Unknown invoke channel: " + std::string(channel)};
+  } catch (const json::exception& ex) {
+    spdlog::warn("DesktopOrchestrator: JSON exception in HandleInvoke('{}'): {}", channel,
+                 ex.what());
+    return {false, nullptr, std::string("Invalid IPC payload: ") + ex.what()};
+  }
 }
 
 InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view channel,
@@ -1217,33 +1263,55 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_string()) {
       raw_ip = TrimAscii(args_array[0].get<std::string>());
     }
-    if (!raw_ip.empty()) {
-      std::string host = raw_ip;
-      int32_t port = 0;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        port = manual_detect_port_;
-      }
-      const size_t colon = raw_ip.rfind(':');
-      if (colon != std::string::npos && raw_ip.find(':') == colon && colon + 1 < raw_ip.size()) {
-        try {
-          const int parsed_port = std::stoi(raw_ip.substr(colon + 1));
-          if (parsed_port > 0 && parsed_port <= 65535) {
-            host = TrimAscii(raw_ip.substr(0, colon));
-            port = parsed_port;
-          }
-        } catch (...) {
-        }
-      }
-      spdlog::info("DesktopOrchestrator: linux:connect-manual-ip ip={} port={}", host, port);
-      const json cmd = {
-          {"command", "connect_manual_ip"},
-          {"action", "connect_manual_ip"},
-          {"ip", host},
-          {"port", port},
-      };
-      SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
+    if (raw_ip.empty() || HasControlOrWhitespace(raw_ip)) {
+      return {false, nullptr, "Invalid manual IP endpoint"};
     }
+    std::string host;
+    int32_t port = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      port = manual_detect_port_;
+    }
+    if (raw_ip.front() == '[') {
+      const size_t close = raw_ip.find(']');
+      if (close == std::string::npos || close <= 1U) {
+        return {false, nullptr, "Invalid bracketed IPv6 endpoint"};
+      }
+      host = raw_ip.substr(1U, close - 1U);
+      if (close + 1U < raw_ip.size()) {
+        if (raw_ip[close + 1U] != ':') {
+          return {false, nullptr, "Invalid endpoint port separator"};
+        }
+        int32_t parsed_port = 0;
+        if (!ParseStrictPort(std::string_view(raw_ip).substr(close + 2U), &parsed_port)) {
+          return {false, nullptr, "Invalid endpoint port"};
+        }
+        port = parsed_port;
+      }
+    } else {
+      const size_t first_colon = raw_ip.find(':');
+      if (first_colon == std::string::npos) {
+        host = raw_ip;
+      } else if (raw_ip.rfind(':') != first_colon) {
+        return {false, nullptr, "Unbracketed IPv6 endpoint requires [addr]:port"};
+      } else {
+        host = raw_ip.substr(0U, first_colon);
+        int32_t parsed_port = 0;
+        if (host.empty() ||
+            !ParseStrictPort(std::string_view(raw_ip).substr(first_colon + 1U), &parsed_port)) {
+          return {false, nullptr, "Invalid endpoint host or port"};
+        }
+        port = parsed_port;
+      }
+    }
+    spdlog::info("DesktopOrchestrator: linux:connect-manual-ip ip={} port={}", host, port);
+    const json cmd = {
+        {"command", "connect_manual_ip"},
+        {"action", "connect_manual_ip"},
+        {"ip", host},
+        {"port", port},
+    };
+    SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", SafeJsonDump(cmd)}});
     return {true, nullptr, ""};
   }
 
@@ -1353,16 +1421,21 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
   }
 
   if (channel == "linux:remove-virtual-display") {
-    uint64_t display_id = 0;
+    uint64_t display_id = 0ULL;
     if (args_array.is_array() && !args_array.empty()) {
       if (args_array[0].is_string()) {
-        try {
-          display_id = std::stoull(args_array[0].get<std::string>());
-        } catch (...) {
-          display_id = 0;
+        const std::string trimmed = TrimAscii(args_array[0].get<std::string>());
+        uint64_t parsed = 0ULL;
+        if (ParseStrictUint64(trimmed, &parsed)) {
+          display_id = parsed;
         }
       } else if (args_array[0].is_number_unsigned()) {
         display_id = args_array[0].get<uint64_t>();
+      } else if (args_array[0].is_number_integer()) {
+        const int64_t raw = args_array[0].get<int64_t>();
+        if (raw > 0) {
+          display_id = static_cast<uint64_t>(raw);
+        }
       }
     }
     std::vector<CaptureObject> displays;
@@ -1589,9 +1662,10 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
     std::string pch_edge = "disabled";
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      const json empty_obj = json::object();
       const json& lx = settings_.contains("linux") && settings_["linux"].is_object()
                            ? settings_["linux"]
-                           : json::object();
+                           : empty_obj;
       vrcft_enabled = JsonBoolField(lx, "vrcftOscEnabled", false);
       vrcft_port = JsonIntField(lx, "vrcftOscPort", 9000);
       pch_edge = JsonStringField(lx, "pchEdge", "disabled");
@@ -1733,7 +1807,8 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     return;
   }
 
-  if (channel == "open-external-link") {
+  try {
+    if (channel == "open-external-link") {
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_string()) {
       const std::string url = args_array[0].get<std::string>();
       if (IsSafeExternalUrl(url) && ui_sink_) {
@@ -2626,7 +2701,11 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     return;
   }
 
-  spdlog::debug("DesktopOrchestrator: unhandled send channel '{}'", channel);
+    spdlog::debug("DesktopOrchestrator: unhandled send channel '{}'", channel);
+  } catch (const json::exception& ex) {
+    spdlog::warn("DesktopOrchestrator: JSON exception in HandleSend('{}'): {}", channel,
+                 ex.what());
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -3736,7 +3815,7 @@ void DesktopOrchestrator::HandleUpdateSteamVrStateEvent(const json& req) {
       const std::string s = req["steamvr_state"].get<std::string>();
       running = (s == "kSteamVRStateConnected" || s == "kSteamVRStateStreaming");
     } else if (req["steamvr_state"].is_number_integer()) {
-      const int32_t v = req["steamvr_state"].get<int32_t>();
+      const int32_t v = JsonIntField(req, "steamvr_state", 0);
       running = (v == 2 || v == 3);
     }
   } else {
@@ -3966,10 +4045,11 @@ void DesktopOrchestrator::HandleUpdateExternalDeviceListEvent(const json& req) {
 }
 
 void DesktopOrchestrator::HandleUpdateDeviceStateEvent(const json& req) {
+  const json empty_obj = json::object();
   const json& hmd_dev =
       (req.contains("hmd_device_info") && req["hmd_device_info"].is_object())
           ? req["hmd_device_info"]
-          : json::object();
+          : empty_obj;
   const std::string dev_id = JsonStringField(hmd_dev, "device_id", "");
   const std::string dev_name = JsonStringField(hmd_dev, "device_name", "");
   const std::string dev_os = JsonStringField(hmd_dev, "device_os_type", "");

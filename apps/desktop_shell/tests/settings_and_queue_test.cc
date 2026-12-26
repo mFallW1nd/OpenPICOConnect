@@ -418,6 +418,28 @@ TEST(PreloadScriptTest, ExposesExact111WindowApisAnd16LinuxExtensions) {
   EXPECT_NE(js.find("linux:install-steamvr-driver"), std::string::npos);
   EXPECT_NE(js.find("linux:uninstall-steamvr-driver"), std::string::npos);
   EXPECT_NE(js.find("linux:probe-dpvr"), std::string::npos);
+
+  // Strictly enforce AGENTS.md invariant: `const apis = { ... };` exposes exactly 111 keys.
+  const size_t apis_start = js.find("  const apis = {\n");
+  ASSERT_NE(apis_start, std::string::npos);
+  const size_t apis_end = js.find("\n  };\n", apis_start);
+  ASSERT_NE(apis_end, std::string::npos);
+  const std::string apis_block = js.substr(apis_start, apis_end - apis_start);
+  size_t apis_key_count = 0U;
+  size_t pos = apis_block.find('\n');
+  while (pos != std::string::npos && pos + 1U < apis_block.size()) {
+    const size_t next = apis_block.find('\n', pos + 1U);
+    const std::string_view line =
+        std::string_view(apis_block)
+            .substr(pos + 1U, next == std::string::npos ? std::string::npos : next - pos - 1U);
+    if (line.starts_with("    ") && line.size() > 4U && line[4] != ' ' &&
+        line.find(':') != std::string_view::npos) {
+      ++apis_key_count;
+    }
+    pos = next;
+  }
+  EXPECT_EQ(apis_key_count, 111U);
+  EXPECT_EQ(apis_block.find("ipcRendererSend:"), std::string::npos);
 }
 
 TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
@@ -455,8 +477,14 @@ TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
   EXPECT_NE(js_custom.find("applyOptimalConfig: () => invokeNative('linuxInvoke', "
                            "'linux:apply-optimal-config', [])"),
             std::string::npos);
-  EXPECT_NE(js_custom.find("ipcRendererSend: (channel, ...args) => { sendNative(channel, args); }"),
-            std::string::npos);
+  const size_t linux_start = js_custom.find("  const openpicoLinux = {\n");
+  ASSERT_NE(linux_start, std::string::npos);
+  const size_t linux_end = js_custom.find("\n  };\n", linux_start);
+  ASSERT_NE(linux_end, std::string::npos);
+  const std::string linux_block = js_custom.substr(linux_start, linux_end - linux_start);
+  EXPECT_NE(
+      linux_block.find("ipcRendererSend: (channel, ...args) => { sendNative(channel, args); }"),
+      std::string::npos);
 
   PreloadConfig native_cfg{};
   native_cfg.has_custom_titlebar = false;

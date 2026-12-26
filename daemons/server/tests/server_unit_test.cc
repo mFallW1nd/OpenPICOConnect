@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -44,6 +45,7 @@
 #include "ps_rpc/streaming/eye_tracking.pb.h"
 #include "ps_rpc/streaming/face_tracking.pb.h"
 #include "ps_rpc/streaming/hand_tracking.pb.h"
+#include "ps_rpc/streaming/motion_tracking.pb.h"
 
 namespace openpico::server {
 namespace {
@@ -2251,6 +2253,617 @@ TEST(StreamingServiceDaemonTest, VrEyeFrameRelayAndDpVrDirectModeSkip) {
 
   driver.Disconnect();
   app.reset();
+  daemon.Stop();
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 RSI-6B: Adversarial VR Ingress, Concurrent Start/Stop & 10-bit Bounds
+// -----------------------------------------------------------------------------
+
+TEST(StreamingServiceDaemonTest, AdversarialVrTrackingPayloadsSanitizedAndCapped) {
+  // Bind loopback UDP receiver to inspect emitted VRCFT OSC parameters.
+  base::UniqueFd osc_rx_fd(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(osc_rx_fd.Valid());
+  sockaddr_in osc_addr{};
+  osc_addr.sin_family = AF_INET;
+  osc_addr.sin_port = 0;
+  ::inet_pton(AF_INET, "127.0.0.1", &osc_addr.sin_addr);
+  ASSERT_EQ(::bind(osc_rx_fd.Get(), reinterpret_cast<const sockaddr*>(&osc_addr), sizeof(osc_addr)),
+            0);
+  socklen_t osc_len = sizeof(osc_addr);
+  ASSERT_EQ(::getsockname(osc_rx_fd.Get(), reinterpret_cast<sockaddr*>(&osc_addr), &osc_len), 0);
+  const uint16_t osc_port = ntohs(osc_addr.sin_port);
+
+  const std::string pipe_path = UniqueTempPath("openpico_adv_vr_pipe", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_adv_vr_svr", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.vr_config.enable_vrcft_osc = true;
+  cfg.vr_config.vrcft_osc_config.target_host = "127.0.0.1";
+  cfg.vr_config.vrcft_osc_config.target_port = osc_port;
+  cfg.vr_config.vrcft_osc_config.oscquery_http_port = 0U;
+  cfg.vr_config.vrcft_osc_config.max_send_hz = 240U;
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  vr::SteamVrIpcClient driver(svr_sock);
+  ASSERT_TRUE(driver.Connect());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.SteamVrIpc() && daemon.SteamVrIpc()->ConnectedClientCount() == 1U;
+  }));
+
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  const double kNaND = std::numeric_limits<double>::quiet_NaN();
+  const double kInfD = std::numeric_limits<double>::infinity();
+
+  auto assert_pose_finite = [](const vr::SteamVrPoseSample& p) {
+    for (float v : p.pos) EXPECT_TRUE(std::isfinite(v));
+    for (float v : p.rot) EXPECT_TRUE(std::isfinite(v));
+    for (float v : p.lin_vel) EXPECT_TRUE(std::isfinite(v));
+    for (float v : p.ang_vel) EXPECT_TRUE(std::isfinite(v));
+  };
+
+  // 1. Hostile DevicePoseEvent: 200 poses (> 64 cap) + NaN/Inf positions/rotations -> pose_valid=0.
+  {
+    ps_rpc::DevicePoseEvent ev;
+    ev.set_timestamp_ns(-999);
+    auto* head = ev.add_pose_arr();
+    head->set_device_type(ps_rpc::kDeviceTypeHead);
+    head->set_active(true);
+    head->set_location_flags(vr::kJointPoseValidMask);
+    head->mutable_position()->set_x(kNaN);
+    head->mutable_position()->set_y(kInf);
+    head->mutable_position()->set_z(-kInf);
+    head->mutable_rotation()->set_x(kNaN);
+    head->mutable_rotation()->set_w(kNaN);
+    head->mutable_linear()->mutable_velocity()->set_x(kInf);
+    head->mutable_angular()->mutable_velocity()->set_y(kNaN);
+    for (int i = 0; i < 199; ++i) {
+      auto* extra = ev.add_pose_arr();
+      extra->set_device_type(ps_rpc::kDeviceTypeHandController);
+      extra->set_hand_side(ps_rpc::kSideLeft);
+      extra->set_active(true);
+      extra->mutable_position()->set_x(1.0e9F);  // Exceeds physical kMaxPoseCoordMeters
+    }
+    auto msg = protocol::MakeEventMessage(ev);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*msg));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.HasTracking() && driver.LatestTracking().sequence >= 1U;
+    }));
+    const auto snap = driver.LatestTracking();
+    assert_pose_finite(snap.hmd);
+    assert_pose_finite(snap.left_controller.pose);
+    EXPECT_EQ(snap.hmd.pose_valid, 0U);
+    EXPECT_EQ(snap.left_controller.pose.pose_valid, 0U);
+  }
+
+  // 2. Hostile HandJointLocationsEvent: >31 joints, invalid side_type (-1), NaN/Inf poses & aim.
+  {
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+    ps_rpc::HandJointLocationsEvent ev;
+    auto* bad_side = ev.add_hand_joints();
+    bad_side->set_side_type(static_cast<ps_rpc::SideType>(-5));
+    bad_side->set_is_active(true);
+    auto* lh = ev.add_hand_joints();
+    lh->set_side_type(ps_rpc::kSideLeft);
+    lh->set_timestamp_ns(100'000'000LL);
+    lh->set_is_active(true);
+    for (int i = 0; i < 100; ++i) {
+      auto* j = lh->add_joint_locations();
+      j->set_location_flags(vr::kJointPoseValidMask);
+      j->mutable_pose()->mutable_position()->set_x((i % 2 == 0) ? kNaN : kInf);
+      j->mutable_pose()->mutable_position()->set_y(1.0F);
+      j->mutable_pose()->mutable_orientation()->set_w(kNaN);
+      j->set_radius(kInf);
+    }
+    auto* aim = lh->mutable_aim_state();
+    aim->set_status(vr::kHandAimComputedBit | vr::kHandAimValidBit);
+    aim->mutable_aim_pose()->mutable_position()->set_x(kNaN);
+    aim->set_pinch_strength_index(kNaN);
+    aim->set_click_strength(kInf);
+
+    auto msg = protocol::MakeEventMessage(ev);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*msg));
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestTracking().sequence > seq_before;
+    }));
+    const auto snap = driver.LatestTracking();
+    assert_pose_finite(snap.left_hand_emulation.pose);
+    EXPECT_EQ(snap.left_hand_emulation.pose.pose_valid, 0U);
+    EXPECT_TRUE(std::isfinite(snap.left_hand_emulation.trigger_value));
+    EXPECT_TRUE(std::isfinite(snap.left_hand_emulation.grip_value));
+  }
+
+  // 3. Hostile EyeTrackingDataEvent + FacialSimulationDataEvent (>128 weights, NaN/Inf).
+  {
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+    ps_rpc::EyeTrackingDataEvent eye_ev;
+    eye_ev.set_timestamp_ns(200'000'000LL);
+    eye_ev.set_et_pico_available(true);
+    auto* pico = eye_ev.mutable_et_pico();
+    pico->set_left_eye_pose_status(1);
+    pico->set_right_eye_pose_status(1);
+    pico->set_combined_eye_pose_status(1);
+    pico->mutable_left_eye_gaze_vector()->set_x(kNaN);
+    pico->mutable_right_eye_gaze_vector()->set_y(kInf);
+    pico->mutable_combined_eye_gaze_vector()->set_z(1.0e30F);
+    pico->set_left_eye_openness(kNaN);
+    pico->set_right_eye_openness(-kInf);
+    pico->set_left_eye_pupil_dilation(kInf);
+    eye_ev.mutable_gaze_data()->set_left_eye_gaze_x(kNaN);
+    auto eye_msg = protocol::MakeEventMessage(eye_ev);
+    ASSERT_TRUE(eye_msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*eye_msg));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestTracking().sequence > seq_before;
+    }));
+    const auto snap = driver.LatestTracking();
+    EXPECT_EQ(snap.eye_gaze_valid, 0U);
+    EXPECT_TRUE(std::isfinite(snap.eye_gaze_x));
+    EXPECT_TRUE(std::isfinite(snap.eye_gaze_y));
+
+    ps_rpc::FacialSimulationDataEvent face_ev;
+    face_ev.set_timestamp_ns(210'000'000LL);
+    face_ev.set_is_active(true);
+    face_ev.set_upper_face_data_valid(true);
+    face_ev.set_lower_face_data_valid(true);
+    for (int i = 0; i < 512; ++i) {
+      face_ev.add_face_expression_weight((i % 3 == 0) ? kNaN : ((i % 3 == 1) ? kInf : 0.42F));
+    }
+    for (int i = 0; i < 300; ++i) {
+      face_ev.add_lip_expression_data(kNaN);
+    }
+    auto face_msg = protocol::MakeEventMessage(face_ev);
+    ASSERT_TRUE(face_msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*face_msg));
+
+    // Verify any emitted OSC float parameter is strictly finite and in [-1, 1].
+    std::array<uint8_t, 4096> udp_buf{};
+    bool saw_valid_osc = false;
+    ASSERT_TRUE(WaitUntil([&]() {
+      struct pollfd pfd {};
+      pfd.fd = osc_rx_fd.Get();
+      pfd.events = POLLIN;
+      while (::poll(&pfd, 1U, 20) > 0) {
+        const ssize_t n = ::recv(osc_rx_fd.Get(), udp_buf.data(), udp_buf.size(), 0);
+        if (n <= 0) break;
+        const auto msgs =
+            vr::DecodeOscPacket(std::span<const uint8_t>(udp_buf.data(), static_cast<size_t>(n)));
+        if (!msgs.has_value()) continue;
+        for (const auto& m : *msgs) {
+          for (const auto& arg : m.arguments) {
+            if (const auto* fv = std::get_if<float>(&arg)) {
+              EXPECT_TRUE(std::isfinite(*fv));
+              EXPECT_GE(*fv, -1.0F);
+              EXPECT_LE(*fv, 1.0F);
+              saw_valid_osc = true;
+            }
+          }
+        }
+      }
+      return saw_valid_osc;
+    }));
+  }
+
+  // 4. Hostile ControllerButtonEvent (INT64_MAX timestamp_ms overflow guard + NaN axes),
+  //    LocateMotionTrackerData (100 trackers + NaN), and ViewLocationsEvent (NaN views).
+  {
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+    ps_rpc::ControllerButtonEvent btn;
+    btn.set_timestamp_ms(std::numeric_limits<int64_t>::max());
+    btn.set_hand_side(ps_rpc::kSideRight);
+    btn.set_active(true);
+    btn.set_trigger_value(kNaN);
+    btn.set_grip_value(kInf);
+    btn.set_joystick_x(-kInf);
+    btn.set_joystick_y(kNaN);
+    auto btn_msg = protocol::MakeEventMessage(btn);
+    ASSERT_TRUE(btn_msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*btn_msg));
+
+    ps_rpc::LocateMotionTrackerData loc;
+    loc.set_timestamp_ns(300'000'000LL);
+    for (uint32_t i = 0U; i < 100U; ++i) {
+      auto* t = loc.add_tracker_locations();
+      t->set_tracker_id(i + 1U);
+      t->set_location_flags(vr::kJointPoseValidMask);
+      t->mutable_pose()->mutable_position()->set_x(kNaN);
+      t->mutable_pose()->mutable_orientation()->set_w(kInf);
+    }
+    auto loc_msg = protocol::MakeEventMessage(loc);
+    ASSERT_TRUE(loc_msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*loc_msg));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestTracking().sequence >= seq_before + 2U;
+    }));
+    const auto snap = driver.LatestTracking();
+    EXPECT_GT(snap.timestamp_ns, 0);
+    EXPECT_FLOAT_EQ(snap.right_controller.trigger_value, 0.0F);
+    EXPECT_FLOAT_EQ(snap.right_controller.grip_value, 0.0F);
+    EXPECT_FLOAT_EQ(snap.right_controller.joystick_x, 0.0F);
+    EXPECT_FLOAT_EQ(snap.right_controller.joystick_y, 0.0F);
+    EXPECT_LE(snap.tracker_count, vr::kMaxSteamVrTrackers);
+    for (uint8_t i = 0U; i < snap.tracker_count; ++i) {
+      assert_pose_finite(snap.trackers[i].pose);
+      EXPECT_EQ(snap.trackers[i].pose.pose_valid, 0U);
+    }
+  }
+
+  // 5. Huge DevicePoseAdjustmentEvent & MotionTrackerAdjustmentEvent with NaN/Inf via local IPC.
+  {
+    client::PicoConnectExternalConfig ext_cfg{};
+    ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+    ext_cfg.client_config.endpoint_host = pipe_path;
+    auto app = client::PICOConnectExternal::Create(ext_cfg);
+    ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+    ps_rpc::pico_connect::DevicePoseAdjustmentEvent padj;
+    for (int i = 0; i < 128; ++i) {
+      auto* a = padj.add_data_arr();
+      a->set_device_type(ps_rpc::kDeviceTypeHead);
+      a->set_x(kNaND);
+      a->set_y(kInfD);
+      a->set_z(-1e9);
+      a->set_pitch(kNaND);
+      a->set_yaw(1e9);
+    }
+    ASSERT_TRUE(app->SendProtoEvent(padj).ok());
+
+    ps_rpc::pico_connect::MotionTrackerAdjustmentEvent tadj;
+    for (uint32_t i = 0U; i < 200U; ++i) {
+      auto* a = tadj.add_data_arr();
+      a->set_tracker_id(i + 1U);
+      a->set_x(kInfD);
+      a->set_roll(kNaND);
+    }
+    ASSERT_TRUE(app->SendProtoEvent(tadj).ok());
+
+    std::this_thread::sleep_for(60ms);
+    // Subsequent valid HMD pose with clamped/sanitized adjustment remains finite and valid.
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+    ps_rpc::DevicePoseEvent ok_pose;
+    ok_pose.set_timestamp_ns(400'000'000LL);
+    auto* hp = ok_pose.add_pose_arr();
+    hp->set_device_type(ps_rpc::kDeviceTypeHead);
+    hp->set_active(true);
+    hp->set_location_flags(vr::kJointPoseValidMask);
+    hp->mutable_position()->set_x(0.0F);
+    hp->mutable_position()->set_y(1.6F);
+    hp->mutable_position()->set_z(0.0F);
+    hp->mutable_rotation()->set_w(1.0F);
+    auto ok_msg = protocol::MakeEventMessage(ok_pose);
+    ASSERT_TRUE(ok_msg.has_value());
+    EXPECT_TRUE(daemon.InjectHmdVrTrackingEventForTest(*ok_msg));
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestTracking().sequence > seq_before;
+    }));
+    assert_pose_finite(driver.LatestTracking().hmd);
+    EXPECT_EQ(driver.LatestTracking().hmd.pose_valid, 1U);
+    app.reset();
+  }
+
+  driver.Disconnect();
+  daemon.Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingServiceDaemonTest, SteamVrRpcBoundsInvalidRequestIdAndConcurrentStartStopRace) {
+  const std::string pipe_path = UniqueTempPath("openpico_svr_race_pipe", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_svr_race_ipc", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.vr_config.enable_vrcft_osc = false;
+  cfg.vr_config.vrcft_osc_config.target_host = "127.0.0.1";
+  cfg.vr_config.vrcft_osc_config.target_port = 19101U;
+  cfg.vr_config.vrcft_osc_config.oscquery_http_port = 0U;
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  std::mutex ev_mutex;
+  std::vector<std::pair<std::string, nlohmann::json>> rx_events;
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_json_event = [&](std::string_view ev_type, std::string_view json_str) {
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    rx_events.emplace_back(std::string(ev_type), nlohmann::json::parse(json_str, nullptr, false));
+  };
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+  // 1. Negative width/height/fps + oversized control-char request_id -> kInvalidParam + capped id.
+  {
+    ps_rpc::pico_connect::InitializeSteamVRDriverRequest bad_req;
+    bad_req.set_request_id("bad\n\r\t" + std::string(512U, 'X'));
+    bad_req.set_width(-1920);
+    bad_req.set_height(-1080);
+    bad_req.set_frame_rate(-90);
+    ASSERT_TRUE(app->SendProtoEvent(bad_req).ok());
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(ev_mutex);
+      for (const auto& [t, _] : rx_events) {
+        if (t == "InitializeSteamVRDriverResponse") return true;
+      }
+      return false;
+    }));
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    bool checked = false;
+    for (const auto& [t, j] : rx_events) {
+      if (t == "InitializeSteamVRDriverResponse") {
+        EXPECT_EQ(static_cast<uint32_t>(j["result"].value("result_code", 0)),
+                  common::errors::service::kInvalidParam.Code());
+        const std::string rid = j.value("request_id", "");
+        EXPECT_LE(rid.size(), 128U);
+        EXPECT_EQ(rid.find('\n'), std::string::npos);
+        checked = true;
+      }
+    }
+    EXPECT_TRUE(checked);
+  }
+
+  // 2. Rapid repeated Start/Stop/Stop + concurrent StatusJson() + VRCFT config toggles under TSan.
+  std::atomic<bool> stop_readers{false};
+  std::thread status_reader([&]() {
+    while (!stop_readers.load(std::memory_order_acquire)) {
+      const auto j = nlohmann::json::parse(daemon.StatusJson(), nullptr, false);
+      EXPECT_FALSE(j.is_discarded());
+      EXPECT_TRUE(j.contains("vr"));
+    }
+  });
+  for (int i = 0; i < 12; ++i) {
+    ps_rpc::pico_connect::StartSteamVRDriverRequest start_req;
+    start_req.set_request_id("s_" + std::to_string(i));
+    (void)app->SendProtoEvent(start_req);
+
+    ps_rpc::pico_connect::StopSteamVRDriverRequest stop1;
+    stop1.set_request_id("t1_" + std::to_string(i));
+    (void)app->SendProtoEvent(stop1);
+
+    ps_rpc::pico_connect::StopSteamVRDriverRequest stop2;
+    stop2.set_request_id("t2_" + std::to_string(i));
+    (void)app->SendProtoEvent(stop2);
+
+    if ((i % 3) == 0) {
+      (void)app->SetConnectConfig(R"({"vr":{"vrcftOsc":true,"vrcftOscPort":19102}})");
+    } else if ((i % 3) == 1) {
+      (void)app->SetConnectConfig(R"({"vr":{"vrcftOsc":false}})");
+    }
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    size_t stop_resps = 0U;
+    for (const auto& [t, _] : rx_events) {
+      if (t == "StopSteamVRDriverResponse") ++stop_resps;
+    }
+    return stop_resps >= 24U;
+  }));
+  stop_readers.store(true, std::memory_order_release);
+  status_reader.join();
+
+  app.reset();
+  daemon.Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingServiceDaemonTest, TenBitFrameBoundsValidationInDesktopAndSteamVrIpc) {
+  const std::string pipe_path = UniqueTempPath("openpico_10b_pipe", ".sock");
+  const std::string frame_sock = UniqueTempPath("openpico_10b_frame", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_10b_svr", ".sock");
+
+  struct EncodedRecord {
+    std::mutex mu;
+    std::vector<media::video::RawVideoSurface::Storage> storages;
+    std::vector<bool> p010_has_uv;
+  };
+  auto rec = std::make_shared<EncodedRecord>();
+
+  class FormatInspectEncoder final : public media::video::IVideoEncoder {
+   public:
+    explicit FormatInspectEncoder(std::shared_ptr<EncodedRecord> r) : r_(std::move(r)) {}
+    media::video::EncoderBackendType BackendType() const noexcept override {
+      return media::video::EncoderBackendType::kMock;
+    }
+    std::string DeviceName() const override { return "FormatInspectMock"; }
+    common::Result Initialize(const media::video::VideoEncoderParams&) override {
+      return common::Result::Ok();
+    }
+    std::expected<media::video::EncodedVideoFrame, common::Result> Encode(
+        const media::video::RawVideoSurface& input, bool /*force_idr*/) override {
+      {
+        std::lock_guard<std::mutex> lock(r_->mu);
+        r_->storages.push_back(input.storage);
+        r_->p010_has_uv.push_back(input.plane_data[1] != nullptr);
+      }
+      media::video::EncodedVideoFrame out{};
+      out.frame_index = input.frame_index;
+      out.is_closed_rap = true;
+      out.is_keyframe = true;
+      out.nal_flags_verified = true;
+      out.bitstream = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                       std::byte{0x65}, std::byte{0x88}};
+      return out;
+    }
+    void RequestKeyframe() override {}
+    common::Result UpdateBitrate(uint32_t, uint32_t) override { return common::Result::Ok(); }
+    void Shutdown() override {}
+
+   private:
+    std::shared_ptr<EncodedRecord> r_;
+  };
+
+  class NoopSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 10311}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 10312}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver>) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t, std::vector<std::byte>,
+                  const base::TransportMediaMetadata&) override {
+      return true;
+    }
+  };
+
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path, {}, frame_sock);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.session_config.custom_encoder_factory = [rec](const media::video::VideoEncoderParams&) {
+    return std::make_unique<FormatInspectEncoder>(rec);
+  };
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  auto tq = std::make_shared<base::TaskQueue>("10b-bounds-tq");
+  tq->Start();
+  auto sess = std::make_shared<NoopSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(sess, pcfg, tq);
+
+  SessionStartOptions start_opts{};
+  start_opts.description = "steamvr";
+  start_opts.enable_audio_send = false;
+  start_opts.enable_audio_recv = false;
+  start_opts.enable_event_stream = false;
+  start_opts.enable_udp_probe = false;
+  start_opts.displays.push_back(
+      VideoDisplayRequest{.display_id = "left_eye", .width = 64U, .height = 64U});
+  auto local_param = daemon.SessionRuntime()->StartSession(conn, start_opts);
+  ASSERT_TRUE(local_param.has_value());
+  common::SessionParam remote_param = *local_param;
+  remote_param.video_streams[0].connection_config.channel = 5U;
+  ASSERT_TRUE(daemon.SessionRuntime()->ApplyRemoteSessionParam(remote_param).ok());
+
+  vr::SteamVrIpcClient driver(svr_sock);
+  ASSERT_TRUE(driver.Connect());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.SteamVrIpc() && daemon.SteamVrIpc()->ConnectedClientCount() == 1U;
+  }));
+
+  // 1. SteamVR eye frame: under-strided AB4H & truncated P010 are rejected at the IPC boundary
+  //    via single-source ComputeDesktopFrameLayout before reaching the encoder.
+  {
+    std::vector<uint8_t> small_px(64U * 64U * 4U, 0x55U);
+    vr::SteamVrSubmittedFrameDesc bad_ab4h{};
+    bad_ab4h.frame_index = 100U;
+    bad_ab4h.eye = 0U;
+    bad_ab4h.width = 64U;
+    bad_ab4h.height = 64U;
+    bad_ab4h.stride = 64U * 4U;  // Too small for 8-bpp AB4H!
+    bad_ab4h.format = common::kFrameFourccAbgr16161616F;
+    EXPECT_FALSE(driver.SubmitCpuEyeFrame(bad_ab4h, small_px));
+
+    std::vector<uint8_t> trunc_p010(64U * 64U * 2U, 0x66U);  // Missing UV plane!
+    vr::SteamVrSubmittedFrameDesc bad_p010{};
+    bad_p010.frame_index = 101U;
+    bad_p010.eye = 0U;
+    bad_p010.width = 64U;
+    bad_p010.height = 64U;
+    bad_p010.stride = 64U * 2U;
+    bad_p010.format = common::kFrameFourccP010;
+    EXPECT_FALSE(driver.SubmitCpuEyeFrame(bad_p010, trunc_p010));
+
+    std::lock_guard<std::mutex> lock(rec->mu);
+    EXPECT_TRUE(rec->storages.empty());
+  }
+
+  // 2. Valid AB4H & P010 SteamVR eye frames (even with NaN pose/bounds!) succeed cleanly.
+  {
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    std::vector<uint8_t> ok_ab4h(64U * 64U * 8U, 0x77U);
+    vr::SteamVrSubmittedFrameDesc desc{};
+    desc.frame_index = 102U;
+    desc.eye = 0U;
+    desc.width = 64U;
+    desc.height = 64U;
+    desc.stride = 64U * 8U;
+    desc.format = common::kFrameFourccAbgr16161616F;
+    desc.pose.pos[0] = kNaN;
+    desc.pose.rot[3] = kNaN;
+    desc.bounds[0].u_min = kNaN;
+    desc.eye_gaze_valid = 1U;
+    desc.eye_gaze_x = kNaN;
+    ASSERT_TRUE(driver.SubmitCpuEyeFrame(desc, ok_ab4h));
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestFrameAck().frame_index == 102U;
+    }));
+    EXPECT_EQ(driver.LatestFrameAck().status, 0U);
+
+    std::vector<uint8_t> ok_p010(64U * (64U + 32U) * 2U, 0x88U);
+    vr::SteamVrSubmittedFrameDesc desc2{};
+    desc2.frame_index = 103U;
+    desc2.eye = 0U;
+    desc2.width = 64U;
+    desc2.height = 64U;
+    desc2.stride = 64U * 2U;
+    desc2.format = common::kFrameFourccP010;
+    ASSERT_TRUE(driver.SubmitCpuEyeFrame(desc2, ok_p010));
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.LatestFrameAck().frame_index == 103U;
+    }));
+    EXPECT_EQ(driver.LatestFrameAck().status, 0U);
+  }
+
+  // 3. DesktopFrameIpc valid AB30 & P010 frames encode cleanly via HandleIncomingDesktopFrame.
+  {
+    common::DesktopFrameIpcClientConfig dcfg{};
+    dcfg.socket_path = frame_sock;
+    dcfg.slot_count = 2U;
+    common::DesktopFrameIpcClient dcli(dcfg);
+    ASSERT_TRUE(dcli.Connect());
+
+    std::vector<uint8_t> ab30(64U * 64U * 4U, 0x3AU);
+    std::vector<uint8_t> p010(64U * (64U + 32U) * 2U, 0x4AU);
+    ASSERT_TRUE(dcli.SubmitBgraFrame(1ULL, 1000ULL, 200ULL, 64U, 64U, 64U * 4U, ab30,
+                                     common::kFrameFourccAbgr2101010));
+    ASSERT_TRUE(dcli.SubmitBgraFrame(2ULL, 1016ULL, 201ULL, 64U, 64U, 64U * 2U, p010,
+                                     common::kFrameFourccP010));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(rec->mu);
+      return rec->storages.size() == 4U;
+    }));
+    std::lock_guard<std::mutex> lock(rec->mu);
+    EXPECT_EQ(rec->storages[0], media::video::RawVideoSurface::Storage::kCpuRgba16F);
+    EXPECT_EQ(rec->storages[1], media::video::RawVideoSurface::Storage::kCpuP010);
+    EXPECT_TRUE(rec->p010_has_uv[1]);
+    EXPECT_EQ(rec->storages[2], media::video::RawVideoSurface::Storage::kCpuAbgr2101010);
+    EXPECT_EQ(rec->storages[3], media::video::RawVideoSurface::Storage::kCpuP010);
+    EXPECT_TRUE(rec->p010_has_uv[3]);
+  }
+
+  driver.Disconnect();
   daemon.Stop();
   tq->Stop();
   std::error_code ec;

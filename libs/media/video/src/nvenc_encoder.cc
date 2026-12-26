@@ -998,7 +998,11 @@ class NvencEncoder final : public IVideoEncoder {
       CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
       if (!ctx_guard.pushed) return false;
       if (cu_mem_alloc_pitch_(&dev_ptr, &dev_pitch, row_bytes, params_.height, 16U) != 0 ||
-          dev_ptr == 0U || dev_pitch < row_bytes) {
+          dev_ptr == 0U) {
+        return false;
+      }
+      if (dev_pitch < row_bytes || dev_pitch > std::numeric_limits<uint32_t>::max()) {
+        (void)cu_mem_free_(dev_ptr);
         return false;
       }
       // Pre-zero VRAM so alignment margins stay pure black with 0.00 ms steady-state pad cost.

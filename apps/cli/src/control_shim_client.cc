@@ -63,7 +63,11 @@ std::string JsonStringOrEmpty(const nlohmann::json& j, const char* key) {
 uint32_t JsonUint32OrZero(const nlohmann::json& j, const char* key) {
   const auto it = j.find(key);
   if (it != j.end() && it->is_number_unsigned()) {
-    return it->get<uint32_t>();
+    const uint64_t v = it->get<uint64_t>();
+    if (v <= 0xFFFFFFFFULL) {
+      return static_cast<uint32_t>(v);
+    }
+    return 0U;
   }
   if (it != j.end() && it->is_number_integer()) {
     const int64_t v = it->get<int64_t>();

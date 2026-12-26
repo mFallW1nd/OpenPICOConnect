@@ -84,19 +84,69 @@ bool ParseVrcftHost(std::string_view raw, std::string* out_host) {
   return false;
 }
 
+bool HasControlChar(std::string_view sv) noexcept {
+  for (const char ch : sv) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc < 0x20U || uc == 0x7FU) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasWhitespaceOrControl(std::string_view sv) noexcept {
+  for (const char ch : sv) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc <= 0x20U || uc == 0x7FU) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ParseTcpEndpoint(std::string_view endpoint, std::string* out_host,
                       uint16_t* out_port) {
-  if (endpoint.empty() || out_host == nullptr || out_port == nullptr) {
+  if (endpoint.empty() || out_host == nullptr || out_port == nullptr ||
+      HasWhitespaceOrControl(endpoint)) {
     return false;
   }
-  const size_t colon = endpoint.rfind(':');
-  if (colon == std::string_view::npos) {
+  if (endpoint.front() == '[') {
+    const size_t close = endpoint.find(']');
+    if (close == std::string_view::npos || close <= 1U) {
+      return false;
+    }
+    const std::string_view host = endpoint.substr(1U, close - 1U);
+    if (host.empty()) {
+      return false;
+    }
+    if (close + 1U == endpoint.size()) {
+      *out_host = std::string(host);
+      *out_port = 54000U;
+      return true;
+    }
+    if (endpoint[close + 1U] != ':') {
+      return false;
+    }
+    uint16_t port = 0U;
+    if (!ParseUint16(endpoint.substr(close + 2U), &port)) {
+      return false;
+    }
+    *out_host = std::string(host);
+    *out_port = port;
+    return true;
+  }
+  const size_t first_colon = endpoint.find(':');
+  if (first_colon == std::string_view::npos) {
     *out_host = std::string(endpoint);
     *out_port = 54000U;
     return true;
   }
-  const std::string_view host = endpoint.substr(0U, colon);
-  const std::string_view port_str = endpoint.substr(colon + 1U);
+  // Reject ambiguous unbracketed multi-colon endpoints (IPv6 must use [addr]:port).
+  if (endpoint.rfind(':') != first_colon) {
+    return false;
+  }
+  const std::string_view host = endpoint.substr(0U, first_colon);
+  const std::string_view port_str = endpoint.substr(first_colon + 1U);
   if (host.empty()) {
     return false;
   }
@@ -143,8 +193,8 @@ int TryConsumeCommonFlag(std::span<const std::string_view> args, size_t* index,
       *err_out = std::move(val.error());
       return -1;
     }
-    if (val->empty()) {
-      *err_out = ParseError{"--pipe path must not be empty", ""};
+    if (val->empty() || HasControlChar(*val)) {
+      *err_out = ParseError{"--pipe path must not be empty or contain control characters", ""};
       return -1;
     }
     opts->pipe_path = std::string(*val);
@@ -772,10 +822,20 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
       if (arg == "--out") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty() || HasControlChar(*val)) {
+          return std::unexpected(ParseError{
+              "--out path must not be empty or contain control characters",
+              "Run 'openpico-cli help logs' for usage."});
+        }
         opts.logs_out_path = std::string(*val);
       } else if (arg == "--source-dir") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty() || HasControlChar(*val)) {
+          return std::unexpected(ParseError{
+              "--source-dir path must not be empty or contain control characters",
+              "Run 'openpico-cli help logs' for usage."});
+        }
         opts.logs_source_dir = std::string(*val);
       } else {
         return std::unexpected(ParseError{
@@ -807,18 +867,18 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
       } else if (arg == "--hmd") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
-        if (val->empty()) {
+        if (val->empty() || HasControlChar(*val)) {
           return std::unexpected(ParseError{
-              "--hmd model must not be empty",
+              "--hmd model must not be empty or contain control characters",
               "Run 'openpico-cli help optimize' for usage."});
         }
         opts.optimize_hmd_model = std::string(*val);
       } else if (arg == "--config") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
-        if (val->empty()) {
+        if (val->empty() || HasControlChar(*val)) {
           return std::unexpected(ParseError{
-              "--config path must not be empty",
+              "--config path must not be empty or contain control characters",
               "Run 'openpico-cli help optimize' for usage."});
         }
         opts.optimize_config_path = std::string(*val);
@@ -860,18 +920,18 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
       if (arg == "--steamvr-dir") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
-        if (val->empty()) {
+        if (val->empty() || HasControlChar(*val)) {
           return std::unexpected(ParseError{
-              "--steamvr-dir path must not be empty",
+              "--steamvr-dir path must not be empty or contain control characters",
               "Run 'openpico-cli help steamvr' for usage."});
         }
         opts.steamvr_dir = std::string(*val);
       } else if (arg == "--driver-dir") {
         auto val = RequireValue(args, &i, arg);
         if (!val) return std::unexpected(std::move(val.error()));
-        if (val->empty()) {
+        if (val->empty() || HasControlChar(*val)) {
           return std::unexpected(ParseError{
-              "--driver-dir path must not be empty",
+              "--driver-dir path must not be empty or contain control characters",
               "Run 'openpico-cli help steamvr' for usage."});
         }
         opts.steamvr_driver_dir = std::string(*val);

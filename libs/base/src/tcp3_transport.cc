@@ -1191,11 +1191,13 @@ void TransportSessionTcp3::TryRecoverFromNetworkError(const boost::system::error
   recovery_started_ms_ = now_ms;
   CloseSocketQuietly();
 
+  std::shared_ptr<ITransportSessionObserver> obs;
   {
     std::lock_guard<std::mutex> lock(observer_mutex_);
-    if (auto obs = observer_.lock()) {
-      obs->OnRecovering(remaining_recovery_budget_ms_);
-    }
+    obs = observer_.lock();
+  }
+  if (obs) {
+    obs->OnRecovering(remaining_recovery_budget_ms_);
   }
 
   recovery_deadline_timer_.expires_after(std::chrono::milliseconds(remaining_recovery_budget_ms_));
@@ -2548,11 +2550,13 @@ void TransportClientTcp3::TryRecoverFromNetworkError(const boost::system::error_
     }
     recovery_started_ms_ = now_ms;
 
+    std::shared_ptr<ITransportSessionObserver> obs;
     {
       std::lock_guard<std::mutex> lock(observer_mutex_);
-      if (auto obs = observer_.lock()) {
-        obs->OnRecovering(remaining_recovery_budget_ms_);
-      }
+      obs = observer_.lock();
+    }
+    if (obs) {
+      obs->OnRecovering(remaining_recovery_budget_ms_);
     }
 
     recovery_deadline_timer_.expires_after(

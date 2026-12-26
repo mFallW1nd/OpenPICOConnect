@@ -425,15 +425,16 @@ double SettingsStore::NormalizeSharpenRateForWire(double percent) noexcept {
 }
 
 double SettingsStore::NormalizeGammaForWire(const nlohmann::json& settings) {
+  const nlohmann::json empty_obj = nlohmann::json::object();
   const auto& lab = settings.contains("lab") && settings.at("lab").is_object()
                         ? settings.at("lab")
-                        : nlohmann::json::object();
+                        : empty_obj;
   if (ReadBoolOr(lab, "dpvrMode", false)) {
     return ClampOrDefault(ReadNumberOr(lab, "dpvrGamma", 1.0), 0.5, 1.5, 1.0);
   }
   const auto& game = settings.contains("game") && settings.at("game").is_object()
                          ? settings.at("game")
-                         : nlohmann::json::object();
+                         : empty_obj;
   return 0.9 * ClampOrDefault(ReadNumberOr(game, "gamma", 1.0), 0.5, 1.5, 1.0);
 }
 
@@ -767,7 +768,7 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     }
   }
 
-  // Validate `linux` extension settings (backward-compatible when omitted from older settings.json).
+  // Validate `linux` extension settings (backward-compatible if omitted from older files).
   if (raw.contains("linux") && raw.at("linux").is_object()) {
     const auto& src_linux = raw.at("linux");
     auto& lx = out["linux"];
@@ -986,8 +987,13 @@ bool SettingsStore::SaveBoneSettings(const nlohmann::json& bones) {
         const auto& v = bones.at(key);
         if (v.is_boolean()) {
           normalized[key] = v.get<bool>() ? 1 : 0;
-        } else if (v.is_number()) {
-          normalized[key] = (v.get<int>() != 0) ? 1 : 0;
+        } else if (v.is_number_integer()) {
+          normalized[key] = (v.get<int64_t>() != 0) ? 1 : 0;
+        } else if (v.is_number_unsigned()) {
+          normalized[key] = (v.get<uint64_t>() != 0ULL) ? 1 : 0;
+        } else if (v.is_number_float()) {
+          const double d = v.get<double>();
+          normalized[key] = (std::isfinite(d) && d != 0.0) ? 1 : 0;
         }
       }
     }
@@ -1294,8 +1300,13 @@ nlohmann::json SettingsStore::BuildBodyTrackerWire(const nlohmann::json& bones) 
       const auto& v = bones.at(key);
       if (v.is_boolean()) {
         enabled = v.get<bool>();
-      } else if (v.is_number()) {
-        enabled = (v.get<int>() == 1);
+      } else if (v.is_number_integer()) {
+        enabled = (v.get<int64_t>() == 1);
+      } else if (v.is_number_unsigned()) {
+        enabled = (v.get<uint64_t>() == 1ULL);
+      } else if (v.is_number_float()) {
+        const double d = v.get<double>();
+        enabled = (std::isfinite(d) && d == 1.0);
       }
     }
     arr.push_back(nlohmann::json{{"jointType", j.joint_type}, {"enableFlag", enabled}});

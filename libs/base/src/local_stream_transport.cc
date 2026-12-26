@@ -134,8 +134,15 @@ void TransportSessionLocalStream::SetObserver(std::weak_ptr<ITransportSessionObs
 }
 
 bool TransportSessionLocalStream::Start() {
+  if (closed_.load(std::memory_order_acquire)) {
+    return false;
+  }
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    return false;
+  }
+  if (closed_.load(std::memory_order_acquire)) {
+    running_.store(false, std::memory_order_release);
     return false;
   }
   auto weak_self = weak_from_this();
@@ -446,9 +453,9 @@ bool TransportServerLocalStream::Start(std::weak_ptr<ITransportServerObserver> o
   ApplyUnixBufOptions(acceptor_.native_handle(), config_.accept_buffer_bytes,
                       config_.accept_buffer_bytes);
   // Set socket mode atomically on the unbound socket FD before bind() (eliminates bind/chmod race).
-  if (config_.socket_mode != 0U) {
-    (void)::fchmod(acceptor_.native_handle(), static_cast<mode_t>(config_.socket_mode));
-  }
+  const mode_t mode = (config_.socket_mode != 0U) ? static_cast<mode_t>(config_.socket_mode)
+                                                  : static_cast<mode_t>(0600);
+  (void)::fchmod(acceptor_.native_handle(), mode);
 
   acceptor_.bind(ep, ec);
   if (ec) {
@@ -457,9 +464,7 @@ bool TransportServerLocalStream::Start(std::weak_ptr<ITransportServerObserver> o
     return false;
   }
 
-  if (config_.socket_mode != 0U) {
-    (void)::chmod(resolved_path_.c_str(), static_cast<mode_t>(config_.socket_mode));
-  }
+  (void)::chmod(resolved_path_.c_str(), mode);
 
   acceptor_.listen(kLocalStreamListenBacklog, ec);
   if (ec) {
@@ -640,11 +645,15 @@ void TransportClientLocalStream::SetObserver(std::weak_ptr<ITransportSessionObse
 }
 
 bool TransportClientLocalStream::Start() {
-  if (resolved_path_.empty()) {
+  if (resolved_path_.empty() || closed_.load(std::memory_order_acquire)) {
     return false;
   }
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    return false;
+  }
+  if (closed_.load(std::memory_order_acquire)) {
+    running_.store(false, std::memory_order_release);
     return false;
   }
   if (owns_task_queue_ && !task_queue_->IsRunning()) {

@@ -128,6 +128,7 @@ class InputCaptureStateMachine {
   [[nodiscard]] double CursorX() const noexcept { return cursor_x_; }
   [[nodiscard]] double CursorY() const noexcept { return cursor_y_; }
   [[nodiscard]] size_t HeldKeyCount() const noexcept;
+  [[nodiscard]] size_t HeldButtonCount() const noexcept;
 
   [[nodiscard]] std::optional<CapturedInputEvent> OnPointerMotion(double dx, double dy) noexcept;
   [[nodiscard]] std::optional<CapturedInputEvent> OnPointerAbsolute(double abs_x,
@@ -140,6 +141,8 @@ class InputCaptureStateMachine {
   [[nodiscard]] std::optional<CapturedInputEvent> OnScrollStop() noexcept;
   [[nodiscard]] InputCaptureKeyResult OnKeyboardKey(uint32_t evdev_key, bool down);
   [[nodiscard]] std::vector<CapturedInputEvent> FlushHeldKeys();
+  [[nodiscard]] std::vector<CapturedInputEvent> FlushHeldButtons();
+  [[nodiscard]] std::vector<CapturedInputEvent> FlushAllHeld();
 
  private:
   bool captured_active_ = false;
@@ -156,6 +159,7 @@ class InputCaptureStateMachine {
   bool lmeta_down_ = false;
   bool rmeta_down_ = false;
   std::array<bool, 768> forwarded_keys_down_{};
+  std::array<bool, 5> forwarded_buttons_down_{};
 };
 
 // Native Wayland reverse PC -> HMD edge-crossing input capture backend using

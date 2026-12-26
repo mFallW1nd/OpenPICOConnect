@@ -282,8 +282,10 @@ OscQueryProbeResult ProbeOscQueryHostInfo(std::string_view host, uint16_t port, 
     }
   }
 
-  const std::string req = "GET /?HOST_INFO HTTP/1.1\r\nHost: " + host_str +
-                          "\r\nConnection: close\r\n\r\n";
+  const std::string host_header =
+      (host_str.find(':') != std::string::npos) ? ("[" + host_str + "]") : host_str;
+  const std::string req = "GET /?HOST_INFO HTTP/1.1\r\nHost: " + host_header + ":" +
+                          std::to_string(port) + "\r\nConnection: close\r\n\r\n";
   size_t sent = 0U;
   while (sent < req.size()) {
     const ssize_t n = ::send(fd.Get(), req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
@@ -335,7 +337,15 @@ OscQueryProbeResult ProbeOscQueryHostInfo(std::string_view host, uint16_t port, 
     return res;
   }
   const std::string_view status_line = std::string_view(raw_resp).substr(0U, raw_resp.find('\r'));
-  if (status_line.find("200") == std::string_view::npos) {
+  if (!status_line.starts_with("HTTP/1.")) {
+    return res;
+  }
+  const size_t sp = status_line.find(' ');
+  if (sp == std::string_view::npos) {
+    return res;
+  }
+  const std::string_view status_tail = status_line.substr(sp + 1U);
+  if (!(status_tail == "200" || status_tail.starts_with("200 "))) {
     return res;
   }
   res.reachable = true;
@@ -922,6 +932,8 @@ CommandResult RunSteamVrCommand(const CliOptions& opts, const CliRuntimeConfig& 
       vr::SteamVrManager::ListRegisteredDrivers(before.installation.openvrpaths_file);
   const std::vector<std::string> remaining_list =
       remaining.has_value() ? *remaining : std::vector<std::string>{};
+  const std::string remaining_warn =
+      remaining.has_value() ? "" : std::string(remaining.error().description());
 
   CommandResult out{};
   out.exit_code = kExitOk;
@@ -933,6 +945,9 @@ CommandResult RunSteamVrCommand(const CliOptions& opts, const CliRuntimeConfig& 
       {"openvrpaths_file", before.installation.openvrpaths_file.string()},
       {"remaining_drivers", remaining_list},
   };
+  if (!remaining_warn.empty()) {
+    out.json_output["warning"] = remaining_warn;
+  }
   std::ostringstream oss;
   if (before.driver_registered) {
     oss << "Unregistered OpenPICO SteamVR driver from "
@@ -941,11 +956,17 @@ CommandResult RunSteamVrCommand(const CliOptions& opts, const CliRuntimeConfig& 
     oss << "OpenPICO SteamVR driver was not registered in "
         << before.installation.openvrpaths_file.string() << "\n";
   }
+  if (!remaining_warn.empty()) {
+    oss << "Warning: failed to re-read remaining drivers: " << remaining_warn << "\n";
+  }
   out.human_output = oss.str();
   return out;
 }
 
 CommandResult RunVrcftCommand(const CliOptions& opts, const CliRuntimeConfig& runtime) {
+  const std::string host_display = (opts.vrcft_host.find(':') != std::string::npos)
+                                       ? ("[" + opts.vrcft_host + "]")
+                                       : opts.vrcft_host;
   if (opts.vrcft_action == VrcftAction::kStatus) {
     const std::string shim_path = runtime.control_shim_override.empty()
                                       ? std::string(kDefaultControlShimPath)
@@ -971,8 +992,11 @@ CommandResult RunVrcftCommand(const CliOptions& opts, const CliRuntimeConfig& ru
       }
     }
 
+    const int probe_timeout_ms =
+        static_cast<int>(std::clamp<uint32_t>(opts.timeout_ms, 50U, 500U));
     const OscQueryProbeResult query_probe =
-        ProbeOscQueryHostInfo(opts.vrcft_host, opts.vrcft_query_port, kOscQueryProbeTimeoutMs);
+        ProbeOscQueryHostInfo(opts.vrcft_host, opts.vrcft_query_port,
+                              std::min(probe_timeout_ms, kOscQueryProbeTimeoutMs));
     const size_t param_count = vr::VrcftParamCatalog().size();
 
     CommandResult out{};
@@ -1000,8 +1024,8 @@ CommandResult RunVrcftCommand(const CliOptions& opts, const CliRuntimeConfig& ru
     std::ostringstream oss;
     oss << "VRCFT OSC      : built-in OSC 1.0 + OSCQuery (" << param_count
         << " Unified Expressions v2 params)\n"
-        << "OSC Target     : udp://" << opts.vrcft_host << ":" << opts.vrcft_port << "\n"
-        << "OSCQuery HTTP  : http://" << opts.vrcft_host << ":" << opts.vrcft_query_port << " ("
+        << "OSC Target     : udp://" << host_display << ":" << opts.vrcft_port << "\n"
+        << "OSCQuery HTTP  : http://" << host_display << ":" << opts.vrcft_query_port << " ("
         << (query_probe.reachable ? "ONLINE" : "not listening") << ")\n"
         << "Daemon Status  : "
         << (daemon_online ? ("ONLINE (service_id=" + shim->service_id + ", peers=" +

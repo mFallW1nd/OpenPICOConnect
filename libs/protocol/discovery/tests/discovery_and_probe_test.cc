@@ -1117,5 +1117,51 @@ TEST(BroadcastServerTest, MultiPortLoopbackBroadcastAndBestEffortSecondaryFallba
   tq->Stop();
 }
 
+TEST(BroadcastServerTest, RejectsOversizedOrMalformedDatagramsAndMalformedVersions) {
+  // 1. Oversized datagram (> kMaxBroadcastDatagramBytes) rejected before protobuf parsing.
+  std::vector<std::byte> huge(kMaxBroadcastDatagramBytes + 64U, std::byte{0x41});
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(huge, "xre_87654321").has_value());
+
+  // 2. Oversized remote_id (> kMaxBroadcastServiceIdLength) rejected.
+  const std::string long_id = "hmd_" + std::string(kMaxBroadcastServiceIdLength, 'a');
+  const auto long_id_wire = EncodeBroadcastMessage(long_id, 41234U);
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(long_id_wire, "xre_87654321").has_value());
+
+  // 3. Control characters / whitespace / NUL in remote_id rejected.
+  const auto ctrl_wire = EncodeBroadcastMessage("hmd_bad\nid", 41234U);
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(ctrl_wire, "xre_87654321").has_value());
+  const auto space_wire = EncodeBroadcastMessage("hmd_bad id", 41234U);
+  EXPECT_FALSE(DecodeAndValidateBroadcastMessage(space_wire, "xre_87654321").has_value());
+
+  // 4. Malformed version strings with non-numeric minor or trailing garbage fall back to kAuto.
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10.abc", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("10.", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("2.5garbage", "UnknownDevice"),
+            HeadsetProtocolGeneration::kAuto);
+  EXPECT_EQ(DetectHeadsetProtocolGeneration("20.6-rc1", "UnknownDevice"),
+            HeadsetProtocolGeneration::kV20_6);
+
+  // 5. Concurrent Start/Stop stress on multi-port BroadcastServer must be clean under TSan.
+  auto tq = std::make_shared<base::TaskQueue>("bcast-race-test");
+  tq->Start();
+  for (int iter = 0; iter < 8; ++iter) {
+    BroadcastServerConfig cfg{};
+    cfg.bind_host = "127.0.0.1";
+    cfg.ports = {0U, 0U, 0U};
+    cfg.enable_broadcast = false;
+    cfg.target_host = "127.0.0.1";
+    cfg.tx_interval_ms = 25U;
+    auto srv = std::make_shared<BroadcastServer>(cfg, tq);
+    std::thread stopper([srv]() { srv->Stop(); });
+    (void)srv->Start("xre_race0001", 41111U, nullptr);
+    stopper.join();
+    srv->Stop();
+    EXPECT_TRUE(srv->BoundPorts().empty());
+  }
+  tq->Stop();
+}
+
 }  // namespace
 }  // namespace openpico::protocol

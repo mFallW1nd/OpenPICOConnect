@@ -42,9 +42,12 @@ export const DiagnosticsView = memo(function DiagnosticsView(
         ? t('diagnostics.statusWarning')
         : t('diagnostics.statusPassed');
 
-  const recommendedItems = t('diagnostics.recommendedList', {
+  const rawRecommended = t('diagnostics.recommendedList', {
     returnObjects: true,
-  }) as readonly string[];
+  });
+  const recommendedItems: readonly string[] = Array.isArray(rawRecommended)
+    ? rawRecommended.filter((item): item is string => typeof item === 'string')
+    : [];
 
   const serviceOk =
     props.serviceState.serviceStatus === 0 && !props.serviceState.serviceUpdateRequired;
@@ -73,7 +76,7 @@ export const DiagnosticsView = memo(function DiagnosticsView(
         <div>
           <h1 className="diag-title">{t('diagnostics.title')}</h1>
           <div className="diag-status-line">
-            <span className={`status-dot ${dotClass}`} />
+            <span className={`status-dot ${dotClass}`} aria-hidden="true" />
             <span>
               {statusText} · {t('diagnostics.subtitle')}
             </span>
@@ -113,7 +116,7 @@ export const DiagnosticsView = memo(function DiagnosticsView(
                   <div key={enc.id} className="diag-encoder-cell">
                     <span className="diag-encoder-name">{enc.label}</span>
                     <span className="diag-status-cell" style={{ fontSize: 12 }}>
-                      <span className={`status-dot ${encDotClass}`} />
+                      <span className={`status-dot ${encDotClass}`} aria-hidden="true" />
                       <span>
                         {enc.ok ? t('diagnostics.available') : t('diagnostics.unavailable')}
                       </span>
@@ -134,7 +137,7 @@ export const DiagnosticsView = memo(function DiagnosticsView(
                     </span>
                   </div>
                   <span className="diag-status-cell">
-                    <span className={`status-dot ${cap.status}`} />
+                    <span className={`status-dot ${cap.status}`} aria-hidden="true" />
                     <span>
                       {cap.status === 'ok'
                         ? t('diagnostics.ready')
@@ -178,7 +181,7 @@ export const DiagnosticsView = memo(function DiagnosticsView(
                       </span>
                     </div>
                     <span className="diag-status-cell">
-                      <span className={`status-dot ${itemDot}`} />
+                      <span className={`status-dot ${itemDot}`} aria-hidden="true" />
                       <span>{itemLabel}</span>
                     </span>
                   </div>
@@ -235,6 +238,7 @@ export const DiagnosticsView = memo(function DiagnosticsView(
                     className={`status-dot ${
                       props.linuxCapabilities?.dpvrDetected ? 'ok' : 'muted'
                     }`}
+                    aria-hidden="true"
                   />
                   <span>
                     {props.linuxCapabilities?.dpvrDetected

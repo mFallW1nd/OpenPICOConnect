@@ -362,6 +362,7 @@ bool ReadLeb128(std::span<const std::byte> data, size_t* offset, uint64_t* out_v
     ++(*offset);
     value |= static_cast<uint64_t>(b & 0x7FU) << (i * 7U);
     if ((b & 0x80U) == 0U) {
+      if (value > 0xFFFFFFFFULL) return false;  // AV1 spec §4.10.5: value <= (1<<32)-1
       *out_value = value;
       return true;
     }
@@ -445,6 +446,7 @@ bool ParseHevcSpsRbspPrefix(std::span<const uint8_t> rbsp, H265SpsInfo* out_info
 
   (void)br.ReadUe();  // sps_seq_parameter_set_id
   const uint32_t chroma_format_idc = br.ReadUe();
+  if (!br.Ok() || chroma_format_idc > 3U) return false;
   if (chroma_format_idc == 3U) br.SkipBits(1U);
 
   const uint32_t width = br.ReadUe();
@@ -454,17 +456,18 @@ bool ParseHevcSpsRbspPrefix(std::span<const uint8_t> rbsp, H265SpsInfo* out_info
   }
   const uint32_t bd_luma_minus8 = br.ReadUe();
   const uint32_t bd_chroma_minus8 = br.ReadUe();
-  if (!br.Ok() || bd_luma_minus8 > 8U || bd_chroma_minus8 > 8U) return false;
-
-  if (out_info != nullptr) {
-    out_info->valid = true;
-    out_info->general_profile_idc = static_cast<uint8_t>(general_profile_idc);
-    out_info->bit_depth_luma = static_cast<uint8_t>(8U + bd_luma_minus8);
-    out_info->bit_depth_chroma = static_cast<uint8_t>(8U + bd_chroma_minus8);
-    out_info->pic_width_in_luma_samples = width;
-    out_info->pic_height_in_luma_samples = height;
-    out_info->video_full_range_flag = -1;
+  if (!br.Ok() || width == 0U || height == 0U || bd_luma_minus8 > 8U || bd_chroma_minus8 > 8U) {
+    return false;
   }
+
+  H265SpsInfo parsed_info{};
+  parsed_info.valid = true;
+  parsed_info.general_profile_idc = static_cast<uint8_t>(general_profile_idc);
+  parsed_info.bit_depth_luma = static_cast<uint8_t>(8U + bd_luma_minus8);
+  parsed_info.bit_depth_chroma = static_cast<uint8_t>(8U + bd_chroma_minus8);
+  parsed_info.pic_width_in_luma_samples = width;
+  parsed_info.pic_height_in_luma_samples = height;
+  parsed_info.video_full_range_flag = -1;
 
   const uint32_t log2_max_poc_lsb_minus4 = br.ReadUe();
   if (!br.Ok() || log2_max_poc_lsb_minus4 > 12U) return false;
@@ -504,29 +507,33 @@ bool ParseHevcSpsRbspPrefix(std::span<const uint8_t> rbsp, H265SpsInfo* out_info
   if (out_vui_flag_bit_pos != nullptr) {
     *out_vui_flag_bit_pos = br.BitPos();
   }
-  if (out_info != nullptr && br.ReadBit() != 0U) {  // vui_parameters_present_flag
-    if (br.ReadBit() != 0U) {                       // aspect_ratio_info_present_flag
-      const uint32_t ar_idc = br.ReadBits(8U);
-      if (ar_idc == 255U) br.SkipBits(32U);
-    }
-    if (br.ReadBit() != 0U) br.SkipBits(1U);  // overscan_info_present_flag
-    if (br.Ok() && br.ReadBit() != 0U) {      // video_signal_type_present_flag
-      br.SkipBits(3U);                        // video_format
-      const uint32_t full_range = br.ReadBit();
-      if (br.Ok()) {
-        out_info->video_full_range_flag = static_cast<int32_t>(full_range);
-        if (br.ReadBit() != 0U) {  // colour_description_present_flag
-          const uint32_t cp = br.ReadBits(8U);
-          const uint32_t tc = br.ReadBits(8U);
-          const uint32_t mc = br.ReadBits(8U);
-          if (br.Ok()) {
-            out_info->colour_primaries = static_cast<int32_t>(cp);
-            out_info->transfer_characteristics = static_cast<int32_t>(tc);
-            out_info->matrix_coeffs = static_cast<int32_t>(mc);
+  if (out_info != nullptr) {
+    if (br.ReadBit() != 0U) {  // vui_parameters_present_flag
+      if (br.ReadBit() != 0U) {  // aspect_ratio_info_present_flag
+        const uint32_t ar_idc = br.ReadBits(8U);
+        if (ar_idc == 255U) br.SkipBits(32U);
+      }
+      if (br.ReadBit() != 0U) br.SkipBits(1U);  // overscan_info_present_flag
+      if (br.Ok() && br.ReadBit() != 0U) {      // video_signal_type_present_flag
+        br.SkipBits(3U);                        // video_format
+        const uint32_t full_range = br.ReadBit();
+        if (br.Ok()) {
+          parsed_info.video_full_range_flag = static_cast<int32_t>(full_range);
+          if (br.ReadBit() != 0U) {  // colour_description_present_flag
+            const uint32_t cp = br.ReadBits(8U);
+            const uint32_t tc = br.ReadBits(8U);
+            const uint32_t mc = br.ReadBits(8U);
+            if (br.Ok()) {
+              parsed_info.colour_primaries = static_cast<int32_t>(cp);
+              parsed_info.transfer_characteristics = static_cast<int32_t>(tc);
+              parsed_info.matrix_coeffs = static_cast<int32_t>(mc);
+            }
           }
         }
       }
     }
+    if (!br.Ok()) return false;
+    *out_info = parsed_info;
   }
   return true;
 }
@@ -669,6 +676,7 @@ bool Av1Parser::ParseSequenceHeaderPayload(std::span<const std::byte> payload,
   BitReader br(bytes);
 
   const uint32_t seq_profile = br.ReadBits(3U);
+  if (!br.Ok() || seq_profile > 2U) return false;  // AV1 spec §5.5.1: profiles 3..7 are reserved
   (void)br.ReadBit();  // still_picture
   const uint32_t reduced_still_picture_header = br.ReadBit();
 
@@ -939,8 +947,7 @@ bool ParseH265SpsInfo(std::span<const std::byte> bitstream, H265SpsInfo* out_inf
 
     const std::vector<uint8_t> rbsp =
         UnescapeRbsp(bitstream.subspan(nal_start + 2U, nal_end - nal_start - 2U));
-    (void)ParseHevcSpsRbspPrefix(rbsp, out_info, nullptr);
-    parsed = out_info->valid;
+    parsed = ParseHevcSpsRbspPrefix(rbsp, out_info, nullptr);
     return false;
   });
   return parsed;

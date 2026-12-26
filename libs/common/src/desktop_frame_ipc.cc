@@ -104,29 +104,10 @@ bool FillUnixAddress(std::string_view path, sockaddr_un* out_addr, socklen_t* ou
   return true;
 }
 
-bool ComputeFrameByteSize(uint32_t width, uint32_t height, uint32_t stride,
-                          uint64_t* out_bytes) noexcept {
-  if (width == 0U || height == 0U || stride == 0U) {
-    return false;
-  }
-  const uint64_t min_stride = static_cast<uint64_t>(width) * 4ULL;
-  if (static_cast<uint64_t>(stride) < min_stride) {
-    return false;
-  }
-  const uint64_t total = static_cast<uint64_t>(stride) * static_cast<uint64_t>(height);
-  if (total == 0U || total > kMaxShmPoolBytes) {
-    return false;
-  }
-  if (out_bytes != nullptr) {
-    *out_bytes = total;
-  }
-  return true;
-}
-
-bool ValidateDmaBufBounds(uint32_t width, uint32_t height, uint32_t stride,
+bool ValidateDmaBufBounds(uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc,
                           uint64_t size_bytes) noexcept {
   uint64_t min_frame_bytes = 0U;
-  if (!ComputeFrameByteSize(width, height, stride, &min_frame_bytes)) {
+  if (!ComputeDesktopFrameLayout(width, height, stride, fourcc, nullptr, &min_frame_bytes)) {
     return false;
   }
   return size_bytes >= min_frame_bytes && size_bytes <= kMaxShmPoolBytes;
@@ -480,11 +461,47 @@ bool DesktopFrameIpcClient::RegisterPoolLocked(uint64_t display_id, ClientShmPoo
   return true;
 }
 
+bool ComputeDesktopFrameLayout(uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc,
+                               uint64_t* out_min_stride, uint64_t* out_total_bytes) noexcept {
+  if (width == 0U || height == 0U || stride == 0U) {
+    return false;
+  }
+  uint64_t bytes_per_pixel = 4ULL;
+  bool is_p010 = false;
+  if (fourcc == kFrameFourccAbgr16161616F || fourcc == kFrameFourccXbgr16161616F) {
+    bytes_per_pixel = 8ULL;
+  } else if (fourcc == kFrameFourccP010) {
+    bytes_per_pixel = 2ULL;
+    is_p010 = true;
+  }
+  const uint64_t min_stride = static_cast<uint64_t>(width) * bytes_per_pixel;
+  if (static_cast<uint64_t>(stride) < min_stride) {
+    return false;
+  }
+  const uint64_t total_rows =
+      is_p010 ? (static_cast<uint64_t>(height) + ((static_cast<uint64_t>(height) + 1ULL) / 2ULL))
+              : static_cast<uint64_t>(height);
+  if (total_rows == 0U || static_cast<uint64_t>(stride) > kMaxShmPoolBytes / total_rows) {
+    return false;
+  }
+  const uint64_t total = static_cast<uint64_t>(stride) * total_rows;
+  if (total == 0U || total > kMaxShmPoolBytes) {
+    return false;
+  }
+  if (out_min_stride != nullptr) {
+    *out_min_stride = min_stride;
+  }
+  if (out_total_bytes != nullptr) {
+    *out_total_bytes = total;
+  }
+  return true;
+}
+
 bool DesktopFrameIpcClient::EnsurePoolReadyLocked(uint64_t display_id, uint32_t width,
                                                   uint32_t height, uint32_t stride,
                                                   uint32_t fourcc, ClientShmPool** out_pool) {
   uint64_t slot_bytes = 0U;
-  if (!ComputeFrameByteSize(width, height, stride, &slot_bytes)) {
+  if (!ComputeDesktopFrameLayout(width, height, stride, fourcc, nullptr, &slot_bytes)) {
     return false;
   }
   if (slot_bytes >
@@ -594,7 +611,7 @@ bool DesktopFrameIpcClient::SubmitFrameInPlace(
     uint32_t height, uint32_t stride, uint32_t fourcc,
     const std::function<bool(std::span<uint8_t>)>& writer) {
   uint64_t needed = 0U;
-  if (!writer || !ComputeFrameByteSize(width, height, stride, &needed)) {
+  if (!writer || !ComputeDesktopFrameLayout(width, height, stride, fourcc, nullptr, &needed)) {
     RecordDrop("invalid_bgra_frame_dims");
     return false;
   }
@@ -714,7 +731,8 @@ bool DesktopFrameIpcClient::SubmitBgraFrame(uint64_t display_id, uint64_t timest
                                             uint32_t stride, std::span<const uint8_t> bgra,
                                             uint32_t fourcc) {
   uint64_t needed = 0U;
-  if (!ComputeFrameByteSize(width, height, stride, &needed) || bgra.size() < needed) {
+  if (!ComputeDesktopFrameLayout(width, height, stride, fourcc, nullptr, &needed) ||
+      bgra.size() < needed) {
     RecordDrop("invalid_bgra_frame_dims");
     return false;
   }
@@ -731,7 +749,7 @@ bool DesktopFrameIpcClient::SubmitDmaBufFrame(uint64_t display_id, uint64_t time
                                               uint32_t stride, uint32_t fourcc,
                                               uint64_t drm_modifier, uint64_t size_bytes,
                                               int dmabuf_fd) {
-  if (dmabuf_fd < 0 || !ValidateDmaBufBounds(width, height, stride, size_bytes)) {
+  if (dmabuf_fd < 0 || !ValidateDmaBufBounds(width, height, stride, fourcc, size_bytes)) {
     RecordDrop("invalid_dmabuf_frame_bounds");
     return false;
   }
@@ -982,7 +1000,8 @@ void DesktopFrameIpcServer::HandleRegisterShmPool(ClientSession& client, const F
   const uint64_t slot_size = msg.SlotSize();
   uint64_t min_frame_bytes = 0U;
   if (pool_id == 0U || slot_count == 0U || slot_count > kMaxFramePoolSlotCount ||
-      !ComputeFrameByteSize(msg.width, msg.height, msg.stride, &min_frame_bytes) ||
+      !ComputeDesktopFrameLayout(msg.width, msg.height, msg.stride, msg.fourcc, nullptr,
+                                 &min_frame_bytes) ||
       slot_size < min_frame_bytes) {
     RecordRejection("register_pool_invalid_params");
     return;
@@ -995,10 +1014,12 @@ void DesktopFrameIpcServer::HandleRegisterShmPool(ClientSession& client, const F
   const uint64_t total_bytes =
       kFramePoolHeaderBytes + slot_size * static_cast<uint64_t>(slot_count);
 
-  // Verify F_SEAL_SHRINK BEFORE fstat so the file can never be truncated after mapping (no SIGBUS).
+  // Verify F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL BEFORE fstat so the file size and seal
+  // flags are immutable before mapping (prevents post-map truncate SIGBUS & seal tampering).
+  constexpr int kRequiredSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
   const int seals = ::fcntl(memfd.Get(), F_GET_SEALS);
-  if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) {
-    RecordRejection("register_pool_missing_f_seal_shrink");
+  if (seals < 0 || (seals & kRequiredSeals) != kRequiredSeals) {
+    RecordRejection("register_pool_missing_required_seals");
     return;
   }
 
@@ -1071,9 +1092,17 @@ void DesktopFrameIpcServer::HandleShmSlotReady(ClientSession& client, const Fram
     RecordRejection("slot_ready_oob_slot");
     return;
   }
+  if (msg.fourcc != pool.fourcc) {
+    RecordRejection("slot_ready_fourcc_mismatch");
+    return;
+  }
   uint64_t needed = 0U;
-  if (!ComputeFrameByteSize(msg.width, msg.height, msg.stride, &needed)) {
+  if (!ComputeDesktopFrameLayout(msg.width, msg.height, msg.stride, msg.fourcc, nullptr, &needed)) {
     RecordRejection("slot_ready_invalid_dims");
+    return;
+  }
+  if (msg.SizeBytes() != 0U && msg.SizeBytes() < needed) {
+    RecordRejection("slot_ready_truncated_size");
     return;
   }
   const uint64_t offset =
@@ -1132,7 +1161,7 @@ void DesktopFrameIpcServer::HandleShmSlotReady(ClientSession& client, const Fram
 void DesktopFrameIpcServer::HandleDmaBufFrame(const FrameIpcMessage& msg,
                                               base::UniqueFd dmabuf_fd) {
   if (!dmabuf_fd.Valid() ||
-      !ValidateDmaBufBounds(msg.width, msg.height, msg.stride, msg.SizeBytes())) {
+      !ValidateDmaBufBounds(msg.width, msg.height, msg.stride, msg.fourcc, msg.SizeBytes())) {
     RecordRejection("dmabuf_invalid_bounds_or_fd");
     return;
   }

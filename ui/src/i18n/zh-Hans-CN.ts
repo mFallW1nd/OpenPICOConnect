@@ -197,6 +197,7 @@ export const zhHansCN = {
     dpvrDetected: '已检测到',
     dpvrNotDetected: '未检测到',
     dpvrProbeBtn: '检测',
+    dpvrProbeFailed: 'DP-VR 直连显示检测失败',
     controllerSensitivity: '手柄灵敏度',
     controllerSensitivityDesc: '调节手柄追踪平滑与响应速度',
     vstTitle: 'VST 环境透视模式',

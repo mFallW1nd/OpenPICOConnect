@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -246,6 +252,166 @@ TEST(SteamVrManagerTest, DiscoversNativeFlatpakAndUpdatesVrPathAtomically) {
   std::ifstream in(vrpath);
   const auto final_json = nlohmann::json::parse(in);
   EXPECT_EQ(final_json["custom_preserve_key"].get<int>(), 12345);
+
+  std::filesystem::remove_all(root);
+}
+
+TEST(SteamVrIpcTest, RejectsUnsealedMemfdOverflowDimsAndUnexpectedFds) {
+  const std::string sock_path = MakeTempSocketPath("adv");
+  SteamVrIpcServer server(sock_path);
+  std::atomic<uint32_t> frames_seen{0U};
+  std::atomic<uint32_t> haptics_seen{0U};
+  std::atomic<uint32_t> hellos_seen{0U};
+  server.SetClientHelloCallback([&](const SteamVrClientHello&) { hellos_seen.fetch_add(1U); });
+  server.SetHapticCallback([&](const SteamVrHapticEvent&) { haptics_seen.fetch_add(1U); });
+  server.SetEyeFrameCallback(
+      [&](ReceivedSteamVrEyeFrame&&) { frames_seen.fetch_add(1U); });
+  ASSERT_TRUE(server.Start().ok());
+
+  auto connect_raw = [&]() -> base::UniqueFd {
+    base::UniqueFd fd(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1U);
+    if (::connect(fd.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      return {};
+    }
+    return fd;
+  };
+
+  auto send_raw = [](int sock, SteamVrIpcHeader hdr, const void* payload, size_t len,
+                     std::span<const int> fds) -> bool {
+    std::array<struct iovec, 2> iov{};
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len = sizeof(hdr);
+    iov[1].iov_base = const_cast<void*>(payload);
+    iov[1].iov_len = len;
+    struct msghdr msg {};
+    msg.msg_iov = iov.data();
+    msg.msg_iovlen = (len > 0U) ? 2U : 1U;
+    std::vector<uint8_t> cbuf;
+    if (!fds.empty()) {
+      cbuf.assign(CMSG_SPACE(sizeof(int) * fds.size()), 0U);
+      msg.msg_control = cbuf.data();
+      msg.msg_controllen = cbuf.size();
+      struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+      std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
+    }
+    return ::sendmsg(sock, &msg, MSG_NOSIGNAL) > 0;
+  };
+
+  base::UniqueFd raw = connect_raw();
+  ASSERT_TRUE(raw.Valid());
+
+  // 1. Unsealed memfd (and partially sealed F_SEAL_SHRINK-only memfd) must be rejected.
+  base::UniqueFd partial_memfd(::memfd_create("partial", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(partial_memfd.Valid());
+  ASSERT_EQ(::ftruncate(partial_memfd.Get(), 64), 0);
+  ASSERT_EQ(::fcntl(partial_memfd.Get(), F_ADD_SEALS, F_SEAL_SHRINK), 0);
+
+  SteamVrSubmittedFrameDesc desc{};
+  desc.width = 4U;
+  desc.height = 4U;
+  desc.stride = 16U;
+  desc.size_bytes = 64ULL;
+  desc.is_dmabuf = 0U;
+  SteamVrIpcHeader hdr{};
+  hdr.type = static_cast<uint16_t>(SteamVrIpcMessageType::kSubmitEyeFrame);
+  hdr.payload_bytes = sizeof(desc);
+  const int one_fd[1]{partial_memfd.Get()};
+  ASSERT_TRUE(send_raw(raw.Get(), hdr, &desc, sizeof(desc), one_fd));
+
+  // 2. Undersized stride / overflow dimension frame must be rejected even with fully sealed memfd.
+  std::vector<uint8_t> px(64U, 0xABU);
+  base::UniqueFd sealed_fd = CreateSealedSteamVrMemfd("sealed", px);
+  ASSERT_TRUE(sealed_fd.Valid());
+  SteamVrSubmittedFrameDesc bad_desc = desc;
+  bad_desc.width = 30000U;
+  bad_desc.stride = 8U;
+  const int sealed_arr[1]{sealed_fd.Get()};
+  ASSERT_TRUE(send_raw(raw.Get(), hdr, &bad_desc, sizeof(bad_desc), sealed_arr));
+
+  // 3. Unexpected SCM_RIGHTS FD on ClientHello and NaN haptic event must be rejected.
+  SteamVrClientHello hello{};
+  SteamVrIpcHeader h_hdr{};
+  h_hdr.type = static_cast<uint16_t>(SteamVrIpcMessageType::kClientHello);
+  h_hdr.payload_bytes = sizeof(hello);
+  ASSERT_TRUE(send_raw(raw.Get(), h_hdr, &hello, sizeof(hello), sealed_arr));
+
+  SteamVrHapticEvent bad_hap{};
+  bad_hap.side = 0U;
+  bad_hap.amplitude = std::numeric_limits<float>::quiet_NaN();
+  SteamVrIpcHeader hap_hdr{};
+  hap_hdr.type = static_cast<uint16_t>(SteamVrIpcMessageType::kHapticEvent);
+  hap_hdr.payload_bytes = sizeof(bad_hap);
+  ASSERT_TRUE(send_raw(raw.Get(), hap_hdr, &bad_hap, sizeof(bad_hap), {}));
+
+  // 4. Multi-FD SCM_RIGHTS flood must close all FDs and disconnect peer cleanly.
+  const int two_fds[2]{sealed_fd.Get(), partial_memfd.Get()};
+  ASSERT_TRUE(send_raw(raw.Get(), hdr, &desc, sizeof(desc), two_fds));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(frames_seen.load(), 0U);
+  EXPECT_EQ(hellos_seen.load(), 0U);
+  EXPECT_EQ(haptics_seen.load(), 0U);
+
+  raw.Reset();
+  server.Stop();
+}
+
+TEST(SteamVrManagerTest, RejectsSymlinksOversizedVrPathAndEnforces0600Perms) {
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("openpico_svrmgr_adv_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+
+  const std::filesystem::path victim = root / "victim.json";
+  {
+    std::ofstream(victim) << "{\"external_drivers\":[\"/keep\"],\"version\":1}\n";
+  }
+  const std::filesystem::path symlink_vrpath = root / "openvrpaths.vrpath";
+  std::filesystem::create_symlink(victim, symlink_vrpath);
+
+  SteamVrDiscoveryOptions opts{};
+  opts.openvrpaths_override = symlink_vrpath;
+  opts.allow_env_overrides = false;
+
+  EXPECT_FALSE(SteamVrManager::ListRegisteredDrivers(symlink_vrpath).has_value());
+  EXPECT_FALSE(SteamVrManager::RegisterDriver(root / "drv", "2.0.0", opts).ok());
+  EXPECT_FALSE(SteamVrManager::UnregisterDriver(root / "drv", opts).ok());
+  EXPECT_FALSE(SteamVrManager::AtomicWriteFile(symlink_vrpath, "{}\n").ok());
+
+  // Victim file must remain completely untouched.
+  {
+    std::ifstream in(victim);
+    const auto parsed = nlohmann::json::parse(in);
+    ASSERT_EQ(parsed["external_drivers"].size(), 1U);
+    EXPECT_EQ(parsed["external_drivers"][0].get<std::string>(), "/keep");
+  }
+
+  // Oversized (> 4 MiB) openvrpaths.vrpath must be rejected without loading into JSON parser.
+  const std::filesystem::path huge_vrpath = root / "huge.vrpath";
+  {
+    std::ofstream out(huge_vrpath, std::ios::binary);
+    const std::string chunk(65536U, ' ');
+    for (int i = 0; i < 65; ++i) {  // 4.16 MiB
+      out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    }
+  }
+  opts.openvrpaths_override = huge_vrpath;
+  EXPECT_FALSE(SteamVrManager::ListRegisteredDrivers(huge_vrpath).has_value());
+  EXPECT_FALSE(SteamVrManager::RegisterDriver(root / "drv", "2.0.0", opts).ok());
+
+  // AtomicWriteFile must produce strictly 0600 permissions.
+  const std::filesystem::path secure_file = root / "secure.vrpath";
+  ASSERT_TRUE(SteamVrManager::AtomicWriteFile(secure_file, "{\"version\":1}\n").ok());
+  struct stat st {};
+  ASSERT_EQ(::lstat(secure_file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777U, 0600U);
 
   std::filesystem::remove_all(root);
 }

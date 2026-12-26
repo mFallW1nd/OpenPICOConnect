@@ -236,7 +236,10 @@ CommandResult RunStatusCommand(const CliOptions& opts, const CliRuntimeConfig& r
     }
     if (type == "ManualDetectInfoEvent") {
       if (const auto it = parsed.find("port"); it != parsed.end() && it->is_number_unsigned()) {
-        collector->manual_detect_port = it->get<uint32_t>();
+        const uint64_t v = it->get<uint64_t>();
+        if (v <= 65535ULL) {
+          collector->manual_detect_port = static_cast<uint32_t>(v);
+        }
       }
     } else if (type == "UpdateDeviceStateEvent") {
       collector->peers.push_back(parsed);

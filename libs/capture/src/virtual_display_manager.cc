@@ -35,6 +35,25 @@ constexpr int kVirtualDisplayCmdTimeoutMs = 2000;
 constexpr size_t kVirtualDisplayCmdMaxOutputBytes = 512u * 1024u;
 constexpr uint32_t kVirtualDisplayMinPixelDim = 64u;
 constexpr int32_t kVirtualDisplayMaxOriginCoord = 65536;
+constexpr size_t kMaxCompositorOutputNameLen = 64u;
+
+bool IsSafeCompositorOutputName(std::string_view name) noexcept {
+  if (name.empty() || name.size() > kMaxCompositorOutputNameLen) {
+    return false;
+  }
+  for (const char ch : name) {
+    const auto u = static_cast<unsigned char>(ch);
+    const bool ok = std::isalnum(u) != 0 || ch == '-' || ch == '_' || ch == '.';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsSafeSwayHeadlessOutputName(std::string_view name) noexcept {
+  return name.starts_with("HEADLESS-") && name.size() > 9u && IsSafeCompositorOutputName(name);
+}
 
 bool HasNonEmptyEnvVar(const char* name) noexcept {
   const char* val = std::getenv(name);
@@ -665,12 +684,14 @@ std::string MakeHyprlandVirtualOutputName(uint32_t slot_index) {
 }
 
 std::vector<std::string> BuildHyprctlCreateOutputArgs(std::string_view output_name) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   return {"hyprctl", "output", "create", "headless", std::string(output_name)};
 }
 
 std::vector<std::string> BuildHyprctlMonitorRuleArgs(
     std::string_view output_name, uint32_t width, uint32_t height, uint32_t fps, double scale,
     std::optional<std::pair<int32_t, int32_t>> position) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   const uint32_t eff_fps = SanitizeVirtualFps(fps);
   const std::string pos =
       position.has_value()
@@ -683,6 +704,7 @@ std::vector<std::string> BuildHyprctlMonitorRuleArgs(
 }
 
 std::vector<std::string> BuildHyprctlRemoveOutputArgs(std::string_view output_name) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   return {"hyprctl", "output", "remove", std::string(output_name)};
 }
 
@@ -696,6 +718,7 @@ std::vector<std::string> BuildSwayGetOutputsArgs() {
 
 std::vector<std::string> BuildSwayResolutionArgs(std::string_view output_name, uint32_t width,
                                                  uint32_t height, uint32_t fps) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   const uint32_t eff_fps = SanitizeVirtualFps(fps);
   const std::string mode =
       std::to_string(width) + "x" + std::to_string(height) + "@" + std::to_string(eff_fps) + "Hz";
@@ -703,15 +726,18 @@ std::vector<std::string> BuildSwayResolutionArgs(std::string_view output_name, u
 }
 
 std::vector<std::string> BuildSwayScaleArgs(std::string_view output_name, double scale) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   return {"swaymsg", "output", std::string(output_name), "scale", FormatScaleDecimal(scale)};
 }
 
 std::vector<std::string> BuildSwayPositionArgs(std::string_view output_name, int32_t x, int32_t y) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   return {"swaymsg", "output", std::string(output_name), "position", std::to_string(x),
           std::to_string(y)};
 }
 
 std::vector<std::string> BuildSwayUnplugArgs(std::string_view output_name) {
+  if (!IsSafeCompositorOutputName(output_name)) return {};
   return {"swaymsg", "output", std::string(output_name), "unplug"};
 }
 
@@ -729,7 +755,7 @@ std::vector<std::string> ExtractSwayHeadlessOutputNames(std::string_view sway_ou
     if (!entry.is_object()) continue;
     if (!entry.contains("name") || !entry["name"].is_string()) continue;
     const std::string name = entry["name"].get<std::string>();
-    if (name.starts_with("HEADLESS-") && seen.insert(name).second) {
+    if (IsSafeSwayHeadlessOutputName(name) && seen.insert(name).second) {
       names.push_back(name);
     }
   }
@@ -741,7 +767,7 @@ std::optional<std::string> FindNewlyCreatedSwayHeadlessOutput(
   std::unordered_set<std::string_view> prior(before.begin(), before.end());
   std::optional<std::string> newest;
   for (const auto& candidate : after) {
-    if (candidate.starts_with("HEADLESS-") && !prior.contains(candidate)) {
+    if (IsSafeSwayHeadlessOutputName(candidate) && !prior.contains(candidate)) {
       newest = candidate;
     }
   }
@@ -824,10 +850,15 @@ size_t EnsureActiveResolution(std::vector<DisplayModeInfo>& modes, double active
 
 bool NormalizeDisplays(const std::vector<DisplayOrigin>& current,
                        std::vector<DisplayOrigin>* target, double w1, double w2) {
-  if (target == nullptr || target->empty()) return false;
+  if (target == nullptr || target->empty() || !std::isfinite(w1) || !std::isfinite(w2)) {
+    return false;
+  }
 
   for (const auto& d : *target) {
-    if (d.width <= 0.0 || d.height <= 0.0) return false;
+    if (!std::isfinite(d.width) || !std::isfinite(d.height) || !std::isfinite(d.x) ||
+        !std::isfinite(d.y) || d.width <= 0.0 || d.height <= 0.0) {
+      return false;
+    }
   }
 
   // Locate primary anchor (display at (0,0) in current, else element 0 in target).
@@ -954,7 +985,11 @@ bool ArrangeDisplaysHorizontallyGeometry(DisplayOrigin* origins, size_t count) {
   // WP-7 §5.2: accepts 1 <= count <= 4.
   if (origins == nullptr || count == 0 || count > 4) return false;
   for (size_t i = 0; i < count; ++i) {
-    if (origins[i].width <= 0.0 || origins[i].height <= 0.0) return false;
+    if (!std::isfinite(origins[i].width) || !std::isfinite(origins[i].height) ||
+        !std::isfinite(origins[i].x) || !std::isfinite(origins[i].y) || origins[i].width <= 0.0 ||
+        origins[i].height <= 0.0) {
+      return false;
+    }
   }
   if (count == 1) {
     origins[0].x = 0.0;
@@ -1192,7 +1227,7 @@ bool VirtualDisplayManager::SetResolutionForDisplay(uint64_t display_id, uint64_
 }
 
 bool VirtualDisplayManager::SetOriginForDisplay(const DisplayOrigin* origins, uint64_t count) {
-  if (origins == nullptr || count == 0) return false;
+  if (origins == nullptr || count == 0 || count > kMaxCaptureObjects) return false;
 
   ListChangedCallback list_cb;
   {

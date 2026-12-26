@@ -214,8 +214,9 @@ uint32_t EventStream::SendRequestEvent(const ps_rpc::EventMessage& event,
           return;
         }
         ps_rpc::EventMessage resp_event;
-        if (!resp_body.empty() &&
-            !resp_event.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
+        if (resp_body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            (!resp_body.empty() &&
+             !resp_event.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size())))) {
           cb(RpcError::kParseResponseFailed, {});
           return;
         }

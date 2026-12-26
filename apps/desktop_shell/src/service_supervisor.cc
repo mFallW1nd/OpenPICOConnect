@@ -1150,11 +1150,22 @@ nlohmann::json LinuxServiceSupervisor::ProbeSteamVrDetect() {
 
 std::vector<media::video::GpuEncoderCapability> LinuxServiceSupervisor::ProbeSystemEncoders() {
 #if defined(__SANITIZE_THREAD__)
-  // Avoid dlopen'ing uninstrumented system GPU drivers under TSan.
-  return {};
+  constexpr bool kUnderTsan = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  constexpr bool kUnderTsan = true;
 #else
-  return media::video::ProbeSystemEncoders();
+  constexpr bool kUnderTsan = false;
 #endif
+#else
+  constexpr bool kUnderTsan = false;
+#endif
+  if constexpr (kUnderTsan) {
+    // Avoid dlopen'ing uninstrumented system GPU drivers under TSan.
+    return {};
+  } else {
+    return media::video::ProbeSystemEncoders();
+  }
 }
 
 std::vector<vr::DpVrConnectorInfo> LinuxServiceSupervisor::ProbeDpVrDisplays() {

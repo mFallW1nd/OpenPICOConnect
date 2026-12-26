@@ -38,6 +38,8 @@ inline constexpr uint32_t kDefaultBroadcastIntervalMs = 500U;
 inline constexpr int64_t kDefaultBroadcastPeerExpiryMs = 1500;  // Expires at >= 1501 ms (0x5DD)
 inline constexpr size_t kBroadcastRolePrefixLength = 3U;        // "xre" vs "hmd"
 inline constexpr size_t kMaxBroadcastPeers = 128U;
+inline constexpr size_t kMaxBroadcastDatagramBytes = 2048U;
+inline constexpr size_t kMaxBroadcastServiceIdLength = 128U;
 
 struct BroadcastServerConfig {
   uint16_t port = kDefaultBroadcastPort;

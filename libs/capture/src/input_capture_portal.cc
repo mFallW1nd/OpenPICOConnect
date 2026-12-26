@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "openpico/base/log.h"
+#include "openpico/base/unique_handle.h"
 #include "openpico/capture/keymap.h"
 #include "openpico/common/enums.h"
 
@@ -48,6 +49,18 @@ constexpr uint32_t kEvdevBtnRight = 0x111u;
 constexpr uint32_t kEvdevBtnMiddle = 0x112u;
 constexpr uint32_t kEvdevBtnSide = 0x113u;
 constexpr uint32_t kEvdevBtnExtra = 0x114u;
+constexpr std::array<uint32_t, 5> kTrackedEvdevButtons = {
+    kEvdevBtnLeft, kEvdevBtnRight, kEvdevBtnMiddle, kEvdevBtnSide, kEvdevBtnExtra,
+};
+
+std::optional<size_t> TrackedButtonIndex(uint32_t evdev_button) noexcept {
+  for (size_t i = 0; i < kTrackedEvdevButtons.size(); ++i) {
+    if (kTrackedEvdevButtons[i] == evdev_button) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
 
 constexpr int32_t kOutgoingMouseMoveCode = 100;
 constexpr int32_t kOutgoingMouseWheelCode = 101;
@@ -197,7 +210,8 @@ bool ParseZonesFromVariant(GVariant* results, InputCaptureZoneSet* out) {
   GVariant* zones_var = g_variant_lookup_value(results, "zones", G_VARIANT_TYPE("a(uuii)"));
   if (zones_var == nullptr) return false;
 
-  const gsize count = g_variant_n_children(zones_var);
+  constexpr gsize kMaxPortalZones = 256u;
+  const gsize count = std::min(g_variant_n_children(zones_var), kMaxPortalZones);
   parsed.zones.reserve(static_cast<size_t>(count));
   for (gsize i = 0; i < count; ++i) {
     guint32 w = 0u;
@@ -205,7 +219,7 @@ bool ParseZonesFromVariant(GVariant* results, InputCaptureZoneSet* out) {
     gint32 x = 0;
     gint32 y = 0;
     g_variant_get_child(zones_var, i, "(uuii)", &w, &h, &x, &y);
-    if (w == 0u || h == 0u) continue;
+    if (w == 0u || h == 0u || w > 65536u || h > 65536u) continue;
     parsed.zones.push_back(InputCaptureZone{
         static_cast<uint32_t>(w),
         static_cast<uint32_t>(h),
@@ -546,12 +560,20 @@ std::vector<CapturedInputEvent> InputCaptureStateMachine::OnDeactivated() {
   ralt_down_ = false;
   lmeta_down_ = false;
   rmeta_down_ = false;
-  return FlushHeldKeys();
+  return FlushAllHeld();
 }
 
 size_t InputCaptureStateMachine::HeldKeyCount() const noexcept {
   size_t count = 0;
   for (const bool down : forwarded_keys_down_) {
+    if (down) ++count;
+  }
+  return count;
+}
+
+size_t InputCaptureStateMachine::HeldButtonCount() const noexcept {
+  size_t count = 0;
+  for (const bool down : forwarded_buttons_down_) {
     if (down) ++count;
   }
   return count;
@@ -595,9 +617,11 @@ std::optional<CapturedInputEvent> InputCaptureStateMachine::OnPointerAbsolute(
 
 std::optional<CapturedInputEvent> InputCaptureStateMachine::OnPointerButton(uint32_t evdev_button,
                                                                             bool down) noexcept {
-  if (!captured_active_ || peer_disconnecting_ || EvdevButtonToPicoButtonMask(evdev_button) == 0u) {
+  const auto btn_idx = TrackedButtonIndex(evdev_button);
+  if (!captured_active_ || peer_disconnecting_ || !btn_idx.has_value()) {
     return std::nullopt;
   }
+  forwarded_buttons_down_[*btn_idx] = down;
   CapturedInputEvent ev{};
   ev.kind = CapturedInputKind::kPointerButton;
   ev.code = evdev_button;
@@ -711,6 +735,28 @@ std::vector<CapturedInputEvent> InputCaptureStateMachine::FlushHeldKeys() {
   return out;
 }
 
+std::vector<CapturedInputEvent> InputCaptureStateMachine::FlushHeldButtons() {
+  std::vector<CapturedInputEvent> out;
+  for (size_t i = 0; i < forwarded_buttons_down_.size(); ++i) {
+    if (forwarded_buttons_down_[i]) {
+      forwarded_buttons_down_[i] = false;
+      CapturedInputEvent ev{};
+      ev.kind = CapturedInputKind::kPointerButton;
+      ev.code = kTrackedEvdevButtons[i];
+      ev.down = false;
+      out.push_back(ev);
+    }
+  }
+  return out;
+}
+
+std::vector<CapturedInputEvent> InputCaptureStateMachine::FlushAllHeld() {
+  std::vector<CapturedInputEvent> out = FlushHeldKeys();
+  std::vector<CapturedInputEvent> btns = FlushHeldButtons();
+  out.insert(out.end(), btns.begin(), btns.end());
+  return out;
+}
+
 // -----------------------------------------------------------------------------
 // InputCapturePortalBackend::Impl
 // -----------------------------------------------------------------------------
@@ -721,9 +767,34 @@ struct InputCapturePortalBackend::Impl {
   explicit Impl(EdgePreference pref) : edge_preference(pref) {}
   ~Impl() { Stop(); }
 
+  GCancellable* AcquireSetupCancellable() {
+    std::lock_guard<std::mutex> lock(cancel_mutex);
+    if (stopping.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    if (setup_cancellable == nullptr) {
+      setup_cancellable = g_cancellable_new();
+    }
+    return static_cast<GCancellable*>(g_object_ref(setup_cancellable));
+  }
+
+  void ResetSetupCancellable() {
+    GCancellable* old = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(cancel_mutex);
+      old = setup_cancellable;
+      setup_cancellable = nullptr;
+    }
+    if (old != nullptr) {
+      g_object_unref(old);
+    }
+  }
+
   bool OpenPrivatePortalBus() {
+    GCancellable* cancel = AcquireSetupCancellable();
+    if (cancel == nullptr) return false;
     GError* err = nullptr;
-    gchar* addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    gchar* addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, cancel, &err);
     if (err != nullptr) {
       g_error_free(err);
       err = nullptr;
@@ -732,7 +803,7 @@ struct InputCapturePortalBackend::Impl {
       const auto flags = static_cast<GDBusConnectionFlags>(
           G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
           G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION);
-      bus = g_dbus_connection_new_for_address_sync(addr, flags, nullptr, nullptr, &err);
+      bus = g_dbus_connection_new_for_address_sync(addr, flags, nullptr, cancel, &err);
       g_free(addr);
       if (err != nullptr) {
         g_error_free(err);
@@ -742,14 +813,21 @@ struct InputCapturePortalBackend::Impl {
         is_private_bus = true;
       }
     }
-    if (bus == nullptr) {
-      bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (bus == nullptr && !stopping.load(std::memory_order_acquire)) {
+      bus = g_bus_get_sync(G_BUS_TYPE_SESSION, cancel, &err);
       if (err != nullptr) {
         g_error_free(err);
         err = nullptr;
       }
-      if (bus == nullptr) return false;
+      if (bus == nullptr) {
+        g_object_unref(cancel);
+        return false;
+      }
       is_private_bus = false;
+    }
+    if (bus == nullptr) {
+      g_object_unref(cancel);
+      return false;
     }
 
     // Bind dedicated connection to "openpico-connect" via host Registry (PIT-IMPL-28).
@@ -759,7 +837,8 @@ struct InputCapturePortalBackend::Impl {
         bus, kPortalDesktopBusName, kPortalDesktopObjectPath,
         "org.freedesktop.host.portal.Registry", "Register",
         g_variant_new("(sa{sv})", kPortalDesktopAppId, &reg_opts), nullptr, G_DBUS_CALL_FLAGS_NONE,
-        2000, nullptr, &err);
+        2000, cancel, &err);
+    g_object_unref(cancel);
     if (err != nullptr) {
       OPENPICO_LOG_DEBUG("InputCapturePortalBackend: host Registry skipped ({})", err->message);
       g_error_free(err);
@@ -768,7 +847,7 @@ struct InputCapturePortalBackend::Impl {
                         kPortalDesktopAppId);
     }
     if (reg_reply != nullptr) g_variant_unref(reg_reply);
-    return true;
+    return !stopping.load(std::memory_order_acquire);
   }
 
   void ClosePortalBus() {
@@ -905,6 +984,8 @@ struct InputCapturePortalBackend::Impl {
   }
 
   bool CreateSessionV2(const std::string& sender, uint32_t requested_caps) {
+    GCancellable* cancel = AcquireSetupCancellable();
+    if (cancel == nullptr) return false;
     const std::string sess_tok = MakeUniqueInputCaptureToken("openpico_ic_sess");
     GVariantBuilder create_opts;
     g_variant_builder_init(&create_opts, G_VARIANT_TYPE_VARDICT);
@@ -915,7 +996,8 @@ struct InputCapturePortalBackend::Impl {
     GVariant* reply = g_dbus_connection_call_sync(
         bus, kPortalDesktopBusName, kPortalDesktopObjectPath, kInputCaptureInterface,
         "CreateSession2", g_variant_new("(a{sv})", &create_opts), G_VARIANT_TYPE("(a{sv})"),
-        G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kInputCaptureFastTimeoutMs), nullptr, &err);
+        G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kInputCaptureFastTimeoutMs), cancel, &err);
+    g_object_unref(cancel);
     if (err != nullptr || reply == nullptr) {
       if (err != nullptr) {
         OPENPICO_LOG_DEBUG("InputCapturePortalBackend: CreateSession2 unavailable ({})",
@@ -1079,6 +1161,8 @@ struct InputCapturePortalBackend::Impl {
   }
 
   bool ConnectEisReceiver() {
+    GCancellable* cancel = AcquireSetupCancellable();
+    if (cancel == nullptr) return false;
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE_VARDICT);
     GUnixFDList* fd_list = nullptr;
@@ -1087,7 +1171,8 @@ struct InputCapturePortalBackend::Impl {
         bus, kPortalDesktopBusName, kPortalDesktopObjectPath, kInputCaptureInterface,
         "ConnectToEIS", g_variant_new("(oa{sv})", session_handle.c_str(), &opts),
         G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE,
-        static_cast<gint>(kInputCaptureFastTimeoutMs), nullptr, &fd_list, nullptr, &err);
+        static_cast<gint>(kInputCaptureFastTimeoutMs), nullptr, &fd_list, cancel, &err);
+    g_object_unref(cancel);
     if (err != nullptr || reply == nullptr || fd_list == nullptr) {
       if (err != nullptr) {
         OPENPICO_LOG_WARN("InputCapturePortalBackend: ConnectToEIS failed: {}", err->message);
@@ -1100,28 +1185,28 @@ struct InputCapturePortalBackend::Impl {
 
     gint32 fd_idx = -1;
     g_variant_get(reply, "(h)", &fd_idx);
-    const int eis_fd = g_unix_fd_list_get(fd_list, fd_idx, &err);
+    base::UniqueFd eis_fd(g_unix_fd_list_get(fd_list, fd_idx, &err));
     g_variant_unref(reply);
     g_object_unref(fd_list);
-    if (err != nullptr || eis_fd < 0) {
+    if (err != nullptr || !eis_fd.Valid()) {
       if (err != nullptr) g_error_free(err);
-      if (eis_fd >= 0) ::close(eis_fd);
       return false;
     }
-    (void)::fcntl(eis_fd, F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(eis_fd.Get(), F_SETFD, FD_CLOEXEC);
 
     ei_ctx = ei_new_receiver(this);
     if (ei_ctx == nullptr) {
-      ::close(eis_fd);
       return false;
     }
     ei_configure_name(ei_ctx, "OpenPICOConnect");
-    if (ei_setup_backend_fd(ei_ctx, eis_fd) != 0) {
+    if (ei_setup_backend_fd(ei_ctx, eis_fd.Get()) != 0) {
+      // On non-zero return, libei has not taken FD ownership; UniqueFd closes eis_fd cleanly.
       OPENPICO_LOG_WARN("InputCapturePortalBackend: ei_setup_backend_fd failed");
       ei_unref(ei_ctx);
       ei_ctx = nullptr;
       return false;
     }
+    (void)eis_fd.Release();
     return true;
   }
 
@@ -1250,7 +1335,7 @@ struct InputCapturePortalBackend::Impl {
         std::vector<CapturedInputEvent> flush;
         {
           std::lock_guard<std::mutex> lock(self->state_mutex);
-          flush = self->state_machine.FlushHeldKeys();
+          flush = self->state_machine.FlushAllHeld();
         }
         self->EmitCapturedEvents(flush);
       } else if (type == EI_EVENT_POINTER_MOTION) {
@@ -1377,19 +1462,25 @@ struct InputCapturePortalBackend::Impl {
       g_source_attach(ei_source, ctx);
     }
 
-    GVariantBuilder enable_opts;
-    g_variant_builder_init(&enable_opts, G_VARIANT_TYPE_VARDICT);
-    GError* err = nullptr;
-    GVariant* enable_reply = g_dbus_connection_call_sync(
-        bus, kPortalDesktopBusName, kPortalDesktopObjectPath, kInputCaptureInterface, "Enable",
-        g_variant_new("(oa{sv})", session_handle.c_str(), &enable_opts), nullptr,
-        G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kInputCaptureFastTimeoutMs), nullptr, &err);
-    const bool enable_ok = (err == nullptr);
-    if (err != nullptr) {
-      OPENPICO_LOG_WARN("InputCapturePortalBackend: Enable failed: {}", err->message);
-      g_error_free(err);
+    GCancellable* enable_cancel = AcquireSetupCancellable();
+    bool enable_ok = false;
+    if (enable_cancel != nullptr) {
+      GVariantBuilder enable_opts;
+      g_variant_builder_init(&enable_opts, G_VARIANT_TYPE_VARDICT);
+      GError* err = nullptr;
+      GVariant* enable_reply = g_dbus_connection_call_sync(
+          bus, kPortalDesktopBusName, kPortalDesktopObjectPath, kInputCaptureInterface, "Enable",
+          g_variant_new("(oa{sv})", session_handle.c_str(), &enable_opts), nullptr,
+          G_DBUS_CALL_FLAGS_NONE, static_cast<gint>(kInputCaptureFastTimeoutMs), enable_cancel,
+          &err);
+      g_object_unref(enable_cancel);
+      enable_ok = (err == nullptr) && !stopping.load(std::memory_order_acquire);
+      if (err != nullptr) {
+        OPENPICO_LOG_WARN("InputCapturePortalBackend: Enable failed: {}", err->message);
+        g_error_free(err);
+      }
+      if (enable_reply != nullptr) g_variant_unref(enable_reply);
     }
-    if (enable_reply != nullptr) g_variant_unref(enable_reply);
 
     ready_promise.set_value(enable_ok);
 
@@ -1451,25 +1542,37 @@ struct InputCapturePortalBackend::Impl {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
     stopping.store(false, std::memory_order_release);
     zones_refresh_pending.store(false, std::memory_order_release);
+    ResetSetupCancellable();
 
     if (!OpenPrivatePortalBus()) {
+      ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
 
+    GCancellable* prop_cancel = AcquireSetupCancellable();
     uint32_t supported_caps = 0u;
-    if (!QueryInputCaptureUint32Property(bus, "SupportedCapabilities", &supported_caps, nullptr) ||
-        (supported_caps & kInputCaptureCapKeyboardPointer) == 0u) {
+    const bool has_caps =
+        prop_cancel != nullptr &&
+        QueryInputCaptureUint32Property(bus, "SupportedCapabilities", &supported_caps, prop_cancel);
+    uint32_t portal_version = 1u;
+    if (has_caps && (supported_caps & kInputCaptureCapKeyboardPointer) != 0u) {
+      (void)QueryInputCaptureUint32Property(bus, "version", &portal_version, prop_cancel);
+    }
+    if (prop_cancel != nullptr) {
+      g_object_unref(prop_cancel);
+    }
+    if (!has_caps || (supported_caps & kInputCaptureCapKeyboardPointer) == 0u) {
       ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
     const uint32_t requested_caps = supported_caps & kInputCaptureCapKeyboardPointer;
 
-    uint32_t portal_version = 1u;
-    (void)QueryInputCaptureUint32Property(bus, "version", &portal_version, nullptr);
-
     sender_path = SanitizeSenderPath(g_dbus_connection_get_unique_name(bus));
     if (sender_path.empty()) {
       ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
 
@@ -1477,11 +1580,12 @@ struct InputCapturePortalBackend::Impl {
     if (portal_version >= 2u) {
       session_created = CreateSessionV2(sender_path, requested_caps);
     }
-    if (!session_created) {
+    if (!session_created && !stopping.load(std::memory_order_acquire)) {
       session_created = CreateSessionV1(sender_path, requested_caps);
     }
     if (!session_created) {
       ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
 
@@ -1489,6 +1593,7 @@ struct InputCapturePortalBackend::Impl {
       CloseInputCaptureSession(bus, session_handle);
       session_handle.clear();
       ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
 
@@ -1496,6 +1601,7 @@ struct InputCapturePortalBackend::Impl {
       CloseInputCaptureSession(bus, session_handle);
       session_handle.clear();
       ClosePortalBus();
+      ResetSetupCancellable();
       return false;
     }
 
@@ -1529,6 +1635,9 @@ struct InputCapturePortalBackend::Impl {
     stopping.store(true, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lock(cancel_mutex);
+      if (setup_cancellable != nullptr) {
+        g_cancellable_cancel(setup_cancellable);
+      }
       if (active_cancel != nullptr) {
         active_cancel->Cancel();
       }
@@ -1559,6 +1668,7 @@ struct InputCapturePortalBackend::Impl {
       session_handle.clear();
     }
     ClosePortalBus();
+    ResetSetupCancellable();
     on_event = nullptr;
     on_shortcut = nullptr;
     running.store(false, std::memory_order_release);
@@ -1568,6 +1678,7 @@ struct InputCapturePortalBackend::Impl {
   std::mutex cancel_mutex;
   std::mutex loop_mutex;
   std::mutex state_mutex;
+  GCancellable* setup_cancellable = nullptr;
   std::shared_ptr<InputCaptureCancelHandle> active_cancel;
   EdgePreference edge_preference = EdgePreference::kRight;
   InputCaptureStateMachine state_machine;

@@ -316,6 +316,15 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
   const dpvrDetected = linuxCaps?.dpvrDetected ?? false;
   const dpvrDisplayName = linuxCaps?.dpvrDisplayName ?? '';
 
+  const mipmapBiasMarks = useMemo(
+    () => [
+      { value: -1, label: '-1.00' },
+      { value: -0.25, label: t('settings.recommendedMark', { val: '-0.25' }) },
+      { value: 0.5, label: '0.50' },
+    ],
+    [t],
+  );
+
   const bitrateMarks = useMemo(
     () =>
       extendedAvc
@@ -440,7 +449,9 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
               onClick={() => props.onTabChange(tab)}
             >
               <span>{t(`settings.tabs.${tab}`)}</span>
-              {tab === 'general' && props.hasUpdate ? <span className="nav-update-dot" /> : null}
+              {tab === 'general' && props.hasUpdate ? (
+                <span className="nav-update-dot" aria-hidden="true" />
+              ) : null}
             </button>
           ))}
         </div>
@@ -482,11 +493,7 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                   step={0.01}
                   decimals={2}
                   value={settings.desktop.mipmapBias}
-                  marks={[
-                    { value: -1, label: '-1.00' },
-                    { value: -0.25, label: t('settings.recommendedMark', { val: '-0.25' }) },
-                    { value: 0.5, label: '0.50' },
-                  ]}
+                  marks={mipmapBiasMarks}
                   onChange={(val) =>
                     props.onMutateSetting('desktop', ['mipmapBias'], val, 'debounce')
                   }
@@ -916,7 +923,7 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                   </div>
                   <div className="diag-header-actions">
                     <span className="diag-status-cell" data-testid="steamvr-driver-status">
-                      <span className={`status-dot ${steamvrDriverDotClass}`} />
+                      <span className={`status-dot ${steamvrDriverDotClass}`} aria-hidden="true" />
                       <span>{steamvrDriverStatusText}</span>
                     </span>
                     <button
@@ -953,7 +960,10 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                   </div>
                   <div className="diag-header-actions">
                     <span className="diag-status-cell" data-testid="game-dpvr-status">
-                      <span className={`status-dot ${dpvrDetected ? 'ok' : 'muted'}`} />
+                      <span
+                        className={`status-dot ${dpvrDetected ? 'ok' : 'muted'}`}
+                        aria-hidden="true"
+                      />
                       <span>
                         {dpvrDetected ? t('settings.dpvrDetected') : t('settings.dpvrNotDetected')}
                       </span>

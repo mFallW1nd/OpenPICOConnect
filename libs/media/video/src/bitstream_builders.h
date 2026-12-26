@@ -727,17 +727,39 @@ __attribute__((target("avx2"))) inline void ConvertBgraToP010Avx2(
 }
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(OPENPICO_DISABLE_X86_SIMD)
+inline bool CpuHasAvx2Cached() noexcept {
+  static const bool kHasAvx2 = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return kHasAvx2;
+}
+#endif
+
 // Converts CPU BGRA (8-bit) into NV12 planes (BT.709 limited/full range),
 // dispatching to single-pass fused AVX2 when available on x86_64.
 inline void ConvertBgraToNv12(const uint8_t* bgra, uint32_t src_stride, uint32_t width,
                               uint32_t height, uint8_t* dst_y, uint32_t dst_y_stride,
                               uint8_t* dst_uv, uint32_t dst_uv_stride, bool full_range) noexcept {
-  if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr) return;
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
+  if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr || width == 0U || height == 0U ||
+      width > 32768U || height > 32768U) {
+    return;
+  }
+  const uint64_t min_src = static_cast<uint64_t>(width) * 4ULL;
+  if ((src_stride != 0U && static_cast<uint64_t>(src_stride) < min_src) ||
+      static_cast<uint64_t>(dst_y_stride) < static_cast<uint64_t>(width) ||
+      (height >= 2U && width >= 2U &&
+       static_cast<uint64_t>(dst_uv_stride) < static_cast<uint64_t>(width & ~1U))) {
+    return;
+  }
+  const uint32_t eff_stride =
+      (src_stride != 0U) ? src_stride : static_cast<uint32_t>(min_src);
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2")) {
+  if (CpuHasAvx2Cached()) {
     ConvertBgraToNv12Avx2(bgra, eff_stride, width, height, dst_y, dst_y_stride, dst_uv,
                           dst_uv_stride, full_range);
     return;
@@ -752,12 +774,23 @@ inline void ConvertBgraToNv12(const uint8_t* bgra, uint32_t src_stride, uint32_t
 inline void ConvertBgraToP010(const uint8_t* bgra, uint32_t src_stride, uint32_t width,
                               uint32_t height, uint8_t* dst_y, uint32_t dst_y_stride,
                               uint8_t* dst_uv, uint32_t dst_uv_stride, bool full_range) noexcept {
-  if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr) return;
-  const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
+  if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr || width == 0U || height == 0U ||
+      width > 32768U || height > 32768U) {
+    return;
+  }
+  const uint64_t min_src = static_cast<uint64_t>(width) * 4ULL;
+  if ((src_stride != 0U && static_cast<uint64_t>(src_stride) < min_src) ||
+      static_cast<uint64_t>(dst_y_stride) < static_cast<uint64_t>(width) * 2ULL ||
+      (height >= 2U && width >= 2U &&
+       static_cast<uint64_t>(dst_uv_stride) < static_cast<uint64_t>(width & ~1U) * 2ULL)) {
+    return;
+  }
+  const uint32_t eff_stride =
+      (src_stride != 0U) ? src_stride : static_cast<uint32_t>(min_src);
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(OPENPICO_DISABLE_X86_SIMD)
-  if (__builtin_cpu_supports("avx2")) {
+  if (CpuHasAvx2Cached()) {
     ConvertBgraToP010Avx2(bgra, eff_stride, width, height, dst_y, dst_y_stride, dst_uv,
                           dst_uv_stride, full_range);
     return;

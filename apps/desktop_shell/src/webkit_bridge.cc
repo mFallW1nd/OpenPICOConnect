@@ -373,8 +373,14 @@ void WebKitBridge::HandleScriptMessage(WebKitJavascriptResult* js_result) {
     }
   } catch (const std::exception& ex) {
     spdlog::warn("WebKitBridge: exception dispatching IPC message: {}", ex.what());
+    if (envelope->kind == "invoke" || envelope->kind == "linuxInvoke") {
+      ResolveInvoke(envelope->id, false, SafeJsonStringLiteralAscii(ex.what()));
+    }
   } catch (...) {
     spdlog::warn("WebKitBridge: unknown exception dispatching IPC message");
+    if (envelope->kind == "invoke" || envelope->kind == "linuxInvoke") {
+      ResolveInvoke(envelope->id, false, SafeJsonStringLiteralAscii("Internal IPC dispatch error"));
+    }
   }
 }
 

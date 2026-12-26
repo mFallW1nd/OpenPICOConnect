@@ -51,6 +51,7 @@
 #include "ps_rpc/streaming/eye_tracking.pb.h"
 #include "ps_rpc/streaming/face_tracking.pb.h"
 #include "ps_rpc/streaming/hand_tracking.pb.h"
+#include "ps_rpc/streaming/motion_tracking.pb.h"
 
 namespace openpico::e2e {
 namespace {
@@ -2944,7 +2945,66 @@ TEST(MockPICOHeadsetE2E, VrTrackingHandEyeVrcftOscHapticsAndSteamVrLifecycle) {
     EXPECT_NEAR(vsnap.hmd.pos[2], -0.10F, 1e-3F);
   }
 
-  // 6. StopSteamVRDriverRequest from HMD cleanly exits streaming state.
+  // 6. Adversarial wire VR payloads (NaN/Inf, >31 hand joints, >128 face weights, negative
+  //    SteamVR RPC dims) over real EventStream & Switch must never crash or propagate NaN.
+  {
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+
+    ps_rpc::HandJointLocationsEvent bad_hand;
+    auto* lh = bad_hand.add_hand_joints();
+    lh->set_side_type(ps_rpc::kSideLeft);
+    lh->set_timestamp_ns(1'055'555'555LL);
+    lh->set_is_active(true);
+    for (int i = 0; i < 64; ++i) {
+      auto* j = lh->add_joint_locations();
+      j->set_location_flags(vr::kJointPoseValidMask);
+      j->mutable_pose()->mutable_position()->set_x(kNaN);
+      j->mutable_pose()->mutable_orientation()->set_w(kInf);
+    }
+    ASSERT_TRUE(hmd.SendEventStreamProto(bad_hand).ok());
+
+    ps_rpc::FacialSimulationDataEvent bad_face;
+    bad_face.set_timestamp_ns(1'056'000'000LL);
+    bad_face.set_is_active(true);
+    bad_face.set_upper_face_data_valid(true);
+    bad_face.set_lower_face_data_valid(true);
+    for (int i = 0; i < 256; ++i) {
+      bad_face.add_face_expression_weight(kNaN);
+    }
+    ASSERT_TRUE(hmd.SendEventStreamProto(bad_face).ok());
+
+    ps_rpc::pico_connect::InitializeSteamVRDriverRequest bad_init;
+    bad_init.set_request_id("hmd_bad_init");
+    bad_init.set_width(-500);
+    bad_init.set_height(-500);
+    bad_init.set_frame_rate(-120);
+    ASSERT_TRUE(hmd.SendSwitchProto(bad_init).ok());
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      bool saw_bad_init_resp = false;
+      for (const auto& ev : hmd.ReceivedSwitchEvents()) {
+        if (ev.event_type() == "InitializeSteamVRDriverResponse") {
+          auto p = protocol::ParseEventMessage<
+              ps_rpc::pico_connect::InitializeSteamVRDriverResponse>(ev);
+          if (p.has_value() && p->request_id() == "hmd_bad_init") {
+            EXPECT_EQ(common::cvt::FromProto(p->result()), common::errors::service::kInvalidParam);
+            saw_bad_init_resp = true;
+          }
+        }
+      }
+      return saw_bad_init_resp && driver.LatestTracking().sequence > seq_before;
+    }));
+    const auto adv_snap = driver.LatestTracking();
+    for (float v : adv_snap.left_hand_emulation.pose.pos) {
+      EXPECT_TRUE(std::isfinite(v));
+    }
+    EXPECT_EQ(adv_snap.left_hand_emulation.pose.pose_valid, 0U);
+  }
+
+  // 7. StopSteamVRDriverRequest from HMD cleanly exits streaming state.
   {
     ps_rpc::pico_connect::StopSteamVRDriverRequest stop_req;
     stop_req.set_request_id("hmd_stop_1");

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -30,6 +31,31 @@ namespace {
 constexpr size_t kMaxPacketBytes = sizeof(SteamVrIpcHeader) + sizeof(SteamVrTrackingSnapshot) + 64U;
 constexpr size_t kMaxSteamVrClients = 8U;
 constexpr int kSocketBufBytes = 256 * 1024;
+constexpr uint32_t kMaxSteamVrFrameDim = 16384U;
+constexpr int kRequiredMemfdSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+
+bool ValidateSubmittedFrameDesc(const SteamVrSubmittedFrameDesc& desc) noexcept {
+  if (desc.width == 0U || desc.height == 0U || desc.width > kMaxSteamVrFrameDim ||
+      desc.height > kMaxSteamVrFrameDim) {
+    return false;
+  }
+  if (desc.eye > 2U || desc.is_dmabuf > 1U) {
+    return false;
+  }
+  if (desc.size_bytes == 0ULL || desc.size_bytes > kMaxSteamVrFrameBytes) {
+    return false;
+  }
+  uint64_t min_stride = 0ULL;
+  uint64_t required_bytes = 0ULL;
+  if (!common::ComputeDesktopFrameLayout(desc.width, desc.height, desc.stride, desc.format,
+                                         &min_stride, &required_bytes)) {
+    return false;
+  }
+  if (desc.stride != 0U && static_cast<uint64_t>(desc.stride) < min_stride) {
+    return false;
+  }
+  return required_bytes <= desc.size_bytes;
+}
 
 bool FillUnixAddress(std::string_view path, sockaddr_un* out_addr, socklen_t* out_len) noexcept {
   if (out_addr == nullptr || out_len == nullptr || path.empty() ||
@@ -68,7 +94,7 @@ bool EnsureSecureParentDir(const std::string& socket_path) {
 
 int SendSeqpacketMsg(int sock_fd, SteamVrIpcMessageType type, std::span<const uint8_t> payload,
                      int optional_fd) noexcept {
-  if (sock_fd < 0 || payload.size() > kMaxPacketBytes) {
+  if (sock_fd < 0 || payload.size() > (kMaxPacketBytes - sizeof(SteamVrIpcHeader))) {
     return -EINVAL;
   }
   SteamVrIpcHeader hdr{};
@@ -103,7 +129,7 @@ int SendSeqpacketMsg(int sock_fd, SteamVrIpcMessageType type, std::span<const ui
   for (;;) {
     const ssize_t sent = ::sendmsg(sock_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (sent >= 0) {
-      return 0;
+      return (static_cast<size_t>(sent) == sizeof(hdr) + payload.size()) ? 0 : -EIO;
     }
     if (errno == EINTR) {
       continue;
@@ -150,7 +176,8 @@ RecvPacketResult RecvSeqpacketMsg(int sock_fd) {
     return out;
   }
 
-  // Extract any received SCM_RIGHTS FDs (take first, close any extras to prevent FD leaks).
+  // Extract any received SCM_RIGHTS FDs (take at most one; close all extras immediately).
+  bool extra_fds_received = false;
   for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
        cmsg = CMSG_NXTHDR(&msg, cmsg)) {
     if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
@@ -164,6 +191,7 @@ RecvPacketResult RecvSeqpacketMsg(int sock_fd) {
           if (!out.received_fd) {
             out.received_fd.Reset(fd);
           } else {
+            extra_fds_received = true;
             ::close(fd);
           }
         }
@@ -171,23 +199,27 @@ RecvPacketResult RecvSeqpacketMsg(int sock_fd) {
     }
   }
 
-  if (got == 0) {
+  if (got == 0 || extra_fds_received) {
+    out.received_fd.Reset();
     out.status = -1;
     return out;
   }
   if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
       static_cast<size_t>(got) < sizeof(SteamVrIpcHeader)) {
+    out.received_fd.Reset();
     out.status = -1;
     return out;
   }
 
   std::memcpy(&out.header, buf.data(), sizeof(SteamVrIpcHeader));
-  if (!out.header.IsValid()) {
+  if (!out.header.IsValid() || out.header.reserved != 0U) {
+    out.received_fd.Reset();
     out.status = -1;
     return out;
   }
   const size_t payload_bytes = static_cast<size_t>(got) - sizeof(SteamVrIpcHeader);
   if (payload_bytes != out.header.payload_bytes) {
+    out.received_fd.Reset();
     out.status = -1;
     return out;
   }
@@ -202,12 +234,13 @@ bool ReadVerifiedSealedMemfd(int fd, uint64_t expected_size, std::vector<uint8_t
     return false;
   }
   const int seals = ::fcntl(fd, F_GET_SEALS);
-  if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) {
-    OPENPICO_LOG_WARN("SteamVrIpc rejected unsealed CPU memfd (seals={})", seals);
+  if (seals < 0 || (seals & kRequiredMemfdSeals) != kRequiredMemfdSeals) {
+    OPENPICO_LOG_WARN("SteamVrIpc rejected insufficiently sealed CPU memfd (seals={:#x})",
+                      static_cast<unsigned>(seals));
     return false;
   }
   struct stat st {};
-  if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
       static_cast<uint64_t>(st.st_size) < expected_size) {
     return false;
   }
@@ -307,13 +340,11 @@ common::Result SteamVrIpcServer::Start() {
   }
   (void)::setsockopt(sock.Get(), SOL_SOCKET, SO_SNDBUF, &kSocketBufBytes, sizeof(kSocketBufBytes));
   (void)::setsockopt(sock.Get(), SOL_SOCKET, SO_RCVBUF, &kSocketBufBytes, sizeof(kSocketBufBytes));
+  // Pre-bind fchmod(0600) creates the socket inode with owner-only perms without touching umask.
   (void)::fchmod(sock.Get(), 0600);
 
-  const mode_t old_umask = ::umask(0177);
-  const int bind_rc = ::bind(sock.Get(), reinterpret_cast<const sockaddr*>(&addr), addr_len);
-  const int bind_err = errno;
-  (void)::umask(old_umask);
-  if (bind_rc != 0) {
+  if (::bind(sock.Get(), reinterpret_cast<const sockaddr*>(&addr), addr_len) != 0) {
+    const int bind_err = errno;
     OPENPICO_LOG_ERROR("SteamVrIpcServer bind('{}') failed: {}", socket_path_,
                        std::strerror(bind_err));
     return common::Result(common::kDomainEngine, 0x03EEU, "Failed to bind SteamVR IPC socket");
@@ -417,60 +448,77 @@ bool SteamVrIpcServer::HandleClientReadable(int client_fd) {
 
     switch (pkt.header.MessageType()) {
       case SteamVrIpcMessageType::kClientHello: {
-        if (pkt.payload.size() == sizeof(SteamVrClientHello)) {
-          SteamVrClientHello hello{};
-          std::memcpy(&hello, pkt.payload.data(), sizeof(hello));
-          hello.driver_version[sizeof(hello.driver_version) - 1U] = '\0';
-          ClientHelloCallback cb;
-          {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            cb = hello_cb_;
-          }
-          if (cb) {
-            cb(hello);
-          }
+        if (pkt.received_fd.Valid() || pkt.payload.size() != sizeof(SteamVrClientHello)) {
+          break;
+        }
+        SteamVrClientHello hello{};
+        std::memcpy(&hello, pkt.payload.data(), sizeof(hello));
+        hello.driver_version[sizeof(hello.driver_version) - 1U] = '\0';
+        ClientHelloCallback cb;
+        {
+          std::lock_guard<std::mutex> lock(callback_mutex_);
+          cb = hello_cb_;
+        }
+        if (cb) {
+          cb(hello);
         }
         break;
       }
       case SteamVrIpcMessageType::kHapticEvent: {
-        if (pkt.payload.size() == sizeof(SteamVrHapticEvent)) {
-          SteamVrHapticEvent haptic{};
-          std::memcpy(&haptic, pkt.payload.data(), sizeof(haptic));
-          HapticCallback cb;
-          {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            cb = haptic_cb_;
-          }
-          if (cb) {
-            cb(haptic);
-          }
+        if (pkt.received_fd.Valid() || pkt.payload.size() != sizeof(SteamVrHapticEvent)) {
+          break;
+        }
+        SteamVrHapticEvent haptic{};
+        std::memcpy(&haptic, pkt.payload.data(), sizeof(haptic));
+        if (haptic.side > 1U || !std::isfinite(haptic.amplitude) ||
+            !std::isfinite(haptic.duration_sec) || !std::isfinite(haptic.frequency_hz)) {
+          break;
+        }
+        haptic.amplitude = std::clamp(haptic.amplitude, 0.0F, 1.0F);
+        haptic.duration_sec = std::clamp(haptic.duration_sec, 0.0F, 10.0F);
+        haptic.frequency_hz = std::clamp(haptic.frequency_hz, 0.0F, 2000.0F);
+        HapticCallback cb;
+        {
+          std::lock_guard<std::mutex> lock(callback_mutex_);
+          cb = haptic_cb_;
+        }
+        if (cb) {
+          cb(haptic);
         }
         break;
       }
       case SteamVrIpcMessageType::kSubmitEyeFrame: {
-        if (pkt.payload.size() == sizeof(SteamVrSubmittedFrameDesc)) {
-          ReceivedSteamVrEyeFrame frame{};
-          std::memcpy(&frame.desc, pkt.payload.data(), sizeof(frame.desc));
-          frame.fd = std::move(pkt.received_fd);
-          if (frame.desc.is_dmabuf == 0U && frame.fd.Valid() && frame.desc.size_bytes > 0ULL) {
-            if (!ReadVerifiedSealedMemfd(frame.fd.Get(), frame.desc.size_bytes,
-                                         frame.cpu_pixels)) {
-              break;
-            }
+        if (pkt.payload.size() != sizeof(SteamVrSubmittedFrameDesc) || !pkt.received_fd.Valid()) {
+          break;
+        }
+        ReceivedSteamVrEyeFrame frame{};
+        std::memcpy(&frame.desc, pkt.payload.data(), sizeof(frame.desc));
+        if (!ValidateSubmittedFrameDesc(frame.desc)) {
+          OPENPICO_LOG_WARN(
+              "SteamVrIpcServer rejected invalid eye frame desc ({}x{}, stride={}, size={}, "
+              "eye={}, dmabuf={})",
+              frame.desc.width, frame.desc.height, frame.desc.stride, frame.desc.size_bytes,
+              frame.desc.eye, frame.desc.is_dmabuf);
+          break;
+        }
+        frame.fd = std::move(pkt.received_fd);
+        if (frame.desc.is_dmabuf == 0U) {
+          if (!ReadVerifiedSealedMemfd(frame.fd.Get(), frame.desc.size_bytes, frame.cpu_pixels)) {
+            break;
           }
-          EyeFrameCallback cb;
-          {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            cb = frame_cb_;
-          }
-          if (cb) {
-            cb(std::move(frame));
-          }
+        }
+        EyeFrameCallback cb;
+        {
+          std::lock_guard<std::mutex> lock(callback_mutex_);
+          cb = frame_cb_;
+        }
+        if (cb) {
+          cb(std::move(frame));
         }
         break;
       }
       default:
-        break;
+        return false;
     }
   }
 }
@@ -611,6 +659,8 @@ bool SteamVrIpcClient::Connect() {
 void SteamVrIpcClient::Disconnect() {
   std::lock_guard<std::mutex> lock(mutex_);
   sock_fd_.Reset();
+  has_config_ = false;
+  has_tracking_ = false;
 }
 
 bool SteamVrIpcClient::SendPacketLocked(SteamVrIpcMessageType type,
@@ -624,6 +674,8 @@ bool SteamVrIpcClient::SendPacketLocked(SteamVrIpcMessageType type,
   }
   if (rc != -EAGAIN && rc != -EWOULDBLOCK) {
     sock_fd_.Reset();
+    has_config_ = false;
+    has_tracking_ = false;
   }
   return false;
 }
@@ -643,7 +695,7 @@ bool SteamVrIpcClient::SendHaptic(const SteamVrHapticEvent& haptic) {
 }
 
 bool SteamVrIpcClient::SubmitEyeFrame(const SteamVrSubmittedFrameDesc& desc, int optional_fd) {
-  if (desc.width == 0U || desc.height == 0U || desc.size_bytes > kMaxSteamVrFrameBytes) {
+  if (!ValidateSubmittedFrameDesc(desc) || optional_fd < 0) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -694,7 +746,15 @@ int SteamVrIpcClient::PollIncoming(int timeout_ms) {
     }
     if (pkt.status < 0) {
       sock_fd_.Reset();
+      has_config_ = false;
+      has_tracking_ = false;
       return (count > 0) ? count : -1;
+    }
+
+    if (pkt.received_fd.Valid()) {
+      // Server-to-client messages never carry SCM_RIGHTS FDs; drop cleanly.
+      pkt.received_fd.Reset();
+      continue;
     }
 
     switch (pkt.header.MessageType()) {
@@ -710,6 +770,8 @@ int SteamVrIpcClient::PollIncoming(int timeout_ms) {
       case SteamVrIpcMessageType::kTrackingUpdate:
         if (pkt.payload.size() == sizeof(SteamVrTrackingSnapshot)) {
           std::memcpy(&latest_tracking_, pkt.payload.data(), sizeof(latest_tracking_));
+          latest_tracking_.tracker_count = static_cast<uint8_t>(
+              std::min<uint32_t>(latest_tracking_.tracker_count, kMaxSteamVrTrackers));
           has_tracking_ = true;
           ++count;
         }

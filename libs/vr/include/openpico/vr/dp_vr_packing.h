@@ -69,7 +69,7 @@ struct AadtWarpParams {
   float max_center = 0.80F;
 };
 
-// Builds sanitized AADT/ET-AADT parameters for a tier and optional normalized gaze [-1, 1] x [-1, 1].
+// Builds sanitized AADT/ET-AADT params for a tier and optional normalized gaze [-1, 1]^2.
 [[nodiscard]] AadtWarpParams MakeAadtWarpParams(DpVrClarityTier tier, float gaze_ndc_x = 0.0F,
                                                 float gaze_ndc_y = 0.0F) noexcept;
 

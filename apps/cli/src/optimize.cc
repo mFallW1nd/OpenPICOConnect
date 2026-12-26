@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -481,7 +482,17 @@ double ReadDoubleOr(const nlohmann::json& obj, const char* key, double fallback)
   if (it == obj.end() || !it->is_number()) {
     return fallback;
   }
-  return it->get<double>();
+  const double v = it->get<double>();
+  return std::isfinite(v) ? v : fallback;
+}
+
+int32_t SafeDoubleToInt32(double v, int32_t fallback) noexcept {
+  constexpr double kMinI32 = static_cast<double>(std::numeric_limits<int32_t>::min());
+  constexpr double kMaxI32 = static_cast<double>(std::numeric_limits<int32_t>::max());
+  if (!std::isfinite(v) || v < kMinI32 || v > kMaxI32) {
+    return fallback;
+  }
+  return static_cast<int32_t>(std::llround(v));
 }
 
 int32_t ReadIntOr(const nlohmann::json& obj, const char* key, int32_t fallback) {
@@ -492,7 +503,7 @@ int32_t ReadIntOr(const nlohmann::json& obj, const char* key, int32_t fallback) 
   if (it == obj.end() || !it->is_number()) {
     return fallback;
   }
-  return static_cast<int32_t>(std::lround(it->get<double>()));
+  return SafeDoubleToInt32(it->get<double>(), fallback);
 }
 
 int32_t ReadTierBitrate(const nlohmann::json& game, std::string_view tier) {
@@ -508,7 +519,7 @@ int32_t ReadTierBitrate(const nlohmann::json& game, std::string_view tier) {
   if (tier_it == br_it->end() || !tier_it->is_number()) {
     return fallback;
   }
-  return static_cast<int32_t>(std::lround(tier_it->get<double>()));
+  return SafeDoubleToInt32(tier_it->get<double>(), fallback);
 }
 
 double RoundTwoDecimals(double v) noexcept { return std::round(v * 100.0) / 100.0; }

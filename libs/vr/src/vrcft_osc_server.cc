@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -28,6 +29,8 @@ namespace {
 
 constexpr size_t kMaxBundlePayloadBytes = 1200U;
 constexpr size_t kMaxHttpRequestBytes = 4096U;
+constexpr int kHttpSocketTimeoutMs = 250;
+constexpr int kHttpClientTotalDeadlineMs = 350;
 constexpr std::string_view kBundleTag = "#bundle";
 
 void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
@@ -132,12 +135,19 @@ std::string JsonEscape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 8U);
   for (const char ch : s) {
+    const auto u = static_cast<unsigned char>(ch);
     switch (ch) {
       case '"':
         out += "\\\"";
         break;
       case '\\':
         out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
         break;
       case '\n':
         out += "\\n";
@@ -149,7 +159,11 @@ std::string JsonEscape(std::string_view s) {
         out += "\\t";
         break;
       default:
-        out.push_back(ch);
+        if (u < 0x20U) {
+          out += std::format("\\u{:04x}", static_cast<unsigned>(u));
+        } else {
+          out.push_back(ch);
+        }
         break;
     }
   }
@@ -266,10 +280,19 @@ std::string BuildLeafNodeJson(const VrcftParamSpec& spec, float value) {
       FormatJsonFloat(spec.max_value), FormatJsonFloat(value));
 }
 
-bool WriteAll(int fd, std::string_view payload) noexcept {
+bool WriteAll(int fd, std::string_view payload, const std::atomic<bool>& stop_requested,
+              std::chrono::steady_clock::time_point deadline) noexcept {
   size_t written = 0U;
   while (written < payload.size()) {
-    const ssize_t n = ::send(fd, payload.data() + written, payload.size() - written, MSG_NOSIGNAL);
+    if (stop_requested.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const ssize_t n =
+        ::send(fd, payload.data() + written, payload.size() - written, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n > 0) {
       written += static_cast<size_t>(n);
       continue;
@@ -278,10 +301,15 @@ bool WriteAll(int fd, std::string_view payload) noexcept {
       continue;
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto remain_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      if (remain_ms <= 0) {
+        return false;
+      }
       struct pollfd pfd {};
       pfd.fd = fd;
       pfd.events = POLLOUT;
-      if (::poll(&pfd, 1U, 100) <= 0) {
+      if (::poll(&pfd, 1U, static_cast<int>(std::min<int64_t>(remain_ms, 50))) <= 0) {
         return false;
       }
       continue;
@@ -389,7 +417,8 @@ common::StatusOr<OscMessage> DecodeOscMessage(std::span<const uint8_t> data) {
           return std::unexpected(
               common::Result(common::kDomainEngine, 0x03EEU, "OSC float32 truncated"));
         }
-        msg.arguments.emplace_back(std::bit_cast<float>(ReadBe32(data.data() + offset)));
+        const float raw = std::bit_cast<float>(ReadBe32(data.data() + offset));
+        msg.arguments.emplace_back(std::isfinite(raw) ? raw : 0.0F);
         offset += 4U;
         break;
       }
@@ -518,30 +547,38 @@ VrcftParameterFrame MapPicoToVrcftParameters(const ps_rpc::FacialSimulationDataE
 
   // 1. Eye tracking (prefer dedicated eye tracking sensor, fallback to ARKit eye blendshapes).
   if (eye != nullptr && eye->valid) {
-    const float lx = eye->left_valid ? eye->left_gaze_2d_x : eye->foveation_x;
-    const float rx = eye->right_valid ? eye->right_gaze_2d_x : eye->foveation_x;
-    const float ey = eye->combined_valid
-                         ? eye->foveation_y
-                         : 0.5F * (eye->left_gaze_2d_y + eye->right_gaze_2d_y);
+    const float fov_x = ClampSignedUnit(eye->foveation_x);
+    const float fov_y = ClampSignedUnit(eye->foveation_y);
+    const float lx = eye->left_valid ? ClampSignedUnit(eye->left_gaze_2d_x) : fov_x;
+    const float rx = eye->right_valid ? ClampSignedUnit(eye->right_gaze_2d_x) : fov_x;
+    const float ly = ClampSignedUnit(eye->left_gaze_2d_y);
+    const float ry = ClampSignedUnit(eye->right_gaze_2d_y);
+    const float ey = eye->combined_valid ? fov_y : 0.5F * (ly + ry);
     SetParam(out, VrcftParamId::kEyeLeftX, lx, -1.0F, 1.0F);
     SetParam(out, VrcftParamId::kEyeRightX, rx, -1.0F, 1.0F);
     SetParam(out, VrcftParamId::kEyeY, ey, -1.0F, 1.0F);
 
     const float wide_l = upper_ok ? BlendWeight(*face, PicoFaceBlendShape::kEyeWideLeft) : 0.0F;
     const float wide_r = upper_ok ? BlendWeight(*face, PicoFaceBlendShape::kEyeWideRight) : 0.0F;
-    const float lid_l = eye->left_blink ? 0.0F : std::clamp(eye->left_openness * 0.75F +
-                                                                wide_l * 0.25F,
-                                                            0.0F, 1.0F);
-    const float lid_r = eye->right_blink ? 0.0F : std::clamp(eye->right_openness * 0.75F +
-                                                                 wide_r * 0.25F,
-                                                             0.0F, 1.0F);
+    const float open_l = ClampUnit(eye->left_openness);
+    const float open_r = ClampUnit(eye->right_openness);
+    const float lid_l = eye->left_blink ? 0.0F : ClampUnit(open_l * 0.75F + wide_l * 0.25F);
+    const float lid_r = eye->right_blink ? 0.0F : ClampUnit(open_r * 0.75F + wide_r * 0.25F);
     SetParam(out, VrcftParamId::kEyeLidLeft, lid_l, 0.0F, 1.0F);
     SetParam(out, VrcftParamId::kEyeLidRight, lid_r, 0.0F, 1.0F);
 
-    float avg_pupil = 0.5F * (eye->left_pupil_dilation + eye->right_pupil_dilation);
+    const float pl =
+        (std::isfinite(eye->left_pupil_dilation) && eye->left_pupil_dilation > 0.0F)
+            ? std::min(eye->left_pupil_dilation, 20.0F)
+            : 0.0F;
+    const float pr =
+        (std::isfinite(eye->right_pupil_dilation) && eye->right_pupil_dilation > 0.0F)
+            ? std::min(eye->right_pupil_dilation, 20.0F)
+            : 0.0F;
+    float avg_pupil = 0.5F * (pl + pr);
     if (avg_pupil > 1.0F) {
       // Normalize millimeter pupil diameter [2mm..8mm] into [0, 1].
-      avg_pupil = std::clamp((avg_pupil - 2.0F) / 6.0F, 0.0F, 1.0F);
+      avg_pupil = ClampUnit((avg_pupil - 2.0F) / 6.0F);
     }
     SetParam(out, VrcftParamId::kEyeDilation, avg_pupil, 0.0F, 1.0F);
   } else if (upper_ok) {
@@ -688,25 +725,28 @@ VrcftOscServer::VrcftOscServer(VrcftOscConfig config) : config_(std::move(config
 VrcftOscServer::~VrcftOscServer() { Stop(); }
 
 common::Result VrcftOscServer::Start() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (running_.load(std::memory_order_acquire)) {
     return common::Result::Ok();
   }
 
   // 1. Resolve UDP destination address (IPv4 or IPv6).
   int udp_family = AF_INET;
+  std::array<uint8_t, 128> resolved_addr{};
+  uint32_t resolved_len = 0U;
   sockaddr_in addr4{};
   sockaddr_in6 addr6{};
   if (::inet_pton(AF_INET, config_.target_host.c_str(), &addr4.sin_addr) == 1) {
     addr4.sin_family = AF_INET;
     addr4.sin_port = htons(config_.target_port);
-    std::memcpy(target_sockaddr_.data(), &addr4, sizeof(addr4));
-    target_sockaddr_len_ = static_cast<uint32_t>(sizeof(addr4));
+    std::memcpy(resolved_addr.data(), &addr4, sizeof(addr4));
+    resolved_len = static_cast<uint32_t>(sizeof(addr4));
     udp_family = AF_INET;
   } else if (::inet_pton(AF_INET6, config_.target_host.c_str(), &addr6.sin6_addr) == 1) {
     addr6.sin6_family = AF_INET6;
     addr6.sin6_port = htons(config_.target_port);
-    std::memcpy(target_sockaddr_.data(), &addr6, sizeof(addr6));
-    target_sockaddr_len_ = static_cast<uint32_t>(sizeof(addr6));
+    std::memcpy(resolved_addr.data(), &addr6, sizeof(addr6));
+    resolved_len = static_cast<uint32_t>(sizeof(addr6));
     udp_family = AF_INET6;
   } else {
     OPENPICO_LOG_ERROR("VrcftOscServer invalid target_host '{}'", config_.target_host);
@@ -765,6 +805,8 @@ common::Result VrcftOscServer::Start() {
 
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    target_sockaddr_ = resolved_addr;
+    target_sockaddr_len_ = resolved_len;
     udp_fd_ = std::move(udp_sock);
     http_listen_fd_ = std::move(http_sock);
     http_wakeup_fd_ = std::move(wakeup_fd);
@@ -775,11 +817,10 @@ common::Result VrcftOscServer::Start() {
 
   oscquery_actual_port_.store(bound_port, std::memory_order_release);
   stop_requested_.store(false, std::memory_order_release);
-  running_.store(true, std::memory_order_release);
-
   if (config_.enable_oscquery_http) {
     http_worker_ = std::jthread([this](std::stop_token) { HttpWorkerLoop(); });
   }
+  running_.store(true, std::memory_order_release);
 
   OPENPICO_LOG_INFO("VrcftOscServer started (UDP {}:{}, OSCQuery HTTP {}:{})", config_.target_host,
                     config_.target_port, config_.oscquery_bind_host, bound_port);
@@ -787,6 +828,7 @@ common::Result VrcftOscServer::Start() {
 }
 
 void VrcftOscServer::Stop() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (!running_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
@@ -1054,26 +1096,81 @@ void VrcftOscServer::HttpWorkerLoop() {
 }
 
 void VrcftOscServer::HandleHttpClient(int client_fd) {
+  struct timeval tv {};
+  tv.tv_sec = 0;
+  tv.tv_usec = kHttpSocketTimeoutMs * 1000;
+  (void)::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kHttpClientTotalDeadlineMs);
+
   std::string request;
   request.reserve(512U);
   std::array<char, 1024> buf{};
+  bool header_complete = false;
+  bool payload_too_large = false;
 
-  while (request.size() < kMaxHttpRequestBytes) {
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      break;
+    }
+    const auto remain_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
     struct pollfd pfd {};
     pfd.fd = client_fd;
     pfd.events = POLLIN;
-    const int rc = ::poll(&pfd, 1U, 150);
-    if (rc <= 0) {
+    const int rc = ::poll(&pfd, 1U, static_cast<int>(std::min<int64_t>(remain_ms, 50)));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
       break;
     }
-    const ssize_t n = ::recv(client_fd, buf.data(), buf.size(), 0);
-    if (n <= 0) {
+    if (rc == 0) {
+      continue;
+    }
+    const size_t max_read = std::min(buf.size(), (kMaxHttpRequestBytes + 1U) - request.size());
+    if (max_read == 0U) {
+      payload_too_large = true;
+      break;
+    }
+    const ssize_t n = ::recv(client_fd, buf.data(), max_read, 0);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
       break;
     }
     request.append(buf.data(), static_cast<size_t>(n));
     if (request.find("\r\n\r\n") != std::string::npos) {
+      header_complete = true;
       break;
     }
+    if (request.size() > kMaxHttpRequestBytes) {
+      payload_too_large = true;
+      break;
+    }
+  }
+
+  if (payload_too_large) {
+    const std::string body = "{\"error\":\"request_too_large\"}";
+    const std::string resp = std::format(
+        "HTTP/1.1 413 Payload Too Large\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: {}\r\n"
+        "Connection: close\r\n"
+        "\r\n{}",
+        body.size(), body);
+    (void)WriteAll(client_fd, resp, stop_requested_, deadline);
+    return;
+  }
+  if (!header_complete) {
+    return;
   }
 
   const size_t line_end = request.find("\r\n");
@@ -1124,7 +1221,7 @@ void VrcftOscServer::HandleHttpClient(int client_fd) {
       "Connection: close\r\n"
       "\r\n{}",
       status, body.size(), body);
-  (void)WriteAll(client_fd, response);
+  (void)WriteAll(client_fd, response, stop_requested_, deadline);
 }
 
 }  // namespace openpico::vr

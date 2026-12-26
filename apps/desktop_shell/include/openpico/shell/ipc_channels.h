@@ -208,7 +208,8 @@ inline constexpr std::array<std::string_view, 45> kUniqueListenerChannels = {
     "set-swift-tab-state",
 };
 
-// Optional Linux-native extension invoke channels on window.openpicoLinux & window.__OPENPICO_LINUX__.
+// Optional Linux-native extension invoke channels on window.openpicoLinux &
+// window.__OPENPICO_LINUX__.
 inline constexpr std::array<ChannelBinding, 16> kLinuxExtensionInvokeChannels = {{
     {"getDiscoveredDevices", "linux:get-discovered-devices"},
     {"connectDevice", "linux:connect-device"},

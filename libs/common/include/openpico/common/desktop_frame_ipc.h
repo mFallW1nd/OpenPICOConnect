@@ -36,9 +36,23 @@ inline constexpr uint64_t kMaxShmPoolBytes = 256ULL * 1024ULL * 1024ULL;  // 256
          (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24U);
 }
 
-// Standard DRM little-endian 4CCs (ARGB8888/XRGB8888 store B,G,R,A/x in memory).
+// Standard DRM little-endian 4CCs (8-bit ARGB/XRGB + 10-bit/FP16 HDR10 formats).
 inline constexpr uint32_t kFrameFourccArgb8888 = MakeFrameFourcc('A', 'R', '2', '4');
 inline constexpr uint32_t kFrameFourccXrgb8888 = MakeFrameFourcc('X', 'R', '2', '4');
+inline constexpr uint32_t kFrameFourccAbgr2101010 = MakeFrameFourcc('A', 'B', '3', '0');
+inline constexpr uint32_t kFrameFourccXbgr2101010 = MakeFrameFourcc('X', 'B', '3', '0');
+inline constexpr uint32_t kFrameFourccArgb2101010 = MakeFrameFourcc('A', 'R', '3', '0');
+inline constexpr uint32_t kFrameFourccXrgb2101010 = MakeFrameFourcc('X', 'R', '3', '0');
+inline constexpr uint32_t kFrameFourccAbgr16161616F = MakeFrameFourcc('A', 'B', '4', 'H');
+inline constexpr uint32_t kFrameFourccXbgr16161616F = MakeFrameFourcc('X', 'B', '4', 'H');
+inline constexpr uint32_t kFrameFourccP010 = MakeFrameFourcc('P', '0', '1', '0');
+
+// Overflow-safe, format-aware layout calculator shared by DesktopFrameIpc and openpico-server.
+// Handles 4-bpp (AR24/XR24/AB30/XB30/AR30/XR30/default), 8-bpp (AB4H/XB4H), and semi-planar
+// 10-bit 4:2:0 P010 (min_stride = width * 2, total = stride * (height + (height + 1) / 2)).
+[[nodiscard]] bool ComputeDesktopFrameLayout(uint32_t width, uint32_t height, uint32_t stride,
+                                             uint32_t fourcc, uint64_t* out_min_stride = nullptr,
+                                             uint64_t* out_total_bytes = nullptr) noexcept;
 
 enum class FrameIpcMessageType : uint16_t {
   kRegisterShmPool = 1U,

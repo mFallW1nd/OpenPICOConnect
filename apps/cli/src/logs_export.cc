@@ -757,7 +757,19 @@ CommandResult RunLogsExportCommand(const CliOptions& opts, const CliRuntimeConfi
         continue;
       }
       const auto rel = std::filesystem::relative(entry.path(), root, entry_ec);
-      if (entry_ec) {
+      if (entry_ec || rel.empty()) {
+        it.increment(ec);
+        continue;
+      }
+      bool has_parent_traversal = false;
+      for (const auto& part : rel) {
+        if (part == "..") {
+          has_parent_traversal = true;
+          break;
+        }
+      }
+      if (has_parent_traversal || rel.is_absolute()) {
+        summary.notes.push_back("Skipped unsafe relative path: " + entry.path().string());
         it.increment(ec);
         continue;
       }
@@ -830,9 +842,16 @@ CommandResult RunLogsExportCommand(const CliOptions& opts, const CliRuntimeConfi
     std::ofstream mf(staging_dir / "manifest.json", std::ios::binary | std::ios::trunc);
     if (mf.is_open()) {
       mf.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
-      summary.exported_files += 1U;
-      summary.total_bytes += dumped.size();
-      summary.files.push_back("manifest.json");
+      mf.flush();
+      if (mf.good()) {
+        summary.exported_files += 1U;
+        summary.total_bytes += dumped.size();
+        summary.files.push_back("manifest.json");
+      } else {
+        summary.notes.push_back("Failed to write manifest.json");
+      }
+    } else {
+      summary.notes.push_back("Failed to open manifest.json for writing");
     }
   }
 

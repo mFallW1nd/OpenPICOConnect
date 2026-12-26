@@ -303,10 +303,13 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   bool HasDrmRenderNode() const override { return has_drm_render_node_; }
   common::HardwareProfileInput ProbeHardwareProfile() override { return hw_profile_; }
   std::vector<media::video::GpuEncoderCapability> ProbeSystemEncoders() override {
-    ++probe_system_encoders_calls_;
+    probe_system_encoders_calls_.fetch_add(1, std::memory_order_relaxed);
     return system_encoders_;
   }
-  std::vector<vr::DpVrConnectorInfo> ProbeDpVrDisplays() override { return dpvr_connectors_; }
+  std::vector<vr::DpVrConnectorInfo> ProbeDpVrDisplays() override {
+    probe_dpvr_calls_.fetch_add(1, std::memory_order_relaxed);
+    return dpvr_connectors_;
+  }
   bool ProbeWaylandVirtualDisplaySupported() const override { return wayland_vd_supported_; }
   bool ProbeWaylandPchSupported() const override { return wayland_pch_supported_; }
 
@@ -323,8 +326,9 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   bool has_drm_render_node_ = true;
   bool wayland_vd_supported_ = true;
   bool wayland_pch_supported_ = true;
-  int32_t restart_calls_ = 0;
-  int32_t probe_system_encoders_calls_ = 0;
+  std::atomic<int32_t> restart_calls_{0};
+  std::atomic<int32_t> probe_system_encoders_calls_{0};
+  std::atomic<int32_t> probe_dpvr_calls_{0};
   std::vector<media::video::GpuEncoderCapability> system_encoders_;
   std::vector<vr::DpVrConnectorInfo> dpvr_connectors_;
   common::HardwareProfileInput hw_profile_{
@@ -1744,7 +1748,7 @@ TEST_F(OrchestratorTest, DeviceListDeviceStateStatsAutostartCloseModalAndCodecCa
     EXPECT_EQ(inner["port"], 29722);
   }
 
-  // 6) P0-6: UpdateDeviceStateEvent syncs live connect/disconnect & UpdateDesktopStreamingStatistics
+  // 6) P0-6: UpdateDeviceStateEvent syncs live connect/disconnect and streaming stats
   //    forwards real proto3 string-int64 JSON stats verbatim to the UI.
   const json connected_state = {
       {"hmd_device_info",
@@ -2026,7 +2030,7 @@ TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
   ASSERT_TRUE(rec1["changes"].is_array());
   EXPECT_GE(rec1["changes"].size(), 5U);
 
-  // 2) Apply optimal config -> persists settings.json, pushes ChangeConfigEvent & set-settings-state.
+  // 2) Apply optimal config -> persists settings.json, pushes ChangeConfigEvent & UI state.
   core_->sent_events_.clear();
   const auto apply1 = orch_->HandleInvoke("linux:apply-optimal-config", json::array());
   ASSERT_TRUE(apply1.ok);
@@ -2531,6 +2535,185 @@ TEST(OrchestratorWave2CTest, SteamVrDriverInstallUninstallCapabilitiesDpVrAndEnc
   const auto caps_after = orch.HandleInvoke("linux:get-capabilities", json::array());
   EXPECT_EQ(caps_after.value["steamvrDriverRegistered"], false);
 
+  orch.Shutdown();
+}
+
+TEST_F(OrchestratorTest, HostileAndMalformedJsonPayloadsNeverThrowOrCrash) {
+  const std::vector<json> hostile_payloads = {
+      nullptr,
+      true,
+      42,
+      -999999999999999LL,
+      1.0e300,
+      "not-an-array",
+      json::object({{"nested", json::array({nullptr, 1.0e300})}}),
+      json::array(),
+      json::array({nullptr, nullptr, nullptr, nullptr}),
+      json::array({1.0e300, -1.0e300, "bad", json::object()}),
+      json::array({json::object({{"Waist", 1.0e300}, {"Chest", -1.0e300}}), "bad",
+                   json::array({"a", 123, nullptr}), 1.0e300}),
+  };
+
+  for (const auto& entry : kInvokeChannels) {
+    if (entry.ipc_channel == "export-pc-logs") {
+      continue;
+    }
+    for (const auto& payload : hostile_payloads) {
+      EXPECT_NO_THROW({
+        const auto res = orch_->HandleInvoke(entry.ipc_channel, payload);
+        (void)res;
+      }) << "channel="
+         << entry.ipc_channel;
+    }
+  }
+
+  for (const auto& entry : kLinuxExtensionInvokeChannels) {
+    if (entry.ipc_channel == "linux:install-steamvr-driver" ||
+        entry.ipc_channel == "linux:uninstall-steamvr-driver") {
+      continue;
+    }
+    for (const auto& payload : hostile_payloads) {
+      EXPECT_NO_THROW({
+        const auto res = orch_->HandleInvoke(entry.ipc_channel, payload);
+        (void)res;
+      }) << "linux_channel="
+         << entry.ipc_channel;
+    }
+  }
+
+  for (const auto& entry : kFunctionalSendChannels) {
+    if (entry.ipc_channel == "close-app" || entry.ipc_channel == "open-external-link") {
+      continue;
+    }
+    for (const auto& payload : hostile_payloads) {
+      EXPECT_NO_THROW(orch_->HandleSend(entry.ipc_channel, payload))
+          << "send_channel=" << entry.ipc_channel;
+    }
+  }
+
+  // Strict endpoint validation for linux:connect-manual-ip (rejects trailing garbage / control).
+  EXPECT_FALSE(orch_->HandleInvoke("linux:connect-manual-ip", json::array({""})).ok);
+  EXPECT_FALSE(
+      orch_->HandleInvoke("linux:connect-manual-ip", json::array({"192.168.1.1:80abc"})).ok);
+  EXPECT_FALSE(
+      orch_->HandleInvoke("linux:connect-manual-ip", json::array({"192.168.1.1:99999"})).ok);
+  EXPECT_FALSE(
+      orch_->HandleInvoke("linux:connect-manual-ip", json::array({"192.168.1.1\r\nfoo"})).ok);
+  EXPECT_FALSE(orch_->HandleInvoke("linux:connect-manual-ip", json::array({"::1:54000"})).ok);
+  EXPECT_TRUE(orch_->HandleInvoke("linux:connect-manual-ip", json::array({"[::1]:29722"})).ok);
+  {
+    const json inner =
+        json::parse(json::parse(core_->sent_events_.back().second)["command"].get<std::string>());
+    EXPECT_EQ(inner["ip"], "::1");
+    EXPECT_EQ(inner["port"], 29722);
+  }
+
+  // Strict numeric parsing for linux:remove-virtual-display (trailing garbage must not remove).
+  core_->removed_vds_.clear();
+  EXPECT_TRUE(
+      orch_->HandleInvoke("linux:remove-virtual-display", json::array({"99abc"})).ok);
+  EXPECT_TRUE(
+      orch_->HandleInvoke("linux:remove-virtual-display", json::array({"-5"})).ok);
+  EXPECT_TRUE(core_->removed_vds_.empty());
+
+  // Extreme int64 steamvr_state and bone settings float values never trigger UB or crash.
+  EXPECT_NO_THROW(orch_->OnReceiveJsonEvent("UpdateSteamVRStateEvent",
+                                            R"({"steamvr_state":9999999999999})"));
+  EXPECT_TRUE(orch_->CurrentSettings().is_object());
+}
+
+TEST(DesktopOrchestratorConcurrencyTest, ConcurrentEncoderAndDpVrProbesAreThreadSafe) {
+  ScopedTempDir tmp;
+  const auto cfg_dir = tmp.Path() / "cfg";
+  const auto log_dir = tmp.Path() / "logs";
+  std::filesystem::create_directories(cfg_dir);
+  std::filesystem::create_directories(log_dir);
+
+  auto core = std::make_unique<FakeConnectCoreAdapter>();
+  auto sup = std::make_unique<FakeServiceSupervisor>();
+  media::video::GpuEncoderCapability nv{};
+  nv.backend = media::video::EncoderBackendType::kNvenc;
+  nv.supports_h264 = true;
+  nv.supports_hevc_8bit = true;
+  nv.supports_hevc_10bit = true;
+  nv.supports_av1 = false;
+  sup->system_encoders_ = {nv};
+
+  vr::DpVrConnectorInfo conn{};
+  conn.connector_name = "DP-1";
+  conn.drm_card_path = "/dev/dri/card0";
+  conn.connected = true;
+  conn.is_pico_hmd = true;
+  conn.preferred_width = 5176U;
+  conn.preferred_height = 2804U;
+  conn.preferred_refresh_hz = 90U;
+  sup->dpvr_connectors_ = {conn};
+
+  auto* sup_raw = sup.get();
+  RecordingUiSink sink;
+  OrchestratorConfig cfg{};
+  cfg.config_dir = cfg_dir;
+  cfg.log_dir = log_dir;
+  cfg.probe_system_encoders = true;
+
+  DesktopOrchestrator orch(std::make_unique<SettingsStore>(cfg.config_dir), std::move(core),
+                           std::move(sup), &sink, cfg);
+  ASSERT_TRUE(orch.Start(1000));
+
+  std::atomic<bool> start{false};
+  std::vector<std::thread> workers;
+  workers.reserve(4U);
+
+  workers.emplace_back([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 40; ++i) {
+      const auto res = orch.HandleInvoke("linux:get-capabilities", json::array());
+      EXPECT_TRUE(res.ok);
+      EXPECT_EQ(res.value["hdr10Supported"], true);
+    }
+  });
+
+  workers.emplace_back([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 40; ++i) {
+      const auto res = orch.HandleInvoke("linux:probe-dpvr", json::array());
+      EXPECT_TRUE(res.ok);
+      EXPECT_EQ(res.value["detected"], true);
+    }
+  });
+
+  workers.emplace_back([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 30; ++i) {
+      const auto res = orch.HandleInvoke("linux:get-diagnostics", json::array());
+      EXPECT_TRUE(res.ok);
+      EXPECT_TRUE(res.value.is_object());
+    }
+  });
+
+  workers.emplace_back([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 40; ++i) {
+      orch.Tick(static_cast<int64_t>(i + 1) * 500LL);
+      const auto opt = orch.HandleInvoke("linux:get-optimal-config", json::array());
+      EXPECT_TRUE(opt.ok);
+    }
+  });
+
+  start.store(true, std::memory_order_release);
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_GE(sup_raw->probe_system_encoders_calls_.load(), 1);
+  EXPECT_GE(sup_raw->probe_dpvr_calls_.load(), 40);
   orch.Shutdown();
 }
 

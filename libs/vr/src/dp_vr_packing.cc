@@ -35,7 +35,8 @@ float ReadFloatBits(std::span<const uint8_t> bits, size_t& cursor) noexcept {
 
 void WriteFloatBits(std::array<uint8_t, kDpVrMetadataBitCount>& out, size_t& cursor,
                     float v) noexcept {
-  WriteBitsMsb(out, cursor, std::bit_cast<uint32_t>(v), 32U);
+  const float safe = std::isfinite(v) ? v : 0.0F;
+  WriteBitsMsb(out, cursor, std::bit_cast<uint32_t>(safe), 32U);
 }
 
 common::Result ValidateSentinelGeometry(size_t buf_bytes, uint32_t frame_width,
@@ -86,19 +87,30 @@ std::array<uint8_t, kDpVrMetadataBitCount> ReadRowBits(std::span<const uint8_t> 
                                                        uint32_t cell_width) noexcept {
   std::array<uint8_t, kDpVrMetadataBitCount> bits{};
   const size_t row_base = static_cast<size_t>(row) * static_cast<size_t>(stride_bytes);
-  const uint32_t threshold = cell_width * 3U * 128U;
+  const uint64_t threshold = static_cast<uint64_t>(cell_width) * 3ULL * 128ULL;
   for (size_t bit_idx = 0U; bit_idx < kDpVrMetadataBitCount; ++bit_idx) {
-    uint32_t sum = 0U;
+    uint64_t sum = 0ULL;
     const uint32_t start_x = eye_x_offset + static_cast<uint32_t>(bit_idx) * cell_width;
     for (uint32_t dx = 0U; dx < cell_width; ++dx) {
       const size_t px = row_base + static_cast<size_t>(start_x + dx) * 4U;
-      sum += static_cast<uint32_t>(frame_bgra[px + 0U]) +
-             static_cast<uint32_t>(frame_bgra[px + 1U]) +
-             static_cast<uint32_t>(frame_bgra[px + 2U]);
+      sum += static_cast<uint64_t>(frame_bgra[px + 0U]) +
+             static_cast<uint64_t>(frame_bgra[px + 1U]) +
+             static_cast<uint64_t>(frame_bgra[px + 2U]);
     }
     bits[bit_idx] = (sum >= threshold) ? 1U : 0U;
   }
   return bits;
+}
+
+float ClampAadtCenter(float gaze_coord, float min_center, float max_center) noexcept {
+  const float lo = std::isfinite(min_center) ? std::clamp(min_center, 0.05F, 0.95F) : 0.2F;
+  const float hi = std::isfinite(max_center) ? std::clamp(max_center, 0.05F, 0.95F) : 0.8F;
+  const float eff_lo = std::min(lo, hi);
+  const float eff_hi = std::max(lo, hi);
+  if (!std::isfinite(gaze_coord)) {
+    return 0.5F * (eff_lo + eff_hi);
+  }
+  return std::clamp(gaze_coord, eff_lo, eff_hi);
 }
 
 }  // namespace
@@ -180,15 +192,15 @@ float AadtInverse1D(float v_in, float center_in, float strength_in) noexcept {
 }
 
 UvPoint AadtForwardUv(UvPoint render_uv, const AadtWarpParams& params) noexcept {
-  const float cu = std::clamp(params.gaze_u, params.min_center, params.max_center);
-  const float cv = std::clamp(params.gaze_v, params.min_center, params.max_center);
+  const float cu = ClampAadtCenter(params.gaze_u, params.min_center, params.max_center);
+  const float cv = ClampAadtCenter(params.gaze_v, params.min_center, params.max_center);
   return {AadtForward1D(render_uv.u, cu, params.strength_x),
           AadtForward1D(render_uv.v, cv, params.strength_y)};
 }
 
 UvPoint AadtInverseUv(UvPoint packed_uv, const AadtWarpParams& params) noexcept {
-  const float cu = std::clamp(params.gaze_u, params.min_center, params.max_center);
-  const float cv = std::clamp(params.gaze_v, params.min_center, params.max_center);
+  const float cu = ClampAadtCenter(params.gaze_u, params.min_center, params.max_center);
+  const float cv = ClampAadtCenter(params.gaze_v, params.min_center, params.max_center);
   return {AadtInverse1D(packed_uv.u, cu, params.strength_x),
           AadtInverse1D(packed_uv.v, cv, params.strength_y)};
 }
@@ -307,15 +319,31 @@ common::StatusOr<DpVrEyeMetadata> DecodeDpVrMetadataBits(std::span<const uint8_t
   meta.frame_index = ReadBitsMsb(bits, cursor, 32U);
   for (float& f : meta.fov) {
     f = ReadFloatBits(bits, cursor);
+    if (!std::isfinite(f)) {
+      return std::unexpected(
+          common::Result(common::kDomainEngine, 0x03EEU, "DP-VR metadata contains non-finite FOV"));
+    }
   }
   for (float& q : meta.orientation) {
     q = ReadFloatBits(bits, cursor);
+    if (!std::isfinite(q)) {
+      return std::unexpected(common::Result(common::kDomainEngine, 0x03EEU,
+                                            "DP-VR metadata contains non-finite orientation"));
+    }
   }
   for (float& p : meta.position) {
     p = ReadFloatBits(bits, cursor);
+    if (!std::isfinite(p)) {
+      return std::unexpected(common::Result(common::kDomainEngine, 0x03EEU,
+                                            "DP-VR metadata contains non-finite position"));
+    }
   }
   for (float& g : meta.gaze) {
     g = ReadFloatBits(bits, cursor);
+    if (!std::isfinite(g)) {
+      return std::unexpected(common::Result(common::kDomainEngine, 0x03EEU,
+                                            "DP-VR metadata contains non-finite gaze"));
+    }
   }
   return meta;
 }

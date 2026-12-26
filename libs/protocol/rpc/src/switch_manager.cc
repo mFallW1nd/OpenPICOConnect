@@ -244,7 +244,8 @@ void SwitchConnectionManager::AllocateLocalChannel(const std::string& peer_id,
           final_result = common::errors::service::kRpcError.ToResult();
         } else {
           ps_rpc::EventMessage resp_event;
-          if (!resp_event.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
+          if (resp_body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+              !resp_event.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
             final_result = common::errors::service::kInvalidRpcMsg.ToResult();
           } else {
             ps_rpc::Result proto_res;
@@ -668,7 +669,8 @@ void SwitchConnectionManager::SendOpenXrSyncRequestToPeer(
           return;
         }
         ps_rpc::EventMessage resp_outer;
-        if (!resp_outer.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
+        if (resp_body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            !resp_outer.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
           cb(RpcError::kParseResponseFailed, {});
           return;
         }
@@ -1109,7 +1111,8 @@ void SwitchConnectionManager::HandleIncomingLocalSyncRequest(
           return;
         }
         ps_rpc::EventMessage resp_outer;
-        if (!resp_outer.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
+        if (resp_body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            !resp_outer.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size()))) {
           reply(static_cast<int32_t>(RpcError::kParseResponseFailed), {});
           return;
         }

@@ -173,6 +173,7 @@ bool ControlShimServer::Start() {
   }
 
   boost::system::error_code ec;
+  bool bound = false;
   {
     std::lock_guard<std::mutex> lock(state_->io_mutex);
     const boost::asio::local::stream_protocol::endpoint ep(state_->socket_path);
@@ -182,6 +183,7 @@ bool ControlShimServer::Start() {
       state_->acceptor.bind(ep, ec);
     }
     if (!ec) {
+      bound = true;
       (void)::chmod(state_->socket_path.c_str(), 0600);
       state_->acceptor.listen(128, ec);
     }
@@ -191,6 +193,9 @@ bool ControlShimServer::Start() {
     }
   }
   if (ec) {
+    if (bound) {
+      (void)SafeUnlinkSocketIfStale(state_->socket_path);
+    }
     OPENPICO_LOG_ERROR("ControlShimServer failed to bind {}: {}", state_->socket_path,
                        ec.message());
     state_->running.store(false, std::memory_order_release);
