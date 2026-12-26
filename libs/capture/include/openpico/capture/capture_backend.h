@@ -150,15 +150,22 @@ namespace detail {
 [[nodiscard]] uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept;
 
 // XDG ScreenCast portal restore token persistence helpers (atomic JSON write with fsync,
-// keyed by per-display "<kind>_<object_id>" with fallback to "<kind>" / legacy key).
+// keyed by portal app_id scope "<app_id>::<kind>_<object_id>" with backwards-compatible fallback
+// to unscoped "<kind>_<object_id>" / "<kind>" / legacy key).
+[[nodiscard]] std::string ParsePortalAppIdFromCgroup(std::string_view cgroup_content);
 [[nodiscard]] std::filesystem::path ResolvePortalTokenFilePath(
     std::string_view xdg_state_home, std::string_view home, uid_t effective_uid,
     const std::filesystem::path& tmp_root = "/tmp");
 [[nodiscard]] std::filesystem::path DefaultPortalTokenFilePath();
 [[nodiscard]] std::string MakePortalTokenKey(bool is_virtual, uint64_t object_id);
+[[nodiscard]] std::string MakeScopedPortalTokenKey(std::string_view portal_app_id, bool is_virtual,
+                                                   uint64_t object_id);
 [[nodiscard]] std::string LoadPortalRestoreToken(const std::filesystem::path& path,
                                                  std::string_view key);
 [[nodiscard]] std::string LoadPortalRestoreTokenForDisplay(const std::filesystem::path& path,
+                                                           bool is_virtual, uint64_t object_id);
+[[nodiscard]] std::string LoadPortalRestoreTokenForContext(const std::filesystem::path& path,
+                                                           std::string_view portal_app_id,
                                                            bool is_virtual, uint64_t object_id);
 [[nodiscard]] bool SavePortalRestoreToken(const std::filesystem::path& path, std::string_view key,
                                           std::string_view token);

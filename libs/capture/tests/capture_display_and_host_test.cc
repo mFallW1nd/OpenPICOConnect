@@ -499,6 +499,74 @@ TEST(CapturePipelineTest, PixelFormatSwizzleFastBgraResizeAndPortalTokens) {
   ClearAllPortalRestoreTokens(token_file);
 }
 
+TEST(CapturePipelineTest, PortalAppIdCgroupParserAndScopedRestoreTokens) {
+  // 1. ParsePortalAppIdFromCgroup mirrors xdg-desktop-portal's systemd app unit rules.
+  EXPECT_EQ(
+      ParsePortalAppIdFromCgroup(
+          "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+          "app-gnome-openpico\\x2dconnect-7375.scope\n"),
+      "openpico-connect");
+  EXPECT_EQ(
+      ParsePortalAppIdFromCgroup(
+          "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+          "app-openpico\\x2dconnect@autostart.service\n"),
+      "openpico-connect");
+  EXPECT_EQ(
+      ParsePortalAppIdFromCgroup(
+          "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+          "app-dev.lizardbyte.app.Sunshine.service\n"),
+      "dev.lizardbyte.app.Sunshine");
+  EXPECT_EQ(
+      ParsePortalAppIdFromCgroup(
+          "1:name=systemd:/user.slice/app-flatpak-org.openpicoconnect.App-42.scope\n"),
+      "org.openpicoconnect.App");
+  EXPECT_TRUE(
+      ParsePortalAppIdFromCgroup(
+          "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+          "openpico-connect-gui.service\n")
+          .empty());
+  EXPECT_TRUE(
+      ParsePortalAppIdFromCgroup(
+          "0::/user.slice/user-1000.slice/user@1000.service/orca_pty_1.scope\n")
+          .empty());
+
+  // 2. Scoped restore_token keys isolate desktop app_id vs unsandboxed host app_id while
+  //    preserving seamless legacy migration from unprefixed "monitor_<id>" keys.
+  const auto token_file =
+      std::filesystem::temp_directory_path() / "openpico_scoped_portal_tokens_test.json";
+  ClearAllPortalRestoreTokens(token_file);
+
+  const uint64_t mon1 = MakeCaptureObjectId(1u, DisplayType::kPhysical);
+  const uint64_t mon2 = MakeCaptureObjectId(2u, DisplayType::kPhysical);
+  EXPECT_EQ(MakeScopedPortalTokenKey("openpico-connect", false, mon1),
+            "openpico-connect::monitor_" + std::to_string(mon1));
+  EXPECT_EQ(MakeScopedPortalTokenKey("", false, mon1), "host::monitor_" + std::to_string(mon1));
+
+  // Legacy unprefixed token is transparently picked up before any scoped token is written.
+  ASSERT_TRUE(SavePortalRestoreToken(token_file, MakePortalTokenKey(false, mon1), "legacy-tok-1"));
+  EXPECT_EQ(LoadPortalRestoreTokenForContext(token_file, "openpico-connect", false, mon1),
+            "legacy-tok-1");
+
+  // Saving scoped tokens for "openpico-connect" vs "" ("host") never clobbers each other.
+  ASSERT_TRUE(SavePortalRestoreToken(
+      token_file, MakeScopedPortalTokenKey("openpico-connect", false, mon1), "desktop-tok"));
+  ASSERT_TRUE(SavePortalRestoreToken(
+      token_file, MakeScopedPortalTokenKey("openpico-connect", false, 0u), "desktop-generic"));
+  ASSERT_TRUE(SavePortalRestoreToken(token_file, MakeScopedPortalTokenKey("", false, mon1),
+                                     "host-tok"));
+  EXPECT_EQ(LoadPortalRestoreTokenForContext(token_file, "openpico-connect", false, mon1),
+            "desktop-tok");
+  EXPECT_EQ(LoadPortalRestoreTokenForContext(token_file, "openpico-connect", false, mon2),
+            "desktop-generic");
+  EXPECT_EQ(LoadPortalRestoreTokenForContext(token_file, "", false, mon1), "host-tok");
+
+  // Clearing one scope leaves the other scope intact.
+  ClearPortalRestoreToken(token_file, MakeScopedPortalTokenKey("", false, mon1));
+  EXPECT_EQ(LoadPortalRestoreTokenForContext(token_file, "openpico-connect", false, mon1),
+            "desktop-tok");
+  ClearAllPortalRestoreTokens(token_file);
+}
+
 TEST(CapturePipelineTest, PortalCursorModeMetadataPreferredZeroAllocResizeAndCursorComposite) {
   // Metadata (4) preferred over Embedded (2) over Hidden (1) so SetShowCursor dynamically hides
   // the OS cursor during HMD control (zero double-cursor ghosting) and composites it on mouse-lost.

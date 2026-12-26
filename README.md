@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Stack-C%2B%2B23%20%2B%20React%2018-00599C.svg" alt="Stack: C++23 + React 18" />
   <img src="https://img.shields.io/badge/Protocol-PICO%20Connect%20v20.6.7-529DFF.svg" alt="Protocol: PICO Connect v20.6.7" />
   <img src="https://img.shields.io/badge/Package-~9%20MB%20.deb%20%2F%20.rpm%20%2F%20PKGBUILD-282828.svg" alt="Package: ~9 MB .deb / .rpm / PKGBUILD" />
-  <img src="https://img.shields.io/badge/Tests-406%20Passing-08CB6D.svg" alt="Tests: 406 Passing" />
+  <img src="https://img.shields.io/badge/Tests-407%20Passing-08CB6D.svg" alt="Tests: 407 Passing" />
 </p>
 
 ---
@@ -193,7 +193,7 @@ cmake --build build/pkg -j"$(nproc)"
 (cd build/pkg && cpack -G "RPM")       # Fedora / openSUSE (requires rpm-build)
 ```
 
-#### 6. Test Suites, Sanitizers &amp; Lint Gates (`406` Automated Tests)
+#### 6. Test Suites, Sanitizers &amp; Lint Gates (`407` Automated Tests)
 ```bash
 # Unified CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + smoke + CPack)
 ./scripts/ci.sh --quick

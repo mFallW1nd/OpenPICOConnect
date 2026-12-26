@@ -13,11 +13,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -88,6 +90,31 @@ constexpr uint32_t kPortalCursorMetadata = 4u;
 constexpr uint32_t kPortalPersistRevoked = 2u;
 constexpr uint32_t kPortalFastTimeoutMs = 5000u;
 constexpr uint32_t kPortalInteractiveTimeoutMs = 60000u;
+constexpr const char* kPortalDesktopAppId = "openpico-connect";
+
+std::string UnescapeSystemdUnitName(std::string_view escaped) {
+  std::string out;
+  out.reserve(escaped.size());
+  auto hex_nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  for (size_t i = 0; i < escaped.size(); ++i) {
+    if (escaped[i] == '\\' && i + 3u < escaped.size() && escaped[i + 1u] == 'x') {
+      const int hi = hex_nibble(escaped[i + 2u]);
+      const int lo = hex_nibble(escaped[i + 3u]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 3u;
+        continue;
+      }
+    }
+    out.push_back(escaped[i]);
+  }
+  return out;
+}
 
 std::mutex& TokenFileMutex() {
   static std::mutex m;
@@ -1214,17 +1241,49 @@ uint32_t QueryPortalUint32Property(GDBusConnection* bus, const char* prop_name,
   return value;
 }
 
-void ClosePortalSession(const std::string& session_handle) {
-  if (session_handle.empty()) return;
-  GError* err = nullptr;
-  GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
-  if (err != nullptr) {
-    g_error_free(err);
-    return;
+std::string DetectPortalAppIdFromSelfCgroup() {
+  std::ifstream in("/proc/self/cgroup");
+  if (!in.is_open()) return {};
+  std::ostringstream oss;
+  oss << in.rdbuf();
+  return ParsePortalAppIdFromCgroup(oss.str());
+}
+
+struct PortalBusHolder {
+  GDBusConnection* bus = nullptr;
+  bool is_private = false;
+  std::string effective_app_id;
+
+  ~PortalBusHolder() {
+    if (bus != nullptr) {
+      if (is_private && !g_dbus_connection_is_closed(bus)) {
+        GError* err = nullptr;
+        (void)g_dbus_connection_close_sync(bus, nullptr, &err);
+        if (err != nullptr) g_error_free(err);
+      }
+      g_object_unref(bus);
+      bus = nullptr;
+    }
   }
-  if (bus == nullptr) return;
+};
+
+void ClosePortalSession(GDBusConnection* bus, const std::string& session_handle) {
+  if (session_handle.empty()) return;
+  GDBusConnection* target_bus = bus;
+  bool unref_bus = false;
+  if (target_bus == nullptr || g_dbus_connection_is_closed(target_bus)) {
+    GError* err = nullptr;
+    target_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (err != nullptr) {
+      g_error_free(err);
+      return;
+    }
+    if (target_bus == nullptr) return;
+    unref_bus = true;
+  }
+  GError* err = nullptr;
   GVariant* reply = g_dbus_connection_call_sync(
-      bus, "org.freedesktop.portal.Desktop", session_handle.c_str(),
+      target_bus, "org.freedesktop.portal.Desktop", session_handle.c_str(),
       "org.freedesktop.portal.Session", "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1000,
       nullptr, &err);
   if (err != nullptr) {
@@ -1233,14 +1292,20 @@ void ClosePortalSession(const std::string& session_handle) {
   if (reply != nullptr) {
     g_variant_unref(reply);
   }
-  g_object_unref(bus);
+  if (unref_bus) {
+    g_object_unref(target_bus);
+  }
 }
 
 class PortalPipeWireCapture final : public ICaptureBackend {
  public:
   PortalPipeWireCapture() { pw_init(nullptr, nullptr); }
 
-  ~PortalPipeWireCapture() override { StopAll(); }
+  ~PortalPipeWireCapture() override {
+    StopAll();
+    std::lock_guard<std::mutex> lock(portal_bus_mutex_);
+    portal_bus_.reset();
+  }
 
   [[nodiscard]] std::string_view Name() const noexcept override { return "portal-pipewire"; }
 
@@ -1516,13 +1581,15 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     uint32_t pw_node_id = 0;
     int pw_fd = -1;
     std::string session_handle;
+    std::shared_ptr<PortalBusHolder> portal_bus;
     uint32_t negotiated_cursor_mode = kPortalCursorEmbedded;
     if (!OpenPortalStream(object_id, start_stop_all_epoch, start_id_epoch, &pw_fd, &pw_node_id,
-                          &session_handle, &negotiated_cursor_mode)) {
+                          &session_handle, &portal_bus, &negotiated_cursor_mode)) {
       OPENPICO_LOG_WARN("PortalPipeWireCapture: ScreenCast portal unavailable or cancelled");
       return false;
     }
 
+    ctx->portal_bus = std::move(portal_bus);
     ctx->portal_session_handle = std::move(session_handle);
     ctx->cursor_mode = negotiated_cursor_mode;
     ctx->show_cursor = show_cursor_;
@@ -1715,6 +1782,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     bool error_notified = false;
     std::atomic<bool> stopping{false};
     std::shared_ptr<std::atomic<bool>> show_cursor;
+    std::shared_ptr<PortalBusHolder> portal_bus;
     std::string portal_session_handle;
     int pw_fd = -1;
     pw_thread_loop* loop = nullptr;
@@ -1774,8 +1842,9 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       if (!portal_session_handle.empty()) {
         const std::string handle = std::move(portal_session_handle);
         portal_session_handle.clear();
-        ClosePortalSession(handle);
+        ClosePortalSession(portal_bus != nullptr ? portal_bus->bus : nullptr, handle);
       }
+      portal_bus.reset();
     }
 
     ~StreamContext() { CleanupResources(); }
@@ -2221,9 +2290,9 @@ class PortalPipeWireCapture final : public ICaptureBackend {
                                uint64_t start_stop_all_epoch, uint64_t start_id_epoch,
                                uint32_t source_types, uint32_t cursor_mode,
                                const std::filesystem::path& token_path,
-                               const std::string& token_key, const std::string& restore_token,
-                               int* out_fd, uint32_t* out_node_id, std::string* out_session_handle,
-                               bool* out_cancelled) {
+                               const std::string& token_key, const std::string& generic_token_key,
+                               const std::string& restore_token, int* out_fd, uint32_t* out_node_id,
+                               std::string* out_session_handle, bool* out_cancelled) {
     if (out_cancelled != nullptr) *out_cancelled = false;
 
     // 1. CreateSession
@@ -2291,7 +2360,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         resp_code != 0u) {
       if (results != nullptr) g_variant_unref(results);
       if (out_cancelled != nullptr && req_cancelled) *out_cancelled = true;
-      ClosePortalSession(session_handle);
+      ClosePortalSession(bus, session_handle);
       return false;
     }
     if (results != nullptr) {
@@ -2321,15 +2390,18 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         *out_cancelled =
             req_cancelled || !start_replied || (restore_token.empty() && resp_code == 1u);
       }
-      ClosePortalSession(session_handle);
+      ClosePortalSession(bus, session_handle);
       return false;
     }
 
-    // Persist updated restore_token atomically per-display for future zero-prompt capture.
+    // Persist updated restore_token atomically per-context & per-display for zero-prompt reuse.
     if (const gchar* new_token = nullptr;
         g_variant_lookup(results, "restore_token", "&s", &new_token) && new_token != nullptr &&
         *new_token != '\0') {
       (void)SavePortalRestoreToken(token_path, token_key, new_token);
+      if (!generic_token_key.empty() && generic_token_key != token_key) {
+        (void)SavePortalRestoreToken(token_path, generic_token_key, new_token);
+      }
     }
 
     uint32_t node_id = 0;
@@ -2352,7 +2424,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
           IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
         *out_cancelled = true;
       }
-      ClosePortalSession(session_handle);
+      ClosePortalSession(bus, session_handle);
       return false;
     }
 
@@ -2374,7 +2446,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
       }
       if (open_reply != nullptr) g_variant_unref(open_reply);
       if (fd_list != nullptr) g_object_unref(fd_list);
-      ClosePortalSession(session_handle);
+      ClosePortalSession(bus, session_handle);
       return false;
     }
 
@@ -2387,7 +2459,7 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     if (err != nullptr || pw_fd < 0) {
       if (err != nullptr) g_error_free(err);
       if (pw_fd >= 0) ::close(pw_fd);
-      ClosePortalSession(session_handle);
+      ClosePortalSession(bus, session_handle);
       return false;
     }
 
@@ -2398,24 +2470,90 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     return true;
   }
 
+  std::shared_ptr<PortalBusHolder> GetOrCreatePortalBus() {
+    std::lock_guard<std::mutex> lock(portal_bus_mutex_);
+    if (portal_bus_ != nullptr && portal_bus_->bus != nullptr &&
+        !g_dbus_connection_is_closed(portal_bus_->bus)) {
+      return portal_bus_;
+    }
+
+    auto holder = std::make_shared<PortalBusHolder>();
+    GError* err = nullptr;
+    gchar* addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (err != nullptr) {
+      g_error_free(err);
+      err = nullptr;
+    }
+    if (addr != nullptr) {
+      const GDBusConnectionFlags flags = static_cast<GDBusConnectionFlags>(
+          G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+          G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION);
+      holder->bus = g_dbus_connection_new_for_address_sync(addr, flags, nullptr, nullptr, &err);
+      g_free(addr);
+      if (err != nullptr) {
+        g_error_free(err);
+        err = nullptr;
+      }
+      if (holder->bus != nullptr) {
+        holder->is_private = true;
+      }
+    }
+    if (holder->bus == nullptr) {
+      holder->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+      if (err != nullptr) {
+        g_error_free(err);
+        err = nullptr;
+      }
+      if (holder->bus == nullptr) return nullptr;
+    }
+
+    // Bind this fresh portal D-Bus connection to "openpico-connect" via xdg-desktop-portal's
+    // host Registry (1.18+) BEFORE any ScreenCast call so desktop-icon, autostart, systemd, and
+    // terminal launches all share the exact same portal app_id and restore_token (PIT-IMPL-28).
+    std::string cgroup_app_id = DetectPortalAppIdFromSelfCgroup();
+    bool registered_host_app = false;
+    GVariantBuilder reg_opts;
+    g_variant_builder_init(&reg_opts, G_VARIANT_TYPE_VARDICT);
+    GVariant* reg_reply = g_dbus_connection_call_sync(
+        holder->bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.host.portal.Registry", "Register",
+        g_variant_new("(sa{sv})", kPortalDesktopAppId, &reg_opts), nullptr, G_DBUS_CALL_FLAGS_NONE,
+        2000, nullptr, &err);
+    if (err == nullptr) {
+      registered_host_app = true;
+      holder->effective_app_id = kPortalDesktopAppId;
+      OPENPICO_LOG_INFO(
+          "PortalPipeWireCapture: registered portal host app_id='{}' (unified restore_token)",
+          holder->effective_app_id);
+    } else {
+      holder->effective_app_id = cgroup_app_id;
+      OPENPICO_LOG_INFO(
+          "PortalPipeWireCapture: portal host Registry skipped ({}); using cgroup app_id='{}'",
+          err->message, holder->effective_app_id);
+      g_error_free(err);
+    }
+    if (reg_reply != nullptr) {
+      g_variant_unref(reg_reply);
+    }
+    (void)registered_host_app;
+
+    portal_bus_ = holder;
+    return holder;
+  }
+
   bool OpenPortalStream(uint64_t object_id, uint64_t start_stop_all_epoch, uint64_t start_id_epoch,
                         int* out_fd, uint32_t* out_node_id, std::string* out_session_handle,
+                        std::shared_ptr<PortalBusHolder>* out_portal_bus,
                         uint32_t* out_cursor_mode) {
     if (out_fd == nullptr || out_node_id == nullptr || out_session_handle == nullptr) return false;
     if (IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) return false;
 
-    GError* err = nullptr;
-    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
-    if (err != nullptr || bus == nullptr) {
-      if (err != nullptr) g_error_free(err);
-      return false;
-    }
+    std::shared_ptr<PortalBusHolder> portal_bus = GetOrCreatePortalBus();
+    if (portal_bus == nullptr || portal_bus->bus == nullptr) return false;
+    GDBusConnection* bus = portal_bus->bus;
 
     const std::string sender = SanitizeSenderForObjectPath(g_dbus_connection_get_unique_name(bus));
-    if (sender.empty()) {
-      g_object_unref(bus);
-      return false;
-    }
+    if (sender.empty()) return false;
 
     const uint32_t avail_sources =
         QueryPortalUint32Property(bus, "AvailableSourceTypes", kPortalSourceMonitor);
@@ -2423,8 +2561,11 @@ class PortalPipeWireCapture final : public ICaptureBackend {
         QueryPortalUint32Property(bus, "AvailableCursorModes", kPortalCursorEmbedded);
 
     const bool is_virtual = (ExtractDisplayType(object_id) == DisplayType::kVirtual);
-    const std::string token_key = MakePortalTokenKey(is_virtual, object_id);
-    const std::string legacy_key = is_virtual ? "virtual" : "monitor";
+    const std::string& portal_app_id = portal_bus->effective_app_id;
+    const std::string token_key = MakeScopedPortalTokenKey(portal_app_id, is_virtual, object_id);
+    const std::string generic_token_key = MakeScopedPortalTokenKey(portal_app_id, is_virtual, 0u);
+    const std::string legacy_specific_key = MakePortalTokenKey(is_virtual, object_id);
+    const std::string legacy_generic_key = is_virtual ? "virtual" : "monitor";
     const uint32_t source_types =
         (is_virtual && (avail_sources & kPortalSourceVirtual) != 0u) ? kPortalSourceVirtual
                                                                      : kPortalSourceMonitor;
@@ -2432,13 +2573,16 @@ class PortalPipeWireCapture final : public ICaptureBackend {
     if (out_cursor_mode != nullptr) *out_cursor_mode = cursor_mode;
 
     const std::filesystem::path token_path = DefaultPortalTokenFilePath();
+    const std::string scoped_saved = LoadPortalRestoreToken(token_path, token_key);
     const std::string saved_token =
-        LoadPortalRestoreTokenForDisplay(token_path, is_virtual, object_id);
+        LoadPortalRestoreTokenForContext(token_path, portal_app_id, is_virtual, object_id);
+    const bool used_legacy_fallback = scoped_saved.empty() && !saved_token.empty();
 
     bool cancelled = false;
     bool ok = OpenPortalStreamAttempt(bus, sender, object_id, start_stop_all_epoch, start_id_epoch,
-                                      source_types, cursor_mode, token_path, token_key, saved_token,
-                                      out_fd, out_node_id, out_session_handle, &cancelled);
+                                      source_types, cursor_mode, token_path, token_key,
+                                      generic_token_key, saved_token, out_fd, out_node_id,
+                                      out_session_handle, &cancelled);
     if (!ok && !saved_token.empty() && !cancelled &&
         !IsStartAborted(object_id, start_stop_all_epoch, start_id_epoch)) {
       OPENPICO_LOG_WARN(
@@ -2446,17 +2590,26 @@ class PortalPipeWireCapture final : public ICaptureBackend {
           "interactively",
           token_key);
       ClearPortalRestoreToken(token_path, token_key);
-      ClearPortalRestoreToken(token_path, legacy_key);
+      ClearPortalRestoreToken(token_path, generic_token_key);
+      if (used_legacy_fallback) {
+        ClearPortalRestoreToken(token_path, legacy_specific_key);
+        ClearPortalRestoreToken(token_path, legacy_generic_key);
+      }
       ok = OpenPortalStreamAttempt(bus, sender, object_id, start_stop_all_epoch, start_id_epoch,
-                                   source_types, cursor_mode, token_path, token_key, "", out_fd,
-                                   out_node_id, out_session_handle, &cancelled);
+                                   source_types, cursor_mode, token_path, token_key,
+                                   generic_token_key, "", out_fd, out_node_id, out_session_handle,
+                                   &cancelled);
     }
 
-    g_object_unref(bus);
+    if (ok && out_portal_bus != nullptr) {
+      *out_portal_bus = std::move(portal_bus);
+    }
     return ok;
   }
 
   mutable std::mutex mutex_;
+  std::mutex portal_bus_mutex_;
+  std::shared_ptr<PortalBusHolder> portal_bus_;
   std::shared_ptr<std::atomic<bool>> show_cursor_ = std::make_shared<std::atomic<bool>>(true);
   uint64_t stop_all_epoch_ = 0;
   std::unordered_map<uint64_t, uint64_t> per_id_stop_epoch_;
@@ -2831,10 +2984,77 @@ uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept {
   return kPortalCursorHidden;
 }
 
+std::string ParsePortalAppIdFromCgroup(std::string_view cgroup_content) {
+  size_t pos = 0;
+  while (pos < cgroup_content.size()) {
+    size_t nl = cgroup_content.find('\n', pos);
+    if (nl == std::string_view::npos) nl = cgroup_content.size();
+    std::string_view line = cgroup_content.substr(pos, nl - pos);
+    pos = nl + 1u;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+
+    const size_t c1 = line.find(':');
+    if (c1 == std::string_view::npos) continue;
+    const size_t c2 = line.find(':', c1 + 1u);
+    if (c2 == std::string_view::npos) continue;
+    const std::string_view controllers = line.substr(c1 + 1u, c2 - c1 - 1u);
+    if (!controllers.empty() && controllers != "name=systemd") continue;
+
+    std::string_view path = line.substr(c2 + 1u);
+    while (!path.empty() && path.back() == '/') path.remove_suffix(1u);
+    const size_t slash = path.rfind('/');
+    const std::string_view unit =
+        (slash == std::string_view::npos) ? path : path.substr(slash + 1u);
+    if (!unit.starts_with("app-")) continue;
+
+    std::string_view stem;
+    bool is_scope = false;
+    if (unit.ends_with(".scope")) {
+      stem = unit.substr(4u, unit.size() - 4u - 6u);
+      is_scope = true;
+    } else if (unit.ends_with(".service")) {
+      stem = unit.substr(4u, unit.size() - 4u - 8u);
+    } else {
+      continue;
+    }
+    if (stem.empty()) continue;
+
+    if (is_scope) {
+      // Systemd desktop scope naming: app-<launcher>-<app_id>-<rand>.scope
+      const size_t last_dash = stem.rfind('-');
+      if (last_dash == std::string_view::npos || last_dash == 0u) continue;
+      stem = stem.substr(0u, last_dash);
+    } else if (const size_t at = stem.find('@'); at != std::string_view::npos) {
+      // Service template: app-<launcher>-<app_id>@<instance>.service
+      stem = stem.substr(0u, at);
+    }
+    if (stem.empty()) continue;
+
+    // Strip optional launcher prefix (e.g. "gnome-", "KDE-", "flatpak-") before the app ID.
+    const size_t dash = stem.find('-');
+    if (dash != std::string_view::npos && dash + 1u < stem.size()) {
+      const std::string_view candidate_app = stem.substr(dash + 1u);
+      // Only strip prefix when the segment before '-' has no dot (launchers like gnome/kde/xfce).
+      if (stem.substr(0u, dash).find('.') == std::string_view::npos) {
+        stem = candidate_app;
+      }
+    }
+    std::string unescaped = UnescapeSystemdUnitName(stem);
+    if (!unescaped.empty()) return unescaped;
+  }
+  return {};
+}
+
 std::string MakePortalTokenKey(bool is_virtual, uint64_t object_id) {
   const std::string prefix = is_virtual ? "virtual" : "monitor";
   if (object_id == 0u) return prefix;
   return prefix + "_" + std::to_string(object_id);
+}
+
+std::string MakeScopedPortalTokenKey(std::string_view portal_app_id, bool is_virtual,
+                                     uint64_t object_id) {
+  const std::string_view scope = portal_app_id.empty() ? std::string_view("host") : portal_app_id;
+  return std::string(scope) + "::" + MakePortalTokenKey(is_virtual, object_id);
 }
 
 std::string LoadPortalRestoreTokenForDisplay(const std::filesystem::path& path, bool is_virtual,
@@ -2844,6 +3064,21 @@ std::string LoadPortalRestoreTokenForDisplay(const std::filesystem::path& path, 
     return tok;
   }
   return LoadPortalRestoreToken(path, is_virtual ? "virtual" : "monitor");
+}
+
+std::string LoadPortalRestoreTokenForContext(const std::filesystem::path& path,
+                                             std::string_view portal_app_id, bool is_virtual,
+                                             uint64_t object_id) {
+  const std::string scoped_specific =
+      MakeScopedPortalTokenKey(portal_app_id, is_virtual, object_id);
+  if (std::string tok = LoadPortalRestoreToken(path, scoped_specific); !tok.empty()) {
+    return tok;
+  }
+  const std::string scoped_generic = MakeScopedPortalTokenKey(portal_app_id, is_virtual, 0u);
+  if (std::string tok = LoadPortalRestoreToken(path, scoped_generic); !tok.empty()) {
+    return tok;
+  }
+  return LoadPortalRestoreTokenForDisplay(path, is_virtual, object_id);
 }
 
 std::filesystem::path ResolvePortalTokenFilePath(std::string_view xdg_state_home,

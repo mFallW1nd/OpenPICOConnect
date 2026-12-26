@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Zero-Prompt Wayland ScreenCast Re-Authorization Across All Launch Modes (`PIT-IMPL-28`):** Register a dedicated long-lived private portal D-Bus connection via `org.freedesktop.host.portal.Registry.Register("openpico-connect", {})` before calling `ScreenCast`, and scope `portal_tokens.json` by effective portal `app_id` (`<app_id>::monitor_<id>` + `<app_id>::monitor`, with transparent legacy migration), eliminating repeat "Share Screen" prompts across desktop-icon, autostart, systemd, terminal launches, and reboots.
+
+---
+
 ## [1.0.0] — 2026-12-26
 
 ### Added
