@@ -325,11 +325,15 @@ std::expected<std::string, common::Result> PICOConnectExternal::ProtoToJson(
     const google::protobuf::Message& msg) {
   google::protobuf::util::JsonPrintOptions opts;
   opts.preserve_proto_field_names = true;
+#if defined(GOOGLE_PROTOBUF_VERSION) && GOOGLE_PROTOBUF_VERSION >= 5026000
   opts.always_print_fields_with_no_presence = true;
+#else
+  opts.always_print_primitive_fields = true;
+#endif
   opts.always_print_enums_as_ints = false;
 
   std::string json_out;
-  const absl::Status status = google::protobuf::util::MessageToJsonString(msg, &json_out, opts);
+  const auto status = google::protobuf::util::MessageToJsonString(msg, &json_out, opts);
   if (!status.ok()) {
     return std::unexpected(common::errors::pico_connect::kProtobufError.ToResult());
   }
@@ -357,8 +361,14 @@ PICOConnectExternal::JsonToProto(std::string_view event_type, std::string_view j
 
   google::protobuf::util::JsonParseOptions parse_opts;
   parse_opts.ignore_unknown_fields = true;
-  const absl::Status status =
+#if defined(GOOGLE_PROTOBUF_VERSION) && GOOGLE_PROTOBUF_VERSION >= 4022000
+  const auto status =
       google::protobuf::util::JsonStringToMessage(json, msg.get(), parse_opts);
+#else
+  const std::string json_str(json);
+  const auto status =
+      google::protobuf::util::JsonStringToMessage(json_str, msg.get(), parse_opts);
+#endif
   if (!status.ok()) {
     return std::unexpected(common::errors::pico_connect::kParseJsonToMessageFailed.ToResult());
   }
