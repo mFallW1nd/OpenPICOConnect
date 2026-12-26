@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenPICOConnect repository lint, proto, style, markdown & license gate.
+# OpenPICOConnect repository lint, proto, style, stub/ownership, markdown & license gate.
 # Aligned with docs/CODING_STANDARDS_AND_LINT.md.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +27,7 @@ log_fail() {
 }
 
 # ------------------------------------------------------------------------------
-# 1. Protobuf compile gate (zero-warning protoc compile of all 26 schemas)
+# 1. Protobuf compile & registration/freshness gate (all .proto schemas)
 # ------------------------------------------------------------------------------
 PROTOC_BIN=""
 if [[ -x "${HOME}/.local/share/protobuf-29.3/bin/protoc" ]]; then
@@ -50,6 +50,70 @@ if [[ -n "${PROTOC_BIN}" ]]; then
   fi
 else
   log_skip "protoc not found in ~/.local/share/protobuf-29.3/bin or PATH"
+fi
+
+if python3 - "${REPO_ROOT}" <<'PYEOF'
+import os
+import re
+import sys
+
+repo = sys.argv[1]
+proto_dir = os.path.join(repo, "proto")
+cmake_path = os.path.join(proto_dir, "CMakeLists.txt")
+errors = []
+
+if not os.path.isfile(cmake_path):
+    print("  ERROR: proto/CMakeLists.txt not found", file=sys.stderr)
+    sys.exit(1)
+
+cmake_text = open(cmake_path, "r", encoding="utf-8").read()
+disk_protos = set()
+for dp, _, fns in os.walk(proto_dir):
+    for fn in sorted(fns):
+        if fn.endswith(".proto"):
+            rel = os.path.relpath(os.path.join(dp, fn), proto_dir).replace(os.sep, "/")
+            disk_protos.add(rel)
+
+cmake_protos = set(re.findall(r"([A-Za-z0-9_./-]+\.proto)\b", cmake_text))
+unregistered = sorted(disk_protos - cmake_protos)
+missing = sorted(cmake_protos - disk_protos)
+
+for p in unregistered:
+    errors.append(f"Orphaned .proto not listed in proto/CMakeLists.txt: proto/{p}")
+for p in missing:
+    errors.append(f"proto/CMakeLists.txt references missing file: proto/{p}")
+
+# Freshness check: if generated .pb.h/.pb.cc exist in build/*, ensure none predate their .proto.
+stale_count = 0
+build_root = os.path.join(repo, "build")
+if os.path.isdir(build_root):
+    for entry in sorted(os.listdir(build_root)):
+        gen_root = os.path.join(build_root, entry, "proto")
+        if not os.path.isdir(gen_root):
+            continue
+        for rel in sorted(disk_protos):
+            src_fp = os.path.join(proto_dir, rel)
+            src_mtime = os.path.getmtime(src_fp)
+            stem = rel[:-6]
+            for ext in (".pb.h", ".pb.cc"):
+                gen_fp = os.path.join(gen_root, stem + ext)
+                if os.path.isfile(gen_fp) and os.path.getmtime(gen_fp) + 1e-6 < src_mtime:
+                    stale_count += 1
+                    errors.append(
+                        f"Stale generated proto ({os.path.relpath(gen_fp, repo)}) older than proto/{rel}"
+                    )
+
+if errors:
+    for e in errors:
+        print(f"  ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"  Verified {len(disk_protos)} .proto registrations in proto/CMakeLists.txt (0 stale)")
+PYEOF
+then
+  log_pass "Protobuf registration & freshness gate"
+else
+  log_fail "Protobuf registration or freshness gate failed"
 fi
 
 # ------------------------------------------------------------------------------
@@ -93,9 +157,12 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 4. Shell scripts syntax & shellcheck gate
+# 4. Shell scripts syntax, hygiene & shellcheck gate (scripts/ + packaging/)
 # ------------------------------------------------------------------------------
-mapfile -t SH_FILES < <(find "${REPO_ROOT}/scripts" -name '*.sh' -type f | sort)
+mapfile -t SH_FILES < <(
+  find "${REPO_ROOT}/scripts" "${REPO_ROOT}/packaging" \
+    -type f \( -name '*.sh' -o -name 'postinst' -o -name 'postrm' \) 2>/dev/null | sort
+)
 if [[ "${#SH_FILES[@]}" -gt 0 ]]; then
   SH_OK=1
   for sh_file in "${SH_FILES[@]}"; do
@@ -121,7 +188,7 @@ if [[ "${#SH_FILES[@]}" -gt 0 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 5. First-party C++/CMake hygiene, proprietary-blob & OSS license gate
+# 5. First-party C++/CMake/UI hygiene, zero-stub, zero-raw-new & OSS license gate
 # ------------------------------------------------------------------------------
 if python3 - "${REPO_ROOT}" <<'PYEOF'
 import os
@@ -131,17 +198,96 @@ import sys
 repo = sys.argv[1]
 errors = []
 
+def strip_cpp_strings_and_comments(text: str) -> str:
+    """Replace C++ comments and string/char literals with spaces while preserving line numbers."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        # Raw string literal R"delim(...)delim"
+        if ch == "R" and nxt == '"':
+            j = i + 2
+            while j < n and text[j] != "(" and text[j] != "\n":
+                j += 1
+            if j < n and text[j] == "(":
+                delim = text[i + 2 : j]
+                end_seq = ")" + delim + '"'
+                end_idx = text.find(end_seq, j + 1)
+                if end_idx != -1:
+                    seg = text[i : end_idx + len(end_seq)]
+                    out.append("".join("\n" if c == "\n" else " " for c in seg))
+                    i = end_idx + len(end_seq)
+                    continue
+        if ch == "/" and nxt == "/":
+            j = text.find("\n", i)
+            if j == -1:
+                j = n
+            out.append(" " * (j - i))
+            i = j
+            continue
+        if ch == "/" and nxt == "*":
+            j = text.find("*/", i + 2)
+            if j == -1:
+                j = n
+            else:
+                j += 2
+            seg = text[i:j]
+            out.append("".join("\n" if c == "\n" else " " for c in seg))
+            i = j
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    j += 1
+                    break
+                if text[j] == "\n":
+                    break
+                j += 1
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+def is_test_path(rel_path: str) -> bool:
+    norm = rel_path.replace(os.sep, "/")
+    parts = norm.split("/")
+    if any(p in ("tests", "__tests__", "test") for p in parts):
+        return True
+    base = parts[-1]
+    return base.endswith(("_test.cc", "_test.cpp", ".test.ts", ".test.tsx"))
+
 # 5a. Forbidden proprietary / RE binary blobs anywhere outside build/
 forbidden_exts = (".dmg", ".pkg", ".asar", ".dylib", ".node", ".zword", ".bndb", ".i64", ".idb")
 for dp, dns, fns in os.walk(repo):
     dns[:] = [d for d in dns if d not in (".git", "build", "node_modules")]
     for fn in fns:
         if fn.lower().endswith(forbidden_exts):
-            errors.append(f"Forbidden binary/RE artifact in repo: {os.path.relpath(os.path.join(dp, fn), repo)}")
+            errors.append(
+                f"Forbidden binary/RE artifact in repo: {os.path.relpath(os.path.join(dp, fn), repo)}"
+            )
 
-# 5b. C++ source & header hygiene
+# 5b. C++ source & header hygiene + zero-stub + zero-raw-new/delete gates
+todo_stub_re = re.compile(
+    r"\b(TODO|FIXME|XXX|HACK|UNIMPLEMENTED|NOT_IMPLEMENTED)\b|not implemented|\bunimplemented\b",
+    re.IGNORECASE,
+)
+raw_new_re = re.compile(r"(?<![A-Za-z0-9_>.:])new(?:\s+|\s*\[)")
+raw_delete_re = re.compile(r"(?<![A-Za-z0-9_>.:])delete(?:\s*\[\s*\]\s*|\s+)")
+placement_or_op_new_re = re.compile(r"\boperator\s+new\b|\bnew\s*\(")
+op_or_eq_delete_re = re.compile(r"\boperator\s+delete\b|=\s*delete\b")
+
 cpp_roots = ["libs", "daemons", "apps", "tests"]
 checked_cpp = 0
+checked_prod_cpp = 0
 for sub in cpp_roots:
     base = os.path.join(repo, sub)
     if not os.path.isdir(base):
@@ -168,13 +314,74 @@ for sub in cpp_roots:
                 if len(line) > 100 and not line.lstrip().startswith("//"):
                     errors.append(f"{rel}:{idx}: line length {len(line)} > 100")
             if fn.endswith((".h", ".hpp")):
-                has_guard = ("#pragma once" in text) or bool(re.search(r"#ifndef\s+\w+\s*\n#define\s+\w+", text))
+                has_guard = ("#pragma once" in text) or bool(
+                    re.search(r"#ifndef\s+\w+\s*\n#define\s+\w+", text)
+                )
                 if not has_guard:
                     errors.append(f"{rel}: header missing #pragma once or include guard")
                 if re.search(r"^\s*using\s+namespace\s+", text, re.MULTILINE):
                     errors.append(f"{rel}: forbidden 'using namespace' in header")
 
-# 5c. CMake hygiene & OSS License Compliance Gate (no static GPL/LGPL linkage)
+            # Production-only checks (exclude tests/)
+            if not is_test_path(rel):
+                checked_prod_cpp += 1
+                stripped_lines = strip_cpp_strings_and_comments(text).splitlines()
+                for idx, orig_line in enumerate(lines, 1):
+                    # Zero stray TODO/FIXME/UNIMPLEMENTED markers unless explicitly annotated.
+                    if "OPENPICO_OPTIONAL_BACKEND:" not in orig_line and todo_stub_re.search(
+                        orig_line
+                    ):
+                        # Ignore string-only matches inside non-comment code (e.g. error text).
+                        code_part = stripped_lines[idx - 1] if idx - 1 < len(stripped_lines) else ""
+                        if todo_stub_re.search(orig_line) and (
+                            "//" in orig_line or "/*" in orig_line or todo_stub_re.search(code_part)
+                        ):
+                            errors.append(
+                                f"{rel}:{idx}: stray TODO/unimplemented marker in production code "
+                                "(fix or annotate with '// OPENPICO_OPTIONAL_BACKEND: <reason>')"
+                            )
+
+                    # Zero raw owning new/delete outside explicit C-API transfer annotations.
+                    if "OPENPICO_C_API_TRANSFER:" in orig_line:
+                        continue
+                    code_line = stripped_lines[idx - 1] if idx - 1 < len(stripped_lines) else ""
+                    if raw_new_re.search(code_line) and not placement_or_op_new_re.search(
+                        code_line
+                    ):
+                        errors.append(
+                            f"{rel}:{idx}: raw owning 'new' in production C++ "
+                            "(use smart pointers or annotate '// OPENPICO_C_API_TRANSFER:')"
+                        )
+                    if raw_delete_re.search(code_line) and not op_or_eq_delete_re.search(code_line):
+                        errors.append(
+                            f"{rel}:{idx}: raw owning 'delete' in production C++ "
+                            "(use RAII/smart pointers or annotate '// OPENPICO_C_API_TRANSFER:')"
+                        )
+
+# 5c. Production UI TypeScript zero-stub check (ui/src excluding tests)
+ui_src = os.path.join(repo, "ui", "src")
+checked_ui = 0
+if os.path.isdir(ui_src):
+    for dp, dns, fns in os.walk(ui_src):
+        dns[:] = [d for d in dns if d not in ("__tests__", "test", "node_modules", "dist")]
+        for fn in sorted(fns):
+            if not fn.endswith((".ts", ".tsx")):
+                continue
+            fp = os.path.join(dp, fn)
+            rel = os.path.relpath(fp, repo)
+            if is_test_path(rel):
+                continue
+            checked_ui += 1
+            text = open(fp, "r", encoding="utf-8").read()
+            for idx, line in enumerate(text.splitlines(), 1):
+                if "OPENPICO_OPTIONAL_BACKEND:" in line:
+                    continue
+                if ("//" in line or "/*" in line) and todo_stub_re.search(line):
+                    errors.append(
+                        f"{rel}:{idx}: stray TODO/unimplemented marker in UI production code"
+                    )
+
+# 5d. CMake & shell hygiene + OSS License Compliance Gate (no static GPL/LGPL linkage)
 cmake_files = []
 for dp, dns, fns in os.walk(repo):
     dns[:] = [d for d in dns if d not in (".git", "build", "node_modules")]
@@ -197,17 +404,36 @@ for fp in sorted(cmake_files):
         if forbidden_static_gpl.search(line):
             errors.append(f"{rel}:{idx}: OSS license gate violation (static GPL/LGPL library)")
 
+sh_files = []
+for sh_root in (os.path.join(repo, "scripts"), os.path.join(repo, "packaging")):
+    if not os.path.isdir(sh_root):
+        continue
+    for dp, _, fns in os.walk(sh_root):
+        for fn in sorted(fns):
+            if fn.endswith(".sh") or fn in ("postinst", "postrm"):
+                sh_files.append(os.path.join(dp, fn))
+for fp in sorted(sh_files):
+    rel = os.path.relpath(fp, repo)
+    raw = open(fp, "rb").read()
+    if b"\r\n" in raw:
+        errors.append(f"{rel}: CRLF line endings detected")
+    if raw and not raw.endswith(b"\n"):
+        errors.append(f"{rel}: missing final newline at EOF")
+
 if errors:
     for e in errors:
         print(f"  ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  Verified {checked_cpp} C++ files, {len(cmake_files)} CMake files, 0 forbidden blobs")
+print(
+    f"  Verified {checked_cpp} C++ files ({checked_prod_cpp} prod, 0 stray TODOs, 0 raw new/delete), "
+    f"{checked_ui} UI TS files, {len(cmake_files)} CMake files, 0 forbidden blobs"
+)
 PYEOF
 then
-  log_pass "C++/CMake hygiene, header guards, no-proprietary-blob & OSS license gate"
+  log_pass "C++/CMake/UI hygiene, zero-stub, zero-raw-new, header guards & OSS license gate"
 else
-  log_fail "C++/CMake hygiene or license gate failed"
+  log_fail "C++/CMake/UI hygiene, zero-stub, or license gate failed"
 fi
 
 # ------------------------------------------------------------------------------

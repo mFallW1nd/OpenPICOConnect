@@ -89,6 +89,7 @@ export const enUS = {
     cpuModel: 'CPU Model',
     fpsLabel: 'Frame Rate',
     latencyBreakdown: 'Latency (Encode / Net / Decode)',
+    totalLatency: 'Total Latency',
     jitterLoss: 'Jitter / Packet Loss',
     abrStatus: 'Auto Bitrate (ABR)',
     abrOn: 'Active',

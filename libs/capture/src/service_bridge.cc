@@ -88,7 +88,26 @@ int32_t LoopbackServiceBridge::SendJsonEvent(std::string_view type, std::string_
 bool LoopbackServiceBridge::SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
                                              const common::GraphicsImage& image) {
   std::lock_guard<std::mutex> lock(mutex_);
-  submitted_frames_.push_back(RecordedFrame{timestamp_ms, std::string(display_id), image});
+  submitted_frames_.push_back(RecordedFrame{
+      .timestamp_ms = timestamp_ms,
+      .display_id = std::string(display_id),
+      .image = image,
+  });
+  return true;
+}
+
+bool LoopbackServiceBridge::SubmitCapturedFrame(const CapturedFrame& frame) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  submitted_frames_.push_back(RecordedFrame{
+      .timestamp_ms = frame.timestamp_ms,
+      .display_id = std::to_string(frame.object_id),
+      .image = frame.image,
+      .width = frame.width,
+      .height = frame.height,
+      .stride = frame.stride,
+      .frame_index = frame.frame_index,
+      .bgra_bytes = frame.bgra_pixels.size(),
+  });
   return true;
 }
 

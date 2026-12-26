@@ -7,6 +7,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 
 namespace openpico::server {
@@ -19,12 +20,14 @@ struct ServerCliOptions {
   std::string pipe_path = std::string(protocol::ipc_constants::kLocalStreamPath);
   uint16_t tcp_ipc_port = 0U;  // Disabled by default; pass --tcp-ipc-port 54000 to enable
   std::string control_shim_path = std::string(kDefaultControlShimPath);
+  std::string frame_socket_path = common::DefaultFrameSocketPath();
   std::string region;  // Defaults to $PICO_REGION or "CN"
   bool enable_usb = true;
   bool enable_mdns = true;
   bool enable_broadcast = true;
   bool enable_manual = true;
   bool enable_pipewire = true;
+  bool allow_software_fallback = false;
   spdlog::level::level_enum log_level = spdlog::level::info;
   bool show_help = false;
   bool show_version = false;

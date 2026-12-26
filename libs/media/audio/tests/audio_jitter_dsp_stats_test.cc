@@ -377,5 +377,100 @@ TEST(AudioJitterDspStatsTest, AudioStatisticExactEnergyBucketsAndClipping) {
   EXPECT_NE(s.find("FullEnerge:"), std::string::npos);
 }
 
+TEST(AudioJitterDspStatsTest, JitterBufferMalformedPacketAlignmentAndClockSkewStats) {
+  int64_t now_ms = 1000;
+  AudioJitterBufferSimple jb([&]() { return now_ms; });
+  ASSERT_TRUE(jb.Init({100, DefaultPcmCodecConfig()}));
+
+  // Sub-frame (< 4 byte) malformed packet rejected cleanly without advancing write pointer.
+  const std::vector<std::byte> tiny_pkt(3, std::byte{0xAA});
+  EXPECT_FALSE(jb.InsertPacketAt(tiny_pkt, now_ms));
+  EXPECT_EQ(jb.ReadableBytes(), 0u);
+  EXPECT_EQ(jb.StatsSnapshot().malformed_packets, 1u);
+
+  // Packet with trailing unaligned byte (1921 B) is trimmed to 1920 B (whole stereo S16 frames)
+  // so subsequent stereo frames are NEVER byte-shifted or L/R swapped.
+  std::vector<std::byte> misaligned_pkt(kChunkBytes10Ms + 1u, std::byte{0x7F});
+  const int16_t kLeftVal = 1234;
+  const int16_t kRightVal = -5678;
+  for (size_t f = 0; f < kChunkFrames10Ms; ++f) {
+    std::memcpy(misaligned_pkt.data() + f * 4u, &kLeftVal, sizeof(int16_t));
+    std::memcpy(misaligned_pkt.data() + f * 4u + 2u, &kRightVal, sizeof(int16_t));
+  }
+  now_ms += 10;
+  ASSERT_TRUE(jb.InsertPacketAt(misaligned_pkt, now_ms));
+  EXPECT_EQ(jb.ReadableBytes(), kChunkBytes10Ms);
+  EXPECT_EQ(jb.StatsSnapshot().malformed_packets, 2u);
+
+  // Next clean chunk must preserve exact L/R alignment on pull (after fade-in chunk 1).
+  auto clean_pkt = MakeConstantS16Chunk(9000);
+  now_ms += 10;
+  ASSERT_TRUE(jb.InsertPacketAt(clean_pkt, now_ms));
+
+  std::vector<std::byte> out(kChunkBytes10Ms);
+  (void)jb.PullAudioDataAt(out, now_ms);  // FadeIn chunk 1
+  now_ms += 10;
+  (void)jb.PullAudioDataAt(out, now_ms);  // Normal chunk 2
+  int16_t s0 = 0;
+  int16_t s1 = 0;
+  std::memcpy(&s0, out.data(), sizeof(int16_t));
+  std::memcpy(&s1, out.data() + sizeof(int16_t), sizeof(int16_t));
+  EXPECT_EQ(s0, 9000);
+  EXPECT_EQ(s1, 9000);
+
+  // Simulate positive clock skew (producer slightly faster than consumer): triggers bounded
+  // overrun drops + crossfades with exact atomic telemetry counters.
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_TRUE(jb.InsertPacketAt(clean_pkt, now_ms + i));
+  }
+  now_ms += 10;
+  (void)jb.PullAudioDataAt(out, now_ms);
+
+  // Drain and trigger 1 underrun + 1 continuous mute.
+  while (jb.ReadableBytes() >= kChunkBytes10Ms) {
+    now_ms += 10;
+    (void)jb.PullAudioDataAt(out, now_ms);
+  }
+  now_ms += 10;
+  (void)jb.PullAudioDataAt(out, now_ms);  // FirstUnderrun
+  now_ms += 10;
+  (void)jb.PullAudioDataAt(out, now_ms);  // ContinuousUnderrun
+
+  const AudioJitterBufferStats st = jb.StatsSnapshot();
+  EXPECT_GE(st.overrun_drop_chunks, 2u);
+  EXPECT_GE(st.crossfade_events, 1u);
+  EXPECT_GE(st.underrun_events, 1u);
+  EXPECT_GE(st.mute_pulls, 1u);
+  EXPECT_GE(st.fade_in_events, 1u);
+  EXPECT_EQ(st.ring_overflow_packets, 0u);
+}
+
+TEST(AudioJitterDspStatsTest, AudioStatisticConcurrentAtomicTsanStress) {
+  AudioStatistic stats;
+  std::atomic<bool> done{false};
+  const std::vector<int16_t> chunk(kChunkSamples10Ms, 4096);
+
+  std::jthread writer([&]() {
+    for (int i = 0; i < 2000; ++i) {
+      stats.InputAudio(chunk, 1000 + i * 10);
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::jthread reader([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      AudioStatistic snap = stats;
+      (void)snap.ToString();
+      (void)stats.FrameCount();
+      (void)stats.BucketCount(AudioEnergyLevel::kLevel20dBPlus);
+    }
+  });
+
+  writer.join();
+  reader.join();
+  EXPECT_EQ(stats.FrameCount(), 2000u);
+  EXPECT_EQ(stats.BucketCount(AudioEnergyLevel::kLevel20dBPlus), 2000u);
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

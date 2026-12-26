@@ -664,10 +664,16 @@ TEST(PeerServiceManagerTest, FullTcp3LoopbackPcToMockHmdHandshakeClockSyncAndAut
       R"("confirmWirelessConnect":true},"audio":{"bypass":true}})";
   ASSERT_TRUE(pc_mgr->InitializeConnectClient(app_info, pc_connect_cfg).ok());
 
-  // Wait for ResetConnectPermissionEvent pushed to HMD on init, then clear buffer.
+  // Wait for ResetConnectPermissionEvent(kConnectPermissionInited) pushed to HMD on init.
   {
     std::unique_lock<std::mutex> lk(sw_mu);
     ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_switch_events.empty(); }));
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ResetConnectPermissionEvent>(
+        hmd_switch_events.back());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(parsed->reason().result_code()),
+              common::errors::service::kConnectPermissionInited.Packed());
+    EXPECT_EQ(parsed->state_type(), ps_rpc::pico_connect::kPICOConnectStateIdle);
     hmd_switch_events.clear();
   }
 
@@ -685,6 +691,8 @@ TEST(PeerServiceManagerTest, FullTcp3LoopbackPcToMockHmdHandshakeClockSyncAndAut
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(static_cast<uint32_t>(parsed->result().result_code()),
               common::errors::service::kAccessDenied.Packed());
+    EXPECT_EQ(parsed->device_info().device_id(), "PC-UUID-LINUX-01");
+    EXPECT_EQ(parsed->connection_type(), ps_rpc::kConnectionTcp);
     hmd_switch_events.clear();
   }
 
@@ -702,6 +710,8 @@ TEST(PeerServiceManagerTest, FullTcp3LoopbackPcToMockHmdHandshakeClockSyncAndAut
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(static_cast<uint32_t>(parsed->result().result_code()),
               common::errors::service::kAccessDenied.Packed());
+    EXPECT_EQ(parsed->device_info().device_id(), "PC-UUID-LINUX-01");
+    EXPECT_EQ(parsed->connection_type(), ps_rpc::kConnectionTcp);
     hmd_switch_events.clear();
   }
 
@@ -1105,6 +1115,414 @@ TEST(PeerServiceManagerTest, LazyStartRollbackOnBindFailureAndSafeManualTeardown
   ASSERT_TRUE(manual->Start("xre_manual_stop", 40000U, nullptr));
   tq->Stop();
   EXPECT_NO_THROW(manual->Stop());
+}
+
+TEST(PeerServiceManagerTest, InitializeBeforeHmdConnectEmitsInitPermissionOnSwitchPrepared) {
+  auto tq = std::make_shared<base::TaskQueue>("init-before-hmd");
+  tq->Start();
+
+  // 1. Start PC PeerServiceManager and initialize connect client BEFORE any HMD connects
+  //    (exact real-world desktop startup order).
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-LINUX-LIVE-01";
+  pc_cfg.local_device_info.device_name = "linux-desktop";
+  pc_cfg.local_device_info.device_os_type = "Linux";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_live0001";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.tcp_bind_host = "127.0.0.1";
+  pc_cfg.detector_config.tcp_bind_port = 0U;
+  pc_cfg.detector_config.enable_tcp_server = true;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+
+  auto mock_backend = std::make_shared<MockDiscoveryBackend>("broadcast");
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto pc_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(pc_obs);
+  pc_mgr->AddDiscoveryBackend(mock_backend);
+  ASSERT_TRUE(pc_mgr->NotifyLocalClientConnected("desktop_ui"));
+
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  app_info.set_app_version_name("2.5.6.7");
+  ASSERT_TRUE(
+      pc_mgr->InitializeConnectClient(app_info, R"({"connect":{"verification":false}})").ok());
+
+  // 2. Start Mock HMD TCP3 server and record PICOConnect switch events BEFORE discovery fires.
+  PeerServiceConnectionConfig hmd_cfg{};
+  hmd_cfg.local_device_info.device_id = "HMD-REAL-001";
+  hmd_cfg.local_device_info.device_name = "swan";
+  hmd_cfg.local_device_info.device_os_type = "Android";
+  hmd_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_cfg.local_service_info.service_id = "hmd_live0001";
+  hmd_cfg.local_service_info.service_name = "StreamingServiceAndroid";
+  hmd_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_cfg.keepalive_interval_ms = 50U;
+  hmd_cfg.connect_rpc_timeout_ms = 500U;
+  hmd_cfg.auto_start_clock_sync = false;
+
+  auto mock_hmd = std::make_shared<MockHmdTcpServer>(tq, hmd_cfg);
+  std::mutex sw_mu;
+  std::condition_variable sw_cv;
+  std::vector<ps_rpc::EventMessage> hmd_events;
+  mock_hmd->Switch()->SetPeerEventCallback(
+      [&](const std::string& /*pid*/, const ps_rpc::EventMessage& evt) {
+        std::lock_guard<std::mutex> lk(sw_mu);
+        hmd_events.push_back(evt);
+        sw_cv.notify_all();
+      });
+
+  base::TransportServerConfig hmd_srv_cfg{};
+  hmd_srv_cfg.type = base::TransportType::kTcp;
+  hmd_srv_cfg.local_addr = base::NetworkEndpoint{.host = "127.0.0.1", .port = 0U};
+  hmd_srv_cfg.session_framing.enable_packet = true;
+  hmd_srv_cfg.session_framing.enable_channel = true;
+  auto hmd_srv_tq = std::make_shared<base::TaskQueue>("hmd-live-srv");
+  hmd_srv_tq->Start();
+  auto hmd_tcp_server = std::make_shared<base::TransportServerTcp3>(hmd_srv_cfg, hmd_srv_tq);
+  ASSERT_TRUE(hmd_tcp_server->Start(mock_hmd));
+  const uint16_t hmd_port = hmd_tcp_server->BoundEndpoint().port;
+  ASSERT_GT(hmd_port, 0U);
+
+  // 3. Discover HMD -> PC connects & prepares "PICOConnect" -> PC MUST automatically push
+  //    ResetConnectPermissionEvent(0x100003fd kConnectPermissionInited) on HMD's switch channel!
+  mock_backend->InjectPeerAdded(DiscoveredPeer{
+      .method = "broadcast",
+      .remote_id = "hmd_live0001",
+      .ipv4 = "127.0.0.1",
+      .tcp_port = hmd_port,
+      .last_seen_ms = 100,
+  });
+
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 3s));
+  auto hmd_conn = mock_hmd->WaitConnected(3s);
+  ASSERT_NE(hmd_conn, nullptr);
+
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    EXPECT_EQ(hmd_events.front().event_type(), "ResetConnectPermissionEvent");
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ResetConnectPermissionEvent>(
+        hmd_events.front());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(parsed->reason().result_code()),
+              common::errors::service::kConnectPermissionInited.Packed());
+    EXPECT_EQ(parsed->reason().description(), "Init Connect Permission");
+    EXPECT_EQ(parsed->state_type(), ps_rpc::pico_connect::kPICOConnectStateIdle);
+    hmd_events.clear();
+  }
+
+  // 4. HMD immediately sends ApplyConnectPermissionRequest -> PC replies kOk.
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest perm_req;
+  perm_req.set_connection_type(ps_rpc::kConnectionTcp);
+  ASSERT_TRUE(mock_hmd->Switch()->SendProtoToPeer(hmd_conn->ConnectionId(), perm_req).ok());
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ApplyConnectPermissionResponse>(
+        hmd_events.back());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->result().result_code(), 0);
+    EXPECT_EQ(parsed->device_info().device_name(), "linux-desktop");
+    hmd_events.clear();
+  }
+
+  // 5. Updating verification config MUST emit kConnectPermissionReset (0x100003fe).
+  ASSERT_TRUE(
+      pc_mgr->UpdateConnectConfig(R"({"connect":{"verification":true,"token":"pin1234"}})").ok());
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ResetConnectPermissionEvent>(
+        hmd_events.back());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(parsed->reason().result_code()),
+              common::errors::service::kConnectPermissionReset.Packed());
+    EXPECT_EQ(parsed->reason().description(), "Reset Connect Permission");
+  }
+
+  pc_mgr->NotifyLocalClientDisconnected("desktop_ui");
+  mock_hmd->Shutdown();
+  hmd_tcp_server->Stop();
+  hmd_srv_tq->Stop();
+  hmd_tcp_server.reset();
+  hmd_srv_tq.reset();
+  tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, AllocateLocalChannelTimeoutRetriesOnceAndEmitsInitPermission) {
+  auto tq = std::make_shared<base::TaskQueue>("alloc-retry-test");
+  tq->Start();
+
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-RETRY-01";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_retry001";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.enable_tcp_server = false;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+  pc_cfg.switch_alloc_rpc_timeout_ms = 80U;
+  pc_cfg.switch_alloc_retry_delay_ms = 60U;
+
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto pc_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(pc_obs);
+  ASSERT_TRUE(pc_mgr->Start());
+
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  ASSERT_TRUE(
+      pc_mgr->InitializeConnectClient(app_info, R"({"connect":{"verification":false}})").ok());
+
+  // Custom HMD observer that drops ONLY the first PICOConnect AllocateSwitchChannelEvent
+  // (simulating a transient Wi-Fi RTT spike) and accepts the retry.
+  class DropFirstPicoAllocHmdObserver : public IPeerServiceConnectionObserver {
+   public:
+    explicit DropFirstPicoAllocHmdObserver(std::shared_ptr<SwitchConnectionManager> sw)
+        : sw_(std::move(sw)) {}
+
+    void OnPeerConnected(const std::shared_ptr<PeerServiceConnection>& conn) override {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        conn_ = conn;
+      }
+      const std::string cid = conn->ConnectionId();
+      (void)sw_->AddPeerConnection(cid, conn->ControlRpc(), conn->Multiplexer());
+      sw_->AllocateLocalChannel(cid);
+    }
+
+    void OnPeerDisconnected(const std::shared_ptr<PeerServiceConnection>& /*conn*/,
+                            const common::Result& /*reason*/) override {}
+
+    void OnServiceRequest(const std::shared_ptr<PeerServiceConnection>& conn,
+                          const ps_rpc::EventMessage& req, RpcReplyFn reply) override {
+      if (req.event_type() == switch_types::kEventAllocateSwitchChannel) {
+        auto parsed = ParseEventMessage<ps_rpc::AllocateSwitchChannelEvent>(req);
+        if (parsed.has_value() && parsed->switch_type() == switch_types::kPicoConnect) {
+          const int attempt = pico_alloc_attempts_.fetch_add(1, std::memory_order_acq_rel) + 1;
+          if (attempt == 1) {
+            // Intentionally drop first request without replying so PC times out & retries.
+            return;
+          }
+        }
+      }
+      if (sw_->HandleChannel0ServiceRequest(conn->ConnectionId(), req, reply)) {
+        return;
+      }
+      if (reply) {
+        reply(0, {});
+      }
+    }
+
+    int PicoAllocAttempts() const noexcept {
+      return pico_alloc_attempts_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::shared_ptr<SwitchConnectionManager> sw_;
+    std::mutex mu_;
+    std::shared_ptr<PeerServiceConnection> conn_;
+    std::atomic<int> pico_alloc_attempts_{0};
+  };
+
+  auto hmd_switch =
+      std::make_shared<SwitchConnectionManager>(std::string(switch_types::kPicoConnect));
+  std::mutex sw_mu;
+  std::condition_variable sw_cv;
+  std::vector<ps_rpc::EventMessage> hmd_events;
+  hmd_switch->SetPeerEventCallback(
+      [&](const std::string& /*pid*/, const ps_rpc::EventMessage& evt) {
+        std::lock_guard<std::mutex> lk(sw_mu);
+        hmd_events.push_back(evt);
+        sw_cv.notify_all();
+      });
+
+  PeerServiceConnectionConfig hmd_cfg{};
+  hmd_cfg.local_device_info.device_id = "HMD-RETRY-01";
+  hmd_cfg.local_device_info.device_os_type = "Android";
+  hmd_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_cfg.local_service_info.service_id = "hmd_retry001";
+  hmd_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_cfg.keepalive_interval_ms = 50U;
+  hmd_cfg.auto_start_clock_sync = false;
+
+  auto [pc_sess, hmd_sess] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  auto hmd_obs = std::make_shared<DropFirstPicoAllocHmdObserver>(hmd_switch);
+  auto hmd_conn = std::make_shared<PeerServiceConnection>(hmd_sess, hmd_cfg, tq);
+
+  auto pc_conn = pc_mgr->AttachTransportSession(pc_sess, true, "hmd_retry001");
+  ASSERT_NE(pc_conn, nullptr);
+  ASSERT_TRUE(hmd_conn->Start(hmd_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 2s));
+
+  // Retry succeeds -> PICOConnect channel becomes prepared -> ResetConnectPermissionEvent arrives!
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ResetConnectPermissionEvent>(
+        hmd_events.front());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(parsed->reason().result_code()),
+              common::errors::service::kConnectPermissionInited.Packed());
+  }
+  EXPECT_EQ(hmd_obs->PicoAllocAttempts(), 2);
+  const auto pc_state = pc_mgr->PicoConnectSwitch()->GetPeerState(pc_conn->ConnectionId());
+  ASSERT_TRUE(pc_state.has_value());
+  EXPECT_TRUE(pc_state->IsPrepared());
+
+  hmd_switch->RemovePeerConnection(hmd_conn->ConnectionId());
+  hmd_conn->Stop();
+  pc_mgr->Stop();
+  tq->Stop();
+}
+
+TEST(PeerServiceManagerTest, ResetConnectClientClearsInitAndRejectsUntilReinit) {
+  auto tq = std::make_shared<base::TaskQueue>("reset-connect-client");
+  tq->Start();
+
+  PeerServiceManagerConfig pc_cfg{};
+  pc_cfg.local_device_info.device_id = "PC-RESET-01";
+  pc_cfg.local_device_info.device_name = "linux-reset-box";
+  pc_cfg.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  pc_cfg.local_service_info.service_id = "xre_reset001";
+  pc_cfg.local_service_info.service_version = "2.5.6.7";
+  pc_cfg.detector_config.enable_tcp_server = false;
+  pc_cfg.detector_config.enable_usb_server = false;
+  pc_cfg.detector_config.enable_mdns = false;
+  pc_cfg.detector_config.enable_broadcast = false;
+  pc_cfg.detector_config.enable_manual = false;
+  pc_cfg.keepalive_interval_ms = 50U;
+  pc_cfg.auto_start_clock_sync = false;
+
+  auto pc_mgr = std::make_shared<PeerServiceManager>(pc_cfg, tq);
+  auto pc_obs = std::make_shared<RecordingManagerObserver>();
+  pc_mgr->SetObserver(pc_obs);
+
+  // Two local clients: primary GUI + secondary driver keeping PeerServiceManager alive.
+  ASSERT_TRUE(pc_mgr->NotifyLocalClientConnected("gui_primary"));
+  ASSERT_TRUE(pc_mgr->NotifyLocalClientConnected("steamvr_driver"));
+  ASSERT_TRUE(pc_mgr->IsRunning());
+
+  // Connect a peer HMD over in-memory transport with live "PICOConnect" Switch channel.
+  auto hmd_switch =
+      std::make_shared<SwitchConnectionManager>(std::string(switch_types::kPicoConnect));
+  std::mutex sw_mu;
+  std::condition_variable sw_cv;
+  std::vector<ps_rpc::EventMessage> hmd_events;
+  hmd_switch->SetPeerEventCallback(
+      [&](const std::string& /*pid*/, const ps_rpc::EventMessage& evt) {
+        std::lock_guard<std::mutex> lk(sw_mu);
+        hmd_events.push_back(evt);
+        sw_cv.notify_all();
+      });
+
+  PeerServiceConnectionConfig hmd_cfg{};
+  hmd_cfg.local_device_info.device_id = "HMD-RESET-01";
+  hmd_cfg.local_device_info.device_os_type = "Android";
+  hmd_cfg.local_service_info.service_type = common::StreamingServiceType::kMr;
+  hmd_cfg.local_service_info.service_id = "hmd_reset001";
+  hmd_cfg.local_service_info.service_version = "2.5.6.7";
+  hmd_cfg.keepalive_interval_ms = 50U;
+  hmd_cfg.auto_start_clock_sync = false;
+
+  auto [pc_sess, hmd_sess] = FakeTransportSession::CreatePair(base::TransportType::kTcp, tq);
+  auto hmd_obs = std::make_shared<RecordingPeerConnObserver>();
+  hmd_obs->AttachSwitch(hmd_switch);
+  auto hmd_conn = std::make_shared<PeerServiceConnection>(hmd_sess, hmd_cfg, tq);
+
+  auto pc_conn = pc_mgr->AttachTransportSession(pc_sess, true, "hmd_reset001");
+  ASSERT_NE(pc_conn, nullptr);
+  ASSERT_TRUE(hmd_conn->Start(hmd_obs));
+  ASSERT_TRUE(pc_obs->WaitPeerConnected(1U, 2s));
+  ASSERT_TRUE(hmd_obs->WaitConnected(2s));
+
+  const std::string conn_id = pc_conn->ConnectionId();
+  const auto sw_deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < sw_deadline) {
+    const auto pc_st = pc_mgr->PicoConnectSwitch()->GetPeerState(conn_id);
+    const auto hmd_st = hmd_switch->GetPeerState(conn_id);
+    if (pc_st.has_value() && pc_st->IsPrepared() && hmd_st.has_value() && hmd_st->IsPrepared()) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(pc_mgr->PicoConnectSwitch()->GetPeerState(conn_id)->IsPrepared());
+
+  // 1. InitializeConnectClient with strict Wi-Fi token -> ApplyConnectPermission succeeds.
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  app_info.set_app_version_name("2.5.6.7");
+  ASSERT_TRUE(
+      pc_mgr
+          ->InitializeConnectClient(app_info, R"({"connect":{"verification":true,"token":"sec1"}})")
+          .ok());
+  EXPECT_TRUE(pc_mgr->IsConnectClientInitialized());
+  EXPECT_EQ(pc_mgr->ConnectState(), ps_rpc::pico_connect::kPICOConnectStateIdle);
+
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    hmd_events.clear();
+  }
+
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest ok_req;
+  ok_req.set_connection_type(ps_rpc::kConnectionTcp);
+  ok_req.set_token("sec1");
+  const auto before_reset = pc_mgr->HandleApplyConnectPermissionRequest(conn_id, ok_req);
+  EXPECT_EQ(before_reset.result().result_code(), 0);
+
+  // 2. Primary GUI disconnects while secondary driver stays connected -> ResetConnectClient()
+  //    must clear connect_client_inited_, broadcast ResetConnectPermissionEvent(0x100003fe),
+  //    and reject subsequent ApplyConnectPermissionRequest with kConnectClientNotInited!
+  pc_mgr->ResetConnectClient();
+  pc_mgr->NotifyLocalClientDisconnected("gui_primary");
+  EXPECT_TRUE(pc_mgr->IsRunning());
+  EXPECT_FALSE(pc_mgr->IsConnectClientInitialized());
+  EXPECT_EQ(pc_mgr->ConnectState(), ps_rpc::pico_connect::kPICOConnectStateUndef);
+
+  {
+    std::unique_lock<std::mutex> lk(sw_mu);
+    ASSERT_TRUE(sw_cv.wait_for(lk, 2s, [&]() { return !hmd_events.empty(); }));
+    auto parsed = ParseEventMessage<ps_rpc::pico_connect::ResetConnectPermissionEvent>(
+        hmd_events.back());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(parsed->reason().result_code()),
+              common::errors::service::kConnectPermissionReset.Packed());
+    EXPECT_EQ(parsed->state_type(), ps_rpc::pico_connect::kPICOConnectStateUndef);
+    hmd_events.clear();
+  }
+
+  const auto after_reset = pc_mgr->HandleApplyConnectPermissionRequest(conn_id, ok_req);
+  EXPECT_EQ(static_cast<uint32_t>(after_reset.result().result_code()),
+            common::errors::service::kConnectClientNotInited.Packed());
+  EXPECT_EQ(after_reset.device_info().device_id(), "PC-RESET-01");
+  EXPECT_EQ(after_reset.connection_type(), ps_rpc::kConnectionTcp);
+
+  // 3. Re-initializing with verification=false (old "sec1" token cleared!) must succeed again
+  //    even without sending the old token.
+  ASSERT_TRUE(
+      pc_mgr->InitializeConnectClient(app_info, R"({"connect":{"verification":false}})").ok());
+  EXPECT_TRUE(pc_mgr->IsConnectClientInitialized());
+  EXPECT_EQ(pc_mgr->ConnectState(), ps_rpc::pico_connect::kPICOConnectStateIdle);
+
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest open_req;
+  open_req.set_connection_type(ps_rpc::kConnectionTcp);
+  const auto after_reinit = pc_mgr->HandleApplyConnectPermissionRequest(conn_id, open_req);
+  EXPECT_EQ(after_reinit.result().result_code(), 0);
+
+  hmd_switch->RemovePeerConnection(conn_id);
+  hmd_conn->Stop();
+  pc_mgr->NotifyLocalClientDisconnected("steamvr_driver");
+  EXPECT_FALSE(pc_mgr->IsRunning());
+  EXPECT_FALSE(pc_mgr->IsConnectClientInitialized());
+  tq->Stop();
 }
 
 }  // namespace

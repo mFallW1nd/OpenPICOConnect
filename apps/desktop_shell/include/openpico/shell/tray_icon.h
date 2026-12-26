@@ -52,8 +52,10 @@ class TrayIcon {
   TrayCallbacks callbacks_;
   AppIndicator* indicator_ = nullptr;
   GtkWidget* menu_ = nullptr;
+  GtkWidget* show_item_ = nullptr;
   GtkWidget* status_item_ = nullptr;
   GtkWidget* disconnect_item_ = nullptr;
+  GtkWidget* quit_item_ = nullptr;
   std::shared_ptr<SharedState> state_;
 };
 

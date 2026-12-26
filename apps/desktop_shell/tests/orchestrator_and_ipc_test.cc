@@ -1,9 +1,14 @@
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -11,6 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "openpico/base/local_stream_transport.h"
+#include "openpico/base/task_queue.h"
+#include "openpico/base/unique_handle.h"
 #include "openpico/capture/capture_backend.h"
 #include "openpico/capture/clipboard_backend.h"
 #include "openpico/capture/core_handler.h"
@@ -19,10 +27,20 @@
 #include "openpico/capture/service_bridge.h"
 #include "openpico/capture/virtual_display_manager.h"
 #include "openpico/client/pico_connect_external.h"
+#include "openpico/common/desktop_frame_ipc.h"
+#include "openpico/protocol/event_stream.h"
+#include "openpico/protocol/media_channel.h"
+#include "openpico/protocol/rpc_cmd_ids.h"
+#include "openpico/protocol/rpc_endpoint.h"
+#include "openpico/protocol/rpc_framing.h"
 #include "openpico/shell/client_sdk_service_bridge.h"
 #include "openpico/shell/connect_core_adapter.h"
 #include "openpico/shell/desktop_orchestrator.h"
 #include "openpico/shell/ipc_channels.h"
+#include "ps_rpc/client.pb.h"
+#include "ps_rpc/event/event.pb.h"
+#include "ps_rpc/pico_connect/desktop.pb.h"
+#include "ps_rpc/pico_connect/pico_connect.pb.h"
 
 namespace openpico::shell {
 namespace {
@@ -112,6 +130,7 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   }
   capture::CodecSupportReport ProbeHardwareCodecs() const override {
     std::lock_guard<std::mutex> lock(mu_);
+    ++probe_codec_calls_;
     return codec_report_;
   }
   void RefreshCaptureObjectList() override {
@@ -157,9 +176,17 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
     privacy_calls_.emplace_back(display_id, state);
     return true;
   }
-  bool StartCapture(uint64_t object_id, double /*w*/, double /*h*/, int32_t /*fps*/) override {
+  struct RecordedCaptureStart {
+    uint64_t object_id = 0;
+    double width = 0.0;
+    double height = 0.0;
+    int32_t fps = 0;
+  };
+
+  bool StartCapture(uint64_t object_id, double w, double h, int32_t fps) override {
     std::lock_guard<std::mutex> lock(mu_);
     started_captures_.push_back(object_id);
+    capture_starts_.push_back({object_id, w, h, fps});
     return true;
   }
   void StopCapture(uint64_t object_id) override {
@@ -203,6 +230,7 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   int32_t refresh_calls_ = 0;
   int32_t stop_capture_all_calls_ = 0;
   int32_t screen_perm_requests_ = 0;
+  mutable int32_t probe_codec_calls_ = 0;
   capture::CodecSupportReport codec_report_{true, true, true, "NVENC/VAAPI"};
   std::vector<std::string> gpus_{"AMD Radeon RX 7900 XTX"};
   std::vector<CaptureObject> displays_{
@@ -214,6 +242,7 @@ class FakeConnectCoreAdapter final : public IConnectCoreAdapter {
   std::vector<DisplayOrigin> last_origins_;
   std::vector<std::pair<uint64_t, int32_t>> privacy_calls_;
   std::vector<uint64_t> started_captures_;
+  std::vector<RecordedCaptureStart> capture_starts_;
   std::vector<uint64_t> stopped_captures_;
   std::vector<std::pair<std::string, size_t>> clipboard_sends_;
 };
@@ -781,6 +810,31 @@ TEST_F(OrchestratorTest, AllOutgoingJsonEventsPassClientSdkJsonToProto) {
   orch_->OnReceiveJsonEvent("DisconnectFromPeerDeviceRequest",
                             R"({"connection_type":"kConnectionUsb"})");
 
+  // Verify 64-bit CaptureObject.id, target dimensions/fps, and OK reason propagation.
+  const uint64_t full_id = capture::MakeCaptureObjectId(7, capture::DisplayType::kPhysical);
+  const json sp64 = {
+      {"request_id", "s64"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(full_id)},
+                     {"resolution", {{"width", 1920}, {"height", 1080}, {"scale", 1.0}}},
+                     {"frame_rate", 72},
+                     {"bitrate_kbps", 50000}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", sp64.dump());
+  ASSERT_FALSE(core_->capture_starts_.empty());
+  EXPECT_EQ(core_->capture_starts_.back().object_id, full_id);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 1920.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 1080.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 72);
+  {
+    const json resp64 = json::parse(core_->sent_events_.back().second);
+    ASSERT_EQ(core_->sent_events_.back().first, "StartDisplayStreamingResponse");
+    ASSERT_EQ(resp64["streaming_params"].size(), 1U);
+    EXPECT_EQ(resp64["streaming_params"][0]["display_id"], std::to_string(full_id));
+    EXPECT_EQ(resp64["streaming_params"][0]["reason"]["result_code"], 0);
+    EXPECT_EQ(resp64["streaming_params"][0]["reason"]["description"], "Success");
+  }
+
   ASSERT_GT(core_->sent_events_.size(), 20U);
   bool saw_nested_body_tracker = false;
   for (const auto& [evt_type, evt_json] : core_->sent_events_) {
@@ -882,6 +936,671 @@ TEST(ClientSdkServiceBridgeTest, RegistersFactoryAndCreatesBridge) {
   EXPECT_EQ(bridge->Disconnect(), 0);
   // Restore default loopback factory for any subsequent tests.
   capture::RegisterDefaultServiceBridgeFactory({});
+}
+
+TEST(ClientSdkServiceBridgeTest, SubmitCapturedFrameDeliversByteIdenticalBgraAndDmaBuf) {
+  static std::atomic<uint64_t> sock_seq{0};
+  const std::string sock_path =
+      "/tmp/openpico_shell_frm_" + std::to_string(static_cast<long long>(::getpid())) + "_" +
+      std::to_string(sock_seq.fetch_add(1, std::memory_order_relaxed)) + ".sock";
+
+  struct ReceivedCopy {
+    uint64_t display_id = 0;
+    uint64_t timestamp_ms = 0;
+    uint64_t frame_index = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    uint32_t fourcc = 0;
+    uint64_t drm_modifier = 0;
+    bool is_dmabuf = false;
+    std::vector<uint8_t> bytes;
+  };
+
+  std::mutex rx_mu;
+  std::condition_variable rx_cv;
+  std::vector<ReceivedCopy> received;
+
+  common::DesktopFrameIpcServer server(sock_path);
+  ASSERT_TRUE(server.Start([&](const common::ReceivedDesktopFrame& f) {
+    ReceivedCopy copy{};
+    copy.display_id = f.display_id;
+    copy.timestamp_ms = f.timestamp_ms;
+    copy.frame_index = f.frame_index;
+    copy.width = f.width;
+    copy.height = f.height;
+    copy.stride = f.stride;
+    copy.fourcc = f.fourcc;
+    copy.drm_modifier = f.drm_modifier;
+    copy.is_dmabuf = f.IsDmaBuf();
+    if (f.IsDmaBuf()) {
+      copy.bytes.resize(static_cast<size_t>(f.size_bytes));
+      const ssize_t n = ::pread(f.dmabuf_fd, copy.bytes.data(), copy.bytes.size(), 0);
+      if (n >= 0) {
+        copy.bytes.resize(static_cast<size_t>(n));
+      } else {
+        copy.bytes.clear();
+      }
+    } else {
+      copy.bytes.assign(f.bgra_view.begin(), f.bgra_view.end());
+    }
+    {
+      std::lock_guard<std::mutex> lk(rx_mu);
+      received.push_back(std::move(copy));
+    }
+    rx_cv.notify_all();
+  }));
+
+  auto wait_for_count = [&](size_t target) {
+    std::unique_lock<std::mutex> lk(rx_mu);
+    return rx_cv.wait_for(lk, std::chrono::seconds(2), [&] { return received.size() >= target; });
+  };
+
+  ClientSdkServiceBridge bridge("/tmp/openpico_unused_ctl.sock", sock_path);
+  const uint64_t disp_id = capture::MakeCaptureObjectId(42, capture::DisplayType::kPhysical);
+
+  // 1) CPU BGRA frame with stride=0 (auto width*4) -> byte-identical delivery.
+  capture::CapturedFrame bgra_frame{};
+  bgra_frame.object_id = disp_id;
+  bgra_frame.timestamp_ms = 123456;
+  bgra_frame.frame_index = 7;
+  bgra_frame.width = 64;
+  bgra_frame.height = 32;
+  bgra_frame.stride = 0;
+  bgra_frame.bgra_pixels.resize(64U * 32U * 4U);
+  for (size_t i = 0; i < bgra_frame.bgra_pixels.size(); ++i) {
+    bgra_frame.bgra_pixels[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
+  }
+  ASSERT_TRUE(bridge.SubmitCapturedFrame(bgra_frame));
+  ASSERT_TRUE(wait_for_count(1U));
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mu);
+    const auto& got = received[0];
+    EXPECT_FALSE(got.is_dmabuf);
+    EXPECT_EQ(got.display_id, disp_id);
+    EXPECT_EQ(got.timestamp_ms, 123456U);
+    EXPECT_EQ(got.frame_index, 7U);
+    EXPECT_EQ(got.width, 64U);
+    EXPECT_EQ(got.height, 32U);
+    EXPECT_EQ(got.stride, 256U);
+    EXPECT_EQ(got.fourcc, common::kFrameFourccArgb8888);
+    EXPECT_EQ(got.bytes, bgra_frame.bgra_pixels);
+  }
+
+  // 2) Padded-stride BGRA frame (resolution/stride change triggers pool reallocation).
+  capture::CapturedFrame padded_frame{};
+  padded_frame.object_id = disp_id;
+  padded_frame.timestamp_ms = 123472;
+  padded_frame.frame_index = 8;
+  padded_frame.width = 48;
+  padded_frame.height = 16;
+  padded_frame.stride = 256;
+  padded_frame.drm_fourcc = common::kFrameFourccXrgb8888;
+  padded_frame.bgra_pixels.resize(256U * 16U);
+  for (size_t i = 0; i < padded_frame.bgra_pixels.size(); ++i) {
+    padded_frame.bgra_pixels[i] = static_cast<uint8_t>((i * 19U + 5U) & 0xFFU);
+  }
+  ASSERT_TRUE(bridge.SubmitCapturedFrame(padded_frame));
+  ASSERT_TRUE(wait_for_count(2U));
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mu);
+    const auto& got = received[1];
+    EXPECT_FALSE(got.is_dmabuf);
+    EXPECT_EQ(got.stride, 256U);
+    EXPECT_EQ(got.fourcc, common::kFrameFourccXrgb8888);
+    EXPECT_EQ(got.bytes, padded_frame.bgra_pixels);
+  }
+
+  // 3) DMA-BUF (kVulkanMemoryFd) frame over SCM_RIGHTS.
+  base::UniqueFd memfd(::memfd_create("openpico-test-dmabuf", MFD_CLOEXEC));
+  ASSERT_TRUE(memfd.Valid());
+  std::vector<uint8_t> dma_bytes(16U * 8U * 4U);
+  for (size_t i = 0; i < dma_bytes.size(); ++i) {
+    dma_bytes[i] = static_cast<uint8_t>((i * 11U + 3U) & 0xFFU);
+  }
+  ASSERT_EQ(::write(memfd.Get(), dma_bytes.data(), dma_bytes.size()),
+            static_cast<ssize_t>(dma_bytes.size()));
+
+  capture::CapturedFrame dma_frame{};
+  dma_frame.object_id = disp_id;
+  dma_frame.timestamp_ms = 123490;
+  dma_frame.frame_index = 9;
+  dma_frame.width = 16;
+  dma_frame.height = 8;
+  dma_frame.stride = 64;
+  dma_frame.drm_fourcc = common::kFrameFourccArgb8888;
+  dma_frame.drm_modifier = 0;
+  dma_frame.image.type = common::GraphicsImageType::kVulkanMemoryFd;
+  dma_frame.image.handle = static_cast<uint64_t>(memfd.Get());
+  ASSERT_TRUE(bridge.SubmitCapturedFrame(dma_frame));
+  ASSERT_TRUE(wait_for_count(3U));
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mu);
+    const auto& got = received[2];
+    EXPECT_TRUE(got.is_dmabuf);
+    EXPECT_EQ(got.display_id, disp_id);
+    EXPECT_EQ(got.frame_index, 9U);
+    EXPECT_EQ(got.bytes, dma_bytes);
+  }
+
+  EXPECT_EQ(bridge.Disconnect(), 0);
+  server.Stop();
+  std::error_code ec;
+  std::filesystem::remove(sock_path, ec);
+}
+
+TEST(ClientSdkServiceBridgeTest, ForwardsToggleVirtualKeyboardAndUsbFaultOverRealLocalIpc) {
+  static std::atomic<uint64_t> ipc_seq{0};
+  const std::string pipe_path =
+      "/tmp/openpico_shell_vkbd_" + std::to_string(static_cast<long long>(::getpid())) + "_" +
+      std::to_string(ipc_seq.fetch_add(1U, std::memory_order_relaxed)) + ".sock";
+
+  struct RecordingBridgeObserver final : public capture::ICoreServiceBridgeObserver {
+    void OnConnectToService(int32_t err, std::string_view /*client_id*/) override {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        connected = (err == 0);
+      }
+      cv.notify_all();
+    }
+    void OnDisconnectFromService(int32_t /*err*/) override {}
+    void OnReceiveJsonEvent(std::string_view type, std::string_view payload) override {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        json_events.emplace_back(std::string(type), std::string(payload));
+      }
+      cv.notify_all();
+    }
+    void OnInputDeviceEvent(const common::InputDeviceEvent& /*event*/) override {}
+    void OnMotionEvent(const capture::MotionInputEvent& /*event*/) override {}
+    void OnControllerButtonEvent(const common::ControllerButton& /*event*/) override {}
+    void OnXrShellInputEvent(const capture::XrShellInputEvent& /*event*/) override {}
+    void OnClipboardUpdate(std::string_view /*mime*/, std::string_view /*tag*/,
+                           std::span<const uint8_t> /*data*/) override {}
+    void OnPchEnableEvent(bool /*enabled*/) override {}
+    void OnPchActiveEvent(bool /*active*/, int32_t /*arg2*/) override {}
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool connected = false;
+    std::vector<std::pair<std::string, std::string>> json_events;
+  };
+
+  struct MiniLocalRpcServer final : public base::ITransportServerObserver,
+                                    public std::enable_shared_from_this<MiniLocalRpcServer> {
+    explicit MiniLocalRpcServer(std::string path)
+        : path_(std::move(path)), queue_(std::make_shared<base::TaskQueue>("vkbd-test-srv")) {
+      queue_->Start();
+    }
+    ~MiniLocalRpcServer() override {
+      Stop();
+      queue_->Stop();
+      std::error_code ec;
+      std::filesystem::remove(path_, ec);
+    }
+    bool Start() {
+      base::TransportServerConfig cfg{};
+      cfg.type = base::TransportType::kLocalStream;
+      cfg.local_addr = base::NetworkEndpoint{.host = path_, .port = 0U};
+      cfg.session_framing = base::FramingMode{.enable_packet = true, .enable_channel = true};
+      server_ = std::make_shared<base::TransportServerLocalStream>(cfg, nullptr);
+      return server_->Start(weak_from_this());
+    }
+    void Stop() {
+      if (server_) server_->Stop();
+      std::shared_ptr<protocol::RpcEndpoint> rpc;
+      std::shared_ptr<protocol::ChannelMultiplexer> mux;
+      std::shared_ptr<base::ITransportSession> transport;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        rpc = std::move(rpc_);
+        mux = std::move(mux_);
+        transport = std::move(transport_);
+      }
+      if (rpc) rpc->Stop();
+      if (mux) mux->DetachSession();
+      if (transport) transport->Close();
+    }
+    void OnSessionAccepted(std::shared_ptr<base::ITransportSession> session) override {
+      auto mux = std::make_shared<protocol::ChannelMultiplexer>();
+      auto rpc = std::make_shared<protocol::RpcEndpoint>(
+          queue_->Executor(), [mux](std::vector<std::byte> bytes) {
+            return mux->SendOnChannel(protocol::kChannelRpcControl, std::move(bytes));
+          });
+      std::weak_ptr<protocol::RpcEndpoint> weak_rpc = rpc;
+      mux->SetControlReceiveCallback([weak_rpc](uint8_t ch, std::vector<std::byte> payload) {
+        if (auto r = weak_rpc.lock()) {
+          r->OnReceiveChannelPayload(ch, payload);
+        }
+      });
+      rpc->RegisterRequestHandler(
+          protocol::streaming_client_cmd::kConnectToService,
+          [](uint32_t /*cmd*/, std::span<const std::byte> body, protocol::RpcReplyFn reply) {
+            ps_rpc::ConnectToServiceReq req;
+            (void)req.ParseFromArray(body.data(), static_cast<int>(body.size()));
+            ps_rpc::ConnectToServiceResp resp;
+            resp.mutable_result()->set_result_code(0);
+            resp.mutable_result()->set_description("Success");
+            resp.set_client_id(req.client_id());
+            resp.set_service_id("xre_vkbd");
+            resp.set_service_version(std::string(protocol::ipc_constants::kServiceVersion));
+            std::string wire;
+            (void)resp.SerializeToString(&wire);
+            std::vector<std::byte> bytes(wire.size());
+            std::memcpy(bytes.data(), wire.data(), wire.size());
+            reply(0, bytes);
+          });
+      rpc->RegisterRequestHandler(
+          protocol::streaming_client_cmd::kDisconnectFromService,
+          [](uint32_t /*cmd*/, std::span<const std::byte> body, protocol::RpcReplyFn reply) {
+            ps_rpc::DisconnectFromServiceReq req;
+            (void)req.ParseFromArray(body.data(), static_cast<int>(body.size()));
+            ps_rpc::DisconnectFromServiceResp resp;
+            resp.mutable_result()->set_result_code(0);
+            resp.mutable_result()->set_description("Success");
+            resp.set_client_id(req.client_id());
+            std::string wire;
+            (void)resp.SerializeToString(&wire);
+            std::vector<std::byte> bytes(wire.size());
+            std::memcpy(bytes.data(), wire.data(), wire.size());
+            reply(0, bytes);
+          });
+      mux->AttachSession(session);
+      rpc->Start();
+      (void)session->Start();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        transport_ = std::move(session);
+        mux_ = std::move(mux);
+        rpc_ = std::move(rpc);
+      }
+    }
+    void OnServerError(int32_t /*error_code*/, std::string_view /*reason*/) override {}
+
+    bool SendEventMessage(const ps_rpc::EventMessage& ev) {
+      std::shared_ptr<protocol::RpcEndpoint> rpc;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        rpc = rpc_;
+      }
+      if (!rpc) return false;
+      std::string wire;
+      if (!ev.SerializeToString(&wire)) return false;
+      std::vector<std::byte> bytes(wire.size());
+      std::memcpy(bytes.data(), wire.data(), wire.size());
+      return rpc->SendNotify(protocol::streaming_client_cmd::kProcessNotifyEvent, bytes) ==
+             protocol::RpcError::kOk;
+    }
+
+    std::string path_;
+    std::shared_ptr<base::TaskQueue> queue_;
+    std::shared_ptr<base::TransportServerLocalStream> server_;
+    std::mutex mu_;
+    std::shared_ptr<base::ITransportSession> transport_;
+    std::shared_ptr<protocol::ChannelMultiplexer> mux_;
+    std::shared_ptr<protocol::RpcEndpoint> rpc_;
+  };
+
+  auto srv = std::make_shared<MiniLocalRpcServer>(pipe_path);
+  ASSERT_TRUE(srv->Start());
+
+  RecordingBridgeObserver obs;
+  ClientSdkServiceBridge bridge(pipe_path);
+  bridge.SetObserver(&obs);
+  ASSERT_EQ(bridge.Connect(), 0);
+  {
+    std::unique_lock<std::mutex> lk(obs.mu);
+    ASSERT_TRUE(obs.cv.wait_for(lk, std::chrono::seconds(2), [&] { return obs.connected; }));
+  }
+
+  ps_rpc::pico_connect::ToggleVirtualKeyboardEvent vk_on;
+  vk_on.set_state(1);
+  auto vk_ev = protocol::MakeEventMessage(vk_on);
+  ASSERT_TRUE(vk_ev.has_value());
+  ASSERT_TRUE(srv->SendEventMessage(*vk_ev));
+
+  ps_rpc::pico_connect::UsbFaultEvent uf;
+  uf.set_payload(R"({"fault":"EPIPE"})");
+  auto uf_ev = protocol::MakeEventMessage(uf);
+  ASSERT_TRUE(uf_ev.has_value());
+  ASSERT_TRUE(srv->SendEventMessage(*uf_ev));
+
+  {
+    std::unique_lock<std::mutex> lk(obs.mu);
+    ASSERT_TRUE(obs.cv.wait_for(lk, std::chrono::seconds(2),
+                                [&] { return obs.json_events.size() >= 2U; }));
+    EXPECT_EQ(obs.json_events[0].first, "ToggleVirtualKeyboardEvent");
+    EXPECT_EQ(json::parse(obs.json_events[0].second)["state"], 1);
+    EXPECT_EQ(obs.json_events[1].first, "UsbFaultEvent");
+    EXPECT_EQ(json::parse(obs.json_events[1].second)["payload"], R"({"fault":"EPIPE"})");
+  }
+
+  // Verify DesktopOrchestrator processes forwarded ToggleVirtualKeyboardEvent cleanly.
+  ScopedTempDir tmp;
+  RecordingUiSink sink;
+  OrchestratorConfig cfg{};
+  cfg.config_dir = tmp.Path() / "cfg";
+  cfg.log_dir = tmp.Path() / "logs";
+  DesktopOrchestrator orch(std::make_unique<SettingsStore>(cfg.config_dir),
+                           std::make_unique<FakeConnectCoreAdapter>(),
+                           std::make_unique<FakeServiceSupervisor>(), &sink, cfg);
+  ASSERT_TRUE(orch.Start(1000));
+  EXPECT_EQ(orch.VirtualKeyboardState(), 0);
+  orch.OnReceiveJsonEvent(obs.json_events[0].first, obs.json_events[0].second);
+  EXPECT_EQ(orch.VirtualKeyboardState(), 1);
+  orch.OnReceiveJsonEvent("ToggleVirtualKeyboardEvent", R"({"state":0})");
+  EXPECT_EQ(orch.VirtualKeyboardState(), 0);
+  orch.Shutdown();
+
+  EXPECT_EQ(bridge.Disconnect(), 0);
+  bridge.SetObserver(nullptr);
+  srv->Stop();
+}
+
+TEST_F(OrchestratorTest, DisplayStreamingClamps5400x3037AndNormalizes90000MillihertzFps) {
+  orch_->OnConnectToService(0, "pc-client-4k");
+
+  // 1) FormatDisplayInfo must send refresh_rate_khz in Hz (90, not 90000), and normalize
+  //    millihertz inputs if a backend ever supplies 90000.
+  const uint64_t phys_4k_id = capture::MakeCaptureObjectId(1, capture::DisplayType::kPhysical);
+  const uint64_t phys_1080_id = capture::MakeCaptureObjectId(2, capture::DisplayType::kPhysical);
+  const CaptureObject disp_4k =
+      MakeDisplayObj(phys_4k_id, capture::DisplayType::kPhysical, "DP-4K", 3840, 2160, 90, 0.0);
+  const CaptureObject disp_1080 = MakeDisplayObj(
+      phys_1080_id, capture::DisplayType::kPhysical, "HDMI-1080", 1920, 1080, 90000, 3840.0);
+
+  const json info_4k = DesktopOrchestrator::FormatDisplayInfo(disp_4k);
+  EXPECT_EQ(info_4k["refresh_rate_khz"], 90);
+  const json info_1080 = DesktopOrchestrator::FormatDisplayInfo(disp_1080);
+  EXPECT_EQ(info_1080["refresh_rate_khz"], 90);
+
+  core_->displays_ = {disp_4k, disp_1080};
+  orch_->OnReceiveJsonEvent("StartDisplayDetectRequest", R"({"request_id":"det-4k"})");
+  ASSERT_EQ(core_->sent_events_.back().first, "StartDisplayDetectResponse");
+  const json det_resp = json::parse(core_->sent_events_.back().second);
+  ASSERT_EQ(det_resp["display_infos"].size(), 2U);
+  EXPECT_EQ(det_resp["display_infos"][0]["refresh_rate_khz"], 90);
+  EXPECT_EQ(det_resp["display_infos"][1]["refresh_rate_khz"], 90);
+
+  // 2) Live PICO 4 Ultra case: HMD asks for 5400x3037@90000 on a 3840x2160 display ->
+  //    must clamp to 3840x2160@90 (even dims, no upscaling, Hz fps) in both StartCapture
+  //    and StartDisplayStreamingResponse.
+  const json req_4k = {
+      {"request_id", "s-4k"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(phys_4k_id)},
+                     {"resolution", {{"width", 5400}, {"height", 3037}, {"scale", 1.0}}},
+                     {"frame_rate", 90000},
+                     {"bitrate_kbps", 80000}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", req_4k.dump());
+  ASSERT_FALSE(core_->capture_starts_.empty());
+  EXPECT_EQ(core_->capture_starts_.back().object_id, phys_4k_id);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 3840.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 2160.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 90);
+  {
+    ASSERT_EQ(core_->sent_events_.back().first, "StartDisplayStreamingResponse");
+    const std::string& raw = core_->sent_events_.back().second;
+    EXPECT_TRUE(
+        client::PICOConnectExternal::JsonToProto("StartDisplayStreamingResponse", raw).has_value());
+    const json resp = json::parse(raw);
+    ASSERT_EQ(resp["streaming_params"].size(), 1U);
+    const auto& sp = resp["streaming_params"][0];
+    EXPECT_DOUBLE_EQ(sp["resolution"]["width"].get<double>(), 3840.0);
+    EXPECT_DOUBLE_EQ(sp["resolution"]["height"].get<double>(), 2160.0);
+    EXPECT_DOUBLE_EQ(sp["capture_resolution"]["width"].get<double>(), 3840.0);
+    EXPECT_DOUBLE_EQ(sp["capture_resolution"]["height"].get<double>(), 2160.0);
+    EXPECT_EQ(sp["frame_rate"], 90);
+    EXPECT_EQ(sp["reason"]["result_code"], 0);
+  }
+
+  // 3) Never upscale past physical display: 5400x3037@90000 on a 1920x1080 display -> 1920x1080@90.
+  const json req_1080 = {
+      {"request_id", "s-1080"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(phys_1080_id)},
+                     {"resolution", {{"width", 5400}, {"height", 3037}, {"scale", 1.0}}},
+                     {"frame_rate", 90000}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", req_1080.dump());
+  EXPECT_EQ(core_->capture_starts_.back().object_id, phys_1080_id);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 1920.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 1080.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 90);
+
+  // 4) Uncached / unknown display ID with 5400x3037@90000 in ChangeDisplayStreamingParamRequest ->
+  //    clamped to hardware-encodable <= 3840x2160 with even dimensions and normalized fps.
+  const uint64_t unknown_id = capture::MakeCaptureObjectId(99, capture::DisplayType::kPhysical);
+  const json chg_req = {
+      {"request_id", "c-unk"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(unknown_id)},
+                     {"resolution", {{"width", 5400}, {"height", 3037}, {"scale", 1.0}}},
+                     {"frame_rate", 90000}}})},
+  };
+  orch_->OnReceiveJsonEvent("ChangeDisplayStreamingParamRequest", chg_req.dump());
+  EXPECT_EQ(core_->capture_starts_.back().object_id, unknown_id);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 3840.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 2160.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 90);
+  {
+    ASSERT_EQ(core_->sent_events_.back().first, "ChangeDisplayStreamingParamResponse");
+    const std::string& raw = core_->sent_events_.back().second;
+    EXPECT_TRUE(
+        client::PICOConnectExternal::JsonToProto("ChangeDisplayStreamingParamResponse", raw)
+            .has_value());
+    const json resp = json::parse(raw);
+    ASSERT_EQ(resp["streaming_params"].size(), 1U);
+    const auto& sp = resp["streaming_params"][0];
+    EXPECT_DOUBLE_EQ(sp["resolution"]["width"].get<double>(), 3840.0);
+    EXPECT_DOUBLE_EQ(sp["resolution"]["height"].get<double>(), 2160.0);
+    EXPECT_DOUBLE_EQ(sp["capture_resolution"]["width"].get<double>(), 3840.0);
+    EXPECT_DOUBLE_EQ(sp["capture_resolution"]["height"].get<double>(), 2160.0);
+    EXPECT_EQ(sp["frame_rate"], 90);
+    EXPECT_EQ(sp["reason"]["result_code"], 0);
+  }
+
+  // 5) Millihertz 59940 -> 60 Hz for 1280x720 in StartCapture + StartDisplayStreamingResponse.
+  const json req_59940 = {
+      {"request_id", "s-59940"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(phys_4k_id)},
+                     {"resolution", {{"width", 1280}, {"height", 720}, {"scale", 1.0}}},
+                     {"frame_rate", 59940}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", req_59940.dump());
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 1280.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 720.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 60);
+  {
+    ASSERT_EQ(core_->sent_events_.back().first, "StartDisplayStreamingResponse");
+    const std::string& raw = core_->sent_events_.back().second;
+    EXPECT_TRUE(
+        client::PICOConnectExternal::JsonToProto("StartDisplayStreamingResponse", raw).has_value());
+    const json resp = json::parse(raw);
+    EXPECT_DOUBLE_EQ(resp["streaming_params"][0]["resolution"]["width"].get<double>(), 1280.0);
+    EXPECT_DOUBLE_EQ(resp["streaming_params"][0]["resolution"]["height"].get<double>(), 720.0);
+    EXPECT_EQ(resp["streaming_params"][0]["frame_rate"], 60);
+  }
+
+  // 6) Portrait 3037x5400@90000 clamps to 2160x3840@90 (matching server ClampDesktopResolution).
+  const json req_portrait = {
+      {"request_id", "s-portrait"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(unknown_id)},
+                     {"resolution", {{"width", 3037}, {"height", 5400}, {"scale", 1.0}}},
+                     {"frame_rate", 90000}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", req_portrait.dump());
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 2160.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 3840.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 90);
+
+  // 7) Prefer smaller capture_resolution (1920x1080) over oversized resolution (5400x3037).
+  const json req_cap_pref = {
+      {"request_id", "s-cap-pref"},
+      {"streaming_params",
+       json::array({{{"display_id", std::to_string(phys_4k_id)},
+                     {"resolution", {{"width", 5400}, {"height", 3037}, {"scale", 1.0}}},
+                     {"capture_resolution", {{"width", 1920}, {"height", 1080}, {"scale", 1.0}}},
+                     {"frame_rate", 90000}}})},
+  };
+  orch_->OnReceiveJsonEvent("StartDisplayStreamingRequest", req_cap_pref.dump());
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().width, 1920.0);
+  EXPECT_DOUBLE_EQ(core_->capture_starts_.back().height, 1080.0);
+  EXPECT_EQ(core_->capture_starts_.back().fps, 90);
+}
+
+TEST_F(OrchestratorTest, DeviceListDeviceStateStatsAutostartCloseModalAndCodecCache) {
+  orch_->OnConnectToService(0, "pc-client-rsi1");
+
+  // 1) P1-10: Codec probe is lazy (does not stall Start()) and cached across repeated
+  //    renderer-ready / get-settings-state tab reads; explicit diagnostics refreshes it.
+  EXPECT_EQ(core_->probe_codec_calls_, 0);
+  orch_->HandleSend("renderer-ready", json::array());
+  for (int i = 0; i < 4; ++i) {
+    orch_->HandleSend("get-settings-state", json::array());
+  }
+  EXPECT_EQ(core_->probe_codec_calls_, 1);
+  EXPECT_TRUE(orch_->HandleInvoke("linux:get-diagnostics", json::array()).ok);
+  EXPECT_EQ(core_->probe_codec_calls_, 2);
+
+  // 2) P1-7: First-install renderer-ready emits set-close-type-modal-state(true), then false
+  //    after the user answers the close-to-tray modal.
+  ASSERT_TRUE(sink_.HasEvent("set-close-type-modal-state"));
+  EXPECT_EQ(sink_.LastEventArgs("set-close-type-modal-state")[0], true);
+  orch_->HandleSend("close-app-to-tray", json::array({true}));
+  EXPECT_EQ(sink_.LastEventArgs("set-close-type-modal-state")[0], false);
+
+  // 3) P1-7: loginItem toggle writes and removes <sandbox>/autostart/openpico-connect.desktop.
+  const auto autostart_file = tmp_.Path() / "autostart" / "openpico-connect.desktop";
+  orch_->HandleSend("update-login-item-settings", json::array({true}));
+  ASSERT_TRUE(std::filesystem::exists(autostart_file));
+  {
+    std::ifstream ifs(autostart_file);
+    const std::string content((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+    EXPECT_NE(content.find("[Desktop Entry]"), std::string::npos);
+    EXPECT_NE(content.find("--open-as-hidden"), std::string::npos);
+    EXPECT_NE(content.find("X-GNOME-Autostart-enabled=true"), std::string::npos);
+  }
+  orch_->HandleSend("update-login-item-settings", json::array({false}));
+  EXPECT_FALSE(std::filesystem::exists(autostart_file));
+  orch_->HandleSend(
+      "update-settings",
+      json::array({orch_->CurrentSettings(), "general", json::array({"loginItem"}), true}));
+  EXPECT_TRUE(std::filesystem::exists(autostart_file));
+
+  // 4) P0-6: UpdateExternalDeviceListEvent populates discovered devices & emits devices-updated.
+  const json dev_list_evt = {
+      {"device_list",
+       json::array({
+           {{"operation_type", "kListOperationAdd"},
+            {"device_info",
+             {{"device_id", "hmd-lan-1"},
+              {"device_name", "PICO 4 Ultra"},
+              {"device_os_type", "SPARROW"}}},
+            {"connection_type", "kConnectionTcp"},
+            {"state_type", "kPICOConnectStateIdle"},
+            {"connection_detail", "192.168.1.88"},
+            {"app_info", {{"app_version_name", "20.6.7"}}}},
+           {{"operation_type", "kListOperationAdd"},
+            {"device_info",
+             {{"device_id", "hmd-usb-2"},
+              {"device_name", "PICO 4 Pro"},
+              {"device_os_type", "PICO_PRO"}}},
+            {"connection_type", "kConnectionUsb"},
+            {"state_type", "kPICOConnectStateIdle"}},
+       })},
+  };
+  orch_->OnReceiveJsonEvent("UpdateExternalDeviceListEvent", dev_list_evt.dump());
+  const auto listed = orch_->HandleInvoke("linux:get-discovered-devices", json::array());
+  ASSERT_TRUE(listed.ok);
+  ASSERT_EQ(listed.value.size(), 2U);
+  EXPECT_EQ(listed.value[0]["id"], "hmd-lan-1");
+  EXPECT_EQ(listed.value[0]["address"], "192.168.1.88");
+  EXPECT_EQ(listed.value[0]["transport"], "wifi");
+  EXPECT_EQ(listed.value[1]["id"], "hmd-usb-2");
+  EXPECT_EQ(listed.value[1]["transport"], "usb");
+  ASSERT_FALSE(sink_.linux_events_.empty());
+  EXPECT_EQ(sink_.linux_events_.back().first, "devices-updated");
+  EXPECT_EQ(sink_.linux_events_.back().second.size(), 2U);
+
+  // Remove hmd-usb-2 via kListOperationRemove.
+  const json remove_evt = {
+      {"device_list",
+       json::array({{{"operation_type", "kListOperationRemove"},
+                     {"device_info", {{"device_id", "hmd-usb-2"}}}}})},
+  };
+  orch_->OnReceiveJsonEvent("UpdateExternalDeviceListEvent", remove_evt.dump());
+  EXPECT_EQ(orch_->HandleInvoke("linux:get-discovered-devices", json::array()).value.size(), 1U);
+
+  // 5) P0-6: linux:connect-device & linux:connect-manual-ip emit DynamicCommandEvent with
+  //    "command" key matching daemons/server TryExtractDynamicCommand + valid JsonToProto.
+  EXPECT_TRUE(orch_->HandleInvoke("linux:connect-device", json::array({"hmd-lan-1"})).ok);
+  {
+    ASSERT_EQ(core_->sent_events_.back().first, "DynamicCommandEvent");
+    const std::string& raw = core_->sent_events_.back().second;
+    EXPECT_TRUE(client::PICOConnectExternal::JsonToProto("DynamicCommandEvent", raw).has_value());
+    const json inner = json::parse(json::parse(raw)["command"].get<std::string>());
+    EXPECT_EQ(inner["command"], "connect_device");
+    EXPECT_EQ(inner["device_id"], "hmd-lan-1");
+    EXPECT_EQ(inner["address"], "192.168.1.88");
+  }
+  EXPECT_TRUE(
+      orch_->HandleInvoke("linux:connect-manual-ip", json::array({" 192.168.1.99:29722 "})).ok);
+  {
+    ASSERT_EQ(core_->sent_events_.back().first, "DynamicCommandEvent");
+    const std::string& raw = core_->sent_events_.back().second;
+    EXPECT_TRUE(client::PICOConnectExternal::JsonToProto("DynamicCommandEvent", raw).has_value());
+    const json inner = json::parse(json::parse(raw)["command"].get<std::string>());
+    EXPECT_EQ(inner["command"], "connect_manual_ip");
+    EXPECT_EQ(inner["ip"], "192.168.1.99");
+    EXPECT_EQ(inner["port"], 29722);
+  }
+
+  // 6) P0-6: UpdateDeviceStateEvent syncs live connect/disconnect & UpdateDesktopStreamingStatistics
+  //    forwards real proto3 string-int64 JSON stats verbatim to the UI.
+  const json connected_state = {
+      {"hmd_device_info",
+       {{"device_id", "hmd-lan-1"},
+        {"device_name", "PICO 4 Ultra"},
+        {"device_os_type", "SPARROW"}}},
+      {"connection_type", "kConnectionTcp"},
+      {"state_type", "kPICOConnectStateConnected"},
+  };
+  orch_->OnReceiveJsonEvent("UpdateDeviceStateEvent", connected_state.dump());
+  EXPECT_TRUE(orch_->IsHmdConnected());
+  EXPECT_TRUE(sink_.tray_connected_);
+  EXPECT_EQ(sink_.LastEventArgs("hmd-connect")[1], "PICO 4 Ultra");
+
+  const json stats_evt = {
+      {"bitrate_kbps", "50000"},
+      {"frame_rate", "90"},
+      {"encode_time_cost", "3"},
+      {"transport_delay", "6"},
+      {"total_delay", "14"},
+      {"content_type", "kStreamingContentDesktop"},
+      {"gpu_device_type", "NVIDIA GeForce RTX 3060"},
+      {"video_stream_stats",
+       json::array({{{"width", "3840"}, {"height", "2160"}, {"frame_rate", "90"}}})},
+  };
+  orch_->OnReceiveJsonEvent("UpdateDesktopStreamingStatisticsEvent", stats_evt.dump());
+  ASSERT_TRUE(sink_.HasEvent("update-desktop-streaming-statistics"));
+  EXPECT_EQ(sink_.LastEventArgs("update-desktop-streaming-statistics")[0]["bitrate_kbps"], "50000");
+
+  const json idle_state = {
+      {"hmd_device_info", {{"device_id", "hmd-lan-1"}}},
+      {"connection_type", "kConnectionTcp"},
+      {"state_type", "kPICOConnectStateIdle"},
+  };
+  orch_->OnReceiveJsonEvent("UpdateDeviceStateEvent", idle_state.dump());
+  EXPECT_FALSE(orch_->IsHmdConnected());
+  EXPECT_FALSE(sink_.tray_connected_);
 }
 
 TEST_F(OrchestratorTest, ConcurrentAccessIsThreadSafe) {

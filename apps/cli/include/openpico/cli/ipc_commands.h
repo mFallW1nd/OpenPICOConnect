@@ -12,8 +12,9 @@ struct CommandResult {
   nlohmann::json json_output = nlohmann::json::object();
 };
 
-// Executes daemon IPC subcommands via openpico::client::PICOConnectExternal.
-[[nodiscard]] CommandResult RunStatusCommand(const CliOptions& opts);
+// Executes daemon IPC subcommands via ControlShimServer / PICOConnectExternal.
+[[nodiscard]] CommandResult RunStatusCommand(const CliOptions& opts,
+                                             const CliRuntimeConfig& runtime = {});
 [[nodiscard]] CommandResult RunConnectCommand(const CliOptions& opts);
 [[nodiscard]] CommandResult RunDisconnectCommand(const CliOptions& opts);
 [[nodiscard]] CommandResult RunPairCommand(const CliOptions& opts);

@@ -167,12 +167,12 @@ class LibeiInputBackend final : public IInputBackend {
     return true;
   }
 
-  bool StartCapture(CapturedEventCallback on_event, ShortcutCallback on_shortcut) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_event_ = std::move(on_event);
-    on_shortcut_ = std::move(on_shortcut);
-    capture_active_ = true;
-    return true;
+  bool StartCapture(CapturedEventCallback /*on_event*/, ShortcutCallback /*on_shortcut*/) override {
+    // OPENPICO_OPTIONAL_BACKEND: ei_new_sender is injection-only; PC->HMD capture needs EIS
+    // receiver / InputCapture portal.
+    OPENPICO_LOG_WARN(
+        "LibeiInputBackend: reverse PC->HMD input capture is unsupported on sender EIS backend");
+    return false;
   }
 
   void StopCapture() override {

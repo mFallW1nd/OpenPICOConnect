@@ -54,6 +54,15 @@ struct BroadcastServerConfig {
     std::span<const std::byte> datagram, std::string_view local_service_id,
     std::string_view expected_password = kBroadcastPassword);
 
+// Resolves the deduplicated list of UDP destination hosts for one broadcast tick.
+// In broadcast mode (enable_broadcast && target_host is empty/"broadcast"/"0.0.0.0"/
+// "255.255.255.255"), returns every unique valid directed IPv4 broadcast address from
+// local_directed_broadcasts followed by "255.255.255.255" so LAN broadcasts bypass TUN VPNs.
+// Otherwise returns {target_host} when non-empty.
+[[nodiscard]] std::vector<std::string> ResolveBroadcastDestinations(
+    bool enable_broadcast, std::string_view target_host,
+    std::span<const std::string> local_directed_broadcasts);
+
 // UDP2 broadcast discovery backend matching upstream ps_service::BroadcastServer.
 class BroadcastServer : public IDiscoveryBackend,
                         public base::ITransportSessionObserver,

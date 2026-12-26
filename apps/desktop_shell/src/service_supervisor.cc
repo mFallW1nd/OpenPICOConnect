@@ -1,10 +1,6 @@
 #include "openpico/shell/service_supervisor.h"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -161,6 +157,87 @@ bool UdevRulesPresent() {
   };
   for (auto p : paths) {
     if (std::filesystem::exists(p, ec)) return true;
+  }
+  return false;
+}
+
+bool LibeiSocketPresent() {
+  const char* ei = std::getenv("LIBEI_SOCKET");
+  if (ei == nullptr || *ei == '\0') {
+    return false;
+  }
+  std::error_code ec;
+  if (ei[0] == '/') {
+    return std::filesystem::exists(ei, ec);
+  }
+  if (const char* rt = std::getenv("XDG_RUNTIME_DIR"); rt != nullptr && *rt != '\0') {
+    return std::filesystem::exists(std::filesystem::path(rt) / ei, ec);
+  }
+  return false;
+}
+
+bool IsFilteredLanIp(std::string_view ip) {
+  if (ip.empty() || ip.starts_with("127.") || ip.starts_with("169.254.")) {
+    return true;
+  }
+  // Filter RFC 2544 benchmarking / fake-IP ranges commonly assigned by FlClash/Mihomo TUN.
+  if (ip.starts_with("198.18.") || ip.starts_with("198.19.")) {
+    return true;
+  }
+  return false;
+}
+
+bool IsPrivateLanIp(std::string_view ip) {
+  if (ip.starts_with("192.168.") || ip.starts_with("10.")) {
+    return true;
+  }
+  if (ip.starts_with("172.")) {
+    const size_t dot = ip.find('.', 4);
+    if (dot != std::string_view::npos && dot > 4) {
+      int octet = 0;
+      for (size_t i = 4; i < dot; ++i) {
+        if (ip[i] < '0' || ip[i] > '9') return false;
+        octet = octet * 10 + (ip[i] - '0');
+      }
+      return octet >= 16 && octet <= 31;
+    }
+  }
+  return false;
+}
+
+std::string UpperAsciiCopy(std::string_view sv) {
+  std::string out(sv);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+  return out;
+}
+
+bool SupportsNvencHevc10(std::string_view upper_gpu) {
+  // Pascal (GTX 10xx) and newer (GTX 16xx, RTX, Ada, Blackwell, Quadro P/RTX, Tesla/L4/A100)
+  // support NVENC HEVC Main10; legacy Kepler/Maxwell (GTX 7xx/9xx) do not.
+  static constexpr std::array<std::string_view, 15> kHevc10Tokens = {
+      "RTX",      "GTX 10", "GTX 16", "TITAN X",  "TITAN V",
+      "TITAN",    "QUADRO P", "L4",   "L40",      "T4",
+      "A10",      "A40",    "A100",   "H100",     "ADA",
+  };
+  for (std::string_view tok : kHevc10Tokens) {
+    if (upper_gpu.find(tok) != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SupportsVaapiHevc10(std::string_view upper_gpu) {
+  static constexpr std::array<std::string_view, 15> kHevc10Tokens = {
+      "RADEON RX", "RDNA",   "NAVI",    "VEGA",   "780M",
+      "680M",      "PHOENIX", "RAPHAEL", "ARC",   "IRIS",
+      "UHD",       "XE",     "ALDER",   "RAPTOR", "METEOR",
+  };
+  for (std::string_view tok : kHevc10Tokens) {
+    if (upper_gpu.find(tok) != std::string_view::npos) {
+      return true;
+    }
   }
   return false;
 }
@@ -463,12 +540,55 @@ nlohmann::json LinuxServiceSupervisor::ProbeSteamVrDetect() {
 nlohmann::json LinuxServiceSupervisor::ProbeLinuxPermissions() {
   const bool pipewire_ok = PipeWireSocketPresent();
   const bool uinput_ok = (::access("/dev/uinput", R_OK | W_OK) == 0);
+  const bool libei_ok = LibeiSocketPresent();
   const bool wayland = (DetectSessionType() == "wayland");
+  const char* display = std::getenv("DISPLAY");
+  const bool x11_display_ok = (!wayland && display != nullptr && *display != '\0');
   return nlohmann::json{
-      {"screenCapture", pipewire_ok || !wayland},
-      {"accessibility", uinput_ok || wayland},
+      {"screenCapture", wayland ? pipewire_ok : x11_display_ok},
+      {"accessibility", uinput_ok || libei_ok || x11_display_ok},
       {"serviceMicrophone", pipewire_ok},
   };
+}
+
+EncoderCapabilityFlags LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+    const capture::CodecSupportReport& codecs, std::string_view gpu_name,
+    bool render_node_exists) {
+  EncoderCapabilityFlags out{};
+  out.software = true;
+  out.av1 = codecs.av1;
+
+  const std::string upper_gpu = UpperAsciiCopy(gpu_name);
+  const bool has_nvidia = upper_gpu.find("NVIDIA") != std::string::npos ||
+                          upper_gpu.find("GEFORCE") != std::string::npos ||
+                          upper_gpu.find("RTX") != std::string::npos;
+
+  // Prefer explicit per-backend probe flags emitted by SystemInfo::ProbeHardwareCodecs()
+  // ("nvenc=yes/no vaapi=yes/no ...") so NVIDIA-only hosts never report false VA-API support.
+  const bool summary_has_nvenc = codecs.summary.find("nvenc=") != std::string::npos;
+  const bool summary_has_vaapi = codecs.summary.find("vaapi=") != std::string::npos;
+  if (summary_has_nvenc) {
+    out.nvenc = codecs.summary.find("nvenc=yes") != std::string::npos;
+  } else {
+    out.nvenc = has_nvidia && (codecs.avc || codecs.hevc || codecs.av1);
+  }
+  if (summary_has_vaapi) {
+    out.vaapi = codecs.summary.find("vaapi=yes") != std::string::npos;
+  } else {
+    out.vaapi = render_node_exists && !has_nvidia && (codecs.avc || codecs.hevc || codecs.av1);
+  }
+
+  if (codecs.summary.find("hevc10=1") != std::string::npos) {
+    out.hevc10 = true;
+  } else if (codecs.summary.find("hevc10=0") != std::string::npos) {
+    out.hevc10 = false;
+  } else if (codecs.hevc) {
+    // Every hardware AV1 encoder also supports HEVC Main10; otherwise verify GPU generation.
+    out.hevc10 = codecs.av1 ||
+                 (out.nvenc && SupportsNvencHevc10(upper_gpu)) ||
+                 (out.vaapi && SupportsVaapiHevc10(upper_gpu));
+  }
+  return out;
 }
 
 nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
@@ -480,24 +600,29 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
   const std::string compositor = DetectCompositor();
   const bool pipewire_ok = PipeWireSocketPresent();
   const bool uinput_ok = (::access("/dev/uinput", R_OK | W_OK) == 0);
+  const bool libei_ok = LibeiSocketPresent();
   const bool udev_ok = UdevRulesPresent();
+  const bool wayland = (session_type == "wayland");
+  const bool render_exists = std::filesystem::exists(render_node);
+  const EncoderCapabilityFlags enc =
+      EvaluateEncoderCapabilities(codecs, gpu_name, render_exists);
 
-  std::string upper_gpu = gpu_name;
-  std::transform(upper_gpu.begin(), upper_gpu.end(), upper_gpu.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-  const bool has_nvidia = upper_gpu.find("NVIDIA") != std::string::npos;
-  const bool has_vaapi = std::filesystem::exists(render_node);
+  const std::string input_detail =
+      uinput_ok ? "/dev/uinput rw"
+                : (libei_ok ? "libei socket"
+                            : (wayland ? "/dev/uinput unavailable" : "XTest"));
+  const bool input_ready = uinput_ok || libei_ok || !wayland;
 
   nlohmann::json caps = nlohmann::json::array({
       {{"id", "hw-encoder"},
        {"label", "Hardware Video Encoder"},
        {"detail", codecs.summary.empty() ? "Probed local GPU encoders" : codecs.summary},
-       {"status", (codecs.avc || codecs.hevc || codecs.av1) ? "ok" : "warn"},
+       {"status", (enc.nvenc || enc.vaapi) ? "ok" : "warn"},
        {"category", "encoder"}},
       {{"id", "display-capture"},
-       {"label", session_type == "wayland" ? "Wayland ScreenCast Portal" : "X11 MIT-SHM Capture"},
+       {"label", wayland ? "Wayland ScreenCast Portal" : "X11 MIT-SHM Capture"},
        {"detail", compositor + " (" + render_node + ")"},
-       {"status", (pipewire_ok || session_type == "x11") ? "ok" : "warn"},
+       {"status", (pipewire_ok || !wayland) ? "ok" : "warn"},
        {"category", "display"}},
       {{"id", "audio-pipewire"},
        {"label", "PipeWire Virtual Audio"},
@@ -506,9 +631,9 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
        {"category", "audio"}},
       {{"id", "usb-udev"},
        {"label", "USB / Input Permissions"},
-       {"detail", std::string(udev_ok ? "99-pico-vr.rules installed" : "udev rules optional") +
-                      (uinput_ok ? " | /dev/uinput rw" : " | libei/portal input")},
-       {"status", (udev_ok || uinput_ok) ? "ok" : "warn"},
+       {"detail", std::string(udev_ok ? "99-pico-vr.rules installed" : "udev rules missing") +
+                      " | " + input_detail},
+       {"status", (udev_ok && input_ready) ? "ok" : "warn"},
        {"category", "usb"}},
   });
 
@@ -519,12 +644,12 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
       {"renderNode", render_node},
       {"encoders",
        {
-           {"nvenc", has_nvidia && (codecs.avc || codecs.hevc)},
-           {"vaapi", has_vaapi && (codecs.avc || codecs.hevc)},
-           {"vulkanVideo", false},
-           {"software", true},
-           {"av1", codecs.av1},
-           {"hevc10", codecs.hevc},
+           {"nvenc", enc.nvenc},
+           {"vaapi", enc.vaapi},
+           {"vulkanVideo", enc.vulkan_video},
+           {"software", enc.software},
+           {"av1", enc.av1},
+           {"hevc10", enc.hevc10},
        }},
       {"capabilities", std::move(caps)},
       {"daemonUnit", daemon_unit_},
@@ -532,44 +657,55 @@ nlohmann::json LinuxServiceSupervisor::ProbeLinuxDiagnostics() {
   };
 }
 
-LocalNetworkSnapshot LinuxServiceSupervisor::ProbeLocalNetwork() {
+LocalNetworkSnapshot LinuxServiceSupervisor::SelectBestLocalNetwork(
+    const std::vector<base::LocalInterfaceInfo>& interfaces) {
   LocalNetworkSnapshot snap;
-  ifaddrs* ifaddr = nullptr;
-  if (::getifaddrs(&ifaddr) != 0 || ifaddr == nullptr) {
-    snap.interface_or_ssid = "Local Network";
-    return snap;
+  std::vector<const base::LocalInterfaceInfo*> usable;
+  usable.reserve(interfaces.size());
+  for (const auto& iface : interfaces) {
+    if (IsFilteredLanIp(iface.ipv4)) {
+      continue;
+    }
+    usable.push_back(&iface);
   }
 
-  for (ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-    if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET) {
-      continue;
-    }
-    if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
-      continue;
-    }
-    std::array<char, INET_ADDRSTRLEN> ip_buf{};
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
-    if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf.data(), ip_buf.size()) == nullptr) {
-      continue;
-    }
-    const std::string ip(ip_buf.data());
-    if (ip.starts_with("127.")) continue;
+  // Prioritize default-route physical Ethernet, then wired private LAN, then Wi-Fi private LAN.
+  auto score = [](const base::LocalInterfaceInfo* iface) -> int {
+    int s = 0;
+    if (iface->is_default_route) s += 8;
+    if (!iface->is_wireless) s += 4;
+    if (IsPrivateLanIp(iface->ipv4)) s += 2;
+    return s;
+  };
+  std::stable_sort(usable.begin(), usable.end(),
+                   [&](const base::LocalInterfaceInfo* a, const base::LocalInterfaceInfo* b) {
+                     const int sa = score(a);
+                     const int sb = score(b);
+                     if (sa != sb) return sa > sb;
+                     return a->name < b->name;
+                   });
 
-    snap.ipv4_addresses.push_back(ip);
-    if (snap.interface_or_ssid.empty() && ifa->ifa_name != nullptr) {
-      snap.interface_or_ssid = ifa->ifa_name;
+  for (const auto* iface : usable) {
+    if (std::find(snap.ipv4_addresses.begin(), snap.ipv4_addresses.end(), iface->ipv4) ==
+        snap.ipv4_addresses.end()) {
+      snap.ipv4_addresses.push_back(iface->ipv4);
     }
-    if (!snap.wired &&
-        capture::SystemInfo::GetSystemNetType(ip) == capture::kNetTypeEthernet) {
+    if (snap.interface_or_ssid.empty() && !iface->name.empty()) {
+      snap.interface_or_ssid = iface->name;
+    }
+    if (!iface->is_wireless) {
       snap.wired = true;
     }
   }
-  ::freeifaddrs(ifaddr);
 
   if (snap.interface_or_ssid.empty()) {
     snap.interface_or_ssid = "Local Network";
   }
   return snap;
+}
+
+LocalNetworkSnapshot LinuxServiceSupervisor::ProbeLocalNetwork() {
+  return SelectBestLocalNetwork(base::GetLocalInterfaces(/*include_virtual=*/false));
 }
 
 bool LinuxServiceSupervisor::CheckSteamVrRunning() {

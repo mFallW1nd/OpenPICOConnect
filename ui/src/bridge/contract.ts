@@ -232,35 +232,47 @@ export interface PermissionStatePayload {
   serviceMicrophone: boolean;
 }
 
+/** Proto3 int64 fields serialize as JSON strings via MessageToJsonString or numbers via JSON emitters. */
+export type ProtoInt64 = number | string;
+
+/** Exact proto3 JSON shape of `ps_rpc.pico_connect.VideoStreamStatisticData` */
 export interface VideoStreamStat {
   description?: string;
-  width?: number | string;
-  height?: number | string;
-  frame_rate?: number | string;
-  bitrate_kbps?: number | string;
+  bitrate_kbps?: ProtoInt64;
+  frame_rate?: ProtoInt64;
+  total_delay?: ProtoInt64;
+  game_render_time_cost?: ProtoInt64;
+  encode_time_cost?: ProtoInt64;
+  decode_time_cost?: ProtoInt64;
+  transport_delay?: ProtoInt64;
+  width?: ProtoInt64;
+  height?: ProtoInt64;
+  video_codec_type?: string | number;
+  gpu_render_time_cost?: ProtoInt64;
 }
 
+/** Exact proto3 JSON shape of `ps_rpc.pico_connect.UpdateDesktopStreamingStatisticsEvent` */
 export interface DesktopStreamingStats {
-  content_type?: string;
-  gpu_device_type?: string;
-  bitrate_kbps?: number | string;
-  width?: number | string;
-  height?: number | string;
-  frame_rate?: number | string;
-  encode_latency_ms?: number;
-  network_latency_ms?: number;
-  decode_latency_ms?: number;
-  jitter_ms?: number;
-  packet_loss_pct?: number;
-  abr_active?: boolean;
+  bitrate_kbps?: ProtoInt64;
+  frame_rate?: ProtoInt64;
+  total_delay?: ProtoInt64;
+  game_render_time_cost?: ProtoInt64;
+  encode_time_cost?: ProtoInt64;
+  decode_time_cost?: ProtoInt64;
+  transport_delay?: ProtoInt64;
   video_stream_stats?: VideoStreamStat[];
+  content_type?: string | number;
+  gpu_device_type?: string;
 }
 
+/** Exact proto3 JSON shape of `ps_rpc.pico_connect.DesktopStreamingHmdEvent` */
 export interface DesktopStreamingHmdEvent {
-  usb_speed?: string;
-  wireless_frequency?: string;
-  wireless_speed?: string;
+  wireless_channel?: string;
   wireless_rssi?: string;
+  wireless_speed?: string;
+  wireless_frequency?: string;
+  usb_type?: string;
+  usb_speed?: string;
   display_names?: string[];
   display_id?: Array<string | number>;
 }

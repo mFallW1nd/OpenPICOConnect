@@ -1,9 +1,12 @@
 #include "openpico/capture/core_handler.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <future>
 #include <regex>
+#include <thread>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -34,6 +37,64 @@ spdlog::level::level_enum MapLogLevel(int32_t level) noexcept {
 }
 
 }  // namespace
+
+class CoreHandler::MaintenanceLoop {
+ public:
+  MaintenanceLoop(std::shared_ptr<CaptureSessionController> cap_ctrl,
+                  std::shared_ptr<InputProcessor> in_proc)
+      : cap_ctrl_(std::move(cap_ctrl)), in_proc_(std::move(in_proc)) {}
+
+  ~MaintenanceLoop() { Stop(); }
+
+  void Start(int64_t interval_ms) {
+    const int64_t tick_ms = interval_ms > 0 ? interval_ms : 50;
+    {
+      std::lock_guard<std::mutex> lock(wake_mutex_);
+      running_.store(true, std::memory_order_release);
+    }
+    thread_ = std::jthread([this, tick_ms](std::stop_token st) {
+      while (!st.stop_requested() && running_.load(std::memory_order_acquire)) {
+        {
+          std::unique_lock<std::mutex> lock(wake_mutex_);
+          wake_cv_.wait_for(lock, std::chrono::milliseconds(tick_ms), [this, &st]() {
+            return st.stop_requested() || !running_.load(std::memory_order_acquire);
+          });
+        }
+        if (st.stop_requested() || !running_.load(std::memory_order_acquire)) break;
+        const int64_t now_ms = base::TimestampMs();
+        if (cap_ctrl_ != nullptr) {
+          cap_ctrl_->FlushPendingRestarts(now_ms);
+        }
+        if (in_proc_ != nullptr) {
+          in_proc_->TickKeyHoldRepeat(now_ms);
+          in_proc_->TickCursorPoll(now_ms);
+          in_proc_->TickMouseLostCheck(now_ms);
+          in_proc_->TickOutgoingTimers(now_ms);
+        }
+      }
+    });
+  }
+
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> lock(wake_mutex_);
+      running_.store(false, std::memory_order_release);
+    }
+    wake_cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.request_stop();
+      thread_.join();
+    }
+  }
+
+ private:
+  std::shared_ptr<CaptureSessionController> cap_ctrl_;
+  std::shared_ptr<InputProcessor> in_proc_;
+  std::mutex wake_mutex_;
+  std::condition_variable wake_cv_;
+  std::atomic<bool> running_{false};
+  std::jthread thread_;
+};
 
 CoreHandler::CoreHandler() = default;
 
@@ -167,13 +228,26 @@ int32_t CoreHandler::Initialize() {
 
   // Wire injected or default Linux backends.
   CoreHandlerDependencies deps{};
+  const bool has_injected_deps = has_pending_deps_;
   if (has_pending_deps_) {
     deps = std::move(pending_deps_);
     has_pending_deps_ = false;
   }
   codec_probe_override_ = std::move(deps.codec_probe_override);
-  enable_background_clipboard_poll_ = deps.enable_background_clipboard_poll;
+  // Enable background OS clipboard polling automatically in production (non-injected) sessions.
+  enable_background_clipboard_poll_ =
+      has_injected_deps ? deps.enable_background_clipboard_poll : true;
+  enable_maintenance_timer_ = deps.enable_maintenance_timer;
+  maintenance_tick_interval_ms_ =
+      deps.maintenance_tick_interval_ms > 0 ? deps.maintenance_tick_interval_ms : 50;
   gpu_poll_interval_ms_ = deps.gpu_poll_interval_ms;
+
+  frames_submitted_.store(0, std::memory_order_relaxed);
+  frames_dropped_.store(0, std::memory_order_relaxed);
+  motion_events_logged_.store(0, std::memory_order_relaxed);
+  input_device_events_logged_.store(0, std::memory_order_relaxed);
+  controller_events_logged_.store(0, std::memory_order_relaxed);
+  xr_shell_events_logged_.store(0, std::memory_order_relaxed);
 
   service_bridge_ = deps.service_bridge != nullptr ? std::move(deps.service_bridge)
                                                    : CreateDefaultServiceBridge();
@@ -189,9 +263,25 @@ int32_t CoreHandler::Initialize() {
   auto gpu_backend = deps.gpu_monitor_backend != nullptr ? std::move(deps.gpu_monitor_backend)
                                                          : CreateBestGpuMonitorBackend();
 
+  const std::string_view cap_name =
+      capture_backend_ != nullptr ? capture_backend_->Name() : "none";
+  const std::string_view in_name = input_backend_ != nullptr ? input_backend_->Name() : "none";
+  const std::string_view vd_name = vd_backend != nullptr ? vd_backend->Name() : "none";
+  const std::string_view clip_name = clip_backend != nullptr ? clip_backend->Name() : "none";
+
   if (input_backend_ != nullptr) {
-    (void)input_backend_->Initialize();
+    const auto in_res = input_backend_->Initialize();
+    if (!in_res.ok()) {
+      OPENPICO_LOG_WARN("CoreHandler: input backend '{}' initialize failed (code={})", in_name,
+                        in_res.code());
+    }
   }
+
+  OPENPICO_LOG_INFO(
+      "CoreHandler: initialized (capture='{}', input='{}', virtual_display='{}', clipboard='{}', "
+      "clip_poll={}, maint_ms={})",
+      cap_name, in_name, vd_name, clip_name, enable_background_clipboard_poll_,
+      enable_maintenance_timer_ ? maintenance_tick_interval_ms_ : 0);
 
   center_queue_ = std::make_shared<base::TaskQueue>("Center", 1);
   background_worker_ = std::make_shared<base::TaskQueue>("BackgroundWorker", 1);
@@ -214,8 +304,18 @@ int32_t CoreHandler::Initialize() {
           proc = input_processor_;
         }
         if (bridge != nullptr) {
-          const std::string did_str = std::to_string(ExtractRawDisplayId(frame.object_id));
-          (void)bridge->SubmitVideoFrame(frame.timestamp_ms, did_str, frame.image);
+          if (bridge->SubmitCapturedFrame(frame)) {
+            frames_submitted_.fetch_add(1u, std::memory_order_relaxed);
+          } else {
+            const uint64_t drops = frames_dropped_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (drops <= 5u || (drops % 60u) == 0u) {
+              OPENPICO_LOG_WARN(
+                  "CoreHandler: SubmitCapturedFrame dropped frame #{} (object_id={} {}x{} "
+                  "submitted={})",
+                  drops, frame.object_id, frame.width, frame.height,
+                  frames_submitted_.load(std::memory_order_relaxed));
+            }
+          }
         }
         if (frame.cursor_style.has_value() && proc != nullptr) {
           proc->TickCursorPoll(frame.timestamp_ms, frame.cursor_style);
@@ -341,10 +441,42 @@ int32_t CoreHandler::Initialize() {
   service_bridge_->SetObserver(this);
 
   initialized_ = true;
+  if (virtual_display_manager_ != nullptr && input_processor_ != nullptr) {
+    const auto displays = virtual_display_manager_->GetAllDisplays();
+    std::vector<DisplayGeometry> geoms;
+    geoms.reserve(displays.size());
+    for (const auto& d : displays) {
+      double w = 1920.0;
+      double h = 1080.0;
+      double scale = 1.0;
+      if (d.current_resolution_index < d.supported_resolutions.size()) {
+        const auto& m = d.supported_resolutions[d.current_resolution_index];
+        if (m.width > 0.0 && m.height > 0.0) {
+          w = m.width;
+          h = m.height;
+          scale = m.scale > 0.0 ? m.scale : 1.0;
+        }
+      }
+      if (d.type != DisplayType::kVirtual && scale > 0.0) {
+        w /= scale;
+        h /= scale;
+      }
+      if (d.rotate_deg == 90u || d.rotate_deg == 270u) {
+        std::swap(w, h);
+      }
+      geoms.push_back(DisplayGeometry{d.id, d.coord_x, d.coord_y, w, h, d.primary});
+    }
+    input_processor_->SetDisplayGeometries(std::move(geoms));
+  }
+  if (enable_maintenance_timer_) {
+    maintenance_loop_ = std::make_shared<MaintenanceLoop>(capture_controller_, input_processor_);
+    maintenance_loop_->Start(maintenance_tick_interval_ms_);
+  }
   return 0;
 }
 
 int32_t CoreHandler::Finalize() {
+  std::shared_ptr<MaintenanceLoop> maint;
   std::shared_ptr<base::TaskQueue> center_q;
   std::shared_ptr<base::TaskQueue> bg_q;
   std::shared_ptr<ICaptureBackend> cap_backend;
@@ -368,6 +500,7 @@ int32_t CoreHandler::Finalize() {
     hmd_control_loaded_ = false;
     peer_disconnecting_ = false;
 
+    maint = std::move(maintenance_loop_);
     center_q = std::move(center_queue_);
     bg_q = std::move(background_worker_);
     cap_ctrl = std::move(capture_controller_);
@@ -382,6 +515,11 @@ int32_t CoreHandler::Finalize() {
   }
 
   // Strictly ordered teardown (zero destructor races / use-after-free):
+  // 0. Stop periodic maintenance timer before tearing down capture/input controllers.
+  if (maint != nullptr) {
+    maint->Stop();
+    maint.reset();
+  }
   // 1. Disconnect observer & stop producer threads first.
   if (bridge != nullptr) {
     bridge->SetObserver(nullptr);
@@ -608,6 +746,7 @@ void CoreHandler::RefreshCaptureObjectList() {
       }
     }
     vd->UpdatePhysicalDisplays(std::move(displays));
+    SyncInputDisplayGeometries();
   }
 }
 
@@ -647,6 +786,7 @@ void CoreHandler::AddVirtualDisplay(uint32_t fps, uint64_t internal_id) {
     if (id != kInvalidDisplayId && ctrl != nullptr) {
       ctrl->MarkDisplayAvailable(id, 2.0);
     }
+    SyncInputDisplayGeometries();
   }
 }
 
@@ -667,6 +807,7 @@ void CoreHandler::RemoveVirtualDisplay(uint64_t display_id) {
   }
   if (vd != nullptr) {
     (void)vd->RemoveVirtualDisplay(display_id);
+    SyncInputDisplayGeometries();
   }
 }
 
@@ -683,8 +824,11 @@ bool CoreHandler::SetResolutionForDisplay(uint64_t display_id, uint64_t res_inde
   }
   if (vd == nullptr) return false;
   const bool ok = vd->SetResolutionForDisplay(display_id, res_index);
-  if (ok && ctrl != nullptr) {
-    ctrl->NotifyResizeCooldown(display_id, base::TimestampMs());
+  if (ok) {
+    if (ctrl != nullptr) {
+      ctrl->NotifyResizeCooldown(display_id, base::TimestampMs());
+    }
+    SyncInputDisplayGeometries();
   }
   return ok;
 }
@@ -696,7 +840,9 @@ bool CoreHandler::SetOriginForDisplay(const DisplayOrigin* origins, uint64_t cou
     if (!initialized_) return false;
     vd = virtual_display_manager_;
   }
-  return vd != nullptr && vd->SetOriginForDisplay(origins, count);
+  const bool ok = vd != nullptr && vd->SetOriginForDisplay(origins, count);
+  if (ok) SyncInputDisplayGeometries();
+  return ok;
 }
 
 bool CoreHandler::ArrangeDisplaysHorizontally(DisplayOrigin* origins, uint64_t count) {
@@ -733,6 +879,7 @@ bool CoreHandler::StartCapture(uint64_t object_id, double width, double height, 
     cap_backend = capture_backend_;
     ctrl = capture_controller_;
   }
+  SyncInputDisplayGeometries();
   return ctrl != nullptr && ctrl->Start(object_id, width, height, fps, base::TimestampMs());
 }
 
@@ -1226,6 +1373,45 @@ void CoreHandler::ApplyHmdControlTransition(HmdControlTransition transition) {
   }
 }
 
+void CoreHandler::SyncInputDisplayGeometries() {
+  std::shared_ptr<VirtualDisplayManager> vd;
+  std::shared_ptr<InputProcessor> proc;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!initialized_) return;
+    vd = virtual_display_manager_;
+    proc = input_processor_;
+  }
+  if (vd == nullptr || proc == nullptr) return;
+  const auto displays = vd->GetAllDisplays();
+  if (displays.empty()) return;
+
+  std::vector<DisplayGeometry> geoms;
+  geoms.reserve(displays.size());
+  for (const auto& d : displays) {
+    double w = 1920.0;
+    double h = 1080.0;
+    double scale = 1.0;
+    if (d.current_resolution_index < d.supported_resolutions.size()) {
+      const auto& m = d.supported_resolutions[d.current_resolution_index];
+      if (m.width > 0.0 && m.height > 0.0) {
+        w = m.width;
+        h = m.height;
+        scale = m.scale > 0.0 ? m.scale : 1.0;
+      }
+    }
+    if (d.type != DisplayType::kVirtual && scale > 0.0) {
+      w /= scale;
+      h /= scale;
+    }
+    if (d.rotate_deg == 90u || d.rotate_deg == 270u) {
+      std::swap(w, h);
+    }
+    geoms.push_back(DisplayGeometry{d.id, d.coord_x, d.coord_y, w, h, d.primary});
+  }
+  proc->SetDisplayGeometries(std::move(geoms));
+}
+
 void CoreHandler::OnInputDeviceEvent(const common::InputDeviceEvent& event) {
   std::shared_ptr<IInputBackend> in_backend;
   std::shared_ptr<InputProcessor> proc;
@@ -1234,6 +1420,11 @@ void CoreHandler::OnInputDeviceEvent(const common::InputDeviceEvent& event) {
     if (!initialized_) return;
     in_backend = input_backend_;
     proc = input_processor_;
+  }
+  const uint64_t n = input_device_events_logged_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n <= 5u) {
+    OPENPICO_LOG_INFO("CoreHandler: input[InputDeviceEvent] #{} type={} keycode={} down={}", n,
+                      static_cast<int32_t>(event.DeviceTypeEnum()), event.keycode, event.IsDown());
   }
   if (proc != nullptr) proc->ProcessInputDeviceEvent(event, base::TimestampMs());
 }
@@ -1247,6 +1438,14 @@ void CoreHandler::OnMotionEvent(const MotionInputEvent& event) {
     in_backend = input_backend_;
     proc = input_processor_;
   }
+  const uint64_t n = motion_events_logged_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n <= 5u) {
+    OPENPICO_LOG_INFO(
+        "CoreHandler: input[MotionEvent] #{} display_id={} action={} subtype={} xy=({:.3f},{:.3f})"
+        " scroll={:.2f}",
+        n, event.display_id, event.action, event.subtype, event.x_ratio, event.y_ratio,
+        event.scroll_v);
+  }
   if (proc != nullptr) proc->ProcessMotionEvent(event, base::TimestampMs());
 }
 
@@ -1259,6 +1458,14 @@ void CoreHandler::OnControllerButtonEvent(const common::ControllerButton& event)
     in_backend = input_backend_;
     proc = input_processor_;
   }
+  const uint64_t n = controller_events_logged_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n <= 5u) {
+    OPENPICO_LOG_INFO(
+        "CoreHandler: input[ControllerButtonEvent] #{} side={} active={} state={:#x} "
+        "joy=({:.2f},{:.2f})",
+        n, static_cast<int32_t>(event.side_type), event.active, event.state, event.joystick_x,
+        event.joystick_y);
+  }
   if (proc != nullptr) proc->ProcessControllerButtonEvent(event, base::TimestampMs());
 }
 
@@ -1270,6 +1477,12 @@ void CoreHandler::OnXrShellInputEvent(const XrShellInputEvent& event) {
     if (!initialized_) return;
     in_backend = input_backend_;
     proc = input_processor_;
+  }
+  const uint64_t n = xr_shell_events_logged_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n <= 5u) {
+    OPENPICO_LOG_INFO(
+        "CoreHandler: input[XrShellInputEvent] #{} kind={} btn={} down={} in_region={}", n,
+        event.event_kind, event.button_code, event.down, event.in_display_region);
   }
   if (proc != nullptr) proc->ProcessXrShellInputEvent(event, base::TimestampMs());
 }

@@ -28,6 +28,37 @@ namespace {
 constexpr size_t kMaxControlLineBytes = 512U;
 constexpr auto kControlReadTimeout = std::chrono::milliseconds(1000);
 
+bool SafeUnlinkSocketIfStale(const std::string& path) {
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) {
+    return true;  // Does not exist
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    OPENPICO_LOG_ERROR("ControlShimServer refusing to unlink non-socket path '{}'", path);
+    return false;
+  }
+  if (::unlink(path.c_str()) != 0) {
+    OPENPICO_LOG_ERROR("ControlShimServer failed to unlink stale socket '{}'", path);
+    return false;
+  }
+  return true;
+}
+
+bool VerifyPeerSameUid(int fd) {
+  struct ucred cred {};
+  socklen_t len = sizeof(cred);
+  if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len != sizeof(cred)) {
+    OPENPICO_LOG_WARN("ControlShimServer failed to read SO_PEERCRED");
+    return false;
+  }
+  if (cred.uid != ::geteuid()) {
+    OPENPICO_LOG_WARN("ControlShimServer rejected peer uid={} (expected uid={})", cred.uid,
+                      ::geteuid());
+    return false;
+  }
+  return true;
+}
+
 std::vector<std::string> SplitWhitespace(std::string_view line) {
   std::vector<std::string> tokens;
   size_t i = 0U;
@@ -119,7 +150,10 @@ bool ControlShimServer::Start() {
     state_->task_queue->Start();
   }
 
-  ::unlink(state_->socket_path.c_str());
+  if (!SafeUnlinkSocketIfStale(state_->socket_path)) {
+    state_->running.store(false, std::memory_order_release);
+    return false;
+  }
 
   boost::system::error_code ec;
   const boost::asio::local::stream_protocol::endpoint ep(state_->socket_path);
@@ -183,7 +217,7 @@ void ControlShimServer::Stop() {
   }
 
   if (!state_->socket_path.empty()) {
-    ::unlink(state_->socket_path.c_str());
+    (void)SafeUnlinkSocketIfStale(state_->socket_path);
   }
 
   if (state_->owns_task_queue && state_->task_queue && !state_->task_queue->IsCurrentThread()) {
@@ -218,6 +252,11 @@ void ControlShimServer::StartAccept(const std::shared_ptr<SharedState>& state) {
 void ControlShimServer::HandleClientSocket(
     const std::shared_ptr<SharedState>& state,
     std::shared_ptr<boost::asio::local::stream_protocol::socket> socket) {
+  if (!VerifyPeerSameUid(socket->native_handle())) {
+    boost::system::error_code close_ec;
+    socket->close(close_ec);
+    return;
+  }
   auto buf = std::make_shared<boost::asio::streambuf>(kMaxControlLineBytes);
   auto timer = std::make_shared<boost::asio::steady_timer>(state->strand, kControlReadTimeout);
   auto done = std::make_shared<std::atomic<bool>>(false);

@@ -2,8 +2,8 @@
 
 **Open-source, clean-room Linux implementation of the PICO Connect host stack**, delivering byte-accurate wire interoperability with unmodified PICO VR headsets against the **`PICO Connect v20.6.7.8`** (macOS universal CN) protocol baseline.
 
-> **Project Status:** **Phases 1–4 & Phase 5 Software Conformance / E2E / Packaging 100% VERIFIED** (`14/14` modules, **`225` automated tests** [`207` C++ GTests across `Debug`/`Release`/`ASan+UBSan`/`TSan` + `18` Vitest UI tests], `0` `-Werror` warnings, `scripts/lint.sh` PASS) · **Physical HMD Soak:** `PENDING_PHYSICAL_HMD`
-> See live tracker: [docs/PROGRESS.md](docs/PROGRESS.md)
+> **Project Status:** **Phases 1–4 + RSI-1 Structural Hardening 100% COMPLETE** (`14/14` modules, **`281` automated tests** [`262` C++ GTests across `Debug`/`Release`/`ASan+UBSan`/`TSan` + `19` Vitest UI tests], `0 P0 / 0 P1` Core findings, `scripts/lint.sh` PASS) · **Live Real PICO 4 Ultra Interop Verified:** Wi-Fi Discovery + **4K@130fps NVENC (`7.69 ms` p50)** + PipeWire Bidirectional Audio + GNOME 49 Wayland Smart Type
+> See live tracker: [docs/PROGRESS.md](docs/PROGRESS.md) · RSI Postmortem & KPIs: [docs/RSI_LOG.md](docs/RSI_LOG.md)
 
 ---
 
@@ -38,9 +38,14 @@ cd ..
 
 ### 3. Run Hardware & Environment Self-Check (`openpico-cli doctor`)
 ```bash
+# Quick check (GPU probes, PipeWire, Wayland/Portal, udev, VPN route hijack, frames.sock):
 ./build/release/apps/cli/openpico-cli doctor
+
+# Deep live hardware encode -> forced-IDR -> ffmpeg 4-quadrant RGB pixel-decode check:
+./build/release/apps/cli/openpico-cli doctor --deep
+
 # Machine-readable JSON output (0 stderr bytes):
-./build/release/apps/cli/openpico-cli doctor --json
+./build/release/apps/cli/openpico-cli doctor --deep --json
 ```
 
 ### 4. Start the Streaming Daemon & Desktop UI
@@ -73,17 +78,20 @@ cmake --build build/pkg
 
 ### 7. Run Test Suites, Sanitizers & Static Lint Gates
 ```bash
-# Full C++ test suites across all 4 CMake presets (207 GTests incl. MockPICOHeadset E2E)
+# Unified local CI gate (--quick: lint + debug + UI; --full: lint + 4 C++ presets + UI + CPack)
+./scripts/ci.sh --quick
+./scripts/ci.sh --full
+
+# Or run individual gates directly (262 C++ GTests incl. 2-process ffmpeg E2E + 19 UI Vitest):
 for preset in debug release asan-ubsan tsan; do
   cmake --preset "$preset"
   cmake --build --preset "$preset"
   ctest --preset "$preset" --output-on-failure
 done
 
-# Frontend UI typecheck, lint, format, unit tests (18 Vitest) & production bundle
 (cd ui && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build)
 
-# Repository-wide hygiene, license & formatting gate
+# Repository-wide hygiene, license, stub, proto, shell & markdown link gate
 ./scripts/lint.sh
 ```
 
@@ -149,8 +157,9 @@ flowchart TB
 |---|---|
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 5-phase engineering roadmap, dependency DAG, exit gates, risk register, and **Reusable Upgrade Playbook** for newer DMGs (`v20.7.x+`) |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package & 14-module tracker, macOS -> Linux parity matrix, and verified test/gate ledger |
-| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | Google-grade coding standards, sanitizers (ASan/UBSan/TSan), OSS license compliance gate (§9), and lint enforcement |
-| [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Living troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-GPU/WAYLAND/AUDIO/USB-*`, `PIT-WIRE-01..11`, `PIT-IMPL-01..11`) |
+| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | Google-grade coding standards, sanitizers (ASan/UBSan/TSan), OSS license gate (§9), and 5 Permanent Structural Quality Gates (§10) |
+| [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Living troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-GPU/WAYLAND/AUDIO/USB-*`, `PIT-WIRE-01..11`, `PIT-IMPL-01..19`) |
+| [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem (`v0.1.0` -> `v0.1.1`), 5 permanent quality gates, and Recursive Self-Improvement (RSI) KPI ledger |
 
 ### Architecture Design & ADRs
 | Document | Scope |

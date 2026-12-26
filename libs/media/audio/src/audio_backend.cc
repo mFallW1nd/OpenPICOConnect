@@ -138,7 +138,7 @@ void NullTestAudioBackend::SetMicMute(bool muted) {
 }
 
 void NullTestAudioBackend::SetMicVolume(float volume_0_to_1) {
-  if (std::isnan(volume_0_to_1)) {
+  if (!std::isfinite(volume_0_to_1)) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);

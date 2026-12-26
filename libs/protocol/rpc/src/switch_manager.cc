@@ -368,13 +368,17 @@ void SwitchConnectionManager::ReplyWithResultEvent(const RpcReplyFn& reply,
   }
   ps_rpc::Result proto_res;
   common::cvt::ToProto(res, &proto_res);
-  auto ev = MakeEventMessage(proto_res);
-  if (!ev) {
+  // Upstream ProcessAllocateSwitchChannelReq (0x1000723fc) & ProcessReleaseSwitchChannelReq
+  // (0x100073130) reply with EventMessage { event_type: "", contents: Result.SerializeAsString() }.
+  std::string res_wire;
+  if (!proto_res.SerializeToString(&res_wire)) {
     reply(static_cast<int32_t>(RpcError::kParseRequestFailed), {});
     return;
   }
+  ps_rpc::EventMessage ev;
+  ev.set_contents(std::move(res_wire));
   std::string wire;
-  if (!ev->SerializeToString(&wire)) {
+  if (!ev.SerializeToString(&wire)) {
     reply(static_cast<int32_t>(RpcError::kParseRequestFailed), {});
     return;
   }
@@ -395,8 +399,16 @@ bool SwitchConnectionManager::HandleChannel0ServiceRequest(const std::string& pe
     if (req.switch_type() != state_->switch_type) {
       return false;
     }
-    const auto res = HandleRemoteAllocateSwitchChannel(peer_id, req);
+    PeerPreparedCallback prepared_cb;
+    std::optional<SwitchPeerChannelState> prepared_snapshot;
+    const auto res = HandleRemoteAllocateSwitchChannelInternal(peer_id, req, &prepared_cb,
+                                                               &prepared_snapshot);
+    // Reply on ch=0 BEFORE firing peer_prepared_callback so the peer finishes
+    // HandleResponseAllocateChannel prior to receiving ResetConnectPermissionEvent on ch=S.
     ReplyWithResultEvent(reply, res);
+    if (prepared_cb && prepared_snapshot) {
+      prepared_cb(*prepared_snapshot);
+    }
     return true;
   }
 
@@ -460,8 +472,10 @@ bool SwitchConnectionManager::HandleChannel0ServiceRequest(const std::string& pe
   return false;
 }
 
-common::Result SwitchConnectionManager::HandleRemoteAllocateSwitchChannel(
-    const std::string& peer_id, const ps_rpc::AllocateSwitchChannelEvent& req) {
+common::Result SwitchConnectionManager::HandleRemoteAllocateSwitchChannelInternal(
+    const std::string& peer_id, const ps_rpc::AllocateSwitchChannelEvent& req,
+    PeerPreparedCallback* out_prepared_cb,
+    std::optional<SwitchPeerChannelState>* out_prepared_snapshot) {
   if (req.switch_type() != state_->switch_type) {
     return common::errors::service::kInvalidSwitchType.ToResult();
   }
@@ -470,20 +484,20 @@ common::Result SwitchConnectionManager::HandleRemoteAllocateSwitchChannel(
     return common::errors::service::kInvalidChannelId.ToResult();
   }
 
-  PeerPreparedCallback prepared_cb;
-  std::optional<SwitchPeerChannelState> prepared_snapshot;
-  {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    auto it = state_->peers.find(peer_id);
-    if (it == state_->peers.end()) {
-      return common::errors::service::kConnectionNotExisted.ToResult();
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  auto it = state_->peers.find(peer_id);
+  if (it == state_->peers.end()) {
+    return common::errors::service::kConnectionNotExisted.ToResult();
+  }
+  it->second.remote_channel_id = static_cast<uint8_t>(req.channel_id());
+  it->second.remote_allocated = true;
+  if (it->second.local_allocated && !it->second.prepared_notified) {
+    it->second.prepared_notified = true;
+    if (out_prepared_cb != nullptr) {
+      *out_prepared_cb = state_->peer_prepared_callback;
     }
-    it->second.remote_channel_id = static_cast<uint8_t>(req.channel_id());
-    it->second.remote_allocated = true;
-    if (it->second.local_allocated && !it->second.prepared_notified) {
-      it->second.prepared_notified = true;
-      prepared_cb = state_->peer_prepared_callback;
-      prepared_snapshot = SwitchPeerChannelState{
+    if (out_prepared_snapshot != nullptr) {
+      *out_prepared_snapshot = SwitchPeerChannelState{
           .peer_id = it->second.peer_id,
           .local_channel_id = it->second.local_channel_id,
           .remote_channel_id = it->second.remote_channel_id,
@@ -492,10 +506,19 @@ common::Result SwitchConnectionManager::HandleRemoteAllocateSwitchChannel(
       };
     }
   }
+  return common::Result::Ok();
+}
+
+common::Result SwitchConnectionManager::HandleRemoteAllocateSwitchChannel(
+    const std::string& peer_id, const ps_rpc::AllocateSwitchChannelEvent& req) {
+  PeerPreparedCallback prepared_cb;
+  std::optional<SwitchPeerChannelState> prepared_snapshot;
+  const auto res = HandleRemoteAllocateSwitchChannelInternal(peer_id, req, &prepared_cb,
+                                                             &prepared_snapshot);
   if (prepared_cb && prepared_snapshot) {
     prepared_cb(*prepared_snapshot);
   }
-  return common::Result::Ok();
+  return res;
 }
 
 common::Result SwitchConnectionManager::HandleRemoteReleaseSwitchChannel(
@@ -674,8 +697,14 @@ common::Result SwitchConnectionManager::RegisterLocalClient(SwitchLocalClient cl
   std::shared_ptr<RpcEndpoint> replaced_rpc;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    auto& slot = IsPrimaryRole(client.role) ? state_->primary_client : state_->driver_client;
+    const bool is_primary = IsPrimaryRole(client.role);
+    auto& slot = is_primary ? state_->primary_client : state_->driver_client;
     if (slot.has_value() && slot->client_id != client.client_id) {
+      if (is_primary) {
+        // Upstream SwitchPicoConnectExternal::AddConnectClient (0x10007ed18):
+        // refuse a second live primary client without evicting or deafening the active one.
+        return common::errors::service::kClientExisted.ToResult();
+      }
       replaced_rpc = slot->rpc;
     }
     slot = client;

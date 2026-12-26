@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <unordered_set>
 #include <utility>
 
+#include "openpico/common/desktop_stream_params.h"
 #include "openpico/shell/ipc_channels.h"
 
 namespace openpico::shell {
@@ -186,6 +189,79 @@ bool IsNvGpuOnlyMachine(const std::vector<std::string>& gpus) {
   return saw_nvidia;
 }
 
+constexpr size_t kMaxRawReqLogChars = 512U;
+
+std::string TruncateForLog(const std::string& text) {
+  if (text.size() <= kMaxRawReqLogChars) {
+    return text;
+  }
+  return text.substr(0, kMaxRawReqLogChars) + "...";
+}
+
+int32_t NormalizeDisplayRefreshHz(uint32_t raw_refresh) {
+  return static_cast<int32_t>(common::NormalizeDisplayRefreshHz(raw_refresh));
+}
+
+int32_t NormalizeStreamFps(int32_t raw_fps) {
+  return static_cast<int32_t>(common::NormalizeDesktopFps(raw_fps));
+}
+
+uint32_t SafeDimToUint32(double v) {
+  if (!std::isfinite(v) || v <= 0.0) {
+    return 0U;
+  }
+  return static_cast<uint32_t>(std::llround(std::min(v, 1000000.0)));
+}
+
+int32_t SafeLogDim(double v) {
+  return static_cast<int32_t>(SafeDimToUint32(v));
+}
+
+struct DisplayGeometry {
+  double width = 0.0;
+  double height = 0.0;
+  int32_t rotate_deg = 0;
+  bool found = false;
+};
+
+DisplayGeometry LookupDisplayGeometry(const std::vector<CaptureObject>& displays,
+                                      uint64_t display_id) {
+  DisplayGeometry out{};
+  for (const auto& d : displays) {
+    if (d.id != display_id) {
+      continue;
+    }
+    out.found = true;
+    out.rotate_deg = static_cast<int32_t>(d.rotateDeg);
+    const size_t idx =
+        (d.currentResolutionIndex < capture::kMaxResolutionsPerDisplay &&
+         d.supportedResolutions[d.currentResolutionIndex].width > 0.0 &&
+         d.supportedResolutions[d.currentResolutionIndex].height > 0.0)
+            ? static_cast<size_t>(d.currentResolutionIndex)
+            : 0U;
+    if (d.supportedResolutions[idx].width > 0.0 &&
+        d.supportedResolutions[idx].height > 0.0) {
+      out.width = d.supportedResolutions[idx].width;
+      out.height = d.supportedResolutions[idx].height;
+    }
+    break;
+  }
+  return out;
+}
+
+struct ClampedResolution {
+  int32_t width = 1920;
+  int32_t height = 1080;
+};
+
+ClampedResolution ClampDesktopStreamResolution(double req_w, double req_h,
+                                               double phys_w, double phys_h) {
+  const auto res = common::ClampDesktopResolution(
+      SafeDimToUint32(req_w), SafeDimToUint32(req_h),
+      SafeDimToUint32(phys_w), SafeDimToUint32(phys_h));
+  return ClampedResolution{static_cast<int32_t>(res.width), static_cast<int32_t>(res.height)};
+}
+
 json FormatVirtualDisplayInfo(const CaptureObject& obj) {
   double width = 1920.0;
   double height = 1080.0;
@@ -208,7 +284,7 @@ json FormatVirtualDisplayInfo(const CaptureObject& obj) {
       {"name", name},
       {"width", static_cast<int32_t>(std::llround(width))},
       {"height", static_cast<int32_t>(std::llround(height))},
-      {"frameRate", static_cast<int32_t>(obj.refreshRate > 0 ? obj.refreshRate : 60)},
+      {"frameRate", NormalizeDisplayRefreshHz(obj.refreshRate)},
       {"positionX", static_cast<int32_t>(std::llround(obj.coordX))},
       {"positionY", static_cast<int32_t>(std::llround(obj.coordY))},
       {"isVirtual", obj.type == static_cast<int32_t>(capture::DisplayType::kVirtual)},
@@ -315,6 +391,64 @@ uint64_t ParseUint64Str(const std::string& s) {
   }
 }
 
+int32_t ParseConnectStateType(const json& obj, std::string_view key, int32_t fallback = 0) {
+  if (!obj.is_object()) {
+    return fallback;
+  }
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end()) {
+    return fallback;
+  }
+  if (it->is_string()) {
+    const std::string s = it->get<std::string>();
+    if (s == "kPICOConnectStateIdle") return 1;
+    if (s == "kPICOConnectStateConnecting") return 2;
+    if (s == "kPICOConnectStateConnected") return 3;
+    if (s == "kPICOConnectStateUndef") return 0;
+    try {
+      return std::stoi(s);
+    } catch (...) {
+      return fallback;
+    }
+  }
+  return JsonIntField(obj, key, fallback);
+}
+
+int32_t ParseListOperationType(const json& obj, std::string_view key, int32_t fallback = 1) {
+  if (!obj.is_object()) {
+    return fallback;
+  }
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end()) {
+    return fallback;
+  }
+  if (it->is_string()) {
+    const std::string s = it->get<std::string>();
+    if (s == "kListOperationAdd") return 1;
+    if (s == "kListOperationRemove") return 2;
+    if (s == "kListOperationUpdate") return 3;
+    if (s == "kListOperationUndef") return 0;
+    try {
+      return std::stoi(s);
+    } catch (...) {
+      return fallback;
+    }
+  }
+  return JsonIntField(obj, key, fallback);
+}
+
+std::string TrimAscii(std::string_view sv) {
+  size_t b = 0;
+  while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b])) != 0) {
+    ++b;
+  }
+  size_t e = sv.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1])) != 0) {
+    --e;
+  }
+  return std::string(sv.substr(b, e - b));
+}
+
 }  // namespace
 
 DesktopOrchestrator::DesktopOrchestrator(
@@ -383,13 +517,15 @@ json DesktopOrchestrator::FormatDisplayInfo(const CaptureObject& obj) {
     cur_h = resolutions[0]["height"].get<double>();
     cur_scale = resolutions[0]["scale"].get<double>();
   }
-  const int32_t fps = static_cast<int32_t>(obj.refreshRate > 0 ? obj.refreshRate : 60);
+  // Upstream PICO Connect sends `refresh_rate_khz` in Hz (matching obj.refreshRate directly);
+  // multiplying by 1000 causes HMDs to echo 90000 as `frame_rate` in StartDisplayStreamingRequest.
+  const int32_t fps = NormalizeDisplayRefreshHz(obj.refreshRate);
 
   return {
       {"display_id", std::to_string(obj.id)},
       {"display_type", DisplayTypeToProtoEnum(obj.type)},
       {"display_name", BoundedCString(obj.name, sizeof(obj.name))},
-      {"refresh_rate_khz", fps * 1000},
+      {"refresh_rate_khz", fps},
       {"main_display", obj.primaryDisplay},
       {"connected", !obj.dead},
       {"capturable", !obj.dead},
@@ -653,6 +789,11 @@ bool DesktopOrchestrator::IsWirelessConfirmPending() const {
   return pending_wireless_confirm_.has_value();
 }
 
+int32_t DesktopOrchestrator::VirtualKeyboardState() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return virtual_keyboard_state_;
+}
+
 json DesktopOrchestrator::CurrentSettings() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return settings_;
@@ -851,51 +992,83 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
 InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view channel,
                                                              const json& args_array) {
   if (channel == "linux:get-discovered-devices") {
-    json devices = json::array();
     std::lock_guard<std::mutex> lock(mutex_);
-    if (hmd_connected_ && !hmd_state_.device_id.empty()) {
-      const bool is_usb = (hmd_state_.connection_type == 3);
-      devices.push_back({
-          {"id", hmd_state_.device_id},
-          {"name", hmd_state_.device_name.empty() ? "PICO Headset" : hmd_state_.device_name},
-          {"model",
-           hmd_state_.device_platform.empty() ? "SPARROW" : hmd_state_.device_platform},
-          {"transport", is_usb ? "usb" : "wifi"},
-          {"address",
-           is_usb ? "USB" : (hmd_state_.peer_addr.empty() ? "LAN" : hmd_state_.peer_addr)},
-          {"appVersion",
-           hmd_state_.app_version_name.empty() ? config_.app_version
-                                               : hmd_state_.app_version_name},
-          {"paired", true},
-      });
-    }
-    return {true, devices, ""};
+    return {true, BuildDiscoveredDevicesJsonLocked(), ""};
   }
 
   if (channel == "linux:connect-device") {
     std::string device_id;
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_string()) {
-      device_id = args_array[0].get<std::string>();
+      device_id = TrimAscii(args_array[0].get<std::string>());
     }
     if (!device_id.empty()) {
-      const json cmd = {{"action", "connect_device"}, {"device_id", device_id}};
-      SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+      std::optional<PendingConnectRequest> matched_pending;
+      std::string addr;
+      std::string transport = "wifi";
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_wireless_confirm_.has_value() &&
+            pending_wireless_confirm_->device_id == device_id) {
+          matched_pending = pending_wireless_confirm_;
+          pending_wireless_confirm_.reset();
+        }
+        const auto it = discovered_devices_.find(device_id);
+        if (it != discovered_devices_.end()) {
+          addr = it->second.address;
+          transport = it->second.transport;
+        }
+      }
+      if (matched_pending.has_value()) {
+        if (ui_sink_) {
+          ui_sink_->EmitIpcEvent("wireless-connect-confirm", json::array({false}));
+        }
+        ApproveHmdConnection(*matched_pending);
+      } else {
+        spdlog::info("DesktopOrchestrator: linux:connect-device id={} transport={} addr={}",
+                     device_id, transport, addr);
+        const json cmd = {
+            {"command", "connect_device"},
+            {"action", "connect_device"},
+            {"device_id", device_id},
+            {"transport", transport},
+            {"address", addr},
+        };
+        SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
+      }
     }
     return {true, nullptr, ""};
   }
 
   if (channel == "linux:connect-manual-ip") {
-    std::string ip;
+    std::string raw_ip;
     if (args_array.is_array() && !args_array.empty() && args_array[0].is_string()) {
-      ip = args_array[0].get<std::string>();
+      raw_ip = TrimAscii(args_array[0].get<std::string>());
     }
-    if (!ip.empty()) {
+    if (!raw_ip.empty()) {
+      std::string host = raw_ip;
       int32_t port = 0;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         port = manual_detect_port_;
       }
-      const json cmd = {{"action", "connect_manual_ip"}, {"ip", ip}, {"port", port}};
+      const size_t colon = raw_ip.rfind(':');
+      if (colon != std::string::npos && raw_ip.find(':') == colon && colon + 1 < raw_ip.size()) {
+        try {
+          const int parsed_port = std::stoi(raw_ip.substr(colon + 1));
+          if (parsed_port > 0 && parsed_port <= 65535) {
+            host = TrimAscii(raw_ip.substr(0, colon));
+            port = parsed_port;
+          }
+        } catch (...) {
+        }
+      }
+      spdlog::info("DesktopOrchestrator: linux:connect-manual-ip ip={} port={}", host, port);
+      const json cmd = {
+          {"command", "connect_manual_ip"},
+          {"action", "connect_manual_ip"},
+          {"ip", host},
+          {"port", port},
+      };
       SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
     }
     return {true, nullptr, ""};
@@ -933,16 +1106,26 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
   }
 
   if (channel == "linux:add-virtual-display") {
+    double req_w = 0.0;
+    double req_h = 0.0;
     uint32_t fps = 60;
-    if (args_array.is_array() && args_array.size() >= 3 && args_array[2].is_number()) {
-      const int32_t parsed = static_cast<int32_t>(std::llround(args_array[2].get<double>()));
-      fps = static_cast<uint32_t>(std::clamp(parsed, 30, 120));
+    if (args_array.is_array()) {
+      if (args_array.size() >= 2 && args_array[0].is_number() && args_array[1].is_number()) {
+        req_w = args_array[0].get<double>();
+        req_h = args_array[1].get<double>();
+      }
+      if (args_array.size() >= 3 && args_array[2].is_number()) {
+        const int32_t parsed = static_cast<int32_t>(std::llround(args_array[2].get<double>()));
+        fps = static_cast<uint32_t>(std::clamp(parsed, 30, 120));
+      }
     }
     std::vector<CaptureObject> displays;
     if (core_adapter_) {
       displays = core_adapter_->GetCaptureObjectList();
+      std::unordered_set<uint64_t> prev_ids;
       size_t virtual_count = 0;
       for (const auto& d : displays) {
+        prev_ids.insert(d.id);
         if (!d.dead && d.type == static_cast<int32_t>(capture::DisplayType::kVirtual)) {
           ++virtual_count;
         }
@@ -956,6 +1139,29 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
         core_adapter_->AddVirtualDisplay(fps, internal_id);
         core_adapter_->RefreshCaptureObjectList();
         displays = core_adapter_->GetCaptureObjectList();
+        if (req_w > 0.0 && req_h > 0.0) {
+          for (const auto& d : displays) {
+            if (d.dead || d.type != static_cast<int32_t>(capture::DisplayType::kVirtual) ||
+                prev_ids.contains(d.id)) {
+              continue;
+            }
+            for (size_t idx = 0; idx < capture::kMaxResolutionsPerDisplay; ++idx) {
+              const auto& r = d.supportedResolutions[idx];
+              if (r.width <= 0.0 || r.height <= 0.0) {
+                break;
+              }
+              if (std::abs(r.width - req_w) < 1.0 && std::abs(r.height - req_h) < 1.0) {
+                if (idx != d.currentResolutionIndex) {
+                  (void)core_adapter_->SetResolutionForDisplay(d.id, static_cast<uint64_t>(idx));
+                  core_adapter_->RefreshCaptureObjectList();
+                  displays = core_adapter_->GetCaptureObjectList();
+                }
+                break;
+              }
+            }
+            break;
+          }
+        }
       }
     }
     {
@@ -1060,15 +1266,34 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
   }
 
   if (channel == "linux:get-diagnostics") {
+    RefreshCachedCodecSupport(/*force_refresh=*/true);
     json diag = service_supervisor_ ? service_supervisor_->ProbeLinuxDiagnostics() : json::object();
     if (core_adapter_) {
-      const auto report = core_adapter_->ProbeHardwareCodecs();
+      capture::CodecSupportReport report{};
+      std::string gpu_model;
+      bool av1 = false;
+      bool hevc10 = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        report = cached_codec_report_;
+        gpu_model = cached_gpu_model_;
+        av1 = cached_av1_supported_;
+        hevc10 = cached_hevc10_supported_;
+      }
+      const auto flags = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+          report, gpu_model, /*render_node_exists=*/true);
       if (!diag.contains("encoders") || !diag["encoders"].is_object()) {
         diag["encoders"] = json::object();
       }
       diag["encoders"]["software"] = true;
-      diag["encoders"]["av1"] = report.av1;
-      diag["encoders"]["hevc10"] = report.hevc;
+      diag["encoders"]["av1"] = av1;
+      diag["encoders"]["hevc10"] = hevc10;
+      if (report.summary.find("nvenc=") != std::string::npos) {
+        diag["encoders"]["nvenc"] = flags.nvenc;
+      }
+      if (report.summary.find("vaapi=") != std::string::npos) {
+        diag["encoders"]["vaapi"] = flags.vaapi;
+      }
     }
     return {true, diag, ""};
   }
@@ -1096,6 +1321,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     bool logged_in = false;
     bool guest_mode = true;
     bool perf_panel = false;
+    bool close_modal_eligible = false;
     bool hmd_connected = false;
     int32_t hmd_conn_type = 0;
     std::string hmd_name;
@@ -1106,6 +1332,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       logged_in = logged_in_;
       guest_mode = guest_mode_;
       perf_panel = perf_panel_enabled_;
+      close_modal_eligible = close_to_tray_prompt_eligible_;
       hmd_connected = hmd_connected_;
       hmd_conn_type = hmd_state_.connection_type;
       hmd_name = hmd_state_.device_name;
@@ -1117,7 +1344,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       svc = service_supervisor_->ProbeServiceStatus();
     }
     if (ui_sink_) {
-      ui_sink_->EmitIpcEvent("set-close-type-modal-state", json::array({false}));
+      ui_sink_->EmitIpcEvent("set-close-type-modal-state", json::array({close_modal_eligible}));
       ui_sink_->EmitIpcEvent("update-account-info", json::array({logged_in, nullptr, guest_mode}));
       ui_sink_->EmitIpcEvent("set-login-reminder-state", json::array({logged_in, guest_mode}));
       ui_sink_->EmitIpcEvent("set-service-state",
@@ -1171,6 +1398,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       guest_mode = guest_mode_;
     }
     if (ui_sink_) {
+      ui_sink_->EmitIpcEvent("set-close-type-modal-state", json::array({false}));
       ui_sink_->EmitIpcEvent("set-settings-state",
                              json::array({settings_copy, logged_in, guest_mode}));
     }
@@ -1311,6 +1539,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
   }
 
   if (channel == "start-hardware-detect") {
+    RefreshCachedCodecSupport(/*force_refresh=*/true);
     const json res = service_supervisor_
                          ? service_supervisor_->ProbeHardwareDetect()
                          : json{{"detectStatus", "error"}, {"detectItems", json::array()}};
@@ -1440,7 +1669,9 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       last_network_signature_.clear();
     }
     EmitNetworkInterfaceUpdate();
-    const json cmd = {{"action", "start_connecting"}, {"ready", true}};
+    const json cmd = {{"command", "start_connecting"},
+                      {"action", "start_connecting"},
+                      {"ready", true}};
     SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
     return;
   }
@@ -1545,6 +1776,8 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     json change_payload = json::object();
     bool privacy_changed = false;
     bool new_privacy = false;
+    bool autostart_changed = false;
+    bool new_autostart = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (args_array[0].is_object() && !args_array[0].empty()) {
@@ -1567,7 +1800,16 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
         change_payload["audio"] = SettingsStore::BuildAudioConfigWire(settings_);
       } else if (section == "general") {
         change_payload["connect"] = SettingsStore::BuildConnectConfigWire(settings_, guest_mode_);
+        if (key_path.size() == 1 &&
+            (key_path[0] == "loginItem" || key_path[0] == "launchOnStartup") &&
+            value.is_boolean()) {
+          autostart_changed = true;
+          new_autostart = value.get<bool>();
+        }
       }
+    }
+    if (autostart_changed) {
+      ApplyAutostartDesktopEntry(new_autostart);
     }
     if (!change_payload.empty()) {
       PushChangeConfig(change_payload);
@@ -1652,9 +1894,12 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
   if (channel == "update-login-item-settings") {
     const bool enabled = args_array.is_array() && !args_array.empty() &&
                          args_array[0].is_boolean() && args_array[0].get<bool>();
-    std::lock_guard<std::mutex> lock(mutex_);
-    settings_ = SettingsStore::ApplyMutation(settings_, "general", {"loginItem"}, enabled);
-    (void)settings_store_->SaveSettings(settings_);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      settings_ = SettingsStore::ApplyMutation(settings_, "general", {"loginItem"}, enabled);
+      (void)settings_store_->SaveSettings(settings_);
+    }
+    ApplyAutostartDesktopEntry(enabled);
     return;
   }
 
@@ -1670,7 +1915,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
           {"bitDepth", JsonIntField(settings_["game"], "bitDepth", 8)},
       };
     }
-    const json cmd = {{"action", "restart_steamvr"}};
+    const json cmd = {{"command", "restart_steamvr"}, {"action", "restart_steamvr"}};
     SendJsonEventThroughQueue("DynamicCommandEvent", {{"command", cmd.dump()}});
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("set-restart-button-state", json::array({true, snap}));
@@ -1881,9 +2126,25 @@ void DesktopOrchestrator::OnReceiveJsonEvent(std::string_view event_type,
       ui_sink_->EmitIpcEvent("update-desktop-streaming-statistics", json::array({req}));
     }
   } else if (event_type == "DesktopStreamingHmdEvent") {
+    const std::string usb_spd = JsonStringField(req, "usb_speed", "");
+    const std::string wifi_freq = JsonStringField(req, "wireless_frequency", "");
+    if (!usb_spd.empty() || !wifi_freq.empty()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!hmd_state_.device_id.empty()) {
+        auto it = discovered_devices_.find(hmd_state_.device_id);
+        if (it != discovered_devices_.end()) {
+          if (!usb_spd.empty()) it->second.usb_speed = usb_spd;
+          if (!wifi_freq.empty()) it->second.band = wifi_freq;
+        }
+      }
+    }
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("update-desktop-streaming-hmd-event", json::array({req}));
     }
+  } else if (event_type == "UpdateExternalDeviceListEvent") {
+    HandleUpdateExternalDeviceListEvent(req);
+  } else if (event_type == "UpdateDeviceStateEvent") {
+    HandleUpdateDeviceStateEvent(req);
   } else if (event_type == "DisconnectFromPeerDeviceRequest") {
     HandleDisconnectFromPeerRequest(req);
   } else if (event_type == "SetPrivacyModeRequest") {
@@ -1966,6 +2227,13 @@ void DesktopOrchestrator::OnReceiveJsonEvent(std::string_view event_type,
     HandleDynamicCommandEvent(req);
   } else if (event_type == "ManualDetectInfoEvent") {
     HandleManualDetectInfoEvent(req);
+  } else if (event_type == "ToggleVirtualKeyboardEvent") {
+    const int32_t vk_state = JsonIntField(req, "state", 0);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      virtual_keyboard_state_ = vk_state;
+    }
+    spdlog::info("DesktopOrchestrator: ToggleVirtualKeyboardEvent state={}", vk_state);
   } else if (event_type == "UsbFaultEvent" || event_type == "ServiceDiscoveryTrack") {
     spdlog::debug("DesktopOrchestrator: received {} payload={}", event_type, req.dump());
   }
@@ -2372,6 +2640,8 @@ void DesktopOrchestrator::HandleCloseDisplayRequest(const json& req) {
 }
 
 void DesktopOrchestrator::HandleStartDisplayStreamingRequest(const json& req) {
+  spdlog::info("DesktopOrchestrator: StartDisplayStreamingRequest raw={}",
+               TruncateForLog(req.dump()));
   const std::string request_id = JsonStringField(req, "request_id", "");
   json params_in = json::array();
   if (req.contains("streaming_params") && req["streaming_params"].is_array()) {
@@ -2387,6 +2657,25 @@ void DesktopOrchestrator::HandleStartDisplayStreamingRequest(const json& req) {
     });
   }
 
+  bool refreshed_displays = false;
+  auto lookup_display = [&](uint64_t display_id) -> DisplayGeometry {
+    DisplayGeometry geom{};
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      geom = LookupDisplayGeometry(cached_displays_, display_id);
+    }
+    if (!geom.found && !refreshed_displays && core_adapter_ && display_id != 0) {
+      refreshed_displays = true;
+      const auto displays = core_adapter_->GetCaptureObjectList();
+      if (!displays.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cached_displays_ = displays;
+        geom = LookupDisplayGeometry(cached_displays_, display_id);
+      }
+    }
+    return geom;
+  };
+
   json params_out = json::array();
   bool any_ok = false;
   for (const auto& p : params_in) {
@@ -2396,16 +2685,42 @@ void DesktopOrchestrator::HandleStartDisplayStreamingRequest(const json& req) {
     const uint64_t display_id = JsonUint64Field(p, "display_id", 0);
     const json& res_obj =
         (p.contains("resolution") && p["resolution"].is_object()) ? p["resolution"] : p;
-    const double width = JsonDoubleField(res_obj, "width", 1920.0);
-    const double height = JsonDoubleField(res_obj, "height", 1080.0);
-    const double scale = JsonDoubleField(res_obj, "scale", 1.0);
-    const int32_t fps = JsonIntField(p, "frame_rate", 60);
+    double req_w = JsonDoubleField(res_obj, "width", 0.0);
+    double req_h = JsonDoubleField(res_obj, "height", 0.0);
+    double scale = JsonDoubleField(res_obj, "scale", 1.0);
+    if (p.contains("capture_resolution") && p["capture_resolution"].is_object()) {
+      const double cap_res_w = JsonDoubleField(p["capture_resolution"], "width", 0.0);
+      const double cap_res_h = JsonDoubleField(p["capture_resolution"], "height", 0.0);
+      if (cap_res_w > 0.0 && cap_res_h > 0.0 &&
+          (req_w <= 0.0 || req_h <= 0.0 || cap_res_w < req_w || cap_res_h < req_h)) {
+        req_w = cap_res_w;
+        req_h = cap_res_h;
+        scale = JsonDoubleField(p["capture_resolution"], "scale", scale);
+      }
+    }
+    const DisplayGeometry geom = lookup_display(display_id);
+    const ClampedResolution clamped =
+        ClampDesktopStreamResolution(req_w, req_h, geom.width, geom.height);
+    const double cap_w = static_cast<double>(clamped.width);
+    const double cap_h = static_cast<double>(clamped.height);
+
+    const int32_t raw_fps = JsonIntField(p, "frame_rate", 60);
+    const int32_t cap_fps = NormalizeStreamFps(raw_fps);
     const int32_t bitrate = JsonIntField(p, "bitrate_kbps", 0);
-    const int32_t rot = JsonIntField(p, "rotation_clockwise_degree", 0);
+    const int32_t rot =
+        p.contains("rotation_clockwise_degree")
+            ? JsonIntField(p, "rotation_clockwise_degree", geom.rotate_deg)
+            : geom.rotate_deg;
+
+    spdlog::info(
+        "DesktopOrchestrator: StartDisplayStreamingRequest request_id={} display_id={} "
+        "req={}x{}@{} clamped={}x{}@{} phys={}x{}",
+        request_id, display_id, SafeLogDim(req_w), SafeLogDim(req_h), raw_fps, clamped.width,
+        clamped.height, cap_fps, SafeLogDim(geom.width), SafeLogDim(geom.height));
 
     bool ok = false;
     if (core_adapter_ && display_id != 0) {
-      ok = core_adapter_->StartCapture(display_id, width, height, fps);
+      ok = core_adapter_->StartCapture(display_id, cap_w, cap_h, cap_fps);
       if (ok) {
         GPUInfo gpu_info{};
         core_adapter_->StartGpuMonitor(&gpu_info);
@@ -2420,10 +2735,19 @@ void DesktopOrchestrator::HandleStartDisplayStreamingRequest(const json& req) {
       }
       streaming_active_ = true;
     }
+
+    spdlog::info(
+        "DesktopOrchestrator: StartDisplayStreamingResponse request_id={} display_id={} "
+        "req={}x{}@{} clamped={}x{}@{} phys={}x{} capture_ok={}",
+        request_id, display_id, SafeLogDim(req_w), SafeLogDim(req_h), raw_fps, clamped.width,
+        clamped.height, cap_fps, SafeLogDim(geom.width), SafeLogDim(geom.height), ok);
+
+    const json res_json = {{"width", cap_w}, {"height", cap_h}, {"scale", scale}};
     params_out.push_back({
         {"display_id", std::to_string(display_id)},
-        {"resolution", {{"width", width}, {"height", height}, {"scale", scale}}},
-        {"frame_rate", fps},
+        {"resolution", res_json},
+        {"capture_resolution", res_json},
+        {"frame_rate", cap_fps},
         {"bitrate_kbps", bitrate},
         {"reason", MakeProtoResult(ok)},
         {"rotation_clockwise_degree", rot},
@@ -2487,7 +2811,7 @@ void DesktopOrchestrator::HandleStopDisplayStreamingRequest(const json& req) {
 void DesktopOrchestrator::HandleAddVirtualDisplayRequest(const json& req) {
   VirtualDisplayRequestItem item{};
   item.request_id = JsonStringField(req, "request_id", "");
-  const int32_t fps = JsonIntField(req, "frame_rate", 60);
+  const int32_t fps = NormalizeStreamFps(JsonIntField(req, "frame_rate", 60));
   item.frame_rate = static_cast<uint32_t>(std::clamp(fps, 30, 120));
   item.nv_gpu_only = core_adapter_ ? IsNvGpuOnlyMachine(core_adapter_->GetGpus()) : false;
 
@@ -2503,6 +2827,8 @@ void DesktopOrchestrator::HandleAddVirtualDisplayRequest(const json& req) {
 }
 
 void DesktopOrchestrator::HandleChangeDisplayStreamingParamRequest(const json& req) {
+  spdlog::info("DesktopOrchestrator: ChangeDisplayStreamingParamRequest raw={}",
+               TruncateForLog(req.dump()));
   const std::string request_id = JsonStringField(req, "request_id", "");
   json params_in = json::array();
   if (req.contains("streaming_params") && req["streaming_params"].is_array()) {
@@ -2514,9 +2840,28 @@ void DesktopOrchestrator::HandleChangeDisplayStreamingParamRequest(const json& r
          {{"width", JsonDoubleField(req, "width", 1920.0)},
           {"height", JsonDoubleField(req, "height", 1080.0)},
           {"scale", 1.0}}},
-        {"frame_rate", JsonIntField(req, "frame_rate", 60)},
+        {"frame_rate", JsonIntField(req, "frame_rate", JsonIntField(req, "fps", 60))},
     });
   }
+
+  bool refreshed_displays = false;
+  auto lookup_display = [&](uint64_t display_id) -> DisplayGeometry {
+    DisplayGeometry geom{};
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      geom = LookupDisplayGeometry(cached_displays_, display_id);
+    }
+    if (!geom.found && !refreshed_displays && core_adapter_ && display_id != 0) {
+      refreshed_displays = true;
+      const auto displays = core_adapter_->GetCaptureObjectList();
+      if (!displays.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cached_displays_ = displays;
+        geom = LookupDisplayGeometry(cached_displays_, display_id);
+      }
+    }
+    return geom;
+  };
 
   json params_out = json::array();
   bool any_ok = false;
@@ -2527,20 +2872,60 @@ void DesktopOrchestrator::HandleChangeDisplayStreamingParamRequest(const json& r
     const uint64_t display_id = JsonUint64Field(p, "display_id", 0);
     const json& res_obj =
         (p.contains("resolution") && p["resolution"].is_object()) ? p["resolution"] : p;
-    const double width = JsonDoubleField(res_obj, "width", 1920.0);
-    const double height = JsonDoubleField(res_obj, "height", 1080.0);
-    const double scale = JsonDoubleField(res_obj, "scale", 1.0);
-    const int32_t fps = JsonIntField(p, "frame_rate", 60);
+    double req_w = JsonDoubleField(res_obj, "width", 0.0);
+    double req_h = JsonDoubleField(res_obj, "height", 0.0);
+    double scale = JsonDoubleField(res_obj, "scale", 1.0);
+    if (p.contains("capture_resolution") && p["capture_resolution"].is_object()) {
+      const double cap_res_w = JsonDoubleField(p["capture_resolution"], "width", 0.0);
+      const double cap_res_h = JsonDoubleField(p["capture_resolution"], "height", 0.0);
+      if (cap_res_w > 0.0 && cap_res_h > 0.0 &&
+          (req_w <= 0.0 || req_h <= 0.0 || cap_res_w < req_w || cap_res_h < req_h)) {
+        req_w = cap_res_w;
+        req_h = cap_res_h;
+        scale = JsonDoubleField(p["capture_resolution"], "scale", scale);
+      }
+    }
+    const DisplayGeometry geom = lookup_display(display_id);
+    const ClampedResolution clamped =
+        ClampDesktopStreamResolution(req_w, req_h, geom.width, geom.height);
+    const double cap_w = static_cast<double>(clamped.width);
+    const double cap_h = static_cast<double>(clamped.height);
+
+    const int32_t raw_fps = JsonIntField(p, "frame_rate", 60);
+    const int32_t cap_fps = NormalizeStreamFps(raw_fps);
+    const int32_t bitrate = JsonIntField(p, "bitrate_kbps", 0);
+    const int32_t rot =
+        p.contains("rotation_clockwise_degree")
+            ? JsonIntField(p, "rotation_clockwise_degree", geom.rotate_deg)
+            : geom.rotate_deg;
+
+    spdlog::info(
+        "DesktopOrchestrator: ChangeDisplayStreamingParamRequest request_id={} display_id={} "
+        "req={}x{}@{} clamped={}x{}@{} phys={}x{}",
+        request_id, display_id, SafeLogDim(req_w), SafeLogDim(req_h), raw_fps, clamped.width,
+        clamped.height, cap_fps, SafeLogDim(geom.width), SafeLogDim(geom.height));
+
     bool ok = false;
     if (core_adapter_ && display_id != 0) {
-      ok = core_adapter_->StartCapture(display_id, width, height, fps);
+      ok = core_adapter_->StartCapture(display_id, cap_w, cap_h, cap_fps);
     }
     any_ok = any_ok || ok;
+
+    spdlog::info(
+        "DesktopOrchestrator: ChangeDisplayStreamingParamResponse request_id={} display_id={} "
+        "req={}x{}@{} clamped={}x{}@{} phys={}x{} capture_ok={}",
+        request_id, display_id, SafeLogDim(req_w), SafeLogDim(req_h), raw_fps, clamped.width,
+        clamped.height, cap_fps, SafeLogDim(geom.width), SafeLogDim(geom.height), ok);
+
+    const json res_json = {{"width", cap_w}, {"height", cap_h}, {"scale", scale}};
     params_out.push_back({
         {"display_id", std::to_string(display_id)},
-        {"resolution", {{"width", width}, {"height", height}, {"scale", scale}}},
-        {"frame_rate", fps},
+        {"resolution", res_json},
+        {"capture_resolution", res_json},
+        {"frame_rate", cap_fps},
+        {"bitrate_kbps", bitrate},
         {"reason", MakeProtoResult(ok)},
+        {"rotation_clockwise_degree", rot},
     });
   }
   SendJsonEventThroughQueue("ChangeDisplayStreamingParamResponse",
@@ -2644,7 +3029,16 @@ void DesktopOrchestrator::HandleDeviceBatteryVolumesEvent(const json& req) {
       const int32_t pct = JsonIntField(
           dev, "battery_percent",
           JsonIntField(dev, "battery_volume", JsonIntField(dev, "percentage", 0)));
-      ui_sink_->EmitIpcEvent("update-battery-info", json::array({dev_type, side, pct}));
+      if (dev_type == "kDeviceTypeHead") {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!hmd_state_.device_id.empty()) {
+        auto it = discovered_devices_.find(hmd_state_.device_id);
+        if (it != discovered_devices_.end()) {
+          it->second.battery_pct = pct;
+        }
+      }
+    }
+    ui_sink_->EmitIpcEvent("update-battery-info", json::array({dev_type, side, pct}));
     }
     return;
   }
@@ -2655,6 +3049,15 @@ void DesktopOrchestrator::HandleDeviceBatteryVolumesEvent(const json& req) {
     const int32_t pct = JsonIntField(
         req, "battery_percent",
         JsonIntField(req, "battery_volume", JsonIntField(req, "percentage", 0)));
+    if (dev_type == "kDeviceTypeHead") {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!hmd_state_.device_id.empty()) {
+        auto it = discovered_devices_.find(hmd_state_.device_id);
+        if (it != discovered_devices_.end()) {
+          it->second.battery_pct = pct;
+        }
+      }
+    }
     ui_sink_->EmitIpcEvent("update-battery-info", json::array({dev_type, side, pct}));
   }
 }
@@ -2814,11 +3217,159 @@ void DesktopOrchestrator::HandleDynamicCommandEvent(const json& req) {
 }
 
 void DesktopOrchestrator::HandleManualDetectInfoEvent(const json& req) {
+  const std::string host = JsonStringField(req, "host", "");
   const int32_t port = JsonIntField(req, "port", 0);
   if (port > 0) {
     std::lock_guard<std::mutex> lock(mutex_);
     manual_detect_port_ = port;
   }
+  spdlog::info("DesktopOrchestrator: ManualDetectInfoEvent host={} port={}", host, port);
+}
+
+void DesktopOrchestrator::HandleUpdateExternalDeviceListEvent(const json& req) {
+  if (!req.contains("device_list") || !req["device_list"].is_array()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& item : req["device_list"]) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const json& dev =
+          (item.contains("device_info") && item["device_info"].is_object()) ? item["device_info"]
+                                                                            : item;
+      const std::string dev_id = JsonStringField(dev, "device_id", "");
+      if (dev_id.empty()) {
+        continue;
+      }
+      const int32_t op = ParseListOperationType(item, "operation_type", 1);
+      if (op == 2) {
+        discovered_devices_.erase(dev_id);
+        continue;
+      }
+      auto& entry = discovered_devices_[dev_id];
+      entry.id = dev_id;
+      const std::string dev_name = JsonStringField(dev, "device_name", "");
+      if (!dev_name.empty()) {
+        entry.name = dev_name;
+      } else if (entry.name.empty()) {
+        entry.name = "PICO Headset";
+      }
+      const std::string model = JsonStringField(dev, "device_os_type", "");
+      if (!model.empty()) {
+        entry.model = model;
+      } else if (entry.model.empty()) {
+        entry.model = "SPARROW";
+      }
+      const int32_t conn_type = ParseConnectionType(item, "connection_type", 0);
+      if (conn_type == 3) {
+        entry.transport = "usb";
+      } else if (conn_type != 0 || entry.transport.empty()) {
+        entry.transport = "wifi";
+      }
+      const std::string detail = JsonStringField(item, "connection_detail", "");
+      if (!detail.empty()) {
+        entry.address = detail;
+      } else if (entry.address.empty() || entry.address == "LAN" || entry.address == "USB") {
+        entry.address = (entry.transport == "usb") ? "USB" : "LAN";
+      }
+      if (item.contains("app_info") && item["app_info"].is_object()) {
+        const std::string ver = JsonStringField(item["app_info"], "app_version_name", "");
+        if (!ver.empty()) {
+          entry.app_version = ver;
+        }
+      }
+      if (entry.app_version.empty()) {
+        entry.app_version = config_.app_version;
+      }
+      const int32_t state = ParseConnectStateType(item, "state_type", entry.state_type);
+      entry.state_type = state;
+      entry.paired = (state == 3) || JsonBoolField(item, "access_permission", entry.paired);
+    }
+  }
+  EmitDiscoveredDevicesUpdate();
+}
+
+void DesktopOrchestrator::HandleUpdateDeviceStateEvent(const json& req) {
+  const json& hmd_dev =
+      (req.contains("hmd_device_info") && req["hmd_device_info"].is_object())
+          ? req["hmd_device_info"]
+          : json::object();
+  const std::string dev_id = JsonStringField(hmd_dev, "device_id", "");
+  const std::string dev_name = JsonStringField(hmd_dev, "device_name", "");
+  const std::string dev_os = JsonStringField(hmd_dev, "device_os_type", "");
+  const std::string dev_ver = JsonStringField(hmd_dev, "device_version", "");
+  const int32_t conn_type = ParseConnectionType(req, "connection_type", 0);
+  const int32_t state = ParseConnectStateType(req, "state_type", 0);
+
+  bool emit_connected = false;
+  bool emit_disconnected = false;
+  bool ft_enabled = false;
+  bool dpvr_enabled = false;
+  std::string ui_dev_name;
+  int32_t ui_conn_type = conn_type;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!dev_id.empty()) {
+      auto& entry = discovered_devices_[dev_id];
+      entry.id = dev_id;
+      if (!dev_name.empty()) {
+        entry.name = dev_name;
+      } else if (entry.name.empty()) {
+        entry.name = "PICO Headset";
+      }
+      if (!dev_os.empty()) {
+        entry.model = dev_os;
+      } else if (entry.model.empty()) {
+        entry.model = "SPARROW";
+      }
+      if (conn_type == 3) {
+        entry.transport = "usb";
+        entry.address = "USB";
+      } else if (conn_type != 0) {
+        entry.transport = "wifi";
+        if (entry.address.empty() || entry.address == "USB") {
+          entry.address = "LAN";
+        }
+      }
+      if (entry.app_version.empty()) {
+        entry.app_version = config_.app_version;
+      }
+      entry.state_type = state;
+      entry.paired = (state == 3);
+    }
+
+    if (state == 3 && !hmd_connected_) {
+      hmd_connected_ = true;
+      hmd_state_.connection_type = (conn_type != 0) ? conn_type : 2;
+      if (!dev_id.empty()) hmd_state_.device_id = dev_id;
+      hmd_state_.device_name = dev_name.empty() ? "PICO Headset" : dev_name;
+      if (!dev_os.empty()) hmd_state_.device_platform = dev_os;
+      if (!dev_ver.empty()) hmd_state_.device_version = dev_ver;
+      ft_enabled = ComputeFaceTrackingEnabledLocked();
+      dpvr_enabled = (hmd_state_.connection_type == 4);
+      ui_dev_name = hmd_state_.device_name;
+      ui_conn_type = hmd_state_.connection_type;
+      emit_connected = true;
+    } else if (state == 1 && hmd_connected_ &&
+               (dev_id.empty() || hmd_state_.device_id.empty() ||
+                dev_id == hmd_state_.device_id)) {
+      emit_disconnected = true;
+    }
+  }
+
+  if (emit_connected && ui_sink_) {
+    ui_sink_->EmitIpcEvent("hmd-connect", json::array({ui_conn_type, ui_dev_name}));
+    ui_sink_->EmitIpcEvent("enable-ft-settings", json::array({ft_enabled}));
+    ui_sink_->EmitIpcEvent("set-dpvr-settings-enabled", json::array({dpvr_enabled}));
+    ui_sink_->EmitIpcEvent("set-device-name-state", json::array({ui_dev_name}));
+    ui_sink_->OnTrayStateChanged(true, ui_conn_type == 3, ui_dev_name);
+  } else if (emit_disconnected) {
+    RunDisconnectCleanup();
+  }
+  EmitDiscoveredDevicesUpdate();
 }
 
 void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req) {
@@ -2840,6 +3391,21 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
     hmd_state_.peer_addr = req.peer_addr;
     hmd_state_.raw_hmd_device_info_json = req.raw_request_json;
 
+    if (!req.device_id.empty()) {
+      auto& entry = discovered_devices_[req.device_id];
+      entry.id = req.device_id;
+      entry.name = req.device_name.empty() ? "PICO Headset" : req.device_name;
+      entry.model = req.device_platform.empty() ? "SPARROW" : req.device_platform;
+      entry.transport = (req.connection_type == 3) ? "usb" : "wifi";
+      entry.address = (req.connection_type == 3)
+                          ? "USB"
+                          : (req.peer_addr.empty() ? "LAN" : req.peer_addr);
+      entry.app_version =
+          req.app_version_name.empty() ? config_.app_version : req.app_version_name;
+      entry.paired = true;
+      entry.state_type = 3;
+    }
+
     ft_enabled = ComputeFaceTrackingEnabledLocked();
     dpvr_enabled = (req.connection_type == 4);
     json game_cfg = SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_);
@@ -2859,6 +3425,7 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
     ui_sink_->OnTrayStateChanged(true, req.connection_type == 3, req.device_name);
   }
   PushChangeConfig(change_payload);
+  EmitDiscoveredDevicesUpdate();
 }
 
 void DesktopOrchestrator::ReplyConnectToExternalDevice(const PendingConnectRequest& req,
@@ -2909,9 +3476,17 @@ void DesktopOrchestrator::RunDisconnectCleanup() {
   RestoreDisplaysAfterSession();
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!hmd_state_.device_id.empty()) {
+      auto it = discovered_devices_.find(hmd_state_.device_id);
+      if (it != discovered_devices_.end()) {
+        it->second.paired = false;
+        it->second.state_type = 1;
+      }
+    }
     hmd_connected_ = false;
     streaming_active_ = false;
     steamvr_streaming_ = false;
+    virtual_keyboard_state_ = 0;
     hmd_state_ = HmdDeviceState{};
     active_capture_ids_.clear();
     pending_wireless_confirm_.reset();
@@ -2923,6 +3498,7 @@ void DesktopOrchestrator::RunDisconnectCleanup() {
     ui_sink_->EmitIpcEvent("hmd-disconnect", json::array());
     ui_sink_->OnTrayStateChanged(false, false, "");
   }
+  EmitDiscoveredDevicesUpdate();
 }
 
 void DesktopOrchestrator::RestoreDisplaysAfterSession() {
@@ -2959,17 +3535,20 @@ void DesktopOrchestrator::PushConnectVerificationConfig() {
 }
 
 void DesktopOrchestrator::EmitSettingsAndCodecState() {
+  RefreshCachedCodecSupport(/*force_refresh=*/false);
   json settings_copy;
   bool logged_in = false;
   bool guest_mode = true;
+  bool av1 = false;
+  bool hevc10 = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     settings_copy = settings_;
     logged_in = logged_in_;
     guest_mode = guest_mode_;
+    av1 = cached_av1_supported_;
+    hevc10 = cached_hevc10_supported_;
   }
-  const bool av1 = ComputeAv1OptionEnabledLocked();
-  const bool hevc10 = ComputeHevc10OptionEnabledLocked();
   if (ui_sink_) {
     ui_sink_->EmitIpcEvent("set-av1-option-state", json::array({av1}));
     ui_sink_->EmitIpcEvent("set-hevc-main10-option-state", json::array({hevc10}));
@@ -3027,6 +3606,141 @@ void DesktopOrchestrator::EmitVirtualDisplaysUpdate() {
   ui_sink_->EmitLinuxEvent("displays-updated", arr);
 }
 
+json DesktopOrchestrator::BuildDiscoveredDevicesJsonLocked() const {
+  json devices = json::array();
+  bool saw_connected = false;
+  for (const auto& [id, entry] : discovered_devices_) {
+    if (hmd_connected_ && id == hmd_state_.device_id) {
+      saw_connected = true;
+    }
+    json item = {
+        {"id", entry.id},
+        {"name", entry.name.empty() ? "PICO Headset" : entry.name},
+        {"model", entry.model.empty() ? "SPARROW" : entry.model},
+        {"transport", entry.transport.empty() ? "wifi" : entry.transport},
+        {"address", entry.address.empty() ? "LAN" : entry.address},
+        {"appVersion", entry.app_version.empty() ? config_.app_version : entry.app_version},
+        {"paired", entry.paired || (hmd_connected_ && id == hmd_state_.device_id)},
+    };
+    if (!entry.usb_speed.empty()) {
+      item["usbSpeed"] = entry.usb_speed;
+    }
+    if (!entry.band.empty()) {
+      item["band"] = entry.band;
+    }
+    if (entry.battery_pct.has_value()) {
+      item["batteryPct"] = *entry.battery_pct;
+    }
+    devices.push_back(std::move(item));
+  }
+  if (hmd_connected_ && !hmd_state_.device_id.empty() && !saw_connected) {
+    const bool is_usb = (hmd_state_.connection_type == 3);
+    devices.push_back({
+        {"id", hmd_state_.device_id},
+        {"name", hmd_state_.device_name.empty() ? "PICO Headset" : hmd_state_.device_name},
+        {"model", hmd_state_.device_platform.empty() ? "SPARROW" : hmd_state_.device_platform},
+        {"transport", is_usb ? "usb" : "wifi"},
+        {"address",
+         is_usb ? "USB" : (hmd_state_.peer_addr.empty() ? "LAN" : hmd_state_.peer_addr)},
+        {"appVersion",
+         hmd_state_.app_version_name.empty() ? config_.app_version
+                                             : hmd_state_.app_version_name},
+        {"paired", true},
+    });
+  }
+  return devices;
+}
+
+void DesktopOrchestrator::EmitDiscoveredDevicesUpdate() {
+  if (!ui_sink_) {
+    return;
+  }
+  json devices;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    devices = BuildDiscoveredDevicesJsonLocked();
+  }
+  ui_sink_->EmitLinuxEvent("devices-updated", devices);
+}
+
+void DesktopOrchestrator::RefreshCachedCodecSupport(bool force_refresh) {
+  std::string gpu_model;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (codec_probe_cached_ && !force_refresh) {
+      return;
+    }
+    gpu_model = cached_gpu_model_;
+  }
+  capture::CodecSupportReport report{};
+  if (core_adapter_) {
+    report = core_adapter_->ProbeHardwareCodecs();
+  }
+  const auto enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+      report, gpu_model, /*render_node_exists=*/true);
+  std::lock_guard<std::mutex> lock(mutex_);
+  cached_codec_report_ = std::move(report);
+  cached_av1_supported_ = enc.av1;
+  cached_hevc10_supported_ = enc.hevc10;
+  codec_probe_cached_ = true;
+}
+
+std::filesystem::path DesktopOrchestrator::ResolveAutostartDesktopPath() const {
+  if (!config_.autostart_dir.empty()) {
+    return config_.autostart_dir / "openpico-connect.desktop";
+  }
+  const auto default_cfg = SettingsStore::DefaultConfigDir();
+  if (!config_.config_dir.empty() && config_.config_dir != default_cfg &&
+      config_.config_dir.has_parent_path()) {
+    return config_.config_dir.parent_path() / "autostart" / "openpico-connect.desktop";
+  }
+  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && *xdg != '\0') {
+    return std::filesystem::path(xdg) / "autostart" / "openpico-connect.desktop";
+  }
+  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+    return std::filesystem::path(home) / ".config" / "autostart" / "openpico-connect.desktop";
+  }
+  return config_.config_dir / "autostart" / "openpico-connect.desktop";
+}
+
+void DesktopOrchestrator::ApplyAutostartDesktopEntry(bool enabled) const {
+  const std::filesystem::path desktop_path = ResolveAutostartDesktopPath();
+  std::error_code ec;
+  if (!enabled) {
+    const bool removed = std::filesystem::remove(desktop_path, ec);
+    if (ec) {
+      spdlog::warn("DesktopOrchestrator: failed to remove autostart '{}': {}",
+                   desktop_path.string(), ec.message());
+    } else if (removed) {
+      spdlog::info("DesktopOrchestrator: removed autostart entry '{}'", desktop_path.string());
+    }
+    return;
+  }
+
+  std::string exec_bin = config_.executable_path.empty() ? "/usr/bin/openpico-connect"
+                                                         : config_.executable_path.string();
+  if (exec_bin.find(' ') != std::string::npos) {
+    exec_bin = "\"" + exec_bin + "\"";
+  }
+  const std::string content =
+      "[Desktop Entry]\n"
+      "Type=Application\n"
+      "Version=1.0\n"
+      "Name=OpenPICOConnect\n"
+      "Comment=Open-source Linux desktop and VR streaming client for PICO headsets\n"
+      "Exec=" + exec_bin + " --open-as-hidden\n"
+      "Icon=openpico-connect\n"
+      "Terminal=false\n"
+      "Categories=Utility;Network;\n"
+      "X-GNOME-Autostart-enabled=true\n";
+  if (SettingsStore::WriteFileAtomic(desktop_path, content)) {
+    spdlog::info("DesktopOrchestrator: wrote autostart entry '{}'", desktop_path.string());
+  } else {
+    spdlog::warn("DesktopOrchestrator: failed to write autostart entry '{}'",
+                 desktop_path.string());
+  }
+}
+
 json DesktopOrchestrator::BuildExternalDeviceInfo() const {
   const std::string host = service_supervisor_ ? service_supervisor_->GetHostname() : "linux-host";
   std::string client_id;
@@ -3043,17 +3757,11 @@ json DesktopOrchestrator::BuildExternalDeviceInfo() const {
 }
 
 bool DesktopOrchestrator::ComputeAv1OptionEnabledLocked() const {
-  if (!core_adapter_) {
-    return false;
-  }
-  return core_adapter_->CheckCodecSupport(capture::CodecType::kAv1);
+  return cached_av1_supported_;
 }
 
 bool DesktopOrchestrator::ComputeHevc10OptionEnabledLocked() const {
-  if (!core_adapter_) {
-    return false;
-  }
-  return core_adapter_->ProbeHardwareCodecs().hevc;
+  return cached_hevc10_supported_;
 }
 
 bool DesktopOrchestrator::ComputeFaceTrackingEnabledLocked() const {

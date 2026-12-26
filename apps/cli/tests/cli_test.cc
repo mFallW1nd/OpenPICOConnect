@@ -1,3 +1,6 @@
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -10,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -18,10 +22,13 @@
 #include "openpico/base/local_stream_transport.h"
 #include "openpico/base/task_queue.h"
 #include "openpico/base/transport.h"
+#include "openpico/base/unique_handle.h"
 #include "openpico/cli/arg_parser.h"
 #include "openpico/cli/cli_app.h"
+#include "openpico/cli/control_shim_client.h"
 #include "openpico/cli/doctor.h"
 #include "openpico/cli/ipc_commands.h"
+#include "openpico/common/error_codes.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 #include "openpico/protocol/rpc_endpoint.h"
 #include "openpico/protocol/rpc_framing.h"
@@ -93,6 +100,10 @@ class MockLocalDaemonServer final
     std::filesystem::remove(socket_path_, ec);
   }
 
+  void SetRejectWithClientExisted(bool reject) noexcept {
+    reject_client_existed_.store(reject, std::memory_order_release);
+  }
+
   void OnSessionAccepted(std::shared_ptr<base::ITransportSession> session) override {
     auto rpc = std::make_shared<protocol::RpcEndpoint>(task_queue_, session,
                                                        base::kChannelControlRpc);
@@ -106,11 +117,22 @@ class MockLocalDaemonServer final
           ps_rpc::ConnectToServiceReq req;
           (void)req.ParseFromArray(body.data(), static_cast<int>(body.size()));
 
+          bool reject_busy = false;
+          if (auto locked = weak_self.lock()) {
+            reject_busy = locked->reject_client_existed_.load(std::memory_order_acquire);
+          }
+
           ps_rpc::ConnectToServiceResp resp;
-          resp.mutable_result()->set_result_code(0);
-          resp.mutable_result()->set_description("Success");
-          resp.set_service_id("xre_mock0001");
-          resp.set_service_version("2.5.6.7");
+          if (reject_busy) {
+            resp.mutable_result()->set_result_code(
+                static_cast<int32_t>(common::errors::service::kClientExisted.Packed()));
+            resp.mutable_result()->set_description("Client Existed");
+          } else {
+            resp.mutable_result()->set_result_code(0);
+            resp.mutable_result()->set_description("Success");
+            resp.set_service_id("xre_mock0001");
+            resp.set_service_version("2.5.6.7");
+          }
 
           std::string serialized;
           resp.SerializeToString(&serialized);
@@ -119,13 +141,15 @@ class MockLocalDaemonServer final
           reply(0, std::move(out));
 
           // Push ManualDetectInfoEvent after connect (matching upstream ps_server).
-          if (auto locked_rpc = weak_rpc.lock()) {
-            ps_rpc::pico_connect::ManualDetectInfoEvent manual;
-            manual.set_host("127.0.0.1");
-            manual.set_port(49152U);
-            if (const auto ev = protocol::MakeEventMessage(manual); ev.has_value()) {
-              (void)locked_rpc->SendNotify(
-                  protocol::streaming_client_cmd::kProcessNotifyEvent, *ev);
+          if (!reject_busy) {
+            if (auto locked_rpc = weak_rpc.lock()) {
+              ps_rpc::pico_connect::ManualDetectInfoEvent manual;
+              manual.set_host("127.0.0.1");
+              manual.set_port(49152U);
+              if (const auto ev = protocol::MakeEventMessage(manual); ev.has_value()) {
+                (void)locked_rpc->SendNotify(
+                    protocol::streaming_client_cmd::kProcessNotifyEvent, *ev);
+              }
             }
           }
         });
@@ -185,10 +209,78 @@ class MockLocalDaemonServer final
   std::string socket_path_;
   std::shared_ptr<base::TaskQueue> task_queue_;
   std::shared_ptr<base::TransportServerLocalStream> server_;
+  std::atomic<bool> reject_client_existed_{false};
   mutable std::mutex mutex_;
   std::vector<std::shared_ptr<base::ITransportSession>> sessions_;
   std::vector<std::shared_ptr<protocol::RpcEndpoint>> rpcs_;
   std::vector<RecordedEvent> events_;
+};
+
+class MockControlShimSocket final {
+ public:
+  MockControlShimSocket(std::string path, std::string reply_json)
+      : path_(std::move(path)), reply_line_(std::move(reply_json) + "\n") {}
+
+  ~MockControlShimSocket() { Stop(); }
+
+  bool Start() {
+    ::unlink(path_.c_str());
+    listen_fd_.Reset(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (!listen_fd_.Valid()) {
+      return false;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path_.size() >= sizeof(addr.sun_path)) {
+      return false;
+    }
+    std::memcpy(addr.sun_path, path_.data(), path_.size());
+    if (::bind(listen_fd_.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd_.Get(), 8) != 0) {
+      listen_fd_.Reset();
+      return false;
+    }
+    running_.store(true, std::memory_order_release);
+    worker_ = std::thread([this]() { ServeLoop(); });
+    return true;
+  }
+
+  void Stop() {
+    running_.store(false, std::memory_order_release);
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    listen_fd_.Reset();
+    ::unlink(path_.c_str());
+  }
+
+ private:
+  void ServeLoop() {
+    while (running_.load(std::memory_order_acquire)) {
+      pollfd pfd{};
+      pfd.fd = listen_fd_.Get();
+      pfd.events = POLLIN;
+      const int rc = ::poll(&pfd, 1, 20);
+      if (rc <= 0 || (pfd.revents & POLLIN) == 0) {
+        continue;
+      }
+      base::UniqueFd cli(::accept4(listen_fd_.Get(), nullptr, nullptr, SOCK_CLOEXEC));
+      if (!cli.Valid()) {
+        continue;
+      }
+      char req_buf[128] = {};
+      const ssize_t n = ::recv(cli.Get(), req_buf, sizeof(req_buf) - 1U, 0);
+      if (n > 0 && std::string_view(req_buf, static_cast<size_t>(n)).starts_with("status")) {
+        (void)::send(cli.Get(), reply_line_.data(), reply_line_.size(), MSG_NOSIGNAL);
+      }
+    }
+  }
+
+  std::string path_;
+  std::string reply_line_;
+  base::UniqueFd listen_fd_;
+  std::atomic<bool> running_{false};
+  std::thread worker_;
 };
 
 std::string UniqueTempSocketPath(std::string_view tag) {
@@ -213,12 +305,13 @@ TEST(ArgParserTest, ParsesAllValidSubcommandsAndFlags) {
     EXPECT_EQ(res->command, CommandKind::kVersion);
   }
   {
-    const std::vector<std::string_view> args{"doctor", "--json", "--skip-hw-probe"};
+    const std::vector<std::string_view> args{"doctor", "--json", "--skip-hw-probe", "--deep"};
     const auto res = ParseCliArgs(args);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res->command, CommandKind::kDoctor);
     EXPECT_TRUE(res->json);
     EXPECT_TRUE(res->skip_hw_probe);
+    EXPECT_TRUE(res->deep);
   }
   {
     const std::vector<std::string_view> args{"status", "--tcp", "127.0.0.1:54000",
@@ -385,6 +478,16 @@ TEST(DoctorLiveTest, ProducesValidJsonAndDetectsLiveHostHardware) {
   EXPECT_FALSE(doc["gpu"]["devices"].empty());
   ASSERT_TRUE(doc["encoders"].is_array());
   EXPECT_FALSE(doc["encoders"].empty());
+  for (const auto& enc : doc["encoders"]) {
+    EXPECT_TRUE(enc.contains("implemented"));
+    EXPECT_TRUE(enc.contains("status"));
+    if (enc["backend"] == "VulkanVideo") {
+      EXPECT_FALSE(enc["implemented"].get<bool>());
+      EXPECT_EQ(enc["status"], "scaffold (not enabled)");
+    }
+  }
+  EXPECT_TRUE(doc["vpn_route"].is_object());
+  EXPECT_TRUE(doc["frame_ipc"].is_object());
   EXPECT_TRUE(doc["audio"]["pipewire_compiled"].is_boolean());
   EXPECT_TRUE(doc["usb"]["libusb_loaded"].is_boolean());
   if (!runtime.udev_rules_override.empty()) {
@@ -647,6 +750,139 @@ TEST(LogsExportTest, ExportsRedactedDirectoryAndTarGzArchive) {
   }
 
   std::filesystem::remove_all(base_tmp, ec);
+}
+
+TEST(ControlShimAndBusyPrimaryTest, StatusAndDoctorReportOnlineWhileGuiAttached) {
+  const std::string shim_path = UniqueTempSocketPath("shim");
+  const std::string frame_path = UniqueTempSocketPath("frames");
+  const std::string busy_pipe = UniqueTempSocketPath("busy_pipe");
+
+  // Bind a mock AF_UNIX SOCK_SEQPACKET frames.sock so frame_ipc check sees a real socket.
+  ::unlink(frame_path.c_str());
+  base::UniqueFd frame_fd(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  ASSERT_TRUE(frame_fd.Valid());
+  sockaddr_un frame_addr{};
+  frame_addr.sun_family = AF_UNIX;
+  ASSERT_LT(frame_path.size(), sizeof(frame_addr.sun_path));
+  std::memcpy(frame_addr.sun_path, frame_path.data(), frame_path.size());
+  ASSERT_EQ(::bind(frame_fd.Get(), reinterpret_cast<const sockaddr*>(&frame_addr),
+                   sizeof(frame_addr)),
+            0);
+  ASSERT_EQ(::listen(frame_fd.Get(), 4), 0);
+
+  const nlohmann::json shim_payload = {
+      {"running", true},
+      {"service_id", "xre_shim01"},
+      {"service_version", "2.5.6.7"},
+      {"pipe_path", busy_pipe},
+      {"frame_socket_path", frame_path},
+      {"manual_detect_port", 41234U},
+      {"major_service_port", 42201U},
+      {"local_clients", 1U},
+      {"connected_peers", 1U},
+      {"session_active", true},
+      {"primary_client_attached", true},
+      {"peers", nlohmann::json::array({{{"service_id", "hmd_q4W63LI9"}, {"type", "tcp"}}})},
+  };
+  MockControlShimSocket shim(shim_path, shim_payload.dump());
+  ASSERT_TRUE(shim.Start());
+
+  auto busy_server = std::make_shared<MockLocalDaemonServer>(busy_pipe);
+  busy_server->SetRejectWithClientExisted(true);
+  ASSERT_TRUE(busy_server->Start());
+
+  CliRuntimeConfig rt{};
+  rt.control_shim_override = shim_path;
+  rt.frame_socket_override = frame_path;
+
+  // 1. status --json via read-only ControlShim reports ONLINE + primary_client_busy + peers.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"status", "--require-online", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["online"].get<bool>());
+    EXPECT_EQ(doc["transport"], "ControlShim");
+    EXPECT_TRUE(doc["primary_client_busy"].get<bool>());
+    EXPECT_EQ(doc["service_id"], "xre_shim01");
+    EXPECT_EQ(doc["connected_peers"].get<uint32_t>(), 1U);
+    ASSERT_EQ(doc["peers"].size(), 1U);
+    EXPECT_EQ(doc["peers"][0]["service_id"], "hmd_q4W63LI9");
+  }
+
+  // 2. doctor --skip-hw-probe --json reports daemon=ok and frame_ipc=ok while GUI attached.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"doctor", "--skip-hw-probe", "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["daemon"]["online"].get<bool>());
+    EXPECT_TRUE(doc["daemon"]["primary_client_busy"].get<bool>());
+    EXPECT_EQ(doc["daemon"]["service_id"], "xre_shim01");
+    EXPECT_TRUE(doc["frame_ipc"]["ready"].get<bool>());
+    bool found_daemon_ok = false;
+    bool found_frame_ok = false;
+    for (const auto& chk : doc["checks"]) {
+      if (chk["id"] == "daemon" && chk["status"] == "ok") found_daemon_ok = true;
+      if (chk["id"] == "frame_ipc" && chk["status"] == "ok") found_frame_ok = true;
+    }
+    EXPECT_TRUE(found_daemon_ok);
+    EXPECT_TRUE(found_frame_ok);
+  }
+
+  // 3. Fallback without ControlShim: kClientExisted on --pipe still reports ONLINE + busy!
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"status", "--pipe", busy_pipe, "--require-online",
+                                             "--json"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["online"].get<bool>());
+    EXPECT_TRUE(doc["primary_client_busy"].get<bool>());
+    EXPECT_EQ(doc["error_code"].get<uint32_t>(),
+              common::errors::service::kClientExisted.Packed());
+  }
+
+  // 4. Mutating command against busy primary slot returns actionable GUI error.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"audio", "--mic", "off", "--pipe", busy_pipe};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitError);
+    EXPECT_NE(err.str().find("openpico-connect GUI"), std::string::npos);
+  }
+
+  busy_server->Stop();
+  shim.Stop();
+  frame_fd.Reset();
+  ::unlink(frame_path.c_str());
+}
+
+TEST(DoctorDeepEncodeLiveTest, LiveHwEncodeForcedIdrAndFfmpegDecode) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  GTEST_SKIP() << "Live GPU driver encode skipped under ASan/TSan";
+#else
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::string fake_pipe = UniqueTempSocketPath("deep_offline");
+  const std::vector<std::string_view> args{"doctor", "--deep", "--json", "--pipe", fake_pipe,
+                                           "--timeout-ms", "100"};
+  const int rc = RunCli(args, CliIo{&out, &err});
+  const auto doc = nlohmann::json::parse(out.str());
+  EXPECT_TRUE(doc["deep_encode"]["ran"].get<bool>());
+  if (doc["encoders"].empty()) {
+    GTEST_SKIP() << "No hardware encoder present on host";
+  }
+  EXPECT_EQ(rc, kExitOk) << out.str();
+  EXPECT_TRUE(doc["deep_encode"]["ok"].get<bool>()) << out.str();
+  EXPECT_GT(doc["deep_encode"]["avg_encode_ms"].get<double>(), 0.0);
+  if (::access("/usr/bin/ffmpeg", X_OK) == 0) {
+    EXPECT_TRUE(doc["deep_encode"]["decode_verified"].get<bool>()) << out.str();
+  }
+#endif
 }
 
 }  // namespace

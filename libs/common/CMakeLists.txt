@@ -3,6 +3,8 @@
 
 add_library(openpico_common STATIC
   src/debug_options.cc
+  src/desktop_frame_ipc.cc
+  src/desktop_stream_params.cc
   src/edge_compression.cc
   src/enums.cc
   src/error_codes.cc
@@ -35,6 +37,8 @@ if(OPENPICO_BUILD_TESTS)
 
   add_executable(openpico_common_test
     tests/config_and_debug_test.cc
+    tests/desktop_frame_ipc_test.cc
+    tests/desktop_stream_params_test.cc
     tests/enums_and_cvt_test.cc
     tests/models_and_extensions_test.cc
     tests/result_and_errors_test.cc

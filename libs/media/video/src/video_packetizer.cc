@@ -1,5 +1,6 @@
 #include "openpico/media/video/video_packetizer.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -333,64 +334,86 @@ bool PicoDynamicPacketHeader::Parse(std::span<const std::byte> wire_header,
   return true;
 }
 
-std::vector<std::byte> SerializeVideoPacket(common::PackageType pkg_type,
-                                            const common::VideoFrame& frame) {
-  if (frame.data.empty()) return {};
+std::vector<std::byte> SerializeVideoPacket(
+    common::PackageType pkg_type, uint32_t frame_index, std::span<const std::byte> bitstream,
+    const common::VideoFrameExtensionList& extensions,
+    const common::VideoFrameExtensionCodecInfo* codec_info_override) {
+  if (bitstream.empty()) return {};
 
   switch (pkg_type) {
     case common::PackageType::kRaw: {
       std::vector<std::byte> out;
-      out.reserve(kRawVideoHeaderSize + frame.data.size());
-      AppendBe32(out, frame.frame_index);
-      out.insert(out.end(), frame.data.begin(), frame.data.end());
+      out.reserve(kRawVideoHeaderSize + bitstream.size());
+      AppendBe32(out, frame_index);
+      out.insert(out.end(), bitstream.begin(), bitstream.end());
       return out;
     }
 
     case common::PackageType::kDynamic: {
       PicoDynamicPacketHeader hdr{};
-      hdr.frame_index = frame.frame_index;
-      if (const auto* li = frame.extensions.Find<common::VideoFrameExtensionLayerInfo>()) {
+      hdr.frame_index = frame_index;
+      if (const auto* li = extensions.Find<common::VideoFrameExtensionLayerInfo>()) {
         hdr.pose = li->pose;
       }
-      if (const auto* gp = frame.extensions.Find<common::VideoFrameExtensionGazePoint2D>()) {
+      if (const auto* gp = extensions.Find<common::VideoFrameExtensionGazePoint2D>()) {
         hdr.gaze_point_x = gp->x;
         hdr.gaze_point_y = gp->y;
       }
-      const auto* ts = frame.extensions.Find<common::VideoFrameExtensionTimeStatics>();
-      const auto* ci = frame.extensions.Find<common::VideoFrameExtensionCodecInfo>();
+      const auto* ts = extensions.Find<common::VideoFrameExtensionTimeStatics>();
+      const auto* ci = (codec_info_override != nullptr)
+                           ? codec_info_override
+                           : extensions.Find<common::VideoFrameExtensionCodecInfo>();
       if (ts != nullptr && ci != nullptr) {
         hdr.pose_generated_tm_ns = ts->pose_generated_timestamp_ns;
-        const int64_t capture_ms = ts->capture_start_timestamp_ns / 1000000LL;
-        hdr.pre_encode_ms = static_cast<uint32_t>(ci->start_timestamp_ms - capture_ms);
-        hdr.encode_duration_ms =
-            static_cast<uint32_t>(ci->finish_timestamp_ms - ci->start_timestamp_ms);
+        int64_t pre_encode_ms = 0;
+        if (ts->capture_start_timestamp_ns > 0) {
+          const int64_t capture_ms = ts->capture_start_timestamp_ns / 1000000LL;
+          pre_encode_ms = std::max<int64_t>(0, ci->start_timestamp_ms - capture_ms);
+        }
+        hdr.pre_encode_ms = static_cast<uint32_t>(pre_encode_ms);
+        hdr.encode_duration_ms = static_cast<uint32_t>(
+            std::max<int64_t>(0, ci->finish_timestamp_ms - ci->start_timestamp_ms));
         // Preserves verified upstream VideoSenderDynamic (0x1001b04a0) truncation behavior.
         hdr.gpu_render_time = static_cast<uint32_t>(ts->gpu_render_time_ns);
       }
 
       const auto hdr_bytes = hdr.Serialize();
       std::vector<std::byte> out;
-      out.reserve(kDynamicVideoHeaderSize + frame.data.size());
+      out.reserve(kDynamicVideoHeaderSize + bitstream.size());
       out.insert(out.end(), hdr_bytes.begin(), hdr_bytes.end());
-      out.insert(out.end(), frame.data.begin(), frame.data.end());
+      out.insert(out.end(), bitstream.begin(), bitstream.end());
       return out;
     }
 
     case common::PackageType::kDynamicExtension: {
       std::vector<std::byte> out;
-      out.reserve(kExtensionVideoMinHeaderSize + 128U + frame.data.size());
-      AppendBe32(out, frame.frame_index);
+      out.reserve(kExtensionVideoMinHeaderSize + 128U + bitstream.size());
+      AppendBe32(out, frame_index);
       out.push_back(std::byte{0});  // Placeholder for extension_count
 
       uint8_t ext_count = 0U;
-      for (const auto& ext_ptr : frame.extensions.Items()) {
+      bool emitted_codec_info = false;
+      for (const auto& ext_ptr : extensions.Items()) {
         if (!ext_ptr || ext_count == 255U) continue;
+        if (codec_info_override != nullptr &&
+            ext_ptr->ExtensionType() == common::VideoFrameExtensionType::kCodecInfo) {
+          if (AppendExtensionTlv(out, *codec_info_override)) {
+            ++ext_count;
+            emitted_codec_info = true;
+          }
+          continue;
+        }
         if (AppendExtensionTlv(out, *ext_ptr)) {
           ++ext_count;
         }
       }
+      if (codec_info_override != nullptr && !emitted_codec_info && ext_count < 255U) {
+        if (AppendExtensionTlv(out, *codec_info_override)) {
+          ++ext_count;
+        }
+      }
       out[4] = static_cast<std::byte>(ext_count);
-      out.insert(out.end(), frame.data.begin(), frame.data.end());
+      out.insert(out.end(), bitstream.begin(), bitstream.end());
       return out;
     }
 
@@ -399,6 +422,11 @@ std::vector<std::byte> SerializeVideoPacket(common::PackageType pkg_type,
     default:
       return {};
   }
+}
+
+std::vector<std::byte> SerializeVideoPacket(common::PackageType pkg_type,
+                                            const common::VideoFrame& frame) {
+  return SerializeVideoPacket(pkg_type, frame.frame_index, frame.data, frame.extensions, nullptr);
 }
 
 std::expected<common::VideoFrame, common::Result> DeserializeVideoPacket(
@@ -505,8 +533,12 @@ std::expected<common::VideoFrame, common::Result> DeserializeVideoPacket(
           out_timing->frame_index = frame.frame_index;
           out_timing->bitstream_bytes = frame.data.size();
           out_timing->pre_encode_ms =
-              ci->start_timestamp_ms - (ts->capture_start_timestamp_ns / 1000000LL);
-          out_timing->encode_duration_ms = ci->finish_timestamp_ms - ci->start_timestamp_ms;
+              (ts->capture_start_timestamp_ns > 0)
+                  ? std::max<int64_t>(
+                        0, ci->start_timestamp_ms - (ts->capture_start_timestamp_ns / 1000000LL))
+                  : 0;
+          out_timing->encode_duration_ms =
+              std::max<int64_t>(0, ci->finish_timestamp_ms - ci->start_timestamp_ms);
           out_timing->gpu_render_ms = ts->gpu_render_time_ns / 1000000LL;
           out_timing->pose_generated_tm_ns = ts->pose_generated_timestamp_ns;
         }

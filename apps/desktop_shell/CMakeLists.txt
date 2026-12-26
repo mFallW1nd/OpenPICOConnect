@@ -5,6 +5,7 @@ find_package(ZLIB QUIET)
 
 add_library(openpico_desktop_orchestrator STATIC
   src/asset_resolver.cc
+  src/cli_args.cc
   src/client_sdk_service_bridge.cc
   src/connect_core_adapter.cc
   src/desktop_orchestrator.cc

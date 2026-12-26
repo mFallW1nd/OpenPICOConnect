@@ -9,6 +9,7 @@
 #include <span>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "openpico/base/framing.h"
@@ -143,6 +144,8 @@ class TransportSessionUsb2 : public ITransportSession,
   std::vector<std::byte> bulk_in_buf_;
   void* bulk_in_transfer_ = nullptr;
   bool bulk_in_inflight_ = false;
+  std::unordered_set<void*> active_bulk_out_transfers_;
+  std::atomic<uint64_t> bulk_out_error_count_{0};
   std::atomic<int> inflight_transfers_{0};
   std::atomic<bool> running_{false};
   std::atomic<bool> closing_{false};
@@ -181,6 +184,7 @@ class TransportServerUsb2 : public ITransportServer,
 
   std::mutex sessions_mutex_;
   std::map<uint16_t, std::shared_ptr<TransportSessionUsb2>> active_sessions_;
+  std::map<uint64_t, int> logged_scan_errors_;
 
   std::atomic<bool> running_{false};
   std::jthread poll_thread_;

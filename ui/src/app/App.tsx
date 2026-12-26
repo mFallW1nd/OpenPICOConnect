@@ -40,11 +40,17 @@ import {
 } from '../domain/settings';
 import { applyAppLanguage } from '../i18n';
 import { GlobalModals, type UpgradeModalPhase } from './components/GlobalModals';
-import { ConnectedView } from './views/ConnectedView';
+import { ConnectedView, type BatteryState } from './views/ConnectedView';
 import { ConnectView, type ConnectionPhase } from './views/ConnectView';
 import { DiagnosticsView } from './views/DiagnosticsView';
 import { SettingsView } from './views/SettingsView';
 import { SupportView } from './views/SupportView';
+
+const EMPTY_BATTERY: BatteryState = {
+  headset: null,
+  leftController: null,
+  rightController: null,
+};
 
 type SidebarNavId = 'device' | 'settings' | 'diagnostics' | 'support';
 
@@ -85,7 +91,8 @@ export function App(): ReactElement {
   // Connected & streaming telemetry state
   const [connectType, setConnectType] = useState(3);
   const [connectedDeviceName, setConnectedDeviceName] = useState('');
-  const [battery, setBattery] = useState({ headset: 75, leftController: 75, rightController: 25 });
+  const [connectingDeviceId, setConnectingDeviceId] = useState<string | null>(null);
+  const [battery, setBattery] = useState<BatteryState>(EMPTY_BATTERY);
   const [perfPanelEnabled, setPerfPanelEnabled] = useState(false);
   const [streamingStats, setStreamingStats] = useState<DesktopStreamingStats | null>(null);
   const [hmdEvent, setHmdEvent] = useState<DesktopStreamingHmdEvent | null>(null);
@@ -205,6 +212,9 @@ export function App(): ReactElement {
       setUpgradePhase('upgrade-error');
     });
     bridge.ipcRendererOn('wireless-connect-confirm', (visible, deviceName) => {
+      if (visible) {
+        setConnectingDeviceId(null);
+      }
       setWirelessConfirm({
         visible,
         deviceName: deviceName ?? 'PICO Space Pro',
@@ -282,6 +292,11 @@ export function App(): ReactElement {
     bridge.ipcRendererOn('hmd-connect', (type, deviceName) => {
       setConnectType(type);
       setConnectedDeviceName(deviceName);
+      setConnectingDeviceId(null);
+      setWirelessConfirm({ visible: false, deviceName: 'PICO Space Pro' });
+      setBattery(EMPTY_BATTERY);
+      setStreamingStats(null);
+      setHmdEvent(null);
       setDeviceFrame('connected');
       setNavTab('device');
       bridge.setCurrentPage(type === 3 ? 'USB_stream_success' : 'wireless_stream_success');
@@ -289,6 +304,10 @@ export function App(): ReactElement {
     bridge.ipcRendererOn('hmd-disconnect', () => {
       setStreamingStats(null);
       setHmdEvent(null);
+      setBattery(EMPTY_BATTERY);
+      setConnectedDeviceName('');
+      setConnectingDeviceId(null);
+      setWirelessConfirm({ visible: false, deviceName: 'PICO Space Pro' });
       setDeviceFrame('connecting');
     });
     bridge.ipcRendererOn('set-device-frame-state', (frame) => {
@@ -601,9 +620,11 @@ export function App(): ReactElement {
       ? 'connected'
       : wirelessConfirm.visible
         ? 'confirming'
-        : discoveredDevices.length > 0
-          ? 'discovering'
-          : 'disconnected';
+        : connectingDeviceId !== null
+          ? 'connecting'
+          : discoveredDevices.length > 0
+            ? 'discovering'
+            : 'disconnected';
 
   const hasUpdate = Boolean(upgradeInfo?.needUpdate || grayUpgradeInfo?.needUpdate);
 
@@ -730,6 +751,7 @@ export function App(): ReactElement {
               connectType={connectType}
               deviceName={connectedDeviceName}
               battery={battery}
+              autoBitrate={settings.game.autoBitrate}
               perfPanelEnabled={perfPanelEnabled}
               stats={streamingStats}
               hmdEvent={hmdEvent}
@@ -762,6 +784,7 @@ export function App(): ReactElement {
           {navTab === 'device' && deviceFrame !== 'connected' ? (
             <ConnectView
               connectionPhase={connectionPhase}
+              connectingDeviceId={connectingDeviceId}
               serviceState={serviceState}
               networkInterface={networkInterface}
               ipAddresses={ipAddresses}
@@ -770,10 +793,17 @@ export function App(): ReactElement {
               autoConnect={settings.general.autoConnect}
               discoveryMode={discoveryMode}
               onConnectDevice={(id) => {
-                void linuxExt?.connectDevice(id);
+                setConnectingDeviceId(id);
+                void Promise.resolve(linuxExt?.connectDevice(id)).finally(() => {
+                  setConnectingDeviceId((prev) => (prev === id ? null : prev));
+                });
               }}
               onConnectManualIp={(ip) => {
-                void linuxExt?.connectManualIp(ip);
+                const token = `manual:${ip}`;
+                setConnectingDeviceId(token);
+                void Promise.resolve(linuxExt?.connectManualIp(ip)).finally(() => {
+                  setConnectingDeviceId((prev) => (prev === token ? null : prev));
+                });
               }}
               onToggleAutoConnect={(enabled) =>
                 handleMutateSetting('general', ['autoConnect'], enabled, 'immediate')

@@ -38,8 +38,8 @@ struct AudioDeviceHistoryEntry {
 };
 
 struct AudioDeviceManagerOptions {
-  // Empty path uses $XDG_STATE_HOME/openpicoconnect/audio_restore.json
-  // (falling back to $HOME/.local/state/openpicoconnect/audio_restore.json).
+  // Empty path uses DefaultRestoreStatePath() ($XDG_RUNTIME_DIR/openpicoconnect/audio_restore.json,
+  // falling back to $XDG_STATE_HOME / $HOME/.local/state / temp_directory_path).
   std::filesystem::path restore_state_path;
   AudioClockFn clock_fn;
   // Injectable PID-liveness check for deterministic stale-restore crash-recovery tests.
@@ -128,7 +128,8 @@ class AudioDeviceManager {
   static bool IsExternalTier1(const AudioDeviceInfo& dev) noexcept;
   static bool IsBuiltInTier2(const AudioDeviceInfo& dev) noexcept;
 
-  void RecoverStaleRestoreFileLocked();
+  // Returns true if another live PID owns audio_restore.json (skip orphan recovery).
+  bool RecoverStaleRestoreFileLocked();
   void PersistRestoreFileLocked();
   void RemoveRestoreFileLocked();
   std::optional<AudioRestoreState> ReadRestoreFileLocked() const;

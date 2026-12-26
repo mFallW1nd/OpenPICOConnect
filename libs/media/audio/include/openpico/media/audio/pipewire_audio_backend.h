@@ -22,6 +22,22 @@ struct PipeWireBackendOptions {
   uint32_t connect_timeout_ms = 1000;
 };
 
+// Lock-free atomic health telemetry snapshot for PipeWireAudioBackend (safe from any thread).
+struct PipeWireAudioStats {
+  uint64_t capture_rt_callbacks = 0;
+  uint64_t capture_dispatched_chunks = 0;
+  uint64_t capture_overflow_samples = 0;
+  uint64_t capture_corrupted_chunks = 0;
+  uint64_t capture_stream_errors = 0;
+  uint64_t mic_rt_callbacks = 0;
+  uint64_t mic_pulled_chunks = 0;
+  uint64_t mic_stream_errors = 0;
+  uint32_t negotiated_capture_rate = 0;
+  uint32_t negotiated_capture_channels = 0;
+  uint32_t negotiated_mic_rate = 0;
+  uint32_t negotiated_mic_channels = 0;
+};
+
 // Native Linux userspace virtual audio backend built on libpipewire-0.3 (ADR-0003 §4.2, WP-6 §5).
 // Uses PIMPL so PipeWire C headers never leak into downstream C++23 translation units.
 class PipeWireAudioBackend final : public IAudioBackend {
@@ -57,10 +73,26 @@ class PipeWireAudioBackend final : public IAudioBackend {
   common::Result SetDefaultSpeaker(std::string_view device_id) override;
   common::Result SetDefaultMicrophone(std::string_view device_id) override;
 
+  [[nodiscard]] PipeWireAudioStats StatsSnapshot() const noexcept;
+
   // Helper exposed for unit-testing PipeWire property -> AudioDeviceTransportType classification.
   [[nodiscard]] static AudioDeviceTransportType ClassifyPipeWireTransport(
       std::string_view bus, std::string_view api_name, std::string_view node_name,
       bool is_virtual) noexcept;
+
+  // Pure helper resolving the effective default device ID from PipeWire metadata and node list.
+  // Prefers WirePlumber's active default.audio.{sink,source} over stale configured entries while
+  // still surfacing dangling pico_virtual_* configured defaults for crash/teardown recovery.
+  [[nodiscard]] static std::string ResolveEffectiveDefaultDevice(
+      std::string_view default_name, std::string_view configured_name,
+      std::string_view pico_virtual_name, AudioDeviceRole role,
+      const std::vector<AudioDeviceInfo>& known_nodes);
+
+  // Pure helper selecting the physical Audio/Sink node to tap in "both" monitor mode.
+  // Prefers active default.audio.sink (never pico_virtual_speaker) over stale configured sink.
+  [[nodiscard]] static std::string ResolveMonitorTargetSink(
+      std::string_view default_sink_name, std::string_view configured_sink_name,
+      std::string_view pico_speaker_name, const std::vector<AudioDeviceInfo>& known_nodes);
 
  private:
   struct Impl;

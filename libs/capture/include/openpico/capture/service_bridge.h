@@ -48,6 +48,12 @@ class ICoreServiceBridge {
   virtual int32_t SendJsonEvent(std::string_view type, std::string_view json) = 0;
   virtual bool SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
                                 const common::GraphicsImage& image) = 0;
+  // Full captured frame handoff preserving 64-bit object_id, CPU BGRA pixels, and DMA-BUF
+  // metadata. Default delegates to SubmitVideoFrame with full 64-bit object_id string.
+  virtual bool SubmitCapturedFrame(const CapturedFrame& frame) {
+    const std::string did_str = std::to_string(frame.object_id);
+    return SubmitVideoFrame(frame.timestamp_ms, did_str, frame.image);
+  }
   virtual bool SendInputDeviceEvent(const common::InputDeviceEvent& event) = 0;
   virtual bool SendMouseCursorStyle(MouseCursorStyle style) = 0;
   virtual bool SendClipboardUpdate(std::string_view mime, std::string_view tag,
@@ -76,6 +82,11 @@ class LoopbackServiceBridge final : public ICoreServiceBridge {
     int64_t timestamp_ms = 0;
     std::string display_id;
     common::GraphicsImage image{};
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    uint32_t frame_index = 0;
+    size_t bgra_bytes = 0;
   };
 
   struct RecordedClipboard {
@@ -95,6 +106,7 @@ class LoopbackServiceBridge final : public ICoreServiceBridge {
   int32_t SendJsonEvent(std::string_view type, std::string_view json) override;
   bool SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
                         const common::GraphicsImage& image) override;
+  bool SubmitCapturedFrame(const CapturedFrame& frame) override;
   bool SendInputDeviceEvent(const common::InputDeviceEvent& event) override;
   bool SendMouseCursorStyle(MouseCursorStyle style) override;
   bool SendClipboardUpdate(std::string_view mime, std::string_view tag,

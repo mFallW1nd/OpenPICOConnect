@@ -15,6 +15,7 @@ export type ConnectionPhase =
 
 interface ConnectViewProps {
   connectionPhase: ConnectionPhase;
+  connectingDeviceId?: string | null;
   serviceState: ServiceStatePayload;
   networkInterface: string;
   ipAddresses: readonly string[];
@@ -227,9 +228,12 @@ export function ConnectView(props: ConnectViewProps): ReactElement {
                   type="button"
                   className="primary-pill-btn"
                   style={{ height: 30, fontSize: 12, padding: '0 14px' }}
+                  disabled={props.connectingDeviceId === device.id}
                   onClick={() => props.onConnectDevice(device.id)}
                 >
-                  {t('connect.connectNow')}
+                  {props.connectingDeviceId === device.id
+                    ? t('connect.stateConnecting')
+                    : t('connect.connectNow')}
                 </button>
               </div>
             </div>

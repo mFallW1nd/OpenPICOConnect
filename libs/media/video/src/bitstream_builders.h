@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 #include "openpico/common/enums.h"
 #include "openpico/media/video/bitstream_parser.h"
@@ -362,12 +365,102 @@ inline std::vector<uint8_t> BuildAv1SequenceHeaderPayload(uint32_t width, uint32
   return bw.Bytes();
 }
 
-// Converts CPU BGRA (8-bit) into NV12 planes (BT.709 limited/full range).
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"))) inline void ConvertBgraToNv12Avx2(
+    const uint8_t* __restrict bgra, uint32_t eff_stride, uint32_t width, uint32_t height,
+    uint8_t* __restrict dst_y, uint32_t dst_y_stride, uint8_t* __restrict dst_uv,
+    uint32_t dst_uv_stride, bool full_range) noexcept {
+  const int16_t yr = full_range ? 54 : 47;
+  const int16_t yg = full_range ? 183 : 157;
+  const int16_t yb = full_range ? 18 : 16;
+  const int32_t y_add = full_range ? 128 : (128 + (16 << 8));
+  const int16_t ur = full_range ? -29 : -26;
+  const int16_t ug = full_range ? -99 : -87;
+  const int16_t ub = full_range ? 128 : 112;
+  const int16_t vr = full_range ? 128 : 112;
+  const int16_t vg = full_range ? -116 : -102;
+  const int16_t vb = full_range ? -12 : -10;
+
+  const __m256i wy =
+      _mm256_setr_epi16(yb, yg, yr, 0, yb, yg, yr, 0, yb, yg, yr, 0, yb, yg, yr, 0);
+  const __m256i wu =
+      _mm256_setr_epi16(ub, ug, ur, 0, ub, ug, ur, 0, ub, ug, ur, 0, ub, ug, ur, 0);
+  const __m256i wv =
+      _mm256_setr_epi16(vb, vg, vr, 0, vb, vg, vr, 0, vb, vg, vr, 0, vb, vg, vr, 0);
+  const __m256i v_yadd = _mm256_set1_epi32(y_add);
+  const __m256i v_cadd = _mm256_set1_epi32(128 + (128 << 8));
+
+  for (uint32_t y = 0U; y < height; ++y) {
+    const uint8_t* src = bgra + static_cast<size_t>(y) * eff_stride;
+    uint8_t* dst = dst_y + static_cast<size_t>(y) * dst_y_stride;
+    uint32_t x = 0U;
+    for (; x + 8U <= width; x += 8U) {
+      const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4U));
+      const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4U + 16U));
+      const __m256i a = _mm256_cvtepu8_epi16(p0);
+      const __m256i b = _mm256_cvtepu8_epi16(p1);
+      __m256i s = _mm256_hadd_epi32(_mm256_madd_epi16(a, wy), _mm256_madd_epi16(b, wy));
+      s = _mm256_srai_epi32(_mm256_add_epi32(s, v_yadd), 8);
+      const __m128i lo = _mm256_castsi256_si128(s);
+      const __m128i hi = _mm256_extracti128_si256(s, 1);
+      const __m128i p16 = _mm_packus_epi32(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + x), _mm_packus_epi16(p16, p16));
+    }
+    for (; x < width; ++x) {
+      const int32_t b = src[x * 4U + 0U];
+      const int32_t g = src[x * 4U + 1U];
+      const int32_t r = src[x * 4U + 2U];
+      dst[x] = static_cast<uint8_t>(std::clamp((yr * r + yg * g + yb * b + y_add) >> 8, 0, 255));
+    }
+  }
+
+  for (uint32_t y = 0U; y + 1U < height; y += 2U) {
+    const uint8_t* src = bgra + static_cast<size_t>(y) * eff_stride;
+    uint8_t* dst = dst_uv + static_cast<size_t>(y >> 1U) * dst_uv_stride;
+    uint32_t x = 0U;
+    for (; x + 8U <= width; x += 8U) {
+      const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4U));
+      const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4U + 16U));
+      const __m128i even4 = _mm_castps_si128(
+          _mm_shuffle_ps(_mm_castsi128_ps(raw0), _mm_castsi128_ps(raw1), 0x88));
+      const __m256i p = _mm256_cvtepu8_epi16(even4);
+      __m256i uv = _mm256_hadd_epi32(_mm256_madd_epi16(p, wu), _mm256_madd_epi16(p, wv));
+      uv = _mm256_srai_epi32(_mm256_add_epi32(uv, v_cadd), 8);
+      const __m128i lo = _mm256_castsi256_si128(uv);
+      const __m128i hi = _mm256_extracti128_si256(uv, 1);
+      const __m128i ilo = _mm_unpacklo_epi32(lo, _mm_srli_si128(lo, 8));
+      const __m128i ihi = _mm_unpacklo_epi32(hi, _mm_srli_si128(hi, 8));
+      const __m128i p16 = _mm_packus_epi32(ilo, ihi);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + x), _mm_packus_epi16(p16, p16));
+    }
+    for (; x + 1U < width; x += 2U) {
+      const int32_t b = src[x * 4U + 0U];
+      const int32_t g = src[x * 4U + 1U];
+      const int32_t r = src[x * 4U + 2U];
+      dst[x + 0U] =
+          static_cast<uint8_t>(std::clamp(((ur * r + ug * g + ub * b + 128) >> 8) + 128, 0, 255));
+      dst[x + 1U] =
+          static_cast<uint8_t>(std::clamp(((vr * r + vg * g + vb * b + 128) >> 8) + 128, 0, 255));
+    }
+  }
+}
+#endif
+
+// Converts CPU BGRA (8-bit) into NV12 planes (BT.709 limited/full range),
+// dispatching to AVX2 when available on x86_64.
 inline void ConvertBgraToNv12(const uint8_t* bgra, uint32_t src_stride, uint32_t width,
                               uint32_t height, uint8_t* dst_y, uint32_t dst_y_stride,
                               uint8_t* dst_uv, uint32_t dst_uv_stride, bool full_range) noexcept {
   if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr) return;
   const uint32_t eff_stride = (src_stride >= width * 4U) ? src_stride : width * 4U;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (__builtin_cpu_supports("avx2")) {
+    ConvertBgraToNv12Avx2(bgra, eff_stride, width, height, dst_y, dst_y_stride, dst_uv,
+                          dst_uv_stride, full_range);
+    return;
+  }
+#endif
 
   auto clamp8 = [](int32_t v) noexcept -> uint8_t {
     return static_cast<uint8_t>(std::clamp(v, 0, 255));
@@ -388,7 +481,7 @@ inline void ConvertBgraToNv12(const uint8_t* bgra, uint32_t src_stride, uint32_t
 
   for (uint32_t y = 0U; y + 1U < height; y += 2U) {
     const uint8_t* row = bgra + static_cast<size_t>(y) * eff_stride;
-    uint8_t* uv_out = dst_uv + static_cast<size_t>(y / 2U) * dst_uv_stride;
+    uint8_t* uv_out = dst_uv + static_cast<size_t>(y >> 1U) * dst_uv_stride;
     for (uint32_t x = 0U; x + 1U < width; x += 2U) {
       const int32_t b = row[x * 4U + 0U];
       const int32_t g = row[x * 4U + 1U];
@@ -442,6 +535,86 @@ inline void ConvertBgraToP010(const uint8_t* bgra, uint32_t src_stride, uint32_t
                                    : (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
       uv_out[x + 0U] = to_p010(u);
       uv_out[x + 1U] = to_p010(v);
+    }
+  }
+}
+
+// Black-pads right/bottom alignment margins of an NV12 surface when src dims < dst dims
+// (e.g. 1280x720 -> 1280x768 or 1920x1080 -> 1920x1088 for 64-px aligned desktop streams).
+inline void FillNv12Padding(uint8_t* dst_y, uint32_t dst_y_stride, uint8_t* dst_uv,
+                            uint32_t dst_uv_stride, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                            uint32_t dst_h, bool full_range) noexcept {
+  if (dst_y == nullptr || dst_uv == nullptr) return;
+  const uint32_t eff_w = std::min(src_w, dst_w);
+  const uint32_t eff_h = std::min(src_h, dst_h);
+  const uint8_t black_y = full_range ? 0U : 16U;
+  constexpr uint8_t kNeutralUv = 128U;
+
+  if (eff_w < dst_w) {
+    const uint32_t pad_w = dst_w - eff_w;
+    for (uint32_t y = 0U; y < eff_h; ++y) {
+      std::memset(dst_y + static_cast<size_t>(y) * dst_y_stride + eff_w, black_y, pad_w);
+    }
+  }
+  if (eff_h < dst_h) {
+    for (uint32_t y = eff_h; y < dst_h; ++y) {
+      std::memset(dst_y + static_cast<size_t>(y) * dst_y_stride, black_y, dst_w);
+    }
+  }
+
+  const uint32_t active_uv_w = eff_w & ~1U;
+  const uint32_t active_uv_h = eff_h / 2U;
+  const uint32_t total_uv_h = dst_h / 2U;
+  if (active_uv_w < dst_w) {
+    const uint32_t pad_uv_w = dst_w - active_uv_w;
+    for (uint32_t r = 0U; r < active_uv_h; ++r) {
+      std::memset(dst_uv + static_cast<size_t>(r) * dst_uv_stride + active_uv_w, kNeutralUv,
+                  pad_uv_w);
+    }
+  }
+  if (active_uv_h < total_uv_h) {
+    for (uint32_t r = active_uv_h; r < total_uv_h; ++r) {
+      std::memset(dst_uv + static_cast<size_t>(r) * dst_uv_stride, kNeutralUv, dst_w);
+    }
+  }
+}
+
+// Black-pads right/bottom alignment margins of a P010LE surface when src dims < dst dims.
+inline void FillP010Padding(uint8_t* dst_y, uint32_t dst_y_stride, uint8_t* dst_uv,
+                            uint32_t dst_uv_stride, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                            uint32_t dst_h, bool full_range) noexcept {
+  if (dst_y == nullptr || dst_uv == nullptr) return;
+  const uint32_t eff_w = std::min(src_w, dst_w);
+  const uint32_t eff_h = std::min(src_h, dst_h);
+  const uint16_t black_y = full_range ? 0U : static_cast<uint16_t>((16U << 8U) & 0xFFC0U);
+  constexpr uint16_t kNeutralUv = static_cast<uint16_t>((128U << 8U) & 0xFFC0U);
+
+  if (eff_w < dst_w) {
+    for (uint32_t y = 0U; y < eff_h; ++y) {
+      auto* row = reinterpret_cast<uint16_t*>(dst_y + static_cast<size_t>(y) * dst_y_stride);
+      std::fill(row + eff_w, row + dst_w, black_y);
+    }
+  }
+  if (eff_h < dst_h) {
+    for (uint32_t y = eff_h; y < dst_h; ++y) {
+      auto* row = reinterpret_cast<uint16_t*>(dst_y + static_cast<size_t>(y) * dst_y_stride);
+      std::fill(row, row + dst_w, black_y);
+    }
+  }
+
+  const uint32_t active_uv_w = eff_w & ~1U;
+  const uint32_t active_uv_h = eff_h / 2U;
+  const uint32_t total_uv_h = dst_h / 2U;
+  if (active_uv_w < dst_w) {
+    for (uint32_t r = 0U; r < active_uv_h; ++r) {
+      auto* row = reinterpret_cast<uint16_t*>(dst_uv + static_cast<size_t>(r) * dst_uv_stride);
+      std::fill(row + active_uv_w, row + dst_w, kNeutralUv);
+    }
+  }
+  if (active_uv_h < total_uv_h) {
+    for (uint32_t r = active_uv_h; r < total_uv_h; ++r) {
+      auto* row = reinterpret_cast<uint16_t*>(dst_uv + static_cast<size_t>(r) * dst_uv_stride);
+      std::fill(row, row + dst_w, kNeutralUv);
     }
   }
 }

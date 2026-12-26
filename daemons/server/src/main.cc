@@ -54,8 +54,11 @@ int main(int argc, char* argv[]) {
   std::signal(SIGTERM, HandleSignal);
   std::signal(SIGPIPE, SIG_IGN);
 
-  OPENPICO_LOG_INFO("openpico-server listening on {} (region={}, service_id={})",
-                    daemon.ResolvedPipePath(), opts.region, daemon.LocalServiceId());
+  OPENPICO_LOG_INFO("openpico-server listening on {} (frame_ipc={}, region={}, service_id={})",
+                    daemon.ResolvedPipePath(),
+                    daemon.ResolvedFrameSocketPath().empty() ? "disabled"
+                                                             : daemon.ResolvedFrameSocketPath(),
+                    opts.region, daemon.LocalServiceId());
 
   while (g_shutdown_requested == 0 && daemon.IsRunning()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

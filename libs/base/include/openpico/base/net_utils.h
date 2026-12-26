@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -26,9 +27,12 @@ using NetworkAddress = NetworkEndpoint;
 struct LocalInterfaceInfo {
   std::string name;
   std::string ipv4;
+  std::string broadcast_address;
   bool is_wireless = false;
   bool is_default_route = false;
 };
+
+using NetworkInterfaceInfo = LocalInterfaceInfo;
 
 // Linux symbolic errno classifier replacing macOS raw numeric table (WP-2 §2.5, PIT-WIRE-04).
 // Always returns false for synthetic watchdog error_code(123, generic_category()).
@@ -46,5 +50,16 @@ struct LocalInterfaceInfo {
 
 // Convenience wrapper returning just IPv4 address strings (replaces broken macOS stub).
 [[nodiscard]] std::vector<std::string> GetLocalIps(bool include_virtual = false);
+
+// Returns unique directed IPv4 broadcast addresses across active non-loopback,
+// non-POINTOPOINT, non-TUN/bridge interfaces (for VPN-safe LAN discovery broadcasts).
+[[nodiscard]] std::vector<std::string> GetLocalBroadcastAddresses(bool include_virtual = false);
+
+// Returns the Linux IPv4 default-route interface name from /proc/net/route (or empty).
+[[nodiscard]] std::string GetDefaultRouteInterface();
+
+// Case-insensitive virtual/VPN/container interface name classifier (lo, tun*, wg*, docker*,
+// br-*, FlClash, clash*, mihomo*, tailscale*, etc.).
+[[nodiscard]] bool IsVirtualInterfaceName(std::string_view name);
 
 }  // namespace openpico::base

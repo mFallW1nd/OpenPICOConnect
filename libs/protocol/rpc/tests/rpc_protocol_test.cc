@@ -1725,5 +1725,144 @@ TEST(SwitchManagerTest, StaleFailedAllocatePreservesReallocatedSlotAndAllowsReen
   tq->Stop();
 }
 
+TEST(SwitchParityTest, AllocateResponseEmptyEventTypeOrderingAndDuplicatePrimaryRejection) {
+  auto tq = std::make_shared<base::TaskQueue>("sw-parity");
+  tq->Start();
+
+  std::vector<uint32_t> sent_req_ids;
+  auto ctrl_rpc =
+      std::make_shared<RpcEndpoint>(tq->Executor(), [&](std::vector<std::byte> frame) -> bool {
+        auto dec = DecodeRpcFrame(frame);
+        if (dec && dec->type == RpcFrameType::kRequest) {
+          sent_req_ids.push_back(dec->request_id);
+        }
+        return true;
+      });
+  ctrl_rpc->Start();
+  auto mux = std::make_shared<ChannelMultiplexer>();
+
+  SwitchConnectionManager sw(std::string(switch_types::kPicoConnect));
+  ASSERT_TRUE(sw.AddPeerConnection("peer_hmd", ctrl_rpc, mux).ok());
+
+  // Complete PC -> HMD local channel allocation first.
+  bool local_done = false;
+  sw.AllocateLocalChannel("peer_hmd", [&](const std::string&, const common::Result& res) {
+    EXPECT_TRUE(res.ok());
+    local_done = true;
+  });
+  ASSERT_EQ(sent_req_ids.size(), 1U);
+  ps_rpc::Result ok_proto;
+  ok_proto.set_result_code(0U);
+  ok_proto.set_description("Ok");
+  ps_rpc::EventMessage ok_ev;
+  ASSERT_TRUE(ok_proto.SerializeToString(ok_ev.mutable_contents()));
+  std::string ok_ev_wire;
+  ASSERT_TRUE(ok_ev.SerializeToString(&ok_ev_wire));
+  auto alloc_resp = EncodeRpcResponseFrame(sent_req_ids[0], 0, BytesFromString(ok_ev_wire));
+  ASSERT_TRUE(alloc_resp.has_value());
+  ctrl_rpc->OnReceivePayload(*alloc_resp);
+  ASSERT_TRUE(local_done);
+
+  // Now simulate HMD -> PC AllocateSwitchChannelEvent on ch=0:
+  // 1) Response EventMessage MUST have empty event_type (matching ps_server 0x1000723fc).
+  // 2) RPC reply MUST fire BEFORE peer_prepared_callback so HMD receives kOk before ch=S push.
+  std::vector<std::string> order;
+  sw.SetPeerPreparedCallback([&](const SwitchPeerChannelState& st) {
+    EXPECT_EQ(st.peer_id, "peer_hmd");
+    EXPECT_TRUE(st.IsPrepared());
+    order.push_back("prepared_cb");
+  });
+
+  ps_rpc::AllocateSwitchChannelEvent remote_alloc;
+  remote_alloc.set_switch_type(std::string(switch_types::kPicoConnect));
+  remote_alloc.set_channel_id(1);
+  auto remote_alloc_ev = MakeEventMessage(remote_alloc);
+  ASSERT_TRUE(remote_alloc_ev.has_value());
+
+  bool handled_alloc = sw.HandleChannel0ServiceRequest(
+      "peer_hmd", *remote_alloc_ev, [&](int32_t rpc_err, std::vector<std::byte> resp_body) {
+        EXPECT_EQ(rpc_err, 0);
+        ps_rpc::EventMessage resp_ev;
+        ASSERT_TRUE(resp_ev.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size())));
+        EXPECT_TRUE(resp_ev.event_type().empty());
+        ps_rpc::Result res;
+        ASSERT_TRUE(res.ParseFromString(resp_ev.contents()));
+        EXPECT_EQ(res.result_code(), 0U);
+        order.push_back("rpc_reply");
+      });
+  EXPECT_TRUE(handled_alloc);
+  ASSERT_EQ(order.size(), 2U);
+  EXPECT_EQ(order[0], "rpc_reply");
+  EXPECT_EQ(order[1], "prepared_cb");
+
+  // ReleaseSwitchChannelEvent reply MUST also have empty event_type (ps_server 0x100073130).
+  ps_rpc::ReleaseSwitchChannelEvent remote_rel;
+  remote_rel.set_switch_type(std::string(switch_types::kPicoConnect));
+  remote_rel.set_channel_id(1);
+  auto remote_rel_ev = MakeEventMessage(remote_rel);
+  ASSERT_TRUE(remote_rel_ev.has_value());
+  bool got_rel_reply = false;
+  EXPECT_TRUE(sw.HandleChannel0ServiceRequest(
+      "peer_hmd", *remote_rel_ev, [&](int32_t rpc_err, std::vector<std::byte> resp_body) {
+        EXPECT_EQ(rpc_err, 0);
+        ps_rpc::EventMessage resp_ev;
+        ASSERT_TRUE(resp_ev.ParseFromArray(resp_body.data(), static_cast<int>(resp_body.size())));
+        EXPECT_TRUE(resp_ev.event_type().empty());
+        ps_rpc::Result res;
+        ASSERT_TRUE(res.ParseFromString(resp_ev.contents()));
+        EXPECT_EQ(res.result_code(), 0U);
+        got_rel_reply = true;
+      }));
+  EXPECT_TRUE(got_rel_reply);
+
+  // Second concurrent PICOConnectExternal client MUST be rejected with kClientExisted
+  // without unregistering or disturbing the active primary client's notify handler.
+  auto primary_rpc = std::make_shared<RpcEndpoint>(tq->Executor(), [](std::vector<std::byte>) {
+    return true;
+  });
+  auto rogue_rpc = std::make_shared<RpcEndpoint>(tq->Executor(), [](std::vector<std::byte>) {
+    return true;
+  });
+  primary_rpc->Start();
+  rogue_rpc->Start();
+
+  int primary_events = 0;
+  sw.SetAutoRoutingEnabled(false);
+  sw.SetLocalClientEventCallback([&](const std::string& cid, ClientRole,
+                                     const ps_rpc::EventMessage&) {
+    if (cid == "primary_app") {
+      ++primary_events;
+    }
+  });
+
+  ASSERT_TRUE(
+      sw.RegisterLocalClient({"primary_app", ClientRole::kPicoConnectExternal, primary_rpc}).ok());
+  EXPECT_EQ(sw.RegisterLocalClient({"rogue_cli", ClientRole::kPicoConnectExternal, rogue_rpc}),
+            common::errors::service::kClientExisted);
+  EXPECT_EQ(sw.GetLocalClientRole("primary_app"), ClientRole::kPicoConnectExternal);
+  EXPECT_EQ(sw.GetLocalClientRole("rogue_cli"), std::nullopt);
+
+  // Unregistering the rejected client id must be a no-op and primary_rpc must still receive events.
+  sw.UnregisterLocalClient("rogue_cli");
+  EXPECT_EQ(sw.GetLocalClientRole("primary_app"), ClientRole::kPicoConnectExternal);
+
+  ps_rpc::pico_connect::ChangeConfigEvent cfg_ev;
+  cfg_ev.set_contents("{}");
+  auto wrapped = MakeEventMessage(cfg_ev);
+  ASSERT_TRUE(wrapped.has_value());
+  std::string wrapped_wire;
+  ASSERT_TRUE(wrapped->SerializeToString(&wrapped_wire));
+  auto notify_frame = EncodeRpcNotifyFrame(streaming_client_cmd::kProcessNotifyEvent,
+                                           BytesFromString(wrapped_wire));
+  ASSERT_TRUE(notify_frame.has_value());
+  primary_rpc->OnReceivePayload(*notify_frame);
+  EXPECT_EQ(primary_events, 1);
+
+  primary_rpc->Stop();
+  rogue_rpc->Stop();
+  ctrl_rpc->Stop();
+  tq->Stop();
+}
+
 }  // namespace
 }  // namespace openpico::protocol

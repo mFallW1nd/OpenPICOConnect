@@ -24,6 +24,40 @@ std::string_view EnergyLevelLabel(AudioEnergyLevel level) noexcept {
   return "Unknown";
 }
 
+AudioStatistic::AudioStatistic(const AudioStatistic& other) noexcept {
+  frame_count_.store(other.frame_count_.load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+  for (size_t i = 0; i < bucket_counts_.size(); ++i) {
+    bucket_counts_[i].store(other.bucket_counts_[i].load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  }
+  full_energy_count_.store(other.full_energy_count_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  first_timestamp_ms_.store(other.first_timestamp_ms_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  last_timestamp_ms_.store(other.last_timestamp_ms_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+}
+
+AudioStatistic& AudioStatistic::operator=(const AudioStatistic& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  frame_count_.store(other.frame_count_.load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+  for (size_t i = 0; i < bucket_counts_.size(); ++i) {
+    bucket_counts_[i].store(other.bucket_counts_[i].load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  }
+  full_energy_count_.store(other.full_energy_count_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  first_timestamp_ms_.store(other.first_timestamp_ms_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  last_timestamp_ms_.store(other.last_timestamp_ms_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  return *this;
+}
+
 AudioEnergyLevel AudioStatistic::GetEnergyLevel(int32_t peak_abs_sample) noexcept {
   if (peak_abs_sample < 1) {
     return AudioEnergyLevel::kSilent;
@@ -42,10 +76,9 @@ AudioEnergyLevel AudioStatistic::GetEnergyLevel(int32_t peak_abs_sample) noexcep
 
 void AudioStatistic::UpdateTimestamps(int64_t timestamp_ms) noexcept {
   const int64_t now = (timestamp_ms >= 0) ? timestamp_ms : base::TimestampMs();
-  if (first_timestamp_ms_ == 0) {
-    first_timestamp_ms_ = now;
-  }
-  last_timestamp_ms_ = now;
+  int64_t expected = 0;
+  (void)first_timestamp_ms_.compare_exchange_strong(expected, now, std::memory_order_relaxed);
+  last_timestamp_ms_.store(now, std::memory_order_relaxed);
 }
 
 void AudioStatistic::InputAudio(std::span<const std::byte> pcm_s16le,
@@ -69,11 +102,11 @@ void AudioStatistic::InputAudio(std::span<const std::byte> pcm_s16le,
   }
 
   if (peak >= kFullEnergyThreshold) {
-    ++full_energy_count_;
+    full_energy_count_.fetch_add(1, std::memory_order_relaxed);
   }
   const auto level = GetEnergyLevel(peak);
-  ++bucket_counts_[static_cast<size_t>(level)];
-  ++frame_count_;
+  bucket_counts_[static_cast<size_t>(level)].fetch_add(1, std::memory_order_relaxed);
+  frame_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void AudioStatistic::InputAudio(std::span<const int16_t> samples, int64_t timestamp_ms) noexcept {
@@ -90,54 +123,63 @@ void AudioStatistic::InputAudio(std::span<const int16_t> samples, int64_t timest
   }
 
   if (peak >= kFullEnergyThreshold) {
-    ++full_energy_count_;
+    full_energy_count_.fetch_add(1, std::memory_order_relaxed);
   }
   const auto level = GetEnergyLevel(peak);
-  ++bucket_counts_[static_cast<size_t>(level)];
-  ++frame_count_;
+  bucket_counts_[static_cast<size_t>(level)].fetch_add(1, std::memory_order_relaxed);
+  frame_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void AudioStatistic::InputMute(int64_t timestamp_ms) noexcept {
   UpdateTimestamps(timestamp_ms);
-  ++bucket_counts_[static_cast<size_t>(AudioEnergyLevel::kSilent)];
-  ++frame_count_;
+  bucket_counts_[static_cast<size_t>(AudioEnergyLevel::kSilent)].fetch_add(
+      1, std::memory_order_relaxed);
+  frame_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void AudioStatistic::Reset() noexcept {
-  frame_count_ = 0;
-  bucket_counts_.fill(0);
-  full_energy_count_ = 0;
-  first_timestamp_ms_ = 0;
-  last_timestamp_ms_ = 0;
+  frame_count_.store(0, std::memory_order_relaxed);
+  for (auto& bucket : bucket_counts_) {
+    bucket.store(0, std::memory_order_relaxed);
+  }
+  full_energy_count_.store(0, std::memory_order_relaxed);
+  first_timestamp_ms_.store(0, std::memory_order_relaxed);
+  last_timestamp_ms_.store(0, std::memory_order_relaxed);
 }
 
 uint64_t AudioStatistic::BucketCount(AudioEnergyLevel level) const noexcept {
   const auto idx = static_cast<size_t>(level);
-  return (idx < bucket_counts_.size()) ? bucket_counts_[idx] : 0;
+  return (idx < bucket_counts_.size()) ? bucket_counts_[idx].load(std::memory_order_relaxed) : 0;
 }
 
 std::string AudioStatistic::ToString() const {
-  if (frame_count_ == 0) {
+  const uint64_t frames = frame_count_.load(std::memory_order_relaxed);
+  if (frames == 0) {
     return "No frames";
   }
 
+  const int64_t first_ms = first_timestamp_ms_.load(std::memory_order_relaxed);
+  const int64_t last_ms = last_timestamp_ms_.load(std::memory_order_relaxed);
+  const uint64_t full_energy = full_energy_count_.load(std::memory_order_relaxed);
+
   std::ostringstream oss;
-  oss << "Frames: " << frame_count_;
-  if (first_timestamp_ms_ > 0 && last_timestamp_ms_ >= first_timestamp_ms_) {
-    oss << ", Time: " << (last_timestamp_ms_ - first_timestamp_ms_) << "ms";
+  oss << "Frames: " << frames;
+  if (first_ms > 0 && last_ms >= first_ms) {
+    oss << ", Time: " << (last_ms - first_ms) << "ms";
   }
   oss << " | ";
 
-  const auto denom = static_cast<float>(frame_count_);
+  const auto denom = static_cast<float>(frames);
   for (size_t i = 0; i < bucket_counts_.size(); ++i) {
     const auto level = static_cast<AudioEnergyLevel>(i);
-    const float pct = (static_cast<float>(bucket_counts_[i]) * 100.0F) / denom;
+    const uint64_t count = bucket_counts_[i].load(std::memory_order_relaxed);
+    const float pct = (static_cast<float>(count) * 100.0F) / denom;
     oss << EnergyLevelLabel(level) << ": " << pct;
     if (i + 1u < bucket_counts_.size()) {
       oss << ", ";
     }
   }
-  const float clip_pct = (static_cast<float>(full_energy_count_) * 100.0F) / denom;
+  const float clip_pct = (static_cast<float>(full_energy) * 100.0F) / denom;
   oss << ", FullEnerge: " << clip_pct;
   return oss.str();
 }

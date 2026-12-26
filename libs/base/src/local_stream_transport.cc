@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <future>
 #include <utility>
@@ -30,6 +31,45 @@ void ApplyUnixBufOptions(int fd, uint32_t sndbuf, uint32_t rcvbuf) noexcept {
   const int rcv = static_cast<int>(rcvbuf);
   (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
   (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+}
+
+bool SafeUnlinkStaleSocket(const std::string& path) noexcept {
+  if (path.empty()) {
+    return false;
+  }
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) != 0) {
+    return errno == ENOENT;
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    OPENPICO_LOG_ERROR("LocalStream refusing to unlink non-socket path '{}'", path);
+    return false;
+  }
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    OPENPICO_LOG_WARN("LocalStream failed to unlink stale socket '{}' (errno={})", path, errno);
+    return false;
+  }
+  return true;
+}
+
+bool VerifyPeerSameUid(int fd) noexcept {
+  if (fd < 0) {
+    return false;
+  }
+  ucred cred{};
+  socklen_t cred_len = sizeof(cred);
+  if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+      cred_len != sizeof(cred)) {
+    OPENPICO_LOG_WARN("LocalStream SO_PEERCRED query failed (errno={})", errno);
+    return false;
+  }
+  const uid_t expected_uid = ::geteuid();
+  if (cred.uid != expected_uid) {
+    OPENPICO_LOG_WARN("LocalStream rejected peer uid={} (expected uid={})", cred.uid,
+                      expected_uid);
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -333,7 +373,7 @@ TransportServerLocalStream::~TransportServerLocalStream() {
   boost::system::error_code ec;
   acceptor_.close(ec);
   if (!resolved_path_.empty()) {
-    (void)::unlink(resolved_path_.c_str());
+    (void)SafeUnlinkStaleSocket(resolved_path_);
   }
 }
 
@@ -353,8 +393,11 @@ bool TransportServerLocalStream::Start(std::weak_ptr<ITransportServerObserver> o
     observer_ = std::move(observer);
   }
 
-  // Upstream TransportServerLocalStream::Start (0x4d5b8) unlinks before bind.
-  (void)::unlink(resolved_path_.c_str());
+  // Only unlink existing Unix sockets (never delete a non-socket file at resolved_path_).
+  if (!SafeUnlinkStaleSocket(resolved_path_)) {
+    running_.store(false, std::memory_order_release);
+    return false;
+  }
 
   boost::system::error_code ec;
   const boost::asio::local::stream_protocol::endpoint ep(resolved_path_);
@@ -368,6 +411,10 @@ bool TransportServerLocalStream::Start(std::weak_ptr<ITransportServerObserver> o
   ec.clear();
   ApplyUnixBufOptions(acceptor_.native_handle(), config_.accept_buffer_bytes,
                       config_.accept_buffer_bytes);
+  // Set socket mode atomically on the unbound socket FD before bind() (eliminates bind/chmod race).
+  if (config_.socket_mode != 0U) {
+    (void)::fchmod(acceptor_.native_handle(), static_cast<mode_t>(config_.socket_mode));
+  }
 
   acceptor_.bind(ep, ec);
   if (ec) {
@@ -383,7 +430,7 @@ bool TransportServerLocalStream::Start(std::weak_ptr<ITransportServerObserver> o
   acceptor_.listen(kLocalStreamListenBacklog, ec);
   if (ec) {
     acceptor_.close(ec);
-    (void)::unlink(resolved_path_.c_str());
+    (void)SafeUnlinkStaleSocket(resolved_path_);
     running_.store(false, std::memory_order_release);
     return false;
   }
@@ -434,7 +481,7 @@ void TransportServerLocalStream::Stop() {
       acceptor_.close(ec);
     }
     if (!resolved_path_.empty()) {
-      (void)::unlink(resolved_path_.c_str());
+      (void)SafeUnlinkStaleSocket(resolved_path_);
     }
   }
   if (owns_task_queue_ && task_queue_ != nullptr && !task_queue_->IsCurrentThread()) {
@@ -459,6 +506,12 @@ void TransportServerLocalStream::StartAccept() {
       return;
     }
     if (!ec) {
+      if (!VerifyPeerSameUid(sock->native_handle())) {
+        boost::system::error_code close_ec;
+        sock->close(close_ec);
+        self->StartAccept();
+        return;
+      }
       TransportSessionConfig sess_cfg{};
       sess_cfg.type = TransportType::kLocalStream;
       sess_cfg.framing = self->config_.session_framing;

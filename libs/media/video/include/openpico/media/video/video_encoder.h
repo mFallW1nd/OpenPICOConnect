@@ -50,6 +50,7 @@ struct EncodedVideoFrame {
   uint32_t frame_index = 0;
   int64_t encode_start_ms = 0;
   int64_t encode_finish_ms = 0;
+  int64_t encode_duration_us = 0;
   bool is_keyframe = false;
   bool is_closed_rap = false;
   int32_t full_range_flag = -1;  // -1 unknown, 0 limited, 1 full

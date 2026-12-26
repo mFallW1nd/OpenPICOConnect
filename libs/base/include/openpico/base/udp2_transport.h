@@ -15,7 +15,8 @@ namespace openpico::base {
 
 // Raw IPv4 UDP transport matching upstream ps_base::TransportSessionUdp2 (WP-2 §3).
 // Zero wire framing header; 1500-byte per-datagram recv buffer; SO_REUSEADDR & optional
-// SO_BROADCAST (forcing destination IP 255.255.255.255 when enabled).
+// SO_BROADCAST (replaces empty/0.0.0.0/255.255.255.255 with global broadcast while preserving
+// explicit directed subnet broadcast IPs such as 192.168.1.255).
 class TransportSessionUdp2 : public ITransportSession,
                              public std::enable_shared_from_this<TransportSessionUdp2> {
  public:

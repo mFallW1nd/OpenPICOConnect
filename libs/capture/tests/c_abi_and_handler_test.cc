@@ -329,6 +329,17 @@ TEST_F(CoreCApiTest, All44CApiExportsEndToEndAndRemoteConfig) {
   ::GetCaptureObjectList(objs, &count);
   ASSERT_EQ(count, 1u);
   EXPECT_TRUE(::StartCapture(objs[0].id, 1920.0, 1080.0, 60));
+  ASSERT_TRUE(cap->EmitOneFrame(objs[0].id, 12345));
+  {
+    const auto frames = bridge->SubmittedFrames();
+    ASSERT_EQ(frames.size(), 1u);
+    EXPECT_EQ(frames[0].display_id, std::to_string(objs[0].id));
+    EXPECT_EQ(frames[0].width, 1920u);
+    EXPECT_EQ(frames[0].height, 1080u);
+    EXPECT_EQ(frames[0].stride, 1920u * 4u);
+    EXPECT_EQ(frames[0].bgra_bytes, 1920u * 1080u * 4u);
+    EXPECT_EQ(frames[0].frame_index, 1u);
+  }
   ::StopCapture(objs[0].id);
   ::StopCaptureAll();
 
@@ -467,6 +478,9 @@ class SharedBridgeAdapter final : public ICoreServiceBridge {
   bool SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
                         const common::GraphicsImage& image) override {
     return inner_->SubmitVideoFrame(timestamp_ms, display_id, image);
+  }
+  bool SubmitCapturedFrame(const CapturedFrame& frame) override {
+    return inner_->SubmitCapturedFrame(frame);
   }
   bool SendInputDeviceEvent(const common::InputDeviceEvent& event) override {
     return inner_->SendInputDeviceEvent(event);
@@ -617,6 +631,89 @@ TEST_F(CoreCApiTest, ConcurrentFinalizeAndCallbacksUnderStress) {
     t_capture.join();
     t_ctrl.join();
   }
+}
+
+TEST_F(CoreCApiTest, MaintenanceTimerAutoFlushesResizeCooldownDisplaySyncAndKeyRepeat) {
+  RegisterRequiredSevenCallbacks();
+  LoopbackServiceBridge* bridge = nullptr;
+  SyntheticTestCapture* cap = nullptr;
+  MockInputBackend* input = nullptr;
+
+  auto bridge_u = std::make_unique<LoopbackServiceBridge>("maint01");
+  auto cap_u = std::make_unique<SyntheticTestCapture>();
+  auto input_u = std::make_unique<MockInputBackend>();
+  bridge = bridge_u.get();
+  cap = cap_u.get();
+  input = input_u.get();
+
+  CoreHandlerDependencies deps{};
+  deps.service_bridge = std::move(bridge_u);
+  deps.capture_backend = std::move(cap_u);
+  deps.virtual_display_backend = CreateHeadlessVirtualDisplayBackend();
+  deps.input_backend = std::move(input_u);
+  deps.clipboard_backend = std::make_unique<MockClipboardBackend>();
+  deps.gpu_monitor_backend = std::make_unique<MockGpuMonitorBackend>(GpuMetricsSample{});
+  deps.enable_maintenance_timer = true;
+  deps.maintenance_tick_interval_ms = 20;
+  GlobalCoreHandler().ConfigureDependencies(std::move(deps));
+
+  ASSERT_EQ(::Initialize(), 0);
+  ASSERT_EQ(::ConnectToService(), 0);
+
+  // 1. Resize cooldown + immediate StartCapture -> maintenance thread auto-flushes within 700 ms!
+  const uint64_t did = cap->EnumerateDisplays()[0].id;
+  ASSERT_TRUE(::SetResolutionForDisplay(did, 1));  // 2560x1440 mode on SyntheticTestCapture
+  ASSERT_TRUE(::StartCapture(did, 2560.0, 1440.0, 60));
+  EXPECT_FALSE(cap->IsCapturing(did));  // Parked in pending_restarts_ during 220 ms delay.
+
+  bool started = false;
+  for (int i = 0; i < 35; ++i) {
+    if (cap->IsCapturing(did)) {
+      started = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(started) << "Maintenance timer failed to auto-flush resize-cooldown StartCapture";
+  ASSERT_TRUE(cap->EmitOneFrame(did, 99999));
+  EXPECT_EQ(bridge->SubmittedFrames().size(), 1u);
+
+  // 2. Display geometry automatically synced after SetResolutionForDisplay(2560x1440).
+  MotionInputEvent motion{};
+  motion.display_id = did;
+  motion.x_ratio = 0.5F;
+  motion.y_ratio = 0.5F;
+  bridge->SimulateMotionEvent(motion);
+  const auto moves = input->PointerMoves();
+  ASSERT_EQ(moves.size(), 1u);
+  EXPECT_DOUBLE_EQ(moves[0].x, 1280.0);
+  EXPECT_DOUBLE_EQ(moves[0].y, 720.0);
+  EXPECT_DOUBLE_EQ(moves[0].display_w, 2560.0);
+  EXPECT_DOUBLE_EQ(moves[0].display_h, 1440.0);
+
+  // 3. Key-hold auto-repeat fires automatically via maintenance thread (> 500 ms hold).
+  common::InputDeviceEvent key_down{};
+  key_down.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardAndroid);
+  key_down.keycode = 29;  // AKEYCODE_A -> evdev 30
+  key_down.SetDown(true);
+  bridge->SimulateInputDeviceEvent(key_down);
+
+  bool saw_repeat = false;
+  for (int i = 0; i < 40; ++i) {
+    for (const auto& k : input->Keys()) {
+      if (k.evdev_code == 30u && k.is_repeat) {
+        saw_repeat = true;
+        break;
+      }
+    }
+    if (saw_repeat) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(saw_repeat) << "Maintenance timer failed to auto-fire key-hold repeat";
+
+  key_down.SetDown(false);
+  bridge->SimulateInputDeviceEvent(key_down);
+  EXPECT_EQ(::Finalize(), 0);
 }
 
 }  // namespace

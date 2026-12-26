@@ -186,6 +186,9 @@ std::filesystem::path ShellWindow::ChooseSteamVrDirectory(std::string_view curre
 
 void ShellWindow::OnActivate(GtkApplication* app) {
   if (window_ != nullptr) {
+    if (!options_.launch_uri.empty()) {
+      spdlog::info("ShellWindow: activated with launch URI '{}'", options_.launch_uri);
+    }
     gtk_widget_show_all(window_);
     gtk_window_present(GTK_WINDOW(window_));
     return;
@@ -206,6 +209,7 @@ void ShellWindow::OnActivate(GtkApplication* app) {
   OrchestratorConfig orch_cfg{};
   orch_cfg.config_dir = cfg_dir;
   orch_cfg.log_dir = log_dir;
+  orch_cfg.executable_path = options_.executable_path;
   orch_cfg.opened_by_system = options_.open_as_hidden;
   orch_cfg.app_version = std::string(kAppVersion);
 

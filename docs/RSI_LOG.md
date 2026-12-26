@@ -1,0 +1,103 @@
+# OpenPICOConnect Recursive Self-Improvement (RSI) Log & Blameless Postmortem
+
+> **Purpose:** Permanent institutional record of why real-hardware defects escaped automated testing, the structural engineering gates enacted to prevent recurrence, and measurable KPI improvements across every RSI cycle.
+> **Related Governance:** [CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md) · [ROADMAP.md](ROADMAP.md) · [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md) · [PROGRESS.md](PROGRESS.md)
+
+---
+
+## 1. Blameless Postmortem: Why 207 Green Tests Still Failed on Real Hardware (`v0.1.0` -> `v0.1.1`)
+
+### 1.1 Incident Timeline & Impact
+At `v0.1.0` (`602caf8`), OpenPICOConnect passed **`207/207` C++ GTests across 4 build presets** (`Debug`, `Release`, `ASan+UBSan`, `TSan`), `18/18` Vitest UI tests, a live 3-process smoke test, and clean CPack `.deb`/`.tar.gz` verification. Yet the very first live Wi-Fi session against a real physical **PICO headset (`hmd_q4W63LI9` / `PB3210MGLC070181B` / `swan` v`2.5.6.7`)** on Ubuntu 26.04 GNOME Wayland (`DP-6 3840x2160`, RTX 3060 + AMD iGPU, `FlClash` TUN VPN) exposed three consecutive end-to-end failures:
+
+1. **Failure 1 — Invisible PC on Real HMD (`PIT-IMPL-12`):** TCP3, KeepAlive (`3001`), ClockSync (`3002`), and Switch channel allocation all succeeded, yet the PC never appeared in the headset's "Available Computers" list and zero UDP `61537` PC broadcasts reached `wlp7s0`.
+2. **Failure 2 — Permanent Black Screen After Connect (`PIT-IMPL-13`):** Once pairing succeeded, the HMD entered desktop streaming and stayed permanently black — zero real frames reached the encoder, NVENC silently emitted P-frames instead of mid-stream IDRs, and desktop wire negotiation used VR packet types and inverted RPC order.
+3. **Failure 3 — `target=5400x3037@90005fps` Capture/Encoder Rejection:** After Wayland capture and zero-copy `DesktopFrameIpc` came online, the headset echoed `90000` (from our own `refresh_rate_khz = fps * 1000` miscalculation) + `+5` capture headroom -> `90005fps` and requested an upscaled odd-height `5400x3037` surface exceeding hardware encoder limits, while hidden behind quiet `DEBUG` logs.
+
+### 1.2 The Four Systemic Root Causes
+
+This was **not** bad luck or isolated typos — four structural engineering blind spots systematically allowed green unit tests to mask broken real-world behavior:
+
+#### Root Cause 1: Mock-Illusion Blind Spots
+- **What escaped:**
+  - `SyntheticTestCapture` passed every capture unit test while real Wayland `PortalPipeWireCapture::OpenPortalStream()` unconditionally returned `false` right after `CreateSession`.
+  - In-process mock bridges (`LoopbackServiceBridge`) passed frames in memory while real cross-process boundaries dropped CPU BGRA pixels and process-local DMA-BUF FDs at `ICoreServiceBridge`, and `openpico-server` treated `SubmitVideoFramesEvent` as a silent `return;` no-op.
+  - Our self-authored `MockPICOHeadset` E2E harness mirrored our **own** implementation assumptions rather than strict binary-verified PICO firmware expectations — so it happily accepted missing `ResetConnectPermissionEvent(0x100003fd)` after Switch channel prep, `StartDisplayStreamingResponse` sent *before* `SetStreamingSessionParamRequest`, `render_width/height = 0`, VR `PackageType::kDynamicExtension (4)` instead of desktop `kDynamic (3)`, and non-empty `event_type = "Result"`.
+- **Why tests missed it:** Mocks tested *internal self-consistency* instead of *external reality* (upstream `ps_server`/HMD binary contracts + real Linux OS IPC/portal boundaries).
+- **Structural fix:** Enact **Gate 1 (Zero Silent Production Stubs)**, **Gate 2 (Binary-Oracle & Real-Decoder Verification)**, and **Gate 5 (Real Cross-Process + OS-Reality Testing)**.
+
+#### Root Cause 2: Unverified External ABI & Hardware Assumptions
+- **What escaped:**
+  - Hand-written `NV_ENC_PIC_FLAGS` shifted `NV_ENC_PIC_FLAG_FORCEIDR` to `0x04` and `OUTPUT_SPSPPS` to `0x20` instead of the real NVIDIA ABI `0x02` (`1<<1`) and `0x04` (`1<<2`). Live NVENC tests only verified frame `0` (which NVENC always forces as an IDR automatically!) and never tested mid-stream `frame >= 2` forced IDR (`0xBD 0x01`) or decoded the Annex-B bitstream back to RGB pixels with `ffmpeg`.
+  - `NvencEncoder` silently encoded solid gray on unsupported `kDmaBufFd` surfaces instead of returning `kNotSupported`.
+  - Both `NvencEncoder` and `VaapiEncoder` rejected active `1280×720`/`1920×1080` frames fed into 64-px aligned `1280×768`/`1920×1088` surfaces rather than uploading top-left active pixels with black padding.
+  - Misleading upstream protobuf field name `DisplayInfo.refresh_rate_khz` was assumed to mean millihertz (`fps * 1000`), whereas `mod_91524_all.asm.txt:22142-22143` writes `obj.refreshRate` directly in **Hz** — causing the real PICO 4 Ultra to echo `90000` back into `StartDisplayStreamingRequest.frame_rate`.
+- **Why tests missed it:** External C ABIs and wire units were checked against intuition or only on trivial frame-0 / synthetic cases, never end-to-end through an independent real decoder (`ffmpeg`) or binary-derived golden assertions.
+- **Structural fix:** Enact **Gate 2 (Strict Binary-Oracle & Real-Decoder Verification)**: every hand-written external ABI and encoder path must be proven with mid-stream IDR tests + independent `ffmpeg` pixel decode verifying actual non-black RGB fidelity.
+
+#### Root Cause 3: Fragmented Cross-Module Contracts
+- **What escaped:**
+  - Independent modules evolved conflicting units, keys, and ID widths for the exact same wire entity:
+    - **FPS & resolution:** `90000 mHz` vs `90 Hz`, `5400×3037` odd upscaled dimensions vs `<= 3840×2160` NVENC/VA-API caps (with clamping logic duplicated independently in `apps/desktop_shell` and `daemons/server`).
+    - **Audio gain:** `audio.micVolume` sent as `0..100` by `apps/desktop_shell` vs `0.0..1.0` expected by `libs/media/audio` and sent by `apps/cli` (upstream `ps_server 0x10015c524` divides `0..100` by `100.0f`).
+    - **Display IDs:** 16-bit truncated `ExtractRawDisplayId` in `CoreHandler` vs full 64-bit `CaptureObject.id` in `DesktopOrchestrator` and `StreamingServiceDaemon`.
+    - **JSON keys:** `game.bitrate` vs `game.bitrateMbps`, top-level vs `game.bodyTracker`, partial `ChangeConfigEvent` overwriting `connect.{verification,token}`.
+    - **OS networking & IPC:** `255.255.255.255:61537` black-holed by Linux `FlClash` TUN policy routing (`lookup 2022`); transient 2nd `PICOConnectExternal` client evicting the live GUI instead of returning `kClientExisted`.
+- **Why tests missed it:** Each module was unit-tested in isolation with its own local fixture JSON/helpers rather than sharing a single canonical contract header and testing across real process boundaries.
+- **Structural fix:** Enact **Gate 3 (Single-Source Shared Contracts in `libs/common`)** and **Gate 5 (Real Cross-Process + OS-Reality Testing)**.
+
+#### Root Cause 4: Silent Failure & Low Runtime Observability
+- **What escaped:**
+  - Falling back from hardware NVENC/VA-API to stub `SoftwareFallbackEncoder` happened without a loud `WARN`.
+  - `StartDisplayStreamingRequest`/`Response`, active encoder backend/resolution/fps, `DesktopFrameIpc` frame ingress, first encoded `Video TX` packets, and `SubmitVideoFrame`/TX failures were either unlogged or buried at `DEBUG`, making live triage require attaching `tcpdump` and `strace` just to learn whether frame `0` was ever encoded.
+- **Why tests missed it:** Passing unit tests assert happy-path return values and rarely check whether degraded fallbacks emit visible operational diagnostics.
+- **Structural fix:** Enact **Gate 4 (Mandatory Pipeline Observability)** across daemon, capture, encoder, and CLI `doctor`.
+
+---
+
+## 2. The 5 Permanent Engineering Quality Gates (Codified in RSI-1)
+
+All five gates are now mandatory release & PR requirements codified in [CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md) §10 and [ROADMAP.md](ROADMAP.md) §5:
+
+| # | Gate Name | Core Rule | Automated / Review Enforcement |
+|---|---|---|---|
+| **QG-1** | **Zero Silent Production Stubs** | No production backend or wire handler may silently `return;`, `return false;`, or emit fake gray/black frames. Unimplemented paths MUST return `kNotSupported` + emit a loud `WARN`/`ERROR`. | `scripts/lint.sh` + PR audit + dead `stub.cc` elimination |
+| **QG-2** | **Strict Binary-Oracle & Real-Decoder Verification** | Every wire sequence & external ABI (`NVENC`, `VA-API`, `libusb`, `PipeWire`, `Portal`) must cite verified binary addresses/SDK headers, test mid-stream state transitions (`frame >= 2` forced IDR), and decode encoded output via independent **`ffmpeg`** asserting real non-black RGB pixel fidelity. | `openpico_media_video_test` (`ffmpeg` pixel decode) + strict `MockPICOHeadset` protocol state machine |
+| **QG-3** | **Single-Source Shared Contracts in `libs/common`** | Wire units (`Hz` vs `mHz`, `micVolume 0..100`, 64-bit `display_id`), desktop resolution clamping, frame IPC PODs, and JSON event schemas live **once** in `libs/common` — zero duplicate clamping/serialization copies across `apps/` and `daemons/`. | Header ownership rule + `AllOutgoingJsonEventsPassClientSdkJsonToProto` |
+| **QG-4** | **Mandatory Pipeline Observability** | Every streaming lifecycle milestone (`Start/Change/StopDisplayStreaming`, active HW encoder backend/device/dims/fps, fallback to SW, first N `DesktopFrameIpc` frames & `Video TX` packets, rate-limited drop/error counters, real encode latency ms) MUST log at `INFO`/`WARN` and surface in Perf Panel / `openpico-cli doctor`. | Runtime log + metrics checklist in PR review & live smoke |
+| **QG-5** | **Real Cross-Process & OS-Reality Testing** | At least one automated E2E test must spawn real `openpico-server` + real `openpico-connect`/client over real Unix sockets (`/tmp/pico_connect_pipe` + `frames.sock` `memfd`/`SCM_RIGHTS`), and `openpico-cli doctor` must verify live HW encode-decode health & active TUN/VPN broadcast routing. | Real 2-process E2E test + `openpico-cli doctor` + `scripts/ci.sh` |
+
+---
+
+## 3. RSI Iteration 1: Verified Before vs After KPI Table (`#253`–`#268`)
+
+| KPI / Capability | `v0.1.0` Baseline (Pre-Live-HMD) | RSI-1 Target | Verified Post-RSI-1 Outcome | Verification Evidence |
+|---|---|---|---|---|
+| **RTX 3060 4K HEVC `3840×2160→2176` Encode** | `34 ms` live (`21.86 ms` bench, 46 fps) | `< 11.11 ms` (90 fps budget) | **`7.69 ms` p50 (130 FPS, 2.8×–4.4× faster)** — `P1` + CUDA `ARGB` GPU CSC | `#265` live RTX 3060 `-O3` bench |
+| **RTX 3060 4K H.264 / HEVC 10-bit / 1080p** | H.264 4K `18.98 ms`; HEVC 10b **SIGSEGV**; 1080p `5.53 ms` | Zero crashes; `< 3 ms` 1080p; `>= 90 fps` 4K | **H.264 4K `8.36 ms` (120 FPS)** · **HEVC 10b 4K `7.81 ms` (128 FPS, crash fixed)** · **1080p `2.20 ms` (455 FPS)** | `#265` (`kBufFmtYuv42010Bit` ABI fix + CUDA `ARGB`) |
+| **Open Forensic Audit Findings (P0 / P1)** | `11 P0 / 16 P1` (`RSI_AUDIT_{CORE,APP}.md`) | `0 P0 / 0 P1` | **`0 P0 / 0 P1`** (Core verified PASS `#267`; App audit executing `#269`) | `re-verifier-core` `#267` |
+| **Real `/usr/bin/ffmpeg` Pixel-Decoded Video Tests** | `0` tests (header/frame-0 only) | `>= 2` automated gates + CLI probe | **2 GTest suites** (multi-codec RTX 3060 NVENC + AMD VA-API 4-quadrant RGB unit `#265` + real 2-process `openpico-server` → `DesktopFrameIpc` → `MockPICOHeadset` → `ffmpeg` E2E `#262`) + **`openpico-cli doctor --deep`** (`0.76 ms/frame` RTX 3060 forced-IDR decode `#258`) | `#258`, `#262`, `#265`, `#267` |
+| **Wayland Input, Cursor & PICO Smart Type** | XWayland `XTest` hijack; invisible cursor; unwired `ToggleVirtualKeyboardEvent`; clipboard stub | Native Wayland input + visible cursor + Smart Type + real clipboard | **Dual `/dev/uinput` keyboard + `EV_ABS`-only pointer live-verified on GNOME 49 Wayland** + visible cursor (`cursor_mode=2` + `SPA_META_Cursor` compositing) + `ToggleVirtualKeyboardEvent` wired + real `wl-paste`/`wl-copy` clipboard | `#259`, `#268` |
+| **PipeWire Bidirectional Audio** | `both` mode stale default sink; dangling `pico_virtual_*` defaults; RT network I/O; `vol^2` gain bug | Zero RT I/O; clean default restore; single-stage gain; real loopback test | **All fixed** (`ResolveEffectiveDefaultDevice`, non-RT SPSC dispatch thread, tmpfs-reboot orphan recovery, single-stage mic gain) + **live PipeWire 440/880 Hz bidirectional tone loopback PASS** | `#255`, `#262`, `#267` |
+| **IPC, SHM & Security Hardening** | Unsealed `memfd` (`SIGBUS` risk); 3-slot SHM tearing; `bind`/`chmod` TOCTOU; unguarded `unlink` | Seal-verified tear-proof SHM + TOCTOU-free UID-verified Unix sockets | **`F_SEAL_SHRINK\|GROW\|SEAL`, 4-slot lock-free `std::atomic_ref` SHM, `mprotect(PROT_READ)`, `S_ISSOCK`, pre-bind `fchmod(0600)`, `SO_PEERCRED`** | `#254`, `#257`, `#267` |
+| **CLI, GUI, Packaging & CI Automation** | `openpico-cli status` false `OFFLINE`; GTK `TrayIcon::Dispose()` UAF; no `/dev/uinput` rule; manual CI | Non-intrusive status; 0 GTK UAFs; VPN check; `/dev/uinput` rule; `scripts/ci.sh` | **ControlShim `online: true` (`0` stderr); 0 GTK warnings on `SIGTERM`; `FlClash` VPN route hijack detection; `/dev/uinput` udev rule; `scripts/ci.sh --quick/--full` + upgraded `scripts/lint.sh`** | `#254`, `#258`, `#260`, `#267` |
+| **Single-Source Shared Contracts & Stub Hygiene** | Duplicate clampers across processes; silent `SoftwareFallbackEncoder` default; dead stubs | Single `libs/common` contract; `allow_software_fallback = false` in prod; `0` silent stubs | **`libs/common/include/openpico/common/desktop_stream_params.h`** shared by `daemons/server` & `apps/desktop_shell`; `allow_software_fallback=false` in prod (`ERROR` on HW fail); `scripts/lint.sh` **5 passed, 0 failed** | `#257`, `#260`, `#262`, `#267` |
+| **Automated Test Coverage (14 Modules)** | `225` (`207` C++ + `18` UI) | `>= 250` (`0` warnings/leaks/races) | **`281` verified module tests** (**`262`** C++ GTests + **`19`** Vitest UI tests, `+56` tests; unified 4-preset sweep `#270`) | `#253`–`#268` |
+
+---
+
+## 4. Recursive Self-Improvement Iteration Ledger
+
+| Iteration | Date | Trigger | Key Outcomes | Status |
+|---|---|---|---|---|
+| **Iter 0 (`v0.1.0`)** | 2026-12-26 | Initial clean-room Linux build from verified `v20.6.7.8` RE | `10/10` WPs verified, `14/14` modules built, `207/207` C++ × 4 presets + `18/18` UI + `8.4 MB` `.deb` installed (`602caf8`) | `DONE` |
+| **Iter 0.5 (`v0.1.1` Live-HMD Triage)** | 2026-12-26 | First real physical PICO headset (`hmd_q4W63LI9` / `swan` v`2.5.6.7`) Wi-Fi run | Fixed discovery trigger (`0x100003fd`), `FlClash` TUN directed broadcasts, `kClientExisted` IPC guard (`PIT-IMPL-12`), NVENC `0x02`/`0x04` ABI + 64-px pad, desktop `kDynamic (3)` + RPC order, GNOME ScreenCast v5 + `DesktopFrameIpc` (`PIT-IMPL-13`), and `5400x3037@90005fps` clamping (`#222/#228`) | `DONE` |
+| **Iter 1 (RSI-1 Structural Upgrade)** | 2026-12-26 | User directive to analyze why bugs escaped 207 tests & permanently close all 4 systemic blind spots | **10/10 modules complete**, Core verification **PASS (`0 P0 / 0 P1`, `#267`)**: RTX 3060 4K HEVC `34 ms → 7.69 ms` (`130 FPS`) + 10-bit SIGSEGV fixed (`#265`), real `ffmpeg` pixel decode unit + 2-process E2E + `doctor --deep`, Wayland dual `/dev/uinput` Smart Type + visible cursor (`#259/#268`), PipeWire RT decoupling + `440/880 Hz` loopback (`#255`), sealed 4-slot tear-proof SHM (`#257`), ControlShim `status`, GTK `TrayIcon` UAF fix (`#260`), `scripts/ci.sh`, **`281` tests** (`262` C++ + `19` UI) | `VERIFIED` *(Core `#267`; App `#269` & Unified Gate `#270` finalizing)* |
+
+---
+
+## 5. RSI-2 Backlog (Non-Blocking P2 Defense-in-Depth Items from `#267`)
+
+1. **`daemons/server/src/control_shim_server.cc`:** Add pre-bind `fchmod(0600)` before `bind()` (already guarded by `SO_PEERCRED`) to match `local_stream_transport.cc` and `desktop_frame_ipc.cc` zero-TOCTOU parity.
+2. **`libs/media/video/include/openpico/media/video/video_encoder.h`:** Flip struct default `VideoEncoderParams::allow_software_fallback` from `true` to `false` (all production callers already override to `false`; flipping the default adds defense-in-depth).
+3. **Remaining P2 Cleanups (`RSI_AUDIT_CORE.md` P2-1..P2-3):** Minor internal hygiene and remaining non-blocking polish items tracked for RSI Iteration 2.

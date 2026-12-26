@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -8,6 +10,7 @@
 
 #include "openpico/capture/service_bridge.h"
 #include "openpico/client/pico_connect_external.h"
+#include "openpico/common/desktop_frame_ipc.h"
 
 namespace openpico::shell {
 
@@ -15,7 +18,8 @@ namespace openpico::shell {
 // connecting openpico-connect directly to openpico-server over /tmp/pico_connect_pipe.
 class ClientSdkServiceBridge final : public capture::ICoreServiceBridge {
  public:
-  explicit ClientSdkServiceBridge(std::string pipe_path = {});
+  explicit ClientSdkServiceBridge(std::string pipe_path = {},
+                                  std::string frame_socket_path = {});
   ~ClientSdkServiceBridge() override;
 
   ClientSdkServiceBridge(const ClientSdkServiceBridge&) = delete;
@@ -29,6 +33,7 @@ class ClientSdkServiceBridge final : public capture::ICoreServiceBridge {
   int32_t SendJsonEvent(std::string_view type, std::string_view json) override;
   bool SubmitVideoFrame(int64_t timestamp_ms, std::string_view display_id,
                         const common::GraphicsImage& image) override;
+  bool SubmitCapturedFrame(const capture::CapturedFrame& frame) override;
   bool SendInputDeviceEvent(const common::InputDeviceEvent& event) override;
   bool SendMouseCursorStyle(capture::MouseCursorStyle style) override;
   bool SendClipboardUpdate(std::string_view mime, std::string_view tag,
@@ -45,9 +50,13 @@ class ClientSdkServiceBridge final : public capture::ICoreServiceBridge {
 
   std::shared_ptr<SharedBridgeState> state_;
   std::shared_ptr<client::PICOConnectExternal> client_;
+  common::DesktopFrameIpcClient frame_ipc_client_;
+  std::atomic<uint64_t> frames_submitted_{0};
+  std::atomic<uint64_t> frames_dropped_{0};
 };
 
 // Registers ClientSdkServiceBridge as libs/capture's default ICoreServiceBridge factory.
-void RegisterClientSdkServiceBridgeFactory(std::string pipe_path = {});
+void RegisterClientSdkServiceBridgeFactory(std::string pipe_path = {},
+                                           std::string frame_socket_path = {});
 
 }  // namespace openpico::shell

@@ -84,6 +84,13 @@ struct ReceivedFrameTiming {
 [[nodiscard]] std::vector<std::byte> SerializeVideoPacket(common::PackageType pkg_type,
                                                           const common::VideoFrame& frame);
 
+// Zero-clone hot-path serializer used by VideoSendStream: reads caller extensions by reference
+// and overlays optional stack-allocated CodecInfo without deep-cloning VideoFrameExtensionList.
+[[nodiscard]] std::vector<std::byte> SerializeVideoPacket(
+    common::PackageType pkg_type, uint32_t frame_index, std::span<const std::byte> bitstream,
+    const common::VideoFrameExtensionList& extensions,
+    const common::VideoFrameExtensionCodecInfo* codec_info_override = nullptr);
+
 // Deserializes a wire video packet into a VideoFrame:
 // - PackageType::kRaw (2): requires >= 4 bytes
 // - PackageType::kDynamic (3): requires > 60 bytes; constructs LayerInfo, TimeStatics

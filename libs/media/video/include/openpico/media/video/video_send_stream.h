@@ -44,9 +44,14 @@ struct VideoSendStreamCounters {
   uint64_t dropped_skip_encode = 0;
   uint64_t dropped_idr_gate = 0;
   uint64_t keyframe_requests_received = 0;
+  uint64_t encode_errors = 0;
+  uint64_t send_failures = 0;
   IdrGateState idr_gate_state = IdrGateState::kNormal;
   bool skip_encode = false;
   uint32_t current_target_kbps = 0;
+  double last_encode_ms = 0.0;
+  double ema_encode_ms = 0.0;
+  double max_encode_ms = 0.0;
 };
 
 // Connects IVideoEncoder -> IsClosedRandomAccessPoint -> VideoPacketizer ->
@@ -123,6 +128,11 @@ class VideoSendStream {
   uint64_t dropped_skip_encode_ = 0;
   uint64_t dropped_idr_gate_ = 0;
   uint64_t keyframe_requests_received_ = 0;
+  uint64_t encode_errors_ = 0;
+  uint64_t send_failures_ = 0;
+  double last_encode_ms_ = 0.0;
+  double ema_encode_ms_ = 0.0;
+  double max_encode_ms_ = 0.0;
 
   VideoStreamStatsCalculator stats_;
 };

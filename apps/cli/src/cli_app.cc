@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "openpico/base/log.h"
 #include "openpico/cli/arg_parser.h"
 #include "openpico/cli/doctor.h"
 #include "openpico/cli/ipc_commands.h"
@@ -123,6 +124,9 @@ int RunCli(std::span<const std::string_view> args, CliIo io, const CliRuntimeCon
   }
 
   const CliOptions& opts = *parsed;
+  if (opts.json) {
+    openpico::base::SetLogLevel(spdlog::level::err);
+  }
   switch (opts.command) {
     case CommandKind::kHelp:
       out << FormatUsage(opts.help_topic);
@@ -145,7 +149,7 @@ int RunCli(std::span<const std::string_view> args, CliIo io, const CliRuntimeCon
     }
 
     case CommandKind::kStatus: {
-      const CommandResult res = RunStatusCommand(opts);
+      const CommandResult res = RunStatusCommand(opts, runtime);
       EmitResult(res, opts.json, io);
       return res.exit_code;
     }

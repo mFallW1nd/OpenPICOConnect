@@ -1,11 +1,19 @@
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -14,9 +22,12 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "mock_pico_headset.h"
+#include "openpico/base/time_util.h"
 #include "openpico/client/pico_connect_external.h"
+#include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/common/models.h"
 #include "openpico/common/proto_cvt.h"
@@ -72,6 +83,7 @@ server::StreamingServiceDaemonConfig MakeE2eDaemonConfig(
   server::StreamingServiceDaemonConfig cfg{};
   cfg.pipe_path = pipe_path;
   cfg.control_shim_path.clear();
+  cfg.frame_socket_path.clear();
   cfg.region = "CN";
   cfg.acquire_instance_lock = false;
 
@@ -745,11 +757,13 @@ TEST(MockPICOHeadsetE2E, UnrelatedIdlePeerDisconnectDoesNotResetActiveSession) {
   ASSERT_TRUE(WaitUntil([&]() { return hmd_active.ReceivedVideoFrames().size() >= 1U; }));
 
   // Disconnect last PICOConnectExternal while SteamVRDriver stays attached ->
-  // active streaming session resets and active peer disconnects cleanly!
+  // active streaming session resets, active peer disconnects, and ResetConnectClient() clears
+  // connect_client_inited_ + state back to Undef (upstream RemoveConnectClient 0x100085810)!
   ASSERT_TRUE(app->DisconnectFromService().ok());
   ASSERT_TRUE(WaitUntil([&]() {
     return !daemon.SessionRuntime()->IsActive() &&
-           daemon.PeerManager()->ConnectState() == ps_rpc::pico_connect::kPICOConnectStateIdle;
+           !daemon.PeerManager()->IsConnectClientInitialized() &&
+           daemon.PeerManager()->ConnectState() == ps_rpc::pico_connect::kPICOConnectStateUndef;
   }));
   EXPECT_TRUE(daemon.PeerManager()->IsRunning());  // Kept alive by SteamVRDriver
 
@@ -761,6 +775,1371 @@ TEST(MockPICOHeadsetE2E, UnrelatedIdlePeerDisconnectDoesNotResetActiveSession) {
   std::error_code ec;
   std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
   std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// E2E Test 4: Upstream Desktop Streaming Parity & Cross-Process Frame IPC (#202)
+// - StartDisplayStreamingResponse ordering: SetStreamingSessionParamRequest MUST arrive
+//   on HMD strictly BEFORE StartDisplayStreamingResponse!
+// - VideoStream fields: PackageType::kDynamic (3), render/effective_width/height = raw
+//   display size, video_codec_config.width/height = 64-px aligned, slice_enabled = false.
+// - Automatic H.264 fallback when requested HEVC encoder fails initialization.
+// - config_json carries ONLY the "desktop" sub-object; audio_config carries "audio".
+// - Real DesktopFrameIpcClient -> StreamingServiceDaemon DesktopFrameIpcServer ->
+//   VideoSendStream (kDynamic + TimeStatics) -> MockPICOHeadset closed-RAP video RX.
+// - ChangeDisplayStreamingParamResponse emits updated SetStreamingSessionParamRequest
+//   BEFORE forwarding ChangeDisplayStreamingParamResponse.
+// - HMD StopDisplayStreamingRequest emits empty SetStreamingSessionParamRequest, forwards
+//   StopDisplayStreamingRequest to app, and replies StopDisplayStreamingResponse(kOk).
+// - All-displays-failed StartDisplayStreamingResponse resets session, rewrites result to
+//   kInvalidStreamingContentParam, and notifies desktop app with StopDisplayStreamingRequest.
+// -----------------------------------------------------------------------------
+
+TEST(MockPICOHeadsetE2E, DesktopStartOrderAlignedParamsH264FallbackChangeStopAndFrameIpc) {
+  const std::string pipe_path = UniqueTempPath("openpico_e2e_desk", ".sock");
+  const std::string frame_sock_path = UniqueTempPath("openpico_e2e_frm", ".sock");
+  auto audio_backend = std::make_shared<media::audio::NullTestAudioBackend>();
+  auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
+                                 /*enable_manual=*/true, /*enable_udp_probe=*/false);
+  cfg.frame_socket_path = frame_sock_path;
+
+  std::atomic<int> hevc_reject_count{0};
+  cfg.session_config.custom_encoder_factory =
+      [&hevc_reject_count](const media::video::VideoEncoderParams& params)
+      -> std::unique_ptr<media::video::IVideoEncoder> {
+    if (params.codec != common::VideoCodecType::kH264) {
+      hevc_reject_count.fetch_add(1, std::memory_order_acq_rel);
+      return nullptr;
+    }
+    return media::video::CreateSoftwareFallbackEncoder();
+  };
+
+  server::StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+  EXPECT_EQ(daemon.ResolvedFrameSocketPath(), frame_sock_path);
+
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  std::vector<std::pair<std::string, std::string>> app_json_events;
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+  ext_cbs.on_json_event = [&](std::string_view event_type, std::string_view payload_json) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    app_json_events.emplace_back(std::string(event_type), std::string(payload_json));
+  };
+
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+  const std::string full_cfg = R"({
+    "connect": {"verification": false, "token": "never_leak_to_session_config"},
+    "desktop": {"sharpenRate": 0.5, "clipboard": true},
+    "audio": {"output": "hmd", "mic": true, "micVolume": 80},
+    "game": {"codec": "hevc", "bitDepth": 8}
+  })";
+  ASSERT_TRUE(app->InitializeAppInfo(MakeHostAppInfo(), full_cfg).ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  MockPICOHeadset hmd;
+  ASSERT_TRUE(hmd.Start());
+  ASSERT_TRUE(hmd.SendManualTcpAnnouncement("127.0.0.1", daemon.ManualDetectPort()));
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto peers = daemon.PeerManager()->ConnectedPeers();
+    if (peers.empty()) return false;
+    auto sw_state =
+        daemon.PeerManager()->PicoConnectSwitch()->GetPeerState(peers.front()->ConnectionId());
+    return sw_state.has_value() && sw_state->IsPrepared();
+  }));
+
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ApplyPermissionResponses().size() >= 1U; }));
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(cfg.peer_config.local_device_info).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ConnectExternalResponses().size() >= 1U; }));
+
+  // 1. HMD -> Daemon -> App StartDisplayStreamingRequest, then App -> Daemon
+  //    StartDisplayStreamingResponse with 1 OK display (101 @ 1280x720) + 1 failed display (202).
+  ASSERT_TRUE(
+      hmd.SendStartDisplayStreaming("req_hmd_start_1", "101", 1280U, 720U, 60U, 25000U).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    for (const auto& [et, _] : app_json_events) {
+      if (et == "StartDisplayStreamingRequest") return true;
+    }
+    return false;
+  }));
+
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse resp;
+    resp.set_request_id("req_hmd_start_1");
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+
+    auto* ok_disp = resp.add_streaming_params();
+    ok_disp->set_display_id("101");
+    ok_disp->mutable_resolution()->set_width(1280.0F);
+    ok_disp->mutable_resolution()->set_height(720.0F);
+    ok_disp->set_frame_rate(60);
+    ok_disp->set_bitrate_kbps(25000);
+    common::cvt::ToProto(common::Result::Ok(), ok_disp->mutable_reason());
+
+    auto* bad_disp = resp.add_streaming_params();
+    bad_disp->set_display_id("202");
+    bad_disp->mutable_resolution()->set_width(1920.0F);
+    bad_disp->mutable_resolution()->set_height(1080.0F);
+    bad_disp->set_frame_rate(60);
+    common::cvt::ToProto(common::errors::service::kInvalidParam.ToResult(),
+                         bad_disp->mutable_reason());
+
+    ASSERT_TRUE(app->SendProtoEvent(resp).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    bool saw_set = false;
+    bool saw_start_resp = false;
+    for (const auto& ev : evs) {
+      if (ev.event_type() == "SetStreamingSessionParamRequest") saw_set = true;
+      if (ev.event_type() == "StartDisplayStreamingResponse") saw_start_resp = true;
+    }
+    return saw_set && saw_start_resp && hmd.SessionParamNegotiated() &&
+           daemon.SessionRuntime()->IsMediaReady();
+  }));
+
+  // Verify exact wire ordering: SetStreamingSessionParamRequest BEFORE StartDisplayStreamingResponse!
+  {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    int set_idx = -1;
+    int start_resp_idx = -1;
+    ps_rpc::pico_connect::SetStreamingSessionParamRequest set_req;
+    for (size_t i = 0; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "SetStreamingSessionParamRequest" && set_idx < 0) {
+        set_idx = static_cast<int>(i);
+        ASSERT_TRUE(set_req.ParseFromString(evs[i].contents()));
+      } else if (evs[i].event_type() == "StartDisplayStreamingResponse" && start_resp_idx < 0) {
+        start_resp_idx = static_cast<int>(i);
+      }
+    }
+    ASSERT_GE(set_idx, 0);
+    ASSERT_GE(start_resp_idx, 0);
+    EXPECT_LT(set_idx, start_resp_idx);
+
+    EXPECT_EQ(set_req.content_type(), ps_rpc::pico_connect::kStreamingContentDesktop);
+    ASSERT_EQ(set_req.session_param().video_streams_size(), 1);
+    const auto& vs = set_req.session_param().video_streams(0);
+    EXPECT_EQ(vs.description(), "101");
+    EXPECT_EQ(vs.package_config().packet_type(), ps_rpc::PackageConfig::kDynamic);
+    EXPECT_EQ(vs.render_width(), 1280);
+    EXPECT_EQ(vs.render_height(), 720);
+    EXPECT_EQ(vs.effective_width(), 1280);
+    EXPECT_EQ(vs.effective_height(), 720);
+    EXPECT_EQ(vs.video_codec_config().width(), 1280);
+    EXPECT_EQ(vs.video_codec_config().height(), 768);
+    EXPECT_FALSE(vs.video_codec_config().slice_enabled());
+    EXPECT_EQ(vs.video_codec_config().video_codec_type(), ps_rpc::VideoCodecConfig::kH264);
+    EXPECT_GE(hevc_reject_count.load(std::memory_order_acquire), 1);
+
+    // config_json must contain ONLY the "desktop" sub-object; audio_config carries "audio".
+    const auto cfg_j = nlohmann::json::parse(set_req.config_json(), nullptr, false);
+    ASSERT_FALSE(cfg_j.is_discarded());
+    ASSERT_TRUE(cfg_j.is_object());
+    EXPECT_TRUE(cfg_j.value("clipboard", false));
+    EXPECT_NEAR(cfg_j.value("sharpenRate", 0.0), 0.5, 1e-4);
+    EXPECT_FALSE(cfg_j.contains("connect"));
+    EXPECT_FALSE(cfg_j.contains("audio"));
+
+    const auto aud_j = nlohmann::json::parse(set_req.audio_config(), nullptr, false);
+    ASSERT_FALSE(aud_j.is_discarded());
+    ASSERT_TRUE(aud_j.is_object());
+    EXPECT_EQ(aud_j.value("output", ""), "hmd");
+    EXPECT_EQ(aud_j.value("micVolume", 0), 80);
+  }
+
+  // 2. Cross-process DesktopFrameIpcClient -> StreamingServiceDaemon DesktopFrameIpcServer ->
+  //    VideoSendStream (kDynamic + TimeStatics) -> MockPICOHeadset closed-RAP video frames!
+  {
+    common::DesktopFrameIpcClientConfig ipc_cfg{};
+    ipc_cfg.socket_path = frame_sock_path;
+    common::DesktopFrameIpcClient frame_client(ipc_cfg);
+    ASSERT_TRUE(frame_client.Connect());
+
+    constexpr uint32_t kW = 1280U;
+    constexpr uint32_t kH = 720U;
+    std::vector<uint8_t> bgra(static_cast<size_t>(kW) * kH * 4U, 0x5AU);
+    const uint64_t now_ms = static_cast<uint64_t>(base::TimestampMs());
+    for (uint64_t f = 0U; f < 3U; ++f) {
+      ASSERT_TRUE(frame_client.SubmitBgraFrame(101ULL, now_ms + f * 16ULL, f, kW, kH, kW * 4U,
+                                               bgra));
+      std::this_thread::sleep_for(15ms);
+    }
+
+    ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedVideoFrames().size() >= 3U; }));
+    const auto frames = hmd.ReceivedVideoFrames();
+    ASSERT_GE(frames.size(), 3U);
+    EXPECT_TRUE(frames[0].is_keyframe);
+    EXPECT_TRUE(frames[0].is_closed_rap);
+    EXPECT_EQ(frames[0].codec, common::VideoCodecType::kH264);
+    EXPECT_GT(frames[0].bitstream_bytes, 0U);
+    EXPECT_TRUE(frames[0].timing.valid);
+    EXPECT_GT(frames[0].timing.pose_generated_tm_ns, 0);
+    EXPECT_LT(frames[0].timing.pre_encode_ms, 10000U);
+    EXPECT_FALSE(frames[1].is_closed_rap);
+    frame_client.Disconnect();
+  }
+
+  // 3. ChangeDisplayStreamingParamResponse (1280x720 -> 1920x1080): updated
+  //    SetStreamingSessionParamRequest MUST arrive strictly BEFORE ChangeDisplayStreamingParamResponse.
+  const size_t ev_base_change = hmd.ReceivedSwitchEvents().size();
+  {
+    ps_rpc::pico_connect::ChangeDisplayStreamingParamResponse chg;
+    chg.set_request_id("req_chg_1");
+    common::cvt::ToProto(common::Result::Ok(), chg.mutable_result());
+    auto* d = chg.add_streaming_params();
+    d->set_display_id("101");
+    d->mutable_resolution()->set_width(1920.0F);
+    d->mutable_resolution()->set_height(1080.0F);
+    d->set_frame_rate(60);
+    d->set_bitrate_kbps(30000);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(chg).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    bool saw_set = false;
+    bool saw_chg = false;
+    for (size_t i = ev_base_change; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "SetStreamingSessionParamRequest") saw_set = true;
+      if (evs[i].event_type() == "ChangeDisplayStreamingParamResponse") saw_chg = true;
+    }
+    return saw_set && saw_chg && daemon.SessionRuntime()->IsMediaReady();
+  }));
+  {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    int set_idx = -1;
+    int chg_idx = -1;
+    ps_rpc::pico_connect::SetStreamingSessionParamRequest set_req;
+    for (size_t i = ev_base_change; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "SetStreamingSessionParamRequest" && set_idx < 0) {
+        set_idx = static_cast<int>(i);
+        ASSERT_TRUE(set_req.ParseFromString(evs[i].contents()));
+      } else if (evs[i].event_type() == "ChangeDisplayStreamingParamResponse" && chg_idx < 0) {
+        chg_idx = static_cast<int>(i);
+      }
+    }
+    ASSERT_GE(set_idx, 0);
+    ASSERT_GE(chg_idx, 0);
+    EXPECT_LT(set_idx, chg_idx);
+    ASSERT_EQ(set_req.session_param().video_streams_size(), 1);
+    const auto& vs = set_req.session_param().video_streams(0);
+    EXPECT_EQ(vs.render_width(), 1920);
+    EXPECT_EQ(vs.render_height(), 1080);
+    EXPECT_EQ(vs.effective_width(), 1920);
+    EXPECT_EQ(vs.effective_height(), 1080);
+    EXPECT_EQ(vs.video_codec_config().width(), 1920);
+    EXPECT_EQ(vs.video_codec_config().height(), 1088);
+  }
+
+  // 4. HMD StopDisplayStreamingRequest -> empty SetStreamingSessionParamRequest to HMD +
+  //    StopDisplayStreamingRequest to app + StopDisplayStreamingResponse(kOk) to HMD.
+  const size_t ev_base_stop = hmd.ReceivedSwitchEvents().size();
+  const size_t app_ev_base_stop = [&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return app_json_events.size();
+  }();
+  ASSERT_TRUE(hmd.SendStopDisplayStreaming("req_hmd_stop_1").ok());
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    if (daemon.SessionRuntime()->IsActive()) return false;
+    const auto evs = hmd.ReceivedSwitchEvents();
+    bool saw_empty_set = false;
+    bool saw_stop_resp = false;
+    for (size_t i = ev_base_stop; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "SetStreamingSessionParamRequest") {
+        ps_rpc::pico_connect::SetStreamingSessionParamRequest sr;
+        if (sr.ParseFromString(evs[i].contents()) && sr.session_param().video_streams_size() == 0) {
+          saw_empty_set = true;
+        }
+      }
+      if (evs[i].event_type() == "StopDisplayStreamingResponse") {
+        saw_stop_resp = true;
+      }
+    }
+    bool app_saw_stop = false;
+    {
+      std::lock_guard<std::mutex> lock(cb_mutex);
+      for (size_t i = app_ev_base_stop; i < app_json_events.size(); ++i) {
+        if (app_json_events[i].first == "StopDisplayStreamingRequest") {
+          app_saw_stop = true;
+        }
+      }
+    }
+    return saw_empty_set && saw_stop_resp && app_saw_stop;
+  }));
+
+  // 5. Failure recovery: StartDisplayStreamingResponse with all displays failed rewrites result
+  //    to kInvalidStreamingContentParam on HMD and notifies desktop app to stop capture.
+  const size_t ev_base_fail = hmd.ReceivedSwitchEvents().size();
+  const size_t app_ev_base_fail = [&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return app_json_events.size();
+  }();
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse fail_resp;
+    fail_resp.set_request_id("req_hmd_fail_1");
+    common::cvt::ToProto(common::Result::Ok(), fail_resp.mutable_result());
+    auto* d = fail_resp.add_streaming_params();
+    d->set_display_id("999");
+    common::cvt::ToProto(common::errors::service::kInvalidParam.ToResult(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(fail_resp).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    bool hmd_got_err = false;
+    const auto evs = hmd.ReceivedSwitchEvents();
+    for (size_t i = ev_base_fail; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "StartDisplayStreamingResponse") {
+        ps_rpc::pico_connect::StartDisplayStreamingResponse r;
+        if (r.ParseFromString(evs[i].contents()) &&
+            common::cvt::FromProto(r.result()) ==
+                common::errors::service::kInvalidStreamingContentParam) {
+          hmd_got_err = true;
+        }
+      }
+    }
+    bool app_got_stop = false;
+    {
+      std::lock_guard<std::mutex> lock(cb_mutex);
+      for (size_t i = app_ev_base_fail; i < app_json_events.size(); ++i) {
+        if (app_json_events[i].first == "StopDisplayStreamingRequest") {
+          app_got_stop = true;
+        }
+      }
+    }
+    return hmd_got_err && app_got_stop;
+  }));
+  EXPECT_FALSE(daemon.SessionRuntime()->IsActive());
+
+  app.reset();
+  daemon.Stop();
+  hmd.Stop();
+  EXPECT_FALSE(std::filesystem::exists(pipe_path));
+  EXPECT_FALSE(std::filesystem::exists(frame_sock_path));
+
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// E2E Test 5: Live-HMD 5400x3037@90000fps Normalization, capture_resolution
+// Preference & Oversized Frame Safety-Net Downscale (#218)
+// -----------------------------------------------------------------------------
+
+TEST(MockPICOHeadsetE2E, Desktop5400x3037At90000FpsCaptureResolutionAndOversizedFrameClamp) {
+  // Strict bounds-checking wrapper mirroring live NVENC/VA-API dimension limits.
+  class StrictBoundsEncoder final : public media::video::IVideoEncoder {
+   public:
+    media::video::EncoderBackendType BackendType() const noexcept override {
+      return media::video::EncoderBackendType::kNvenc;
+    }
+    std::string DeviceName() const override { return "StrictBoundsMockNVENC"; }
+    common::Result Initialize(const media::video::VideoEncoderParams& params) override {
+      if (params.width > 4096U || params.height > 4096U || params.fps > 240U) {
+        return common::errors::engine::kInvalidEncoder.ToResult();
+      }
+      params_ = params;
+      return inner_->Initialize(params);
+    }
+    std::expected<media::video::EncodedVideoFrame, common::Result> Encode(
+        const media::video::RawVideoSurface& input, bool force_idr) override {
+      if (input.width == 0U || input.height == 0U || input.width > params_.width ||
+          input.height > params_.height) {
+        return std::unexpected(common::errors::service::kInvalidParam.ToResult());
+      }
+      return inner_->Encode(input, force_idr);
+    }
+    void RequestKeyframe() override { inner_->RequestKeyframe(); }
+    common::Result UpdateBitrate(uint32_t target_kbps, uint32_t max_kbps) override {
+      return inner_->UpdateBitrate(target_kbps, max_kbps);
+    }
+    void Shutdown() override { inner_->Shutdown(); }
+
+   private:
+    media::video::VideoEncoderParams params_{};
+    std::unique_ptr<media::video::IVideoEncoder> inner_ =
+        media::video::CreateSoftwareFallbackEncoder();
+  };
+
+  const std::string pipe_path = UniqueTempPath("openpico_e2e_clamp", ".sock");
+  auto audio_backend = std::make_shared<media::audio::NullTestAudioBackend>();
+  auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
+                                 /*enable_manual=*/true, /*enable_udp_probe=*/false);
+  cfg.session_config.custom_encoder_factory =
+      [](const media::video::VideoEncoderParams& /*params*/) {
+        return std::make_unique<StrictBoundsEncoder>();
+      };
+
+  server::StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+  ASSERT_TRUE(
+      app->InitializeAppInfo(MakeHostAppInfo(), R"({"connect":{"verification":false}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  MockPICOHeadset hmd;
+  ASSERT_TRUE(hmd.Start());
+  ASSERT_TRUE(hmd.SendManualTcpAnnouncement("127.0.0.1", daemon.ManualDetectPort()));
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto peers = daemon.PeerManager()->ConnectedPeers();
+    if (peers.empty()) return false;
+    auto sw_state =
+        daemon.PeerManager()->PicoConnectSwitch()->GetPeerState(peers.front()->ConnectionId());
+    return sw_state.has_value() && sw_state->IsPrepared();
+  }));
+
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ApplyPermissionResponses().size() >= 1U; }));
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(cfg.peer_config.local_device_info).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ConnectExternalResponses().size() >= 1U; }));
+
+  // 1. Live smoking-gun payload: 5400x3037 @ 90000 (millihertz) -> clamped 3840x2160 (aligned
+  //    3840x2176) @ 90 fps so StrictBoundsEncoder (NVENC 4096 limit) initializes cleanly!
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse resp;
+    resp.set_request_id("req_5400_1");
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    auto* d = resp.add_streaming_params();
+    d->set_display_id("281474976710657");
+    d->mutable_resolution()->set_width(5400.0F);
+    d->mutable_resolution()->set_height(3037.0F);
+    d->set_frame_rate(90000);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(resp).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return hmd.SessionParamNegotiated() && daemon.SessionRuntime()->IsMediaReady();
+  }));
+  {
+    const auto lp = daemon.SessionRuntime()->LocalSessionParam();
+    ASSERT_EQ(lp.video_streams.size(), 1U);
+    const auto& vs = lp.video_streams.front();
+    EXPECT_EQ(vs.render_width, 3840);
+    EXPECT_EQ(vs.render_height, 2160);
+    EXPECT_EQ(vs.effective_width, 3840);
+    EXPECT_EQ(vs.effective_height, 2160);
+    EXPECT_EQ(vs.video_codec_config.width, 3840);
+    EXPECT_EQ(vs.video_codec_config.height, 2176);
+    EXPECT_EQ(vs.video_codec_config.fps, 90);
+    EXPECT_EQ(daemon.SessionRuntime()->ActiveEncoderDeviceName(), "StrictBoundsMockNVENC");
+  }
+
+  // 2. capture_resolution preference: resolution=5400x3037, capture_resolution=1280x720,
+  //    frame_rate=59940 -> selects 1280x720 (aligned 1280x768) @ 60 fps!
+  const size_t ev_base = hmd.ReceivedSwitchEvents().size();
+  {
+    ps_rpc::pico_connect::ChangeDisplayStreamingParamResponse chg;
+    chg.set_request_id("req_cap_1");
+    common::cvt::ToProto(common::Result::Ok(), chg.mutable_result());
+    auto* d = chg.add_streaming_params();
+    d->set_display_id("281474976710657");
+    d->mutable_resolution()->set_width(5400.0F);
+    d->mutable_resolution()->set_height(3037.0F);
+    d->mutable_capture_resolution()->set_width(1280.0F);
+    d->mutable_capture_resolution()->set_height(720.0F);
+    d->set_frame_rate(59940);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(chg).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    bool saw_chg = false;
+    for (size_t i = ev_base; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "ChangeDisplayStreamingParamResponse") saw_chg = true;
+    }
+    return saw_chg && daemon.SessionRuntime()->IsMediaReady() &&
+           daemon.SessionRuntime()->LocalSessionParam().video_streams.size() == 1U &&
+           daemon.SessionRuntime()->LocalSessionParam().video_streams[0].render_width == 1280;
+  }));
+  {
+    const auto lp = daemon.SessionRuntime()->LocalSessionParam();
+    ASSERT_EQ(lp.video_streams.size(), 1U);
+    const auto& vs = lp.video_streams.front();
+    EXPECT_EQ(vs.render_width, 1280);
+    EXPECT_EQ(vs.render_height, 720);
+    EXPECT_EQ(vs.video_codec_config.width, 1280);
+    EXPECT_EQ(vs.video_codec_config.height, 768);
+    EXPECT_EQ(vs.video_codec_config.fps, 60);
+  }
+
+  // 3. Oversized incoming BGRA frame (1920x1080 into 1280x768 encoder) must be safely downscaled
+  //    to 1280x720 instead of failing StrictBoundsEncoder::Encode()!
+  {
+    constexpr uint32_t kBigW = 1920U;
+    constexpr uint32_t kBigH = 1080U;
+    std::vector<uint8_t> big_bgra(static_cast<size_t>(kBigW) * kBigH * 4U, 0x77U);
+    media::video::RawVideoSurface surf{};
+    surf.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+    surf.plane_data[0] = big_bgra.data();
+    surf.stride[0] = kBigW * 4U;
+    surf.width = kBigW;
+    surf.height = kBigH;
+    surf.timestamp_ns = base::TimestampMs() * 1'000'000LL;
+    surf.frame_index = 0U;
+    ASSERT_TRUE(daemon.SessionRuntime()->SubmitVideoFrame("281474976710657", surf).ok());
+    ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedVideoFrames().size() >= 1U; }));
+    EXPECT_TRUE(hmd.ReceivedVideoFrames().front().is_closed_rap);
+  }
+
+  app.reset();
+  daemon.Stop();
+  hmd.Stop();
+
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// Helpers for RSI-1 ControlShim Queries, 2-Process openpico-server & ffmpeg
+// -----------------------------------------------------------------------------
+
+std::string QueryControlShimLine(const std::string& sock_path, std::string_view cmd) {
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return {};
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (sock_path.size() >= sizeof(addr.sun_path)) {
+    ::close(fd);
+    return {};
+  }
+  std::memcpy(addr.sun_path, sock_path.data(), sock_path.size());
+  addr.sun_path[sock_path.size()] = '\0';
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return {};
+  }
+  std::string wire(cmd);
+  if (wire.empty() || wire.back() != '\n') {
+    wire.push_back('\n');
+  }
+  if (::send(fd, wire.data(), wire.size(), MSG_NOSIGNAL) <= 0) {
+    ::close(fd);
+    return {};
+  }
+  std::string reply;
+  char buf[4096]{};
+  while (true) {
+    const ssize_t rd = ::recv(fd, buf, sizeof(buf), 0);
+    if (rd <= 0) {
+      break;
+    }
+    reply.append(buf, static_cast<size_t>(rd));
+    if (reply.find('\n') != std::string::npos) {
+      break;
+    }
+  }
+  ::close(fd);
+  while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+    reply.pop_back();
+  }
+  return reply;
+}
+
+std::filesystem::path LocateOpenPicoServerBinary() {
+  if (const char* env_bin = std::getenv("OPENPICO_SERVER_BIN");
+      env_bin != nullptr && env_bin[0] != '\0') {
+    std::filesystem::path p(env_bin);
+    if (std::filesystem::exists(p)) {
+      return p;
+    }
+  }
+  std::error_code ec;
+  const auto self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !self_exe.empty()) {
+    const auto build_dir = self_exe.parent_path().parent_path();
+    const auto candidate = build_dir / "daemons" / "server" / "openpico-server";
+    if (std::filesystem::exists(candidate, ec)) {
+      return candidate;
+    }
+    const auto sibling = self_exe.parent_path() / "openpico-server";
+    if (std::filesystem::exists(sibling, ec)) {
+      return sibling;
+    }
+  }
+  return {};
+}
+
+bool RunningUnderSanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  return true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+bool HasWorkingHardwareH264Encoder() {
+  if (RunningUnderSanitizer()) {
+    return false;
+  }
+  media::video::VideoEncoderParams probe{};
+  probe.codec = common::VideoCodecType::kH264;
+  probe.bit_depth = common::VideoBitDepth::k8Bit;
+  probe.width = 640U;
+  probe.height = 384U;
+  probe.fps = 60U;
+  probe.target_kbps = 15000U;
+  probe.low_latency = true;
+  probe.allow_software_fallback = false;
+  auto enc = media::video::CreateBestEncoder(probe);
+  if (!enc) {
+    return false;
+  }
+  const auto backend = enc->BackendType();
+  enc->Shutdown();
+  return backend != media::video::EncoderBackendType::kSoftware;
+}
+
+int RunProcessAndWait(const std::vector<std::string>& argv) {
+  if (argv.empty()) {
+    return -1;
+  }
+  std::vector<char*> c_argv;
+  c_argv.reserve(argv.size() + 1U);
+  for (const auto& s : argv) {
+    c_argv.push_back(const_cast<char*>(s.c_str()));
+  }
+  c_argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return -1;
+  }
+  if (pid == 0) {
+    ::execv(c_argv[0], c_argv.data());
+    ::_exit(127);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return -1;
+    }
+  }
+  if (WIFEXITED(status)) {
+    return WEXITSTATUS(status);
+  }
+  return -1;
+}
+
+// -----------------------------------------------------------------------------
+// E2E Test 6: RSI-1 Reconfigure In-Place, Wi-Fi Bitrate Cap & Auto-ABR,
+// Periodic Desktop Telemetry, External Device List Sync, UnConnect Broadcast,
+// Manual IP Connect & Input Forwarding (#238 + #252)
+// -----------------------------------------------------------------------------
+
+TEST(MockPICOHeadsetE2E, Rsi1ReconfigureAbrStatsDeviceListManualIpAndBroadcast) {
+  const std::string pipe_path = UniqueTempPath("openpico_e2e_rsi1", ".sock");
+  const std::string shim_path = UniqueTempPath("openpico_e2e_rsi1_shim", ".sock");
+  auto audio_backend = std::make_shared<media::audio::NullTestAudioBackend>();
+  auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
+                                 /*enable_manual=*/true, /*enable_udp_probe=*/true);
+  cfg.control_shim_path = shim_path;
+  cfg.desktop_stats_interval_ms = 100U;
+
+  server::StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  std::vector<std::pair<std::string, std::string>> json_events;
+  std::optional<client::MotionEventData> recv_motion;
+  std::optional<int32_t> recv_vkbd_state;
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+  ext_cbs.on_json_event = [&](std::string_view event_type, std::string_view payload_json) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    json_events.emplace_back(std::string(event_type), std::string(payload_json));
+  };
+  ext_cbs.on_motion_event = [&](const client::MotionEventData& ev) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    recv_motion = ev;
+  };
+  ext_cbs.on_toggle_virtual_keyboard = [&](int32_t state) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    recv_vkbd_state = state;
+  };
+
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+  const std::string init_cfg =
+      R"({"connect":{"verification":false},"game":{"autoBitrate":true},)"
+      R"("audio":{"output":"hmd","mic":true,"micVolume":60}})";
+  ASSERT_TRUE(app->InitializeAppInfo(MakeHostAppInfo(), init_cfg).ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  // 1. DynamicCommandEvent {"action":"connect_manual_ip"} initiates outbound TCP3 directly!
+  MockPICOHeadsetConfig hmd1_cfg{};
+  hmd1_cfg.service_id = "hmd_m1_" + protocol::GenerateRandomId(4U);
+  hmd1_cfg.device_id = "pico_manual_ip_hmd";
+  hmd1_cfg.device_name = "PICO 4 Ultra Manual";
+  MockPICOHeadset hmd(hmd1_cfg);
+  ASSERT_TRUE(hmd.Start());
+  {
+    ps_rpc::pico_connect::DynamicCommandEvent dyn;
+    nlohmann::json cmd = {
+        {"action", "connect_manual_ip"},
+        {"ip", "127.0.0.1:" + std::to_string(hmd.BoundTcpPort())},
+    };
+    dyn.set_command(cmd.dump());
+    ASSERT_TRUE(app->SendProtoEvent(dyn).ok());
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto peers = daemon.PeerManager()->ConnectedPeers();
+    if (peers.empty()) return false;
+    auto sw =
+        daemon.PeerManager()->PicoConnectSwitch()->GetPeerState(peers.front()->ConnectionId());
+    return sw.has_value() && sw->IsPrepared();
+  }));
+
+  // 2. Verify UpdateExternalDeviceListEvent (ADD) arrived on PICOConnectExternal (P0-6).
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    for (const auto& [et, body] : json_events) {
+      if (et == "UpdateExternalDeviceListEvent" &&
+          body.find("pico_manual_ip_hmd") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  }));
+
+  // 3. UnConnectJsonCommandEvent MUST reach prepared peers even while idle (P1-1 #4a)!
+  ASSERT_TRUE(app->SendJsonEvent("UnConnectJsonCommandEvent", R"({"ping":"idle_probe"})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    for (const auto& ev : hmd.ReceivedSwitchEvents()) {
+      if (ev.event_type() == "UnConnectJsonCommandEvent") {
+        auto parsed =
+            protocol::ParseEventMessage<ps_rpc::pico_connect::UnConnectJsonCommandEvent>(ev);
+        if (parsed.has_value() && parsed->command_msg() == R"({"ping":"idle_probe"})") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }));
+
+  // Pair & connect HMD.
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ApplyPermissionResponses().size() >= 1U; }));
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(cfg.peer_config.local_device_info).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ConnectExternalResponses().size() >= 1U; }));
+
+  // 4. Start desktop streaming with Wi-Fi 204800 kbps -> clamped to 80000 kbps & ABR active!
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse resp;
+    resp.set_request_id("req_rsi1_start");
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    auto* d = resp.add_streaming_params();
+    d->set_display_id("281474976710657");
+    d->mutable_resolution()->set_width(1280.0F);
+    d->mutable_resolution()->set_height(720.0F);
+    d->set_frame_rate(60);
+    d->set_bitrate_kbps(204800);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(resp).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    return hmd.SessionParamNegotiated() && daemon.SessionRuntime()->IsMediaReady();
+  }));
+
+  const auto lp_before = daemon.SessionRuntime()->LocalSessionParam();
+  ASSERT_EQ(lp_before.video_streams.size(), 1U);
+  EXPECT_EQ(lp_before.video_streams[0].video_codec_config.bitrate_kbps, 80000);
+  EXPECT_TRUE(daemon.SessionRuntime()->IsAbrEnabled());
+  EXPECT_EQ(daemon.SessionRuntime()->AbrCeilingKbps(), 80000);
+  ASSERT_EQ(lp_before.audio_streams.size(), 2U);
+  ASSERT_EQ(lp_before.event_streams.size(), 1U);
+  ASSERT_TRUE(lp_before.has_udp_probe);
+  const uint32_t aud0_ch_before = lp_before.audio_streams[0].connection_config.channel;
+  const uint32_t aud1_ch_before = lp_before.audio_streams[1].connection_config.channel;
+  const uint32_t evt_ch_before = lp_before.event_streams[0].connection_config.channel;
+  const uint32_t udp_port_before = lp_before.udp_probe.port;
+  const uint64_t udp_nonce_before = lp_before.udp_probe.nonce;
+
+  // Verify single-stage mic gain: backend has 0.6f, AudioReceiveStream stays unity 1.0f (#256)!
+  EXPECT_NEAR(audio_backend->AppliedMicVolume(), 0.6F, 1e-3F);
+  ASSERT_NE(daemon.SessionRuntime()->AudioReceiver(), nullptr);
+  EXPECT_NEAR(daemon.SessionRuntime()->AudioReceiver()->MicVolume(), 1.0F, 1e-4F);
+
+  // 5. Submit frames & verify periodic UpdateDesktopStreamingStatisticsEvent (P0-5).
+  std::vector<uint8_t> bgra(1280U * 720U * 4U, 0x66U);
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    media::video::RawVideoSurface surf{};
+    surf.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+    surf.plane_data[0] = bgra.data();
+    surf.stride[0] = 1280U * 4U;
+    surf.width = 1280U;
+    surf.height = 720U;
+    surf.timestamp_ns = base::TimestampMs() * 1'000'000LL;
+    surf.frame_index = f;
+    ASSERT_TRUE(daemon.SessionRuntime()->SubmitVideoFrame("281474976710657", surf).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    for (const auto& [et, body] : json_events) {
+      if (et == "UpdateDesktopStreamingStatisticsEvent") {
+        const auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_discarded() && !j.value("gpu_device_type", "").empty() &&
+            j.contains("video_stream_stats") && j["video_stream_stats"].is_array() &&
+            !j["video_stream_stats"].empty()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }));
+
+  // 5b. HMD-sent UpdateDesktopStreamingStatisticsEvent with empty gpu_device_type is enriched.
+  const size_t stats_base = [&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return json_events.size();
+  }();
+  {
+    ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent hmd_stats;
+    hmd_stats.set_bitrate_kbps(42000);
+    hmd_stats.set_frame_rate(60);
+    hmd_stats.set_decode_time_cost(4);
+    hmd_stats.set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
+    ASSERT_TRUE(hmd.SendSwitchProto(hmd_stats).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    for (size_t i = stats_base; i < json_events.size(); ++i) {
+      if (json_events[i].first == "UpdateDesktopStreamingStatisticsEvent") {
+        const auto j = nlohmann::json::parse(json_events[i].second, nullptr, false);
+        if (!j.is_discarded() && j.value("decode_time_cost", "") == "4" &&
+            !j.value("gpu_device_type", "").empty()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }));
+
+  // 6. ChangeDisplayStreamingParamResponse MUST preserve audio, EventStream & UDP probe (P1-1)!
+  const size_t ev_base_chg = hmd.ReceivedSwitchEvents().size();
+  {
+    ps_rpc::pico_connect::ChangeDisplayStreamingParamResponse chg;
+    chg.set_request_id("req_rsi1_chg");
+    common::cvt::ToProto(common::Result::Ok(), chg.mutable_result());
+    auto* d = chg.add_streaming_params();
+    d->set_display_id("281474976710657");
+    d->mutable_resolution()->set_width(1920.0F);
+    d->mutable_resolution()->set_height(1080.0F);
+    d->set_frame_rate(90000);
+    d->set_bitrate_kbps(120000);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(chg).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto evs = hmd.ReceivedSwitchEvents();
+    bool saw_chg = false;
+    for (size_t i = ev_base_chg; i < evs.size(); ++i) {
+      if (evs[i].event_type() == "ChangeDisplayStreamingParamResponse") saw_chg = true;
+    }
+    return saw_chg && daemon.SessionRuntime()->IsMediaReady() &&
+           daemon.SessionRuntime()->LocalSessionParam().video_streams[0].render_width == 1920;
+  }));
+  {
+    const auto lp_after = daemon.SessionRuntime()->LocalSessionParam();
+    ASSERT_EQ(lp_after.video_streams.size(), 1U);
+    EXPECT_EQ(lp_after.video_streams[0].video_codec_config.bitrate_kbps, 80000);
+    EXPECT_EQ(lp_after.video_streams[0].video_codec_config.fps, 90);
+    ASSERT_EQ(lp_after.audio_streams.size(), 2U);
+    EXPECT_EQ(lp_after.audio_streams[0].connection_config.channel, aud0_ch_before);
+    EXPECT_EQ(lp_after.audio_streams[1].connection_config.channel, aud1_ch_before);
+    ASSERT_EQ(lp_after.event_streams.size(), 1U);
+    EXPECT_EQ(lp_after.event_streams[0].connection_config.channel, evt_ch_before);
+    ASSERT_TRUE(lp_after.has_udp_probe);
+    EXPECT_EQ(lp_after.udp_probe.port, udp_port_before);
+    EXPECT_EQ(lp_after.udp_probe.nonce, udp_nonce_before);
+  }
+
+  // 7. Enriched ControlShim StatusJson while GUI holds primary slot (P0-1).
+  {
+    const std::string st_str = QueryControlShimLine(shim_path, "status");
+    const auto j = nlohmann::json::parse(st_str, nullptr, false);
+    ASSERT_FALSE(j.is_discarded());
+    EXPECT_TRUE(j.value("primary_client_attached", false));
+    EXPECT_EQ(j.value("connect_state", ""), "connected");
+    EXPECT_TRUE(j.value("session_active", false));
+    EXPECT_TRUE(j.value("abr_enabled", false));
+    EXPECT_EQ(j.value("abr_target_kbps", 0), 80000);
+    ASSERT_TRUE(j.contains("peers") && j["peers"].is_array());
+    ASSERT_EQ(j["peers"].size(), 1U);
+    EXPECT_EQ(j["peers"][0].value("device_id", ""), "pico_manual_ip_hmd");
+    EXPECT_EQ(j["peers"][0].value("remote_ip", ""), "127.0.0.1");
+  }
+
+  // 8. HMD Switch input forwarding (MotionEvent & ToggleVirtualKeyboardEvent, #238 Item 1).
+  {
+    ps_rpc::pico_connect::MotionEvent mev;
+    mev.set_timestamp_ms(123456);
+    mev.set_display_id("281474976710657");
+    mev.set_action_event(2);
+    mev.set_normalized_x(0.45F);
+    mev.set_normalized_y(0.55F);
+    ASSERT_TRUE(hmd.SendSwitchProto(mev).ok());
+
+    ps_rpc::pico_connect::ToggleVirtualKeyboardEvent vkbd;
+    vkbd.set_state(1);
+    ASSERT_TRUE(hmd.SendSwitchProto(vkbd).ok());
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(cb_mutex);
+      return recv_motion.has_value() && recv_vkbd_state.has_value();
+    }));
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    EXPECT_EQ(recv_motion->display_id, "281474976710657");
+    EXPECT_NEAR(recv_motion->normalized_x, 0.45F, 1e-4F);
+    EXPECT_EQ(*recv_vkbd_state, 1);
+  }
+
+  app.reset();
+  daemon.Stop();
+  hmd.Stop();
+
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// E2E Test 7: Real 2-Process openpico-server + PICOConnectExternal +
+// DesktopFrameIpcClient + MockPICOHeadset + /usr/bin/ffmpeg 4-Quadrant RGB
+// Pixel-Decode Verification (P0-4 + P0-1)
+// -----------------------------------------------------------------------------
+
+TEST(MockPICOHeadsetE2E, TwoProcessOpenPicoServerDesktopStreamingAndFfmpegPixelDecode) {
+  const auto server_bin = LocateOpenPicoServerBinary();
+  if (server_bin.empty()) {
+    GTEST_SKIP() << "openpico-server binary not found alongside test executable";
+  }
+
+  const bool use_hw_encoder = HasWorkingHardwareH264Encoder();
+  const std::string iso_dir = UniqueTempPath("openpico_2p_rt", "");
+  const std::string pipe_path = UniqueTempPath("openpico_2p_ipc", ".sock");
+  const std::string shim_path = UniqueTempPath("openpico_2p_shim", ".sock");
+  const std::string frame_path = UniqueTempPath("openpico_2p_frm", ".sock");
+  std::filesystem::create_directories(iso_dir);
+
+  struct ChildGuard {
+    pid_t pid = -1;
+    ~ChildGuard() { StopAndWait(); }
+    int StopAndWait() {
+      if (pid <= 0) {
+        return 0;
+      }
+      (void)::kill(pid, SIGTERM);
+      int status = 0;
+      const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+      while (std::chrono::steady_clock::now() < deadline) {
+        const pid_t rc = ::waitpid(pid, &status, WNOHANG);
+        if (rc == pid) {
+          pid = -1;
+          return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        std::this_thread::sleep_for(20ms);
+      }
+      (void)::kill(pid, SIGKILL);
+      (void)::waitpid(pid, &status, 0);
+      pid = -1;
+      return -1;
+    }
+  };
+
+  std::vector<std::string> server_argv = {
+      server_bin.string(),
+      "--pipe-path",
+      pipe_path,
+      "--control-shim-path",
+      shim_path,
+      "--frame-socket-path",
+      frame_path,
+      "--no-usb",
+      "--no-mdns",
+      "--no-broadcast",
+      "--no-pipewire",
+      "--log-level",
+      "info",
+  };
+  if (!use_hw_encoder) {
+    server_argv.emplace_back("--allow-software-fallback");
+  }
+
+  ChildGuard server_proc{};
+  {
+    std::vector<char*> c_argv;
+    c_argv.reserve(server_argv.size() + 1U);
+    for (const auto& s : server_argv) {
+      c_argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    c_argv.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      ::setenv("XDG_RUNTIME_DIR", iso_dir.c_str(), 1);
+      ::setenv("XDG_CACHE_HOME", iso_dir.c_str(), 1);
+      ::setenv("XDG_STATE_HOME", iso_dir.c_str(), 1);
+      ::setenv("XDG_CONFIG_HOME", iso_dir.c_str(), 1);
+      ::execv(c_argv[0], c_argv.data());
+      ::_exit(127);
+    }
+    server_proc.pid = pid;
+  }
+
+  // Wait for real openpico-server process to expose all 3 Unix sockets.
+  ASSERT_TRUE(WaitUntil(
+      [&]() {
+        return std::filesystem::exists(pipe_path) && std::filesystem::exists(shim_path) &&
+               std::filesystem::exists(frame_path);
+      },
+      5000ms));
+
+  // Verify ControlShim responds cleanly before any client connects.
+  {
+    const auto j = nlohmann::json::parse(QueryControlShimLine(shim_path, "status"), nullptr, false);
+    ASSERT_FALSE(j.is_discarded());
+    EXPECT_TRUE(j.value("running", false));
+    EXPECT_FALSE(j.value("primary_client_attached", true));
+  }
+
+  // Attach real PICOConnectExternal to the child openpico-server over LocalStream IPC.
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  std::atomic<uint16_t> manual_port{0U};
+  std::atomic<bool> daemon_disconnected{false};
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+  ext_cbs.on_json_event = [&](std::string_view event_type, std::string_view payload_json) {
+    if (event_type == "ManualDetectInfoEvent") {
+      const auto j = nlohmann::json::parse(payload_json, nullptr, false);
+      if (!j.is_discarded() && j.contains("port") && j["port"].is_number_unsigned()) {
+        manual_port.store(static_cast<uint16_t>(j["port"].get<uint32_t>()),
+                          std::memory_order_release);
+      }
+    }
+  };
+  ext_cbs.on_disconnect = [&](const common::Result& /*reason*/) {
+    daemon_disconnected.store(true, std::memory_order_release);
+  };
+
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync(3000ms).ok());
+  ASSERT_TRUE(WaitUntil([&]() { return manual_port.load(std::memory_order_acquire) != 0U; }));
+  ASSERT_TRUE(
+      app->InitializeAppInfo(MakeHostAppInfo(),
+                             R"({"connect":{"verification":false},"game":{"autoBitrate":true}})")
+          .ok());
+
+  // Connect MockPICOHeadset (capturing raw Annex-B bitstream) via Manual TCP to child daemon.
+  MockPICOHeadsetConfig hmd_cfg{};
+  hmd_cfg.service_id = "hmd_2p_" + protocol::GenerateRandomId(4U);
+  hmd_cfg.device_id = "pico_2proc_hmd_01";
+  hmd_cfg.capture_video_bitstream = true;
+  MockPICOHeadset hmd(hmd_cfg);
+  ASSERT_TRUE(hmd.Start());
+  ASSERT_TRUE(hmd.SendManualTcpAnnouncement("127.0.0.1",
+                                            manual_port.load(std::memory_order_acquire)));
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }, 5000ms));
+
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return !hmd.ApplyPermissionResponses().empty(); }));
+  ASSERT_TRUE(common::cvt::FromProto(hmd.ApplyPermissionResponses().front().result()).ok());
+
+  common::DeviceInfo host_dev =
+      common::cvt::FromProto(hmd.ApplyPermissionResponses().front().device_info());
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(host_dev).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return !hmd.ConnectExternalResponses().empty(); }));
+
+  // Query ControlShim WHILE PICOConnectExternal holds the primary IPC slot (P0-1)!
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto j = nlohmann::json::parse(QueryControlShimLine(shim_path, "status"), nullptr, false);
+    return !j.is_discarded() && j.value("primary_client_attached", false) &&
+           j.value("connect_state", "") == "connected" && j.value("connected_peers", 0U) == 1U;
+  }));
+
+  // Start desktop streaming (640x360 -> 64-px aligned 640x384).
+  constexpr uint32_t kW = 640U;
+  constexpr uint32_t kH = 360U;
+  {
+    ps_rpc::pico_connect::StartDisplayStreamingResponse resp;
+    resp.set_request_id("req_2p_stream");
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    auto* d = resp.add_streaming_params();
+    d->set_display_id("4294967297");
+    d->mutable_resolution()->set_width(static_cast<float>(kW));
+    d->mutable_resolution()->set_height(static_cast<float>(kH));
+    d->set_frame_rate(60);
+    d->set_bitrate_kbps(150000);
+    common::cvt::ToProto(common::Result::Ok(), d->mutable_reason());
+    ASSERT_TRUE(app->SendProtoEvent(resp).ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.SessionParamNegotiated(); }, 5000ms));
+
+  // Build high-contrast 4-quadrant BGRA frame: TL=Red, TR=Green, BL=Blue, BR=Yellow.
+  std::vector<uint8_t> quad_bgra(static_cast<size_t>(kW) * kH * 4U, 0U);
+  for (uint32_t y = 0U; y < kH; ++y) {
+    for (uint32_t x = 0U; x < kW; ++x) {
+      uint8_t b = 0U;
+      uint8_t g = 0U;
+      uint8_t r = 0U;
+      if (y < kH / 2U && x < kW / 2U) {
+        r = 255U;  // Top-Left: Red
+      } else if (y < kH / 2U && x >= kW / 2U) {
+        g = 255U;  // Top-Right: Green
+      } else if (y >= kH / 2U && x < kW / 2U) {
+        b = 255U;  // Bottom-Left: Blue
+      } else {
+        r = 255U;
+        g = 255U;  // Bottom-Right: Yellow
+      }
+      const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+      quad_bgra[off + 0U] = b;
+      quad_bgra[off + 1U] = g;
+      quad_bgra[off + 2U] = r;
+      quad_bgra[off + 3U] = 255U;
+    }
+  }
+
+  // Stream frames over real cross-process DesktopFrameIpcClient -> child openpico-server.
+  common::DesktopFrameIpcClientConfig ipc_cfg{};
+  ipc_cfg.socket_path = frame_path;
+  common::DesktopFrameIpcClient frame_client(ipc_cfg);
+  ASSERT_TRUE(frame_client.Connect());
+
+  // Brief wait so child openpico-server processes HMD's SetStreamingSessionParamResponse.
+  std::this_thread::sleep_for(80ms);
+  const uint64_t t0_ms = static_cast<uint64_t>(base::TimestampMs());
+  for (uint64_t f = 0U; f < 8U; ++f) {
+    ASSERT_TRUE(frame_client.SubmitBgraFrame(4294967297ULL, t0_ms + f * 16ULL, f, kW, kH, kW * 4U,
+                                             quad_bgra));
+    std::this_thread::sleep_for(25ms);
+  }
+  frame_client.Disconnect();
+
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ReceivedVideoFrames().size() >= 3U; }, 5000ms));
+  const auto rx_frames = hmd.ReceivedVideoFrames();
+  ASSERT_GE(rx_frames.size(), 3U);
+  EXPECT_TRUE(rx_frames.front().is_closed_rap);
+  EXPECT_FALSE(rx_frames.front().bitstream.empty());
+
+  // Verify live telemetry in ControlShim status JSON from the real child process.
+  {
+    const auto j = nlohmann::json::parse(QueryControlShimLine(shim_path, "status"), nullptr, false);
+    ASSERT_FALSE(j.is_discarded());
+    EXPECT_TRUE(j.value("session_active", false));
+    EXPECT_GE(j.value("frame_ipc_rx_frames", 0ULL), 3ULL);
+    EXPECT_TRUE(j.value("abr_enabled", false));
+    EXPECT_EQ(j.value("abr_target_kbps", 0), 80000);
+    if (use_hw_encoder) {
+      EXPECT_NE(j.value("encoder_backend", ""), "software");
+      EXPECT_FALSE(j.value("encoder_device", "").empty());
+    }
+  }
+
+  // Real /usr/bin/ffmpeg Annex-B -> RGB24 decode asserting non-black 4-quadrant RGB colors!
+  if (use_hw_encoder && std::filesystem::exists("/usr/bin/ffmpeg")) {
+    const std::string bs_path = UniqueTempPath("openpico_2p_vid", ".h264");
+    const std::string rgb_path = UniqueTempPath("openpico_2p_vid", ".rgb");
+    {
+      std::ofstream ofs(bs_path, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(ofs.good());
+      bool started = false;
+      for (const auto& fr : rx_frames) {
+        if (!started && !fr.is_closed_rap) {
+          continue;
+        }
+        started = true;
+        ofs.write(reinterpret_cast<const char*>(fr.bitstream.data()),
+                  static_cast<std::streamsize>(fr.bitstream.size()));
+      }
+      ASSERT_TRUE(started);
+    }
+
+    const int ff_rc = RunProcessAndWait({
+        "/usr/bin/ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        bs_path,
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        rgb_path,
+    });
+    ASSERT_EQ(ff_rc, 0) << "ffmpeg failed to decode HMD-received Annex-B bitstream";
+
+    std::ifstream ifs(rgb_path, std::ios::binary);
+    ASSERT_TRUE(ifs.good());
+    std::vector<uint8_t> rgb((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
+    ASSERT_GE(rgb.size(), static_cast<size_t>(kW) * kH * 3U);
+
+    auto mean_rgb = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
+      double sr = 0.0;
+      double sg = 0.0;
+      double sb = 0.0;
+      uint64_t cnt = 0U;
+      for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+          const size_t idx = (static_cast<size_t>(y) * kW + x) * 3U;
+          sr += rgb[idx + 0U];
+          sg += rgb[idx + 1U];
+          sb += rgb[idx + 2U];
+          ++cnt;
+        }
+      }
+      return std::array<double, 3>{sr / static_cast<double>(cnt), sg / static_cast<double>(cnt),
+                                   sb / static_cast<double>(cnt)};
+    };
+
+    const auto tl = mean_rgb(60U, 260U, 40U, 140U);   // Red
+    const auto tr = mean_rgb(380U, 580U, 40U, 140U);  // Green
+    const auto bl = mean_rgb(60U, 260U, 220U, 320U);  // Blue
+    const auto br = mean_rgb(380U, 580U, 220U, 320U); // Yellow
+
+    EXPECT_GT(tl[0], 160.0);
+    EXPECT_LT(tl[1], 80.0);
+    EXPECT_LT(tl[2], 80.0);
+
+    EXPECT_GT(tr[1], 160.0);
+    EXPECT_LT(tr[0], 80.0);
+    EXPECT_LT(tr[2], 80.0);
+
+    EXPECT_GT(bl[2], 160.0);
+    EXPECT_LT(bl[0], 80.0);
+    EXPECT_LT(bl[1], 80.0);
+
+    EXPECT_GT(br[0], 160.0);
+    EXPECT_GT(br[1], 160.0);
+    EXPECT_LT(br[2], 80.0);
+
+    std::error_code ff_ec;
+    std::filesystem::remove(bs_path, ff_ec);
+    std::filesystem::remove(rgb_path, ff_ec);
+  }
+
+  // Graceful SIGTERM shutdown: exit 0, client notified, all sockets unlinked.
+  const int exit_code = server_proc.StopAndWait();
+  EXPECT_EQ(exit_code, 0);
+  EXPECT_TRUE(WaitUntil([&]() { return daemon_disconnected.load(std::memory_order_acquire); }));
+  EXPECT_FALSE(std::filesystem::exists(pipe_path));
+  EXPECT_FALSE(std::filesystem::exists(shim_path));
+  EXPECT_FALSE(std::filesystem::exists(frame_path));
+
+  app.reset();
+  hmd.Stop();
+  std::error_code ec;
+  std::filesystem::remove_all(iso_dir, ec);
 }
 
 }  // namespace

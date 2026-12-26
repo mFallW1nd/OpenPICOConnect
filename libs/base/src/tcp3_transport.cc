@@ -496,12 +496,19 @@ void TransportSessionTcp3::StartAsyncSend(uint64_t gen) {
     if (sending_ || send_queue_.empty()) {
       return;
     }
-    const auto& front = send_queue_.front();
-    if (front.wire_bytes == nullptr || front.sent_offset >= front.wire_bytes->size()) {
-      send_queue_.pop_front();
-      UpdateQueuedStatsLocked();
+    while (!send_queue_.empty()) {
+      const auto& front = send_queue_.front();
+      if (front.wire_bytes == nullptr || front.sent_offset >= front.wire_bytes->size()) {
+        send_queue_.pop_front();
+        continue;
+      }
+      break;
+    }
+    UpdateQueuedStatsLocked();
+    if (send_queue_.empty()) {
       return;
     }
+    const auto& front = send_queue_.front();
     sending_ = true;
     buf = front.wire_bytes;
     offset = front.sent_offset;
@@ -1394,12 +1401,19 @@ void TransportClientTcp3::StartAsyncSend(uint64_t gen) {
     if (sending_ || send_queue_.empty()) {
       return;
     }
-    const auto& front = send_queue_.front();
-    if (front.wire_bytes == nullptr || front.sent_offset >= front.wire_bytes->size()) {
-      send_queue_.pop_front();
-      UpdateQueuedStatsLocked();
+    while (!send_queue_.empty()) {
+      const auto& front = send_queue_.front();
+      if (front.wire_bytes == nullptr || front.sent_offset >= front.wire_bytes->size()) {
+        send_queue_.pop_front();
+        continue;
+      }
+      break;
+    }
+    UpdateQueuedStatsLocked();
+    if (send_queue_.empty()) {
       return;
     }
+    const auto& front = send_queue_.front();
     sending_ = true;
     buf = front.wire_bytes;
     offset = front.sent_offset;

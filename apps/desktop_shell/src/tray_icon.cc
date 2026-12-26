@@ -52,10 +52,18 @@ bool TrayIcon::Initialize() {
   app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_ACTIVE);
 
   menu_ = gtk_menu_new();
+  if (menu_ == nullptr) {
+    g_object_unref(indicator_);
+    indicator_ = nullptr;
+    return false;
+  }
+  // Take our own strong ref before app_indicator_set_menu() (which also calls
+  // g_object_ref_sink), so g_object_unref(indicator_) never frees menu_ out from under us.
+  g_object_ref_sink(menu_);
 
-  GtkWidget* show_item = gtk_menu_item_new_with_label("Show / Hide OpenPICOConnect");
-  g_signal_connect(show_item, "activate", G_CALLBACK(&TrayIcon::OnToggleActivated), this);
-  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), show_item);
+  show_item_ = gtk_menu_item_new_with_label("Show / Hide OpenPICOConnect");
+  g_signal_connect(show_item_, "activate", G_CALLBACK(&TrayIcon::OnToggleActivated), this);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), show_item_);
 
   status_item_ = gtk_menu_item_new_with_label("Status: Disconnected");
   gtk_widget_set_sensitive(status_item_, FALSE);
@@ -69,13 +77,13 @@ bool TrayIcon::Initialize() {
 
   gtk_menu_shell_append(GTK_MENU_SHELL(menu_), gtk_separator_menu_item_new());
 
-  GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit");
-  g_signal_connect(quit_item, "activate", G_CALLBACK(&TrayIcon::OnQuitActivated), this);
-  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), quit_item);
+  quit_item_ = gtk_menu_item_new_with_label("Quit");
+  g_signal_connect(quit_item_, "activate", G_CALLBACK(&TrayIcon::OnQuitActivated), this);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu_), quit_item_);
 
   gtk_widget_show_all(menu_);
   app_indicator_set_menu(indicator_, GTK_MENU(menu_));
-  app_indicator_set_secondary_activate_target(indicator_, show_item);
+  app_indicator_set_secondary_activate_target(indicator_, show_item_);
 
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
@@ -138,15 +146,32 @@ void TrayIcon::Dispose() {
     state_->initialized = false;
     state_->tray = nullptr;
   }
+  if (show_item_ != nullptr && G_IS_OBJECT(show_item_)) {
+    g_signal_handlers_disconnect_by_data(show_item_, this);
+  }
+  if (disconnect_item_ != nullptr && G_IS_OBJECT(disconnect_item_)) {
+    g_signal_handlers_disconnect_by_data(disconnect_item_, this);
+  }
+  if (quit_item_ != nullptr && G_IS_OBJECT(quit_item_)) {
+    g_signal_handlers_disconnect_by_data(quit_item_, this);
+  }
+  show_item_ = nullptr;
   status_item_ = nullptr;
   disconnect_item_ = nullptr;
+  quit_item_ = nullptr;
   if (indicator_ != nullptr) {
     app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_PASSIVE);
+    app_indicator_set_secondary_activate_target(indicator_, nullptr);
+    // Note: app_indicator_set_menu() rejects NULL via g_return_if_fail(GTK_IS_MENU(menu));
+    // unreffing indicator_ releases its ref while our g_object_ref_sink() keeps menu_ valid.
     g_object_unref(indicator_);
     indicator_ = nullptr;
   }
   if (menu_ != nullptr) {
-    gtk_widget_destroy(menu_);
+    if (GTK_IS_WIDGET(menu_)) {
+      gtk_widget_destroy(menu_);
+    }
+    g_object_unref(menu_);
     menu_ = nullptr;
   }
 }

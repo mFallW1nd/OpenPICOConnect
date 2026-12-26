@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -60,6 +61,8 @@ struct InvokeResult {
 struct OrchestratorConfig {
   std::filesystem::path config_dir;
   std::filesystem::path log_dir;
+  std::filesystem::path autostart_dir;
+  std::filesystem::path executable_path;
   bool opened_by_system = false;
   std::string app_version = "20.6.7";
 };
@@ -107,6 +110,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   [[nodiscard]] bool IsServiceConnected() const;
   [[nodiscard]] bool IsHmdConnected() const;
   [[nodiscard]] bool IsWirelessConfirmPending() const;
+  [[nodiscard]] int32_t VirtualKeyboardState() const;
   [[nodiscard]] nlohmann::json CurrentSettings() const;
 
   // Exact WP-8 `SFI#87824` major.minor version check (e.g. "20.6.7" vs "20.6.3" -> true).
@@ -158,6 +162,20 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
     std::string raw_hmd_device_info_json;
   };
 
+  struct DiscoveredDeviceEntry {
+    std::string id;
+    std::string name;
+    std::string model;
+    std::string transport = "wifi";
+    std::string address = "LAN";
+    std::string app_version;
+    std::string usb_speed;
+    std::string band;
+    bool paired = false;
+    int32_t state_type = 0;
+    std::optional<int32_t> battery_pct;
+  };
+
   // Outgoing JSON event sender honoring VirtualDisplayQueue buffering (`ac` SFI#84649).
   void SendJsonEventThroughQueue(std::string_view event_type, const nlohmann::json& payload);
   void FlushVirtualDisplayBatch(const VirtualDisplayFlushBatch& batch);
@@ -186,6 +204,8 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   void HandleUpdateBodyTrackerStateEvent(const nlohmann::json& req);
   void HandleDynamicCommandEvent(const nlohmann::json& req);
   void HandleManualDetectInfoEvent(const nlohmann::json& req);
+  void HandleUpdateExternalDeviceListEvent(const nlohmann::json& req);
+  void HandleUpdateDeviceStateEvent(const nlohmann::json& req);
 
   // Connection lifecycle helpers (`Mp`, `Np`, `cc`, `dc`, `xc`, `gc`, `lc`).
   void ApproveHmdConnection(const PendingConnectRequest& req);
@@ -198,6 +218,11 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   void EmitSettingsAndCodecState();
   void EmitNetworkInterfaceUpdate();
   void EmitVirtualDisplaysUpdate();
+  void EmitDiscoveredDevicesUpdate();
+  [[nodiscard]] nlohmann::json BuildDiscoveredDevicesJsonLocked() const;
+  void RefreshCachedCodecSupport(bool force_refresh);
+  void ApplyAutostartDesktopEntry(bool enabled) const;
+  [[nodiscard]] std::filesystem::path ResolveAutostartDesktopPath() const;
   [[nodiscard]] nlohmann::json BuildExternalDeviceInfo() const;
   [[nodiscard]] bool ComputeAv1OptionEnabledLocked() const;
   [[nodiscard]] bool ComputeHevc10OptionEnabledLocked() const;
@@ -228,6 +253,7 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   bool privacy_mode_active_ = false;
   bool dp_cable_connected_ = false;
   bool connecting_page_active_ = false;
+  int32_t virtual_keyboard_state_ = 0;
   int32_t manual_detect_port_ = 0;
   uint64_t next_virtual_internal_id_ = 1;
   int64_t last_tick_ms_ = 0;
@@ -251,6 +277,11 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   std::vector<CaptureObject> cached_displays_;
   std::vector<uint64_t> active_capture_ids_;
   std::unordered_map<uint64_t, std::string> pending_close_display_requests_;
+  std::map<std::string, DiscoveredDeviceEntry> discovered_devices_;
+  bool codec_probe_cached_ = false;
+  capture::CodecSupportReport cached_codec_report_{};
+  bool cached_av1_supported_ = false;
+  bool cached_hevc10_supported_ = false;
   GPUUtilization latest_gpu_util_{};
 };
 

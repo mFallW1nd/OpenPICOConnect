@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -492,6 +493,47 @@ TEST(Udp2LoopbackTest, RawDatagramRoundTrip) {
   tq->Stop();
 }
 
+TEST(Udp2LoopbackTest, BroadcastFlagPreservesExplicitDestinationIp) {
+  auto tq = std::make_shared<TaskQueue>("test-udp2-bcast", 1U);
+  tq->Start();
+
+  // Receiver bound strictly to 127.0.0.1: would NOT receive packets rewritten to 255.255.255.255.
+  TransportSessionConfig rx_cfg{};
+  rx_cfg.type = TransportType::kUdp;
+  rx_cfg.local_addr = {.host = "127.0.0.1", .port = 0U};
+  auto rx = CreateTransportSession(rx_cfg, tq);
+  ASSERT_NE(rx, nullptr);
+  auto rx_obs = std::make_shared<RecordingSessionObserver>();
+  rx->SetObserver(rx_obs);
+  ASSERT_TRUE(rx->Start());
+  const auto rx_ep = rx->LocalEndpoint();
+  ASSERT_GT(rx_ep.port, 0U);
+
+  // Sender has broadcast_flag = true; explicit host ("127.0.0.1") MUST be preserved (not
+  // rewritten to 255.255.255.255) so directed subnet broadcasts route out LAN/Wi-Fi.
+  TransportSessionConfig tx_cfg{};
+  tx_cfg.type = TransportType::kUdp;
+  tx_cfg.local_addr = {.host = "0.0.0.0", .port = 0U};
+  tx_cfg.broadcast_flag = true;
+  auto tx = CreateTransportSession(tx_cfg, tq);
+  ASSERT_NE(tx, nullptr);
+  ASSERT_TRUE(tx->Start());
+
+  const auto pkt = BytesFromString("DIRECTED_BROADCAST_PRESERVED");
+  ASSERT_TRUE(tx->SendTo(NetworkEndpoint{.host = "127.0.0.1", .port = rx_ep.port}, pkt));
+  ASSERT_TRUE(rx_obs->WaitForMessages(1U, std::chrono::milliseconds(1000)));
+  EXPECT_EQ(rx_obs->Messages()[0].body, "DIRECTED_BROADCAST_PRESERVED");
+
+  // Also verify empty / 0.0.0.0 / 255.255.255.255 still accepted cleanly with broadcast_flag.
+  EXPECT_TRUE(tx->SendTo(NetworkEndpoint{.host = "", .port = rx_ep.port}, pkt));
+  EXPECT_TRUE(tx->SendTo(NetworkEndpoint{.host = "0.0.0.0", .port = rx_ep.port}, pkt));
+  EXPECT_TRUE(tx->SendTo(NetworkEndpoint{.host = "255.255.255.255", .port = rx_ep.port}, pkt));
+
+  tx->Close();
+  rx->Close();
+  tq->Stop();
+}
+
 TEST(LocalStreamLoopbackTest, TmpAutoPrefixMode0600AndFramedRoundTrip) {
   EXPECT_EQ(ResolveLocalStreamPath("pico_connect_pipe"), "/tmp/pico_connect_pipe");
   EXPECT_EQ(ResolveLocalStreamPath("/tmp/pico_connect_pipe"), "/tmp/pico_connect_pipe");
@@ -549,6 +591,28 @@ TEST(LocalStreamLoopbackTest, TmpAutoPrefixMode0600AndFramedRoundTrip) {
   sess->Close();
   server->Stop();
   tq->Stop();
+}
+
+TEST(LocalStreamLoopbackTest, RefusesToUnlinkNonSocketRegularFile) {
+  const std::string reg_path = "/tmp/openpico_non_socket_" + std::to_string(::getpid());
+  {
+    std::ofstream out(reg_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << "preserve_me";
+  }
+
+  TransportServerConfig srv_cfg{};
+  srv_cfg.type = TransportType::kLocalStream;
+  srv_cfg.local_addr.host = reg_path;
+  auto server = CreateTransportServer(srv_cfg);
+  auto obs = std::make_shared<RecordingServerObserver>();
+  EXPECT_FALSE(server->Start(obs));
+
+  // Regular file MUST remain untouched on disk!
+  struct stat st{};
+  ASSERT_EQ(::lstat(reg_path.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  (void)::unlink(reg_path.c_str());
 }
 
 TEST(DomainLoopbackTest, VerbatimPathScmRightsFdPassingRoundTrip) {

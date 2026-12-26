@@ -354,5 +354,88 @@ TEST(AudioRingAndWireTest, ZeroHeaderWireRoundTripSendAndReceiveStreams) {
   }
 }
 
+TEST(AudioRingAndWireTest, LockFreeAudioStreamsConcurrentSendReceiveAndStatsTsan) {
+  common::AudioStream tx_cfg{};
+  ASSERT_TRUE(tx_cfg.SetStreamId("audtx002"));
+  tx_cfg.audio_codec_config = DefaultPcmCodecConfig();
+  tx_cfg.connection_config.connection_type = common::ConnectionType::kTcp;
+  tx_cfg.connection_config.direction = common::Direction::kSend;
+  tx_cfg.connection_config.channel = 9;
+  tx_cfg.package_config.package_type = common::PackageType::kDynamic;
+
+  AudioSendStream send_stream;
+  ASSERT_TRUE(send_stream.SetLocalParam(tx_cfg).ok());
+
+  std::atomic<int64_t> fake_now_ms{1000};
+  auto sink = std::make_shared<AudioSink>(
+      [&]() { return fake_now_ms.load(std::memory_order_relaxed); });
+  ASSERT_TRUE(sink->Init(DefaultPcmCodecConfig(), AudioSink::kDefaultMaxDelayMs));
+  sink->Start();
+
+  AudioReceiveStream recv_stream;
+  common::AudioStream rx_cfg = tx_cfg;
+  rx_cfg.connection_config.direction = common::Direction::kReceive;
+  ASSERT_TRUE(recv_stream.SetLocalParam(rx_cfg).ok());
+  recv_stream.AttachSink(sink);
+
+  // Advance past 1000 ms startup holdoff so concurrent RX packets enter the jitter buffer.
+  fake_now_ms.store(2000, std::memory_order_relaxed);
+  std::vector<int16_t> unlock_buf(kChunkSamples10Ms);
+  (void)recv_stream.PullRenderedSamples(unlock_buf);
+  ASSERT_TRUE(sink->IsHoldoffComplete());
+
+  // Verify mismatch/failure counters on bad inputs.
+  const std::vector<int16_t> pcm(kChunkSamples10Ms, 2000);
+  EXPECT_FALSE(send_stream.OnCapturedSamples(pcm, 44100));
+  EXPECT_EQ(send_stream.SampleRateMismatchCount(), 1u);
+  send_stream.SetSendCallback([](uint8_t, base::DataBuffer) { return false; });
+  EXPECT_FALSE(send_stream.OnCapturedSamples(pcm, 48000));
+  EXPECT_EQ(send_stream.FailedSendCount(), 1u);
+  EXPECT_FALSE(recv_stream.OnReceiveMediaData(42, std::as_bytes(std::span<const int16_t>(pcm))));
+  EXPECT_EQ(recv_stream.ChannelMismatchCount(), 1u);
+
+  send_stream.SetSendCallback([&](uint8_t ch, base::DataBuffer payload) {
+    (void)recv_stream.OnReceiveMediaData(ch, payload.Span());
+    return true;
+  });
+
+  std::atomic<bool> done{false};
+  std::jthread tx_thread([&]() {
+    for (int i = 0; i < 600; ++i) {
+      fake_now_ms.fetch_add(10, std::memory_order_relaxed);
+      (void)send_stream.OnCapturedSamples(pcm, 48000);
+      if ((i % 16) == 0) {
+        std::this_thread::yield();
+      }
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::jthread rt_pull_thread([&]() {
+    std::vector<int16_t> out(kChunkSamples10Ms);
+    while (!done.load(std::memory_order_acquire)) {
+      (void)recv_stream.PullRenderedSamples(out);
+    }
+  });
+
+  std::jthread observer_thread([&]() {
+    int iter = 0;
+    while (!done.load(std::memory_order_acquire)) {
+      (void)send_stream.StatsSnapshot().ToString();
+      (void)sink->JitterStats();
+      (void)sink->InputStats().ToString();
+      (void)sink->OutputStats().ToString();
+      recv_stream.SetMicVolume((iter++ % 2 == 0) ? 0.5F : 1.0F);
+      std::this_thread::yield();
+    }
+  });
+
+  tx_thread.join();
+  rt_pull_thread.join();
+  observer_thread.join();
+  EXPECT_GT(send_stream.SentPacketCount(), 0u);
+  EXPECT_EQ(recv_stream.ReceivedPacketCount(), send_stream.SentPacketCount());
+}
+
 }  // namespace
 }  // namespace openpico::media::audio

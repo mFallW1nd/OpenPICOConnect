@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
 #include "openpico/media/audio/audio_dsp.h"
 #include "openpico/media/audio/audio_ring_buffer.h"
@@ -126,6 +127,8 @@ bool AudioJitterBufferSimple::Init(const AudioJitterBufferConfig& config) {
 
   codec_ = config.codec;
   max_buffer_size_ms_ = config.max_buffer_size_ms;
+  const size_t bytes_per_sample = std::max<size_t>(1u, codec_.sample_depth / 8u);
+  bytes_per_frame_ = std::max<size_t>(1u, static_cast<size_t>(codec_.channels) * bytes_per_sample);
   const size_t calc_bytes = MsToBufferSize(static_cast<int32_t>(config.max_buffer_size_ms));
   max_buffer_bytes_ = std::min(calc_bytes, kRingCapacityBytes);
 
@@ -163,7 +166,17 @@ void AudioJitterBufferSimple::Reset() {
   }
   last_state_ = kStateContinuousUnderrun;
   curr_state_ = kStateContinuousUnderrun;
+  inserted_packets_.store(0, std::memory_order_relaxed);
+  inserted_bytes_.store(0, std::memory_order_relaxed);
+  ring_overflow_packets_.store(0, std::memory_order_relaxed);
+  malformed_packets_.store(0, std::memory_order_relaxed);
   pull_count_.store(0, std::memory_order_relaxed);
+  normal_pulls_.store(0, std::memory_order_relaxed);
+  underrun_events_.store(0, std::memory_order_relaxed);
+  mute_pulls_.store(0, std::memory_order_relaxed);
+  fade_in_events_.store(0, std::memory_order_relaxed);
+  crossfade_events_.store(0, std::memory_order_relaxed);
+  overrun_drop_chunks_.store(0, std::memory_order_relaxed);
   // Zero-fill without releasing pre-allocated capacity (RT-safe).
   std::fill(last_frame_buf_.begin(), last_frame_buf_.end(), std::byte{0});
   last_frame_valid_bytes_ = 0;
@@ -180,6 +193,17 @@ bool AudioJitterBufferSimple::InsertPacketAt(std::span<const std::byte> data, in
     return false;
   }
 
+  // Enforce whole-frame PCM alignment so a corrupted/truncated packet can never permanently
+  // shift stereo S16LE byte/channel boundaries inside the ring buffer.
+  const size_t frame_bytes = std::max<size_t>(bytes_per_frame_, 1u);
+  const size_t aligned_size = (data.size() / frame_bytes) * frame_bytes;
+  if (aligned_size != data.size()) {
+    malformed_packets_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (aligned_size == 0) {
+    return false;
+  }
+
   net_jitter_->PacketArrivedAt(now_ms);
   cached_net_jitter_ms_.store(net_jitter_->GetJitterMs(), std::memory_order_release);
 
@@ -187,11 +211,12 @@ bool AudioJitterBufferSimple::InsertPacketAt(std::span<const std::byte> data, in
   const uint64_t r = read_pos_.load(std::memory_order_acquire);
   const size_t writable = kRingCapacityBytes - static_cast<size_t>(w - r);
   // Reject the whole packet on overflow rather than truncating and misaligning stereo S16 frames.
-  if (writable < data.size()) {
+  if (writable < aligned_size) {
+    ring_overflow_packets_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
 
-  const size_t to_write = data.size();
+  const size_t to_write = aligned_size;
   const size_t offset = static_cast<size_t>(w & kRingMask);
   const size_t first = std::min(to_write, kRingCapacityBytes - offset);
   std::memcpy(ring_.get() + offset, data.data(), first);
@@ -200,6 +225,8 @@ bool AudioJitterBufferSimple::InsertPacketAt(std::span<const std::byte> data, in
   }
 
   write_pos_.store(w + to_write, std::memory_order_release);
+  inserted_packets_.fetch_add(1, std::memory_order_relaxed);
+  inserted_bytes_.fetch_add(to_write, std::memory_order_relaxed);
   return true;
 }
 
@@ -351,17 +378,24 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
     ++result.drop_count;
   }
 
+  if (result.drop_count > 0) {
+    overrun_drop_chunks_.fetch_add(result.drop_count, std::memory_order_relaxed);
+  }
+
   if (ReadableBytes() >= out.size()) {
     (void)ReadFromRing(out);
     result.fade_status = AudioFadeStatus::kNormal;
+    normal_pulls_.fetch_add(1, std::memory_order_relaxed);
   } else {
     std::memset(out.data(), 0, out.size());
     if (last_state_ == kStateNormal) {
       curr_state_ = kStateFirstUnderrun;
       result.fade_status = AudioFadeStatus::kNormal;
+      underrun_events_.fetch_add(1, std::memory_order_relaxed);
     } else {
       curr_state_ = kStateContinuousUnderrun;
       result.fade_status = AudioFadeStatus::kMute;
+      mute_pulls_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
@@ -373,10 +407,12 @@ AudioPullResult AudioJitterBufferSimple::PullAudioDataAt(std::span<std::byte> ou
     } else if (curr_state_ == kStateNormal && last_state_ != kStateNormal) {
       if (ApplyFadeInTrig(out)) {
         result.fade_status = AudioFadeStatus::kFadeIn;
+        fade_in_events_.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (result.drop_count > 0 && last_state_ == kStateNormal) {
       if (ApplyCrossfadePrefixTrig(out)) {
         result.fade_status = AudioFadeStatus::kCrossfade;
+        crossfade_events_.fetch_add(1, std::memory_order_relaxed);
       }
     }
   }
@@ -421,6 +457,26 @@ size_t AudioJitterBufferSimple::ReadableBytes() const noexcept {
   return static_cast<size_t>(w - r);
 }
 
+AudioJitterBufferStats AudioJitterBufferSimple::StatsSnapshot() const noexcept {
+  AudioJitterBufferStats st{};
+  st.inserted_packets = inserted_packets_.load(std::memory_order_relaxed);
+  st.inserted_bytes = inserted_bytes_.load(std::memory_order_relaxed);
+  st.ring_overflow_packets = ring_overflow_packets_.load(std::memory_order_relaxed);
+  st.malformed_packets = malformed_packets_.load(std::memory_order_relaxed);
+  st.pull_count = pull_count_.load(std::memory_order_relaxed);
+  st.normal_pulls = normal_pulls_.load(std::memory_order_relaxed);
+  st.underrun_events = underrun_events_.load(std::memory_order_relaxed);
+  st.mute_pulls = mute_pulls_.load(std::memory_order_relaxed);
+  st.fade_in_events = fade_in_events_.load(std::memory_order_relaxed);
+  st.crossfade_events = crossfade_events_.load(std::memory_order_relaxed);
+  st.overrun_drop_chunks = overrun_drop_chunks_.load(std::memory_order_relaxed);
+  st.net_jitter_ms = cached_net_jitter_ms_.load(std::memory_order_acquire);
+  st.dev_jitter_ms = cached_dev_jitter_ms_.load(std::memory_order_acquire);
+  st.target_ms = last_target_ms_.load(std::memory_order_relaxed);
+  st.buffered_ms = GetBufferReadableSizeMs();
+  return st;
+}
+
 // -----------------------------------------------------------------------------
 // AudioSink (WP-6 §4.3, ps_engine::AudioSinkImpl)
 // -----------------------------------------------------------------------------
@@ -455,6 +511,48 @@ void AudioSink::Reset() {
   output_stats_.Reset();
   rx_packet_count_.store(0, std::memory_order_relaxed);
   pull_callback_count_.store(0, std::memory_order_relaxed);
+  last_health_warn_ms_ = 0;
+  last_warn_underruns_ = 0;
+  last_warn_overruns_ = 0;
+  last_warn_overflows_ = 0;
+}
+
+void AudioSink::MaybeLogHealthOnNetworkThread(int64_t now_ms) noexcept {
+  const uint64_t rx_pkts = rx_packet_count_.load(std::memory_order_relaxed);
+  const AudioJitterBufferStats st = jitter_buffer_.StatsSnapshot();
+
+  // Periodic steady-state health summary every ~30 s (kStatsLogInterval = 3000 packets).
+  if (rx_pkts > 0 && (rx_pkts % kStatsLogInterval) == 0) {
+    OPENPICO_LOG_INFO(
+        "AudioSink health: rx_pkts={} pulls={} buf={}ms target={}ms net_jit={}ms dev_jit={}ms "
+        "underruns={} overrun_drops={} overflows={} malformed={}",
+        rx_pkts, st.pull_count, st.buffered_ms, st.target_ms, st.net_jitter_ms, st.dev_jitter_ms,
+        st.underrun_events, st.overrun_drop_chunks, st.ring_overflow_packets, st.malformed_packets);
+    last_health_warn_ms_ = now_ms;
+    last_warn_underruns_ = st.underrun_events;
+    last_warn_overruns_ = st.overrun_drop_chunks;
+    last_warn_overflows_ = st.ring_overflow_packets;
+    return;
+  }
+
+  // Rate-limited warning on sustained underruns, heavy clock-skew overruns, or ring overflows
+  // (runs strictly on network RX thread — never from PipeWire RT thread).
+  const uint64_t d_under = st.underrun_events - last_warn_underruns_;
+  const uint64_t d_over = st.overrun_drop_chunks - last_warn_overruns_;
+  const uint64_t d_ovf = st.ring_overflow_packets - last_warn_overflows_;
+  const bool anomaly = (d_under >= 10u) || (d_over >= 25u) || (d_ovf >= 5u);
+  if (anomaly && (last_health_warn_ms_ == 0 || (now_ms - last_health_warn_ms_) >=
+                                                   kHealthWarnIntervalMs)) {
+    OPENPICO_LOG_WARN(
+        "AudioSink jitter anomaly: +underruns={} +overrun_drops={} +overflows={} "
+        "(buf={}ms target={}ms net_jit={}ms dev_jit={}ms rx_pkts={} pulls={})",
+        d_under, d_over, d_ovf, st.buffered_ms, st.target_ms, st.net_jitter_ms, st.dev_jitter_ms,
+        rx_pkts, st.pull_count);
+    last_health_warn_ms_ = now_ms;
+    last_warn_underruns_ = st.underrun_events;
+    last_warn_overruns_ = st.overrun_drop_chunks;
+    last_warn_overflows_ = st.ring_overflow_packets;
+  }
 }
 
 bool AudioSink::OnAudioData(std::span<const std::byte> pcm_data) {
@@ -469,7 +567,9 @@ bool AudioSink::OnAudioData(std::span<const std::byte> pcm_data) {
   if (!begin_pull_.load(std::memory_order_acquire)) {
     return false;
   }
-  return jitter_buffer_.InsertPacketAt(pcm_data, now_ms);
+  const bool inserted = jitter_buffer_.InsertPacketAt(pcm_data, now_ms);
+  MaybeLogHealthOnNetworkThread(now_ms);
+  return inserted;
 }
 
 size_t AudioSink::PullRenderData(std::span<std::byte> out, AudioPullResult* out_pull_result) {

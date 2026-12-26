@@ -161,36 +161,50 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       Math.round(presetBitrateMbps * (0.88 + 0.1 * Math.sin(tickCount * 0.7))),
     );
     const activeDisplays = virtualDisplays.slice(0, 3);
+    const encodeCost = 4;
+    const transportDelay = connectedDevice.transport === 'usb' ? 2 : 6;
+    const decodeCost = 5;
+    const totalDelay = encodeCost + transportDelay + decodeCost;
+    const perDisplayKbps = Math.round(
+      (presetBitrateMbps * 1024) / Math.max(1, activeDisplays.length),
+    );
+    // Exact proto3 JSON shape (int64 serialized as string via MessageToJsonString)
     const stats: DesktopStreamingStats = {
+      bitrate_kbps: String(jitterBitrate * 1024),
+      frame_rate: '90',
+      total_delay: String(totalDelay),
+      game_render_time_cost: '0',
+      encode_time_cost: String(encodeCost),
+      decode_time_cost: String(decodeCost),
+      transport_delay: String(transportDelay),
       content_type: 'kStreamingContentDesktop',
       gpu_device_type: 'NVIDIA GeForce RTX 4080 (NVENC)',
-      bitrate_kbps: jitterBitrate * 1024,
-      width: activeDisplays[0]?.width ?? 2560,
-      height: activeDisplays[0]?.height ?? 1440,
-      frame_rate: 90,
-      encode_latency_ms: 4.2,
-      network_latency_ms: connectedDevice.transport === 'usb' ? 1.8 : 6.4,
-      decode_latency_ms: 5.1,
-      jitter_ms: connectedDevice.transport === 'usb' ? 0.4 : 1.7,
-      packet_loss_pct: connectedDevice.transport === 'usb' ? 0 : 0.08,
-      abr_active: settings.game.autoBitrate,
       video_stream_stats: activeDisplays.map((d) => ({
         description: encodeBase64(d.displayId),
-        width: d.width,
-        height: d.height,
-        frame_rate: Math.min(d.frameRate, 90),
-        bitrate_kbps: Math.round((presetBitrateMbps * 1024) / Math.max(1, activeDisplays.length)),
+        bitrate_kbps: String(perDisplayKbps),
+        frame_rate: String(Math.min(d.frameRate, 90)),
+        total_delay: String(totalDelay),
+        game_render_time_cost: '0',
+        encode_time_cost: String(encodeCost),
+        decode_time_cost: String(decodeCost),
+        transport_delay: String(transportDelay),
+        width: String(d.width),
+        height: String(d.height),
+        video_codec_type: 'kVideoCodecHevc',
+        gpu_render_time_cost: '1',
       })),
     };
 
     const hmdEvent: DesktopStreamingHmdEvent = {
-      usb_speed:
-        connectedDevice.transport === 'usb' ? (connectedDevice.usbSpeed ?? '5 Gbps') : 'N/A',
+      wireless_channel: connectedDevice.transport === 'wifi' ? 'Ch 36' : '',
       wireless_frequency:
         connectedDevice.transport === 'wifi' ? (connectedDevice.band ?? '5 GHz') : 'N/A',
       wireless_speed: connectedDevice.transport === 'wifi' ? '1200 Mbps' : 'N/A',
       wireless_rssi:
         connectedDevice.transport === 'wifi' ? `${connectedDevice.rssiDbm ?? -48} dBm` : 'N/A',
+      usb_type: connectedDevice.transport === 'usb' ? 'USB 3.2' : '',
+      usb_speed:
+        connectedDevice.transport === 'usb' ? (connectedDevice.usbSpeed ?? '5 Gbps') : 'N/A',
       display_names: activeDisplays.map((d) => d.name),
       display_id: activeDisplays.map((d) => d.displayId),
     };
@@ -701,10 +715,11 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
     },
     getVirtualDisplays: () => Promise.resolve(virtualDisplays.map((d) => ({ ...d }))),
     addVirtualDisplay: (width: number, height: number, frameRate: number) => {
-      if (virtualDisplays.length >= 3) {
+      const existingVirtualCount = virtualDisplays.filter((d) => d.isVirtual).length;
+      if (existingVirtualCount >= 3) {
         return Promise.resolve(virtualDisplays.map((d) => ({ ...d })));
       }
-      const index = virtualDisplays.length;
+      const index = existingVirtualCount + 1;
       const rightEdge = virtualDisplays.reduce((max, d) => Math.max(max, d.positionX + d.width), 0);
       const created: VirtualDisplayInfo = {
         displayId: `VIRTUAL-${index}`,

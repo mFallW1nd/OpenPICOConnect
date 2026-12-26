@@ -65,6 +65,14 @@ if(OPENPICO_BUILD_TESTS)
       GTest::gtest_main
   )
 
+  if(OPENPICO_HAS_PIPEWIRE)
+    target_link_libraries(openpico_media_audio_test PRIVATE PkgConfig::PIPEWIRE)
+    if(_pw_inc)
+      target_include_directories(openpico_media_audio_test SYSTEM PRIVATE ${_pw_inc})
+    endif()
+    target_compile_definitions(openpico_media_audio_test PRIVATE OPENPICO_HAS_PIPEWIRE=1)
+  endif()
+
   openpico_configure_target(openpico_media_audio_test)
 
   enable_testing()

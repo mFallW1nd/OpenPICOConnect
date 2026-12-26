@@ -198,7 +198,8 @@ class VaapiEncoder final : public IVideoEncoder {
       return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
     }
 
-    const int64_t start_ms = base::TimestampMs();
+    const int64_t start_us = base::TimestampUs();
+    const int64_t start_ms = start_us / 1000LL;
     VASurfaceID input_surf = surfaces_[0];
     VASurfaceID imported_dmabuf_surf = VA_INVALID_SURFACE;
 
@@ -316,7 +317,8 @@ class VaapiEncoder final : public IVideoEncoder {
       bitstream = std::move(hw_bytes);
     }
 
-    const int64_t finish_ms = base::TimestampMs();
+    const int64_t finish_us = base::TimestampUs();
+    const int64_t finish_ms = finish_us / 1000LL;
     ++frame_counter_;
     gop_frame_num_ = emit_idr ? 1U : (gop_frame_num_ + 1U);
     recon_idx_ ^= 1U;
@@ -326,9 +328,10 @@ class VaapiEncoder final : public IVideoEncoder {
     out.frame_index = input.frame_index;
     out.encode_start_ms = start_ms;
     out.encode_finish_ms = finish_ms;
-    out.is_keyframe = IsKeyFrame(params_.codec, bitstream);
+    out.encode_duration_us = std::max<int64_t>(0, finish_us - start_us);
     out.is_closed_rap = IsClosedRandomAccessPoint(params_.codec, bitstream);
-    out.full_range_flag = ParseVideoFullRange(params_.codec, bitstream);
+    out.is_keyframe = out.is_closed_rap || IsKeyFrame(params_.codec, bitstream);
+    out.full_range_flag = out.is_keyframe ? ParseVideoFullRange(params_.codec, bitstream) : -1;
     out.bitstream = std::move(bitstream);
     return out;
   }
@@ -418,15 +421,16 @@ class VaapiEncoder final : public IVideoEncoder {
   }
 
   common::Result UploadCpuSurface(const RawVideoSurface& input, VASurfaceID surf) {
+    const uint32_t src_w = (input.plane_data[0] != nullptr) ? input.width : params_.width;
+    const uint32_t src_h = (input.plane_data[0] != nullptr) ? input.height : params_.height;
     if (input.plane_data[0] != nullptr) {
-      if (input.width != params_.width || input.height != params_.height) {
+      if (src_w == 0U || src_h == 0U || src_w > params_.width || src_h > params_.height) {
         return common::errors::service::kInvalidParam.ToResult();
       }
       const uint32_t min_stride0 =
           (input.storage == RawVideoSurface::Storage::kCpuBgra)
-              ? (params_.width * 4U)
-              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (params_.width * 2U)
-                                                                       : params_.width);
+              ? (src_w * 4U)
+              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
       if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
         return common::errors::service::kInvalidParam.ToResult();
       }
@@ -455,43 +459,59 @@ class VaapiEncoder final : public IVideoEncoder {
 
     if (input.storage == RawVideoSurface::Storage::kCpuBgra && input.plane_data[0] != nullptr) {
       if (ten_bit) {
-        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], params_.width,
-                                  params_.height, dst_y, y_pitch, dst_uv, uv_pitch,
-                                  params_.full_range);
+        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                  y_pitch, dst_uv, uv_pitch, params_.full_range);
+        detail::FillP010Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                                params_.height, params_.full_range);
       } else {
-        detail::ConvertBgraToNv12(input.plane_data[0], input.stride[0], params_.width,
-                                  params_.height, dst_y, y_pitch, dst_uv, uv_pitch,
-                                  params_.full_range);
+        detail::ConvertBgraToNv12(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                  y_pitch, dst_uv, uv_pitch, params_.full_range);
+        detail::FillNv12Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                                params_.height, params_.full_range);
       }
     } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
                input.plane_data[0] != nullptr) {
-      const uint32_t sy = (input.stride[0] >= params_.width) ? input.stride[0] : params_.width;
-      for (uint32_t r = 0U; r < params_.height; ++r) {
+      const uint32_t sy = (input.stride[0] >= src_w) ? input.stride[0] : src_w;
+      for (uint32_t r = 0U; r < src_h; ++r) {
         std::memcpy(dst_y + static_cast<size_t>(r) * y_pitch,
-                    input.plane_data[0] + static_cast<size_t>(r) * sy, params_.width);
+                    input.plane_data[0] + static_cast<size_t>(r) * sy, src_w);
       }
       if (input.plane_data[1] != nullptr) {
-        const uint32_t suv = (input.stride[1] >= params_.width) ? input.stride[1] : params_.width;
-        for (uint32_t r = 0U; r < params_.height / 2U; ++r) {
+        const uint32_t uv_copy = src_w & ~1U;
+        const uint32_t suv = (input.stride[1] >= src_w) ? input.stride[1] : src_w;
+        for (uint32_t r = 0U; r < src_h / 2U; ++r) {
           std::memcpy(dst_uv + static_cast<size_t>(r) * uv_pitch,
-                      input.plane_data[1] + static_cast<size_t>(r) * suv, params_.width);
+                      input.plane_data[1] + static_cast<size_t>(r) * suv, uv_copy);
         }
+      } else {
+        std::memset(dst_uv, 128, static_cast<size_t>(uv_pitch) * (params_.height / 2U));
       }
+      detail::FillNv12Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                              params_.height, params_.full_range);
     } else if (input.storage == RawVideoSurface::Storage::kCpuP010 && ten_bit &&
                input.plane_data[0] != nullptr) {
-      const uint32_t rb = params_.width * 2U;
+      const uint32_t rb = src_w * 2U;
       const uint32_t sy = (input.stride[0] >= rb) ? input.stride[0] : rb;
-      for (uint32_t r = 0U; r < params_.height; ++r) {
+      for (uint32_t r = 0U; r < src_h; ++r) {
         std::memcpy(dst_y + static_cast<size_t>(r) * y_pitch,
                     input.plane_data[0] + static_cast<size_t>(r) * sy, rb);
       }
       if (input.plane_data[1] != nullptr) {
+        const uint32_t uv_bytes = (src_w & ~1U) * 2U;
         const uint32_t suv = (input.stride[1] >= rb) ? input.stride[1] : rb;
-        for (uint32_t r = 0U; r < params_.height / 2U; ++r) {
+        for (uint32_t r = 0U; r < src_h / 2U; ++r) {
           std::memcpy(dst_uv + static_cast<size_t>(r) * uv_pitch,
-                      input.plane_data[1] + static_cast<size_t>(r) * suv, rb);
+                      input.plane_data[1] + static_cast<size_t>(r) * suv, uv_bytes);
+        }
+      } else {
+        constexpr uint16_t kNeutralUv = static_cast<uint16_t>((128U << 8U) & 0xFFC0U);
+        for (uint32_t r = 0U; r < params_.height / 2U; ++r) {
+          auto* uv_row = reinterpret_cast<uint16_t*>(dst_uv + static_cast<size_t>(r) * uv_pitch);
+          std::fill(uv_row, uv_row + params_.width, kNeutralUv);
         }
       }
+      detail::FillP010Padding(dst_y, y_pitch, dst_uv, uv_pitch, src_w, src_h, params_.width,
+                              params_.height, params_.full_range);
     } else {
       std::memset(base, 128, img.data_size);
     }

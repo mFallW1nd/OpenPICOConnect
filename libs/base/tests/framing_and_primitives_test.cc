@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -369,10 +370,32 @@ TEST(TransportLogicTest, LocalInterfacesAndIpsNoLeak) {
   }
   EXPECT_TRUE(found_lo);
 
+  const auto phys_ifaces = GetLocalInterfaces(/*include_virtual=*/false);
   const auto phys_ips = GetLocalIps(/*include_virtual=*/false);
-  for (const auto& ip : phys_ips) {
-    EXPECT_NE(ip, "127.0.0.1");
+  EXPECT_EQ(phys_ifaces.size(), phys_ips.size());
+  for (const auto& info : phys_ifaces) {
+    EXPECT_NE(info.ipv4, "127.0.0.1");
+    // Case-insensitive virtual/VPN interface filtering (e.g. FlClash, docker0, br-*).
+    EXPECT_NE(info.name, "FlClash");
+    EXPECT_NE(info.name, "docker0");
   }
+
+  const auto bcasts = GetLocalBroadcastAddresses(/*include_virtual=*/false);
+  std::set<std::string> unique_bcasts(bcasts.begin(), bcasts.end());
+  EXPECT_EQ(unique_bcasts.size(), bcasts.size());
+  for (const auto& bcast : bcasts) {
+    EXPECT_FALSE(bcast.empty());
+    EXPECT_NE(bcast, "0.0.0.0");
+    EXPECT_FALSE(bcast.starts_with("127."));
+    EXPECT_FALSE(bcast.starts_with("198.18."));
+  }
+
+  EXPECT_TRUE(IsVirtualInterfaceName("FlClash"));
+  EXPECT_TRUE(IsVirtualInterfaceName("docker0"));
+  EXPECT_TRUE(IsVirtualInterfaceName("tun0"));
+  EXPECT_FALSE(IsVirtualInterfaceName("wlp7s0"));
+  EXPECT_FALSE(IsVirtualInterfaceName("eth0"));
+  (void)GetDefaultRouteInterface();
 }
 
 TEST(RateStatisticsTest, SlidingWindowAndWp5Scale) {

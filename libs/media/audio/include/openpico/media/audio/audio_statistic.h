@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -28,6 +29,8 @@ inline constexpr int32_t kFullEnergyThreshold = 0x7fff;  // 32767 (clipping)
 class AudioStatistic {
  public:
   AudioStatistic() = default;
+  AudioStatistic(const AudioStatistic& other) noexcept;
+  AudioStatistic& operator=(const AudioStatistic& other) noexcept;
 
   [[nodiscard]] static AudioEnergyLevel GetEnergyLevel(int32_t peak_abs_sample) noexcept;
 
@@ -37,11 +40,19 @@ class AudioStatistic {
 
   void Reset() noexcept;
 
-  [[nodiscard]] uint64_t FrameCount() const noexcept { return frame_count_; }
+  [[nodiscard]] uint64_t FrameCount() const noexcept {
+    return frame_count_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t BucketCount(AudioEnergyLevel level) const noexcept;
-  [[nodiscard]] uint64_t FullEnergyCount() const noexcept { return full_energy_count_; }
-  [[nodiscard]] int64_t FirstTimestampMs() const noexcept { return first_timestamp_ms_; }
-  [[nodiscard]] int64_t LastTimestampMs() const noexcept { return last_timestamp_ms_; }
+  [[nodiscard]] uint64_t FullEnergyCount() const noexcept {
+    return full_energy_count_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] int64_t FirstTimestampMs() const noexcept {
+    return first_timestamp_ms_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] int64_t LastTimestampMs() const noexcept {
+    return last_timestamp_ms_.load(std::memory_order_relaxed);
+  }
 
   // Matches ps_engine::AudioStatistic::ToString formatting (WP-6 §4.6).
   [[nodiscard]] std::string ToString() const;
@@ -49,11 +60,11 @@ class AudioStatistic {
  private:
   void UpdateTimestamps(int64_t timestamp_ms) noexcept;
 
-  uint64_t frame_count_ = 0;
-  std::array<uint64_t, 5> bucket_counts_{};
-  uint64_t full_energy_count_ = 0;
-  int64_t first_timestamp_ms_ = 0;
-  int64_t last_timestamp_ms_ = 0;
+  std::atomic<uint64_t> frame_count_{0};
+  std::array<std::atomic<uint64_t>, 5> bucket_counts_{};
+  std::atomic<uint64_t> full_energy_count_{0};
+  std::atomic<int64_t> first_timestamp_ms_{0};
+  std::atomic<int64_t> last_timestamp_ms_{0};
 };
 
 }  // namespace openpico::media::audio

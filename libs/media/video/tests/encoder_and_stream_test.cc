@@ -1,12 +1,16 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "openpico/base/transport.h"
@@ -19,6 +23,7 @@
 #include "openpico/media/video/video_encoder.h"
 #include "openpico/media/video/video_packetizer.h"
 #include "openpico/media/video/video_send_stream.h"
+#include "../src/bitstream_builders.h"
 
 namespace openpico::media::video {
 namespace {
@@ -228,21 +233,56 @@ TEST(HardwareEncoderLiveTest, NvencLiveEncodeAndHotReconfigure) {
     ASSERT_TRUE(delta.has_value());
     EXPECT_FALSE(delta->is_closed_rap);
 
+    // Mid-stream force_idr=true MUST emit closed-RAP SPS+PPS+IDR / VPS+SPS+PPS+IDR
+    // (regression for NV_ENC_PIC_FLAG_FORCEIDR=0x02 | OUTPUT_SPSPPS=0x04 ABI).
+    auto mid_idr = enc->Encode(MakeBgraSurface(bgra, 256U, 256U, 2U), true);
+    ASSERT_TRUE(mid_idr.has_value());
+    EXPECT_TRUE(mid_idr->is_keyframe);
+    EXPECT_TRUE(mid_idr->is_closed_rap);
+
+    auto delta2 = enc->Encode(MakeBgraSurface(bgra, 256U, 256U, 3U), false);
+    ASSERT_TRUE(delta2.has_value());
+    EXPECT_FALSE(delta2->is_closed_rap);
+
+    // RequestKeyframe() MUST also produce a closed RAP on the next frame.
+    enc->RequestKeyframe();
+    auto req_idr = enc->Encode(MakeBgraSurface(bgra, 256U, 256U, 4U), false);
+    ASSERT_TRUE(req_idr.has_value());
+    EXPECT_TRUE(req_idr->is_keyframe);
+    EXPECT_TRUE(req_idr->is_closed_rap);
+
     // Hot bitrate update via nvEncReconfigureEncoder + cross-thread encode (verifies CUDA TLS pop).
     EXPECT_TRUE(enc->UpdateBitrate(20000U, 24000U).ok());
     bool worker_ok = false;
     std::thread worker([&]() {
       std::vector<uint8_t> worker_bgra;
-      auto r = enc->Encode(MakeBgraSurface(worker_bgra, 256U, 256U, 2U), false);
+      auto r = enc->Encode(MakeBgraSurface(worker_bgra, 256U, 256U, 5U), false);
       worker_ok = r.has_value() && !enc->DeviceName().empty();
     });
     worker.join();
     EXPECT_TRUE(worker_ok);
 
-    // Undersized CPU surface must be rejected cleanly (prevents heap over-read).
-    std::vector<uint8_t> small_bgra;
-    auto bad_surf = enc->Encode(MakeBgraSurface(small_bgra, 64U, 64U, 3U), false);
-    EXPECT_FALSE(bad_surf.has_value());
+    // kDmaBufFd is unsupported on NVENC and MUST return kNotSupported (never silently encode gray).
+    RawVideoSurface dmabuf_surf{};
+    dmabuf_surf.storage = RawVideoSurface::Storage::kDmaBufFd;
+    dmabuf_surf.dma_buf_fd = 3;
+    dmabuf_surf.width = 256U;
+    dmabuf_surf.height = 256U;
+    auto dmabuf_res = enc->Encode(dmabuf_surf, false);
+    ASSERT_FALSE(dmabuf_res.has_value());
+    EXPECT_EQ(dmabuf_res.error(), common::errors::engine::kNotSupported);
+
+    // Oversized CPU surface, zero-dim surface, and undersized stride MUST be rejected cleanly.
+    std::vector<uint8_t> big_bgra;
+    EXPECT_FALSE(enc->Encode(MakeBgraSurface(big_bgra, 320U, 320U, 6U), false).has_value());
+
+    RawVideoSurface bad_stride = MakeBgraSurface(bgra, 256U, 256U, 7U);
+    bad_stride.stride[0] = 64U;
+    EXPECT_FALSE(enc->Encode(bad_stride, false).has_value());
+
+    RawVideoSurface zero_dim = MakeBgraSurface(bgra, 256U, 256U, 8U);
+    zero_dim.width = 0U;
+    EXPECT_FALSE(enc->Encode(zero_dim, false).has_value());
   }
 
   // If GPU does not support AV1 (e.g. RTX 3060 Ampere), NVENC must cleanly return kNotSupported
@@ -330,7 +370,7 @@ TEST(HardwareEncoderLiveTest, VaapiLiveEncodeAndHotBitrateUpdate) {
     ASSERT_TRUE(f5.has_value());
     EXPECT_FALSE(f5->is_closed_rap);
 
-    // Invalid DMA-BUF FD and undersized CPU surfaces must return errors, not encode garbage.
+    // Invalid DMA-BUF FD, oversized CPU surface, and undersized stride must return errors.
     RawVideoSurface bad_dmabuf{};
     bad_dmabuf.storage = RawVideoSurface::Storage::kDmaBufFd;
     bad_dmabuf.dma_buf_fd = -1;
@@ -338,8 +378,365 @@ TEST(HardwareEncoderLiveTest, VaapiLiveEncodeAndHotBitrateUpdate) {
     bad_dmabuf.height = 256U;
     EXPECT_FALSE(enc->Encode(bad_dmabuf, false).has_value());
 
+    std::vector<uint8_t> big_bgra;
+    EXPECT_FALSE(enc->Encode(MakeBgraSurface(big_bgra, 320U, 320U, 6U), false).has_value());
+
+    RawVideoSurface bad_stride = MakeBgraSurface(bgra, 256U, 256U, 7U);
+    bad_stride.stride[0] = 64U;
+    EXPECT_FALSE(enc->Encode(bad_stride, false).has_value());
+
+    // Smaller top-left CPU surface is padded cleanly without heap over-read.
     std::vector<uint8_t> small_bgra;
-    EXPECT_FALSE(enc->Encode(MakeBgraSurface(small_bgra, 64U, 64U, 6U), false).has_value());
+    auto padded_small = enc->Encode(MakeBgraSurface(small_bgra, 192U, 192U, 8U), false);
+    EXPECT_TRUE(padded_small.has_value());
+  }
+}
+
+TEST(HardwareEncoderLiveTest, NvencAndVaapiPaddedDesktopAlignedEncode) {
+  if (kSanitizerBuild) GTEST_SKIP() << "Skipping live GPU hardware encode under sanitizer";
+
+  const auto caps = ProbeSystemEncoders();
+  const GpuEncoderCapability* nv_cap = nullptr;
+  const GpuEncoderCapability* va_cap = nullptr;
+  for (const auto& c : caps) {
+    if (c.backend == EncoderBackendType::kNvenc && nv_cap == nullptr) nv_cap = &c;
+    if (c.backend == EncoderBackendType::kVaapi && va_cap == nullptr) va_cap = &c;
+  }
+  if (nv_cap == nullptr && va_cap == nullptr) {
+    GTEST_SKIP() << "No hardware GPU encoder present";
+  }
+
+  struct DesktopPair {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t enc_w;
+    uint32_t enc_h;
+  };
+  const std::array<DesktopPair, 2> pairs{{
+      {1280U, 720U, 1280U, 768U},
+      {1920U, 1080U, 1920U, 1088U},
+  }};
+  const std::array<common::VideoCodecType, 2> codecs{
+      common::VideoCodecType::kH264,
+      common::VideoCodecType::kH265,
+  };
+
+  auto run_padded_check = [&](IVideoEncoder& enc, const DesktopPair& dp,
+                              common::VideoCodecType codec, const std::string& render_node) {
+    VideoEncoderParams params{};
+    params.codec = codec;
+    params.bit_depth = common::VideoBitDepth::k8Bit;
+    params.width = dp.enc_w;
+    params.height = dp.enc_h;
+    params.fps = 60U;
+    params.target_kbps = 20000U;
+    params.render_node = render_node;
+    ASSERT_TRUE(enc.Initialize(params).ok());
+
+    std::vector<uint8_t> bgra;
+    auto f0 = enc.Encode(MakeBgraSurface(bgra, dp.src_w, dp.src_h, 0U), true);
+    ASSERT_TRUE(f0.has_value());
+    EXPECT_TRUE(f0->is_closed_rap);
+
+    auto f1 = enc.Encode(MakeBgraSurface(bgra, dp.src_w, dp.src_h, 1U), false);
+    ASSERT_TRUE(f1.has_value());
+    EXPECT_FALSE(f1->is_closed_rap);
+
+    auto f2 = enc.Encode(MakeBgraSurface(bgra, dp.src_w, dp.src_h, 2U), true);
+    ASSERT_TRUE(f2.has_value());
+    EXPECT_TRUE(f2->is_keyframe);
+    EXPECT_TRUE(f2->is_closed_rap);
+  };
+
+  if (nv_cap != nullptr) {
+    for (const auto& dp : pairs) {
+      for (const auto codec : codecs) {
+        if (codec == common::VideoCodecType::kH264 && !nv_cap->supports_h264) continue;
+        if (codec == common::VideoCodecType::kH265 && !nv_cap->supports_hevc_8bit) continue;
+        auto enc = CreateNvencEncoder();
+        run_padded_check(*enc, dp, codec, "");
+      }
+    }
+  }
+
+  if (va_cap != nullptr) {
+    for (const auto& dp : pairs) {
+      for (const auto codec : codecs) {
+        if (codec == common::VideoCodecType::kH264 && !va_cap->supports_h264) continue;
+        if (codec == common::VideoCodecType::kH265 && !va_cap->supports_hevc_8bit) continue;
+        auto enc = CreateVaapiEncoder();
+        run_padded_check(*enc, dp, codec, va_cap->render_node);
+      }
+    }
+  }
+}
+
+namespace {
+
+// Constructs a 4-quadrant BGRA test card: TL=Red, TR=Green, BL=Blue, BR=White.
+RawVideoSurface MakeColorQuadrantBgra(std::vector<uint8_t>& buf, uint32_t w, uint32_t h,
+                                      uint32_t idx) {
+  buf.resize(static_cast<size_t>(w) * h * 4U);
+  for (uint32_t y = 0U; y < h; ++y) {
+    const bool top = y < (h / 2U);
+    uint8_t* row = buf.data() + static_cast<size_t>(y) * w * 4U;
+    for (uint32_t x = 0U; x < w; ++x) {
+      const bool left = x < (w / 2U);
+      uint8_t b = 0U;
+      uint8_t g = 0U;
+      uint8_t r = 0U;
+      if (top && left) {
+        r = 255U;  // Pure Red
+      } else if (top && !left) {
+        g = 255U;  // Pure Green
+      } else if (!top && left) {
+        b = 255U;  // Pure Blue
+      } else {
+        b = 255U;
+        g = 255U;
+        r = 255U;  // Pure White
+      }
+      row[x * 4U + 0U] = b;
+      row[x * 4U + 1U] = g;
+      row[x * 4U + 2U] = r;
+      row[x * 4U + 3U] = 255U;
+    }
+  }
+  RawVideoSurface s{};
+  s.storage = RawVideoSurface::Storage::kCpuBgra;
+  s.plane_data[0] = buf.data();
+  s.stride[0] = w * 4U;
+  s.width = w;
+  s.height = h;
+  s.frame_index = idx;
+  s.timestamp_ns = static_cast<int64_t>(idx) * 11111111LL;
+  return s;
+}
+
+bool DecodeFirstFrameRgb24WithFfmpeg(common::VideoCodecType codec,
+                                     std::span<const std::byte> annexb, uint32_t expected_w,
+                                     uint32_t expected_h, std::vector<uint8_t>* out_rgb) {
+  if (out_rgb == nullptr || annexb.empty()) return false;
+  if (::access("/usr/bin/ffmpeg", X_OK) != 0) return false;
+
+  const std::string tag = std::to_string(::getpid()) + "_" + std::to_string(expected_w) + "x" +
+                          std::to_string(expected_h);
+  const std::filesystem::path in_path =
+      std::filesystem::temp_directory_path() / ("openpico_golden_" + tag + ".bs");
+  const std::filesystem::path out_path =
+      std::filesystem::temp_directory_path() / ("openpico_golden_" + tag + ".rgb");
+
+  {
+    std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(annexb.data()),
+              static_cast<std::streamsize>(annexb.size()));
+  }
+
+  const char* fmt = (codec == common::VideoCodecType::kH264) ? "h264" : "hevc";
+  const std::string cmd = std::string("/usr/bin/ffmpeg -y -v error -f ") + fmt + " -i \"" +
+                          in_path.string() + "\" -frames:v 1 -f rawvideo -pix_fmt rgb24 \"" +
+                          out_path.string() + "\"";
+  const int rc = std::system(cmd.c_str());
+
+  bool ok = false;
+  const size_t expected_bytes = static_cast<size_t>(expected_w) * expected_h * 3U;
+  if (rc == 0 && std::filesystem::exists(out_path)) {
+    std::ifstream ifs(out_path, std::ios::binary);
+    out_rgb->resize(expected_bytes);
+    ifs.read(reinterpret_cast<char*>(out_rgb->data()),
+             static_cast<std::streamsize>(expected_bytes));
+    ok = (ifs.gcount() == static_cast<std::streamsize>(expected_bytes));
+  }
+  std::error_code ec;
+  std::filesystem::remove(in_path, ec);
+  std::filesystem::remove(out_path, ec);
+  return ok;
+}
+
+}  // namespace
+
+TEST(HardwareEncoderLiveTest, RealFfmpegPixelDecodeVerifiesNonBlackAndExactColors) {
+  if (kSanitizerBuild) GTEST_SKIP() << "Skipping live GPU + ffmpeg decode test under sanitizer";
+  if (::access("/usr/bin/ffmpeg", X_OK) != 0) GTEST_SKIP() << "/usr/bin/ffmpeg not installed";
+
+  const auto caps = ProbeSystemEncoders();
+  const GpuEncoderCapability* nv_cap = nullptr;
+  const GpuEncoderCapability* va_cap = nullptr;
+  for (const auto& c : caps) {
+    if (c.backend == EncoderBackendType::kNvenc && nv_cap == nullptr) nv_cap = &c;
+    if (c.backend == EncoderBackendType::kVaapi && va_cap == nullptr) va_cap = &c;
+  }
+  if (nv_cap == nullptr && va_cap == nullptr) GTEST_SKIP() << "No hardware GPU encoder present";
+
+  auto verify_pipeline = [](const char* label, std::unique_ptr<IVideoEncoder> enc,
+                            common::VideoCodecType codec, common::VideoBitDepth depth,
+                            uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h,
+                            const std::string& render_node) {
+    VideoSendStream send;
+    VideoSendStreamConfig cfg{};
+    cfg.stream_id = label;
+    cfg.description = "desktop_golden";
+    cfg.package_type = common::PackageType::kDynamic;
+    cfg.encoder_params.codec = codec;
+    cfg.encoder_params.bit_depth = depth;
+    cfg.encoder_params.width = enc_w;
+    cfg.encoder_params.height = enc_h;
+    cfg.encoder_params.fps = 90U;
+    cfg.encoder_params.target_kbps = 60000U;
+    cfg.encoder_params.render_node = render_node;
+
+    std::vector<std::vector<std::byte>> packets;
+    ASSERT_TRUE(send.Initialize(
+                        cfg,
+                        [&](std::vector<std::byte> pkt, const base::TransportMediaMetadata&) {
+                          packets.push_back(std::move(pkt));
+                          return true;
+                        },
+                        std::move(enc))
+                    .ok())
+        << label;
+
+    std::vector<uint8_t> bgra;
+    common::VideoFrameExtensionList exts;
+    auto ts = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+    ts->pose_generated_timestamp_ns = 1000000000LL;
+    ts->capture_start_timestamp_ns = 1000000000LL;
+    exts.Set(std::move(ts));
+
+    // Frame 0 (IDR), Frame 1 (delta), Frame 2 (forced mid-stream IDR via RequestKeyframe).
+    ASSERT_TRUE(send.SubmitFrame(MakeColorQuadrantBgra(bgra, src_w, src_h, 0U), exts).ok());
+    ASSERT_TRUE(send.SubmitFrame(MakeColorQuadrantBgra(bgra, src_w, src_h, 1U), exts).ok());
+    send.RequestKeyframe(/*arm_idr_gate=*/true);
+    ASSERT_TRUE(send.SubmitFrame(MakeColorQuadrantBgra(bgra, src_w, src_h, 2U), exts).ok());
+    ASSERT_EQ(packets.size(), 3U);
+
+    // Verify sub-ms encode latency telemetry counters are populated cleanly.
+    const auto c = send.Counters();
+    EXPECT_EQ(c.frames_sent, 3U);
+    EXPECT_EQ(c.keyframes_sent, 2U);
+    EXPECT_EQ(c.encode_errors, 0U);
+    EXPECT_EQ(c.send_failures, 0U);
+    EXPECT_GT(c.last_encode_ms, 0.0);
+    EXPECT_GT(c.ema_encode_ms, 0.0);
+    EXPECT_GE(c.max_encode_ms, c.last_encode_ms);
+
+    // Decode BOTH frame 0 IDR AND mid-stream forced IDR (frame 2) through real ffmpeg!
+    for (const size_t idx : {size_t{0}, size_t{2}}) {
+      auto parsed = DeserializeVideoPacket(common::PackageType::kDynamic, packets[idx]);
+      ASSERT_TRUE(parsed.has_value()) << label << " frame " << idx;
+      EXPECT_TRUE(IsClosedRandomAccessPoint(codec, parsed->data)) << label << " frame " << idx;
+
+      std::vector<uint8_t> rgb;
+      ASSERT_TRUE(DecodeFirstFrameRgb24WithFfmpeg(codec, parsed->data, enc_w, enc_h, &rgb))
+          << label << " frame " << idx;
+
+      auto px = [&](uint32_t x, uint32_t y) -> std::array<uint8_t, 3> {
+        const size_t off = (static_cast<size_t>(y) * enc_w + x) * 3U;
+        return {rgb[off + 0U], rgb[off + 1U], rgb[off + 2U]};
+      };
+
+      const auto tl = px(src_w / 4U, src_h / 4U);
+      const auto tr = px((src_w * 3U) / 4U, src_h / 4U);
+      const auto bl = px(src_w / 4U, (src_h * 3U) / 4U);
+      const auto br = px((src_w * 3U) / 4U, (src_h * 3U) / 4U);
+
+      EXPECT_GT(tl[0], 180U) << label << " TL Red R";
+      EXPECT_LT(tl[1], 55U) << label << " TL Red G";
+      EXPECT_LT(tl[2], 55U) << label << " TL Red B";
+
+      EXPECT_LT(tr[0], 55U) << label << " TR Green R";
+      EXPECT_GT(tr[1], 180U) << label << " TR Green G";
+      EXPECT_LT(tr[2], 55U) << label << " TR Green B";
+
+      EXPECT_LT(bl[0], 55U) << label << " BL Blue R";
+      EXPECT_LT(bl[1], 55U) << label << " BL Blue G";
+      EXPECT_GT(bl[2], 180U) << label << " BL Blue B";
+
+      EXPECT_GT(br[0], 200U) << label << " BR White R";
+      EXPECT_GT(br[1], 200U) << label << " BR White G";
+      EXPECT_GT(br[2], 200U) << label << " BR White B";
+
+      if (enc_h > src_h + 4U) {
+        const auto pad = px(src_w / 2U, src_h + 3U);
+        EXPECT_LT(pad[0], 25U) << label << " pad black R";
+        EXPECT_LT(pad[1], 25U) << label << " pad black G";
+        EXPECT_LT(pad[2], 25U) << label << " pad black B";
+      }
+    }
+  };
+
+  if (nv_cap != nullptr) {
+    if (nv_cap->supports_h264) {
+      verify_pipeline("nvenc_h264_1080p", CreateNvencEncoder(), common::VideoCodecType::kH264,
+                      common::VideoBitDepth::k8Bit, 1920U, 1080U, 1920U, 1088U, "");
+    }
+    if (nv_cap->supports_hevc_8bit) {
+      verify_pipeline("nvenc_hevc_4k", CreateNvencEncoder(), common::VideoCodecType::kH265,
+                      common::VideoBitDepth::k8Bit, 3840U, 2160U, 3840U, 2176U, "");
+    }
+    if (nv_cap->supports_hevc_10bit) {
+      verify_pipeline("nvenc_hevc10_4k", CreateNvencEncoder(), common::VideoCodecType::kH265,
+                      common::VideoBitDepth::k10Bit, 3840U, 2160U, 3840U, 2176U, "");
+    }
+  }
+  if (va_cap != nullptr && va_cap->supports_h264) {
+    verify_pipeline("vaapi_h264_720p", CreateVaapiEncoder(), common::VideoCodecType::kH264,
+                    common::VideoBitDepth::k8Bit, 1280U, 720U, 1280U, 768U, va_cap->render_node);
+  }
+}
+
+TEST(SoftwareEncoderTest, Nv12AndP010PaddingFillsAlignmentMargins) {
+  // Verify NV12 limited & full range padding for 1280x720 -> 1280x768 and right+bottom padding.
+  for (const bool full_range : {false, true}) {
+    constexpr uint32_t kSrcW = 20U;
+    constexpr uint32_t kSrcH = 12U;
+    constexpr uint32_t kDstW = 32U;
+    constexpr uint32_t kDstH = 24U;
+    constexpr uint32_t kStride = 64U;
+
+    std::vector<uint8_t> bgra(static_cast<size_t>(kSrcW) * kSrcH * 4U, 0xFFU);
+    std::vector<uint8_t> y_plane(static_cast<size_t>(kStride) * kDstH, 0xAAU);
+    std::vector<uint8_t> uv_plane(static_cast<size_t>(kStride) * (kDstH / 2U), 0x55U);
+
+    detail::ConvertBgraToNv12(bgra.data(), kSrcW * 4U, kSrcW, kSrcH, y_plane.data(), kStride,
+                              uv_plane.data(), kStride, full_range);
+    detail::FillNv12Padding(y_plane.data(), kStride, uv_plane.data(), kStride, kSrcW, kSrcH, kDstW,
+                            kDstH, full_range);
+
+    const uint8_t expected_black_y = full_range ? 0U : 16U;
+    EXPECT_GT(y_plane[0], 200U);  // Active white pixel untouched
+    // Right margin of active row and bottom margin rows MUST be black Y, neutral UV (128).
+    EXPECT_EQ(y_plane[kSrcW], expected_black_y);
+    EXPECT_EQ(y_plane[kDstW - 1U], expected_black_y);
+    EXPECT_EQ(y_plane[static_cast<size_t>(kSrcH) * kStride], expected_black_y);
+    EXPECT_EQ(y_plane[static_cast<size_t>(kDstH - 1U) * kStride + (kDstW - 1U)], expected_black_y);
+    EXPECT_EQ(uv_plane[kSrcW], 128U);
+    EXPECT_EQ(uv_plane[static_cast<size_t>(kSrcH / 2U) * kStride], 128U);
+    EXPECT_EQ(uv_plane[static_cast<size_t>(kDstH / 2U - 1U) * kStride + (kDstW - 1U)], 128U);
+
+    // P010LE 10-bit margin verification.
+    constexpr uint32_t kP010Stride = kDstW * 2U + 16U;
+    std::vector<uint8_t> y10(static_cast<size_t>(kP010Stride) * kDstH, 0xAAU);
+    std::vector<uint8_t> uv10(static_cast<size_t>(kP010Stride) * (kDstH / 2U), 0x55U);
+    detail::ConvertBgraToP010(bgra.data(), kSrcW * 4U, kSrcW, kSrcH, y10.data(), kP010Stride,
+                              uv10.data(), kP010Stride, full_range);
+    detail::FillP010Padding(y10.data(), kP010Stride, uv10.data(), kP010Stride, kSrcW, kSrcH, kDstW,
+                            kDstH, full_range);
+
+    const uint16_t expected_black_y10 =
+        full_range ? 0U : static_cast<uint16_t>((16U << 8U) & 0xFFC0U);
+    constexpr uint16_t kNeutralUv10 = static_cast<uint16_t>((128U << 8U) & 0xFFC0U);
+    const auto* y10_row0 = reinterpret_cast<const uint16_t*>(y10.data());
+    const auto* y10_bot =
+        reinterpret_cast<const uint16_t*>(y10.data() + static_cast<size_t>(kSrcH) * kP010Stride);
+    const auto* uv10_bot = reinterpret_cast<const uint16_t*>(
+        uv10.data() + static_cast<size_t>(kSrcH / 2U) * kP010Stride);
+    EXPECT_GT(y10_row0[0], 0xC000U);
+    EXPECT_EQ(y10_row0[kSrcW], expected_black_y10);
+    EXPECT_EQ(y10_bot[0], expected_black_y10);
+    EXPECT_EQ(uv10_bot[0], kNeutralUv10);
+    EXPECT_EQ(uv10_bot[kDstW - 1U], kNeutralUv10);
   }
 }
 

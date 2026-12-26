@@ -1,6 +1,7 @@
 #include "openpico/server/streaming_session_runtime.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -9,8 +10,11 @@
 #include "openpico/base/data_buffer.h"
 #include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
+#include "openpico/common/desktop_stream_params.h"
 #include "openpico/common/error_codes.h"
+#include "openpico/common/proto_cvt.h"
 #include "openpico/media/audio/pipewire_audio_backend.h"
+#include "openpico/media/video/mesh_utils.h"
 #include "openpico/protocol/rpc_framing.h"
 
 namespace openpico::server {
@@ -35,7 +39,113 @@ std::shared_ptr<media::audio::IAudioBackend> BuildAudioBackend(const SessionRunt
   return std::make_shared<media::audio::NullTestAudioBackend>();
 }
 
+void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
+                          uint8_t* dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  const uint32_t eff_stride = (src_stride >= src_w * 4U) ? src_stride : (src_w * 4U);
+  for (uint32_t y = 0U; y < dst_h; ++y) {
+    const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / dst_h);
+    const uint8_t* src_row = src + static_cast<size_t>(sy) * eff_stride;
+    uint8_t* dst_row = dst + static_cast<size_t>(y) * dst_w * 4U;
+    for (uint32_t x = 0U; x < dst_w; ++x) {
+      const uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
+      std::memcpy(dst_row + static_cast<size_t>(x) * 4U, src_row + static_cast<size_t>(sx) * 4U,
+                  4U);
+    }
+  }
+}
+
 }  // namespace
+
+uint32_t NormalizeDesktopFps(int32_t raw_fps) noexcept {
+  return common::NormalizeDesktopFps(raw_fps);
+}
+
+std::pair<uint32_t, uint32_t> ClampDesktopResolution(uint32_t width, uint32_t height) noexcept {
+  const auto res = common::ClampDesktopResolution(width, height);
+  return {res.width, res.height};
+}
+
+uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps, common::ConnectionType conn_type,
+                                 std::string_view config_json) noexcept {
+  const uint32_t base_kbps = (requested_kbps > 0U) ? requested_kbps : kDefaultDesktopBitrateKbps;
+  uint32_t cap_kbps = (conn_type == common::ConnectionType::kTcp) ? kMaxWifiDesktopBitrateKbps
+                                                                  : kMaxUsbDesktopBitrateKbps;
+
+  if (!config_json.empty()) {
+    const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object()) {
+      auto read_positive_kbps = [](const nlohmann::json& obj) -> uint32_t {
+        for (const char* key : {"maxBitrateKbps", "bitrateKbps"}) {
+          if (auto it = obj.find(key); it != obj.end() && it->is_number()) {
+            const double val = it->get<double>();
+            if (val > 0.0) {
+              return static_cast<uint32_t>(std::lround(val));
+            }
+          }
+        }
+        if (auto it = obj.find("bitrateMbps"); it != obj.end() && it->is_number()) {
+          const double val = it->get<double>();
+          if (val > 0.0) {
+            return static_cast<uint32_t>(std::lround(val * 1000.0));
+          }
+        }
+        return 0U;
+      };
+
+      uint32_t override_kbps = 0U;
+      if (auto it = parsed.find("desktop"); it != parsed.end() && it->is_object()) {
+        override_kbps = read_positive_kbps(*it);
+      }
+      if (override_kbps == 0U) {
+        if (auto it = parsed.find("desktopMaxBitrateKbps");
+            it != parsed.end() && it->is_number()) {
+          const double val = it->get<double>();
+          if (val > 0.0) {
+            override_kbps = static_cast<uint32_t>(std::lround(val));
+          }
+        }
+      }
+      if (override_kbps > 0U) {
+        cap_kbps = std::clamp<uint32_t>(override_kbps, kMinDesktopBitrateKbps,
+                                        kMaxUsbDesktopBitrateKbps);
+      }
+    }
+  }
+
+  return std::clamp<uint32_t>(base_kbps, kMinDesktopBitrateKbps, cap_kbps);
+}
+
+media::video::AbrConfig ParseDesktopAbrConfig(std::string_view config_json,
+                                              std::string_view description,
+                                              common::ConnectionType conn_type) noexcept {
+  media::video::AbrConfig abr_cfg{};
+  bool has_explicit_auto_bitrate = false;
+
+  if (!config_json.empty()) {
+    const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object()) {
+      auto merge_section = [&](const nlohmann::json& sec) {
+        abr_cfg.MergeFromJson(sec);
+        if (auto it = sec.find("autoBitrate"); it != sec.end() && it->is_boolean()) {
+          has_explicit_auto_bitrate = true;
+        }
+      };
+      merge_section(parsed);
+      if (auto it = parsed.find("game"); it != parsed.end() && it->is_object()) {
+        merge_section(*it);
+      }
+      if (auto it = parsed.find("desktop"); it != parsed.end() && it->is_object()) {
+        merge_section(*it);
+      }
+    }
+  }
+
+  if (!has_explicit_auto_bitrate && conn_type == common::ConnectionType::kTcp &&
+      description == "desktop") {
+    abr_cfg.auto_bitrate = true;
+  }
+  return abr_cfg;
+}
 
 StreamingSessionRuntime::StreamingSessionRuntime(SessionRuntimeConfig config,
                                                  std::shared_ptr<base::TaskQueue> task_queue)
@@ -116,6 +226,278 @@ void StreamingSessionRuntime::SetEventStreamNotifyCallback(EventStreamNotifyCall
   state_->event_stream_notify_cb = std::move(cb);
 }
 
+std::expected<StreamingSessionRuntime::BuiltVideoStreams, common::Result>
+StreamingSessionRuntime::BuildVideoStreams(
+    const std::shared_ptr<protocol::ChannelMultiplexer>& mux, common::ConnectionType conn_type,
+    const std::vector<VideoDisplayRequest>& displays, std::string_view config_json) {
+  BuiltVideoStreams built{};
+  auto rollback_videos = [&]() {
+    for (auto& ve : built.entries) {
+      if (ve.channel) {
+        ve.channel->SetReceiveCallback(nullptr);
+      }
+      if (ve.sender) {
+        ve.sender->Shutdown();
+      }
+    }
+    for (uint8_t ch : built.allocated_channels) {
+      (void)mux->ReleaseChannel(ch);
+    }
+  };
+
+  std::weak_ptr<SharedState> weak_state = state_;
+
+  auto try_create_video_stream = [&](const media::video::VideoEncoderParams& try_params,
+                                     const std::string& sid, const std::string& desc,
+                                     common::PackageType pkg_type,
+                                     const std::shared_ptr<protocol::BoundMediaChannel>& bound_ch,
+                                     std::shared_ptr<media::video::VideoSendStream>* out_sender,
+                                     std::string* out_dev_name) -> common::Result {
+    std::unique_ptr<media::video::IVideoEncoder> encoder;
+    if (config_.custom_encoder_factory) {
+      encoder = config_.custom_encoder_factory(try_params);
+    } else {
+      // Probe hardware encoder first so unsupported HW codecs trigger upstream H.264 fallback
+      // (StartDisplayStreaming 0x100139474) rather than dropping to the software stub encoder.
+      media::video::VideoEncoderParams hw_params = try_params;
+      hw_params.allow_software_fallback = false;
+      encoder = media::video::CreateBestEncoder(hw_params);
+      if (!encoder && try_params.codec == common::VideoCodecType::kH264) {
+        if (try_params.allow_software_fallback) {
+          encoder = media::video::CreateBestEncoder(try_params);
+        } else {
+          OPENPICO_LOG_ERROR(
+              "Hardware video encoder unavailable for display '{}' (codec={}, {}x{}@{}fps) and "
+              "software fallback is disabled (pass --allow-software-fallback to allow synthetic "
+              "fallback)",
+              desc, static_cast<int>(try_params.codec), try_params.width, try_params.height,
+              try_params.fps);
+        }
+      }
+    }
+    if (!encoder) {
+      return common::errors::service::kInitVideoSourceFailed.ToResult();
+    }
+    std::string dev_name = encoder->DeviceName();
+
+    media::video::VideoSendStreamConfig vs_cfg{};
+    vs_cfg.stream_id = sid;
+    vs_cfg.description = desc;
+    vs_cfg.package_type = pkg_type;
+    vs_cfg.encoder_params = try_params;
+
+    auto sender = std::make_shared<media::video::VideoSendStream>();
+    auto tx_count = std::make_shared<std::atomic<uint64_t>>(0U);
+    auto tx_err_count = std::make_shared<std::atomic<uint64_t>>(0U);
+    auto abr_drop_count = std::make_shared<std::atomic<uint64_t>>(0U);
+    const auto init_res = sender->Initialize(
+        vs_cfg,
+        [weak_state, bound_ch, desc, tx_count, tx_err_count, abr_drop_count](
+            std::vector<std::byte> wire_pkt,
+            const base::TransportMediaMetadata& meta) -> bool {
+          // Upstream AbrSessionRuntime::TryEnqueueMedia (0x100167e64): enforce hard 50 ms
+          // send-queue cap on droppable P-frames while always passing closed-RAP IDRs.
+          // Returning false automatically arms VideoSendStream's 3-state ABR IDR gate!
+          bool drop_for_abr = false;
+          size_t queued_bytes = 0U;
+          if (auto st = weak_state.lock()) {
+            queued_bytes = bound_ch->QueuedBytes();
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->abr.IsEnabled() &&
+                st->abr.ShouldDropAtEnqueue(static_cast<int64_t>(queued_bytes), meta)) {
+              drop_for_abr = true;
+            }
+          }
+          if (drop_for_abr) {
+            const uint64_t d = abr_drop_count->fetch_add(1U, std::memory_order_relaxed);
+            if (d < 5U || (d % 60U) == 0U) {
+              OPENPICO_LOG_WARN(
+                  "ABR TryEnqueueMedia dropped non-RAP frame #{}: display='{}' frame={} "
+                  "queued_bytes={} ch={}->{}",
+                  d + 1U, desc, meta.frame_index, queued_bytes,
+                  static_cast<unsigned>(bound_ch->LocalChannelId()),
+                  static_cast<unsigned>(bound_ch->RemoteChannelId()));
+            }
+            return false;
+          }
+
+          const size_t pkt_bytes = wire_pkt.size();
+          const bool ok = bound_ch->SendMedia(std::move(wire_pkt), meta);
+          if (ok) {
+            const uint64_t n = tx_count->fetch_add(1U, std::memory_order_relaxed);
+            if (n < 3U) {
+              OPENPICO_LOG_INFO(
+                  "Video TX #{}: display='{}' frame={} bytes={} closed_rap={} ch={}->{}",
+                  n + 1U, desc, meta.frame_index, pkt_bytes, meta.is_closed_rap,
+                  static_cast<unsigned>(bound_ch->LocalChannelId()),
+                  static_cast<unsigned>(bound_ch->RemoteChannelId()));
+            }
+          } else {
+            const uint64_t e = tx_err_count->fetch_add(1U, std::memory_order_relaxed);
+            if (e < 3U || (e % 60U) == 0U) {
+              OPENPICO_LOG_WARN(
+                  "Video TX failed #{}: display='{}' frame={} bytes={} ch={}->{}", e + 1U, desc,
+                  meta.frame_index, pkt_bytes, static_cast<unsigned>(bound_ch->LocalChannelId()),
+                  static_cast<unsigned>(bound_ch->RemoteChannelId()));
+            }
+          }
+          return ok;
+        },
+        std::move(encoder));
+    if (!init_res.ok()) {
+      return init_res;
+    }
+    *out_sender = std::move(sender);
+    if (out_dev_name != nullptr) {
+      *out_dev_name = std::move(dev_name);
+    }
+    return common::Result::Ok();
+  };
+
+  for (size_t i = 0; i < displays.size(); ++i) {
+    const auto& disp = displays[i];
+    auto ch_res = mux->OpenMediaChannel();
+    if (!ch_res) {
+      rollback_videos();
+      return std::unexpected(ch_res.error());
+    }
+    auto bound_ch = *ch_res;
+    built.allocated_channels.push_back(bound_ch->LocalChannelId());
+
+    const auto [raw_w, raw_h] = ClampDesktopResolution(disp.width, disp.height);
+    const uint32_t aligned_w = static_cast<uint32_t>(
+        media::video::AADTProcessorHelper::AlignValue(
+            static_cast<int32_t>(raw_w),
+            media::video::AADTProcessorHelper::kDesktopCodecAlignment));
+    const uint32_t aligned_h = static_cast<uint32_t>(
+        media::video::AADTProcessorHelper::AlignValue(
+            static_cast<int32_t>(raw_h),
+            media::video::AADTProcessorHelper::kDesktopCodecAlignment));
+    const uint32_t effective_fps = NormalizeDesktopFps(static_cast<int32_t>(disp.fps));
+    const uint32_t effective_kbps =
+        ClampDesktopBitrateKbps(disp.bitrate_kbps, conn_type, config_json);
+
+    const std::string sid = "vid_" + protocol::GenerateRandomId(kDefaultIdLength);
+    const std::string desc =
+        disp.display_id.empty() ? ("display_" + std::to_string(i)) : disp.display_id;
+    if (raw_w != disp.width || raw_h != disp.height || effective_fps != disp.fps) {
+      OPENPICO_LOG_WARN(
+          "Normalized display '{}' video params from {}x{}@{}fps to {}x{}@{}fps (aligned {}x{})",
+          desc, disp.width, disp.height, disp.fps, raw_w, raw_h, effective_fps, aligned_w,
+          aligned_h);
+    }
+    if (disp.bitrate_kbps > 0U && effective_kbps != disp.bitrate_kbps) {
+      OPENPICO_LOG_INFO(
+          "Capped display '{}' bitrate from {} kbps to {} kbps (conn_type={})", desc,
+          disp.bitrate_kbps, effective_kbps, static_cast<int>(conn_type));
+    }
+
+    media::video::VideoEncoderParams effective_params{};
+    effective_params.codec = disp.codec;
+    effective_params.bit_depth = disp.bit_depth;
+    effective_params.width = aligned_w;
+    effective_params.height = aligned_h;
+    effective_params.fps = effective_fps;
+    effective_params.target_kbps = effective_kbps;
+    effective_params.low_latency = true;
+    effective_params.allow_software_fallback = config_.allow_software_fallback;
+
+    std::shared_ptr<media::video::VideoSendStream> sender;
+    std::string dev_name;
+    common::Result vs_res = try_create_video_stream(
+        effective_params, sid, desc, disp.package_type, bound_ch, &sender, &dev_name);
+    if (!vs_res.ok() && effective_params.codec != common::VideoCodecType::kH264) {
+      OPENPICO_LOG_WARN(
+          "Display '{}' encoder init failed for codec={} ({}x{}@{}fps, err={}); "
+          "falling back to H264",
+          desc, static_cast<int>(effective_params.codec), aligned_w, aligned_h, effective_fps,
+          vs_res.ToString());
+      effective_params.codec = common::VideoCodecType::kH264;
+      effective_params.bit_depth = common::VideoBitDepth::k8Bit;
+      vs_res = try_create_video_stream(effective_params, sid, desc, disp.package_type, bound_ch,
+                                       &sender, &dev_name);
+      if (vs_res.ok()) {
+        OPENPICO_LOG_INFO("display streaming fallback to H264 succeeded for '{}'", desc);
+      }
+    }
+    if (!vs_res.ok()) {
+      rollback_videos();
+      return std::unexpected(vs_res);
+    }
+
+    const auto backend = sender->ActiveBackend();
+    if (backend == media::video::EncoderBackendType::kSoftware) {
+      OPENPICO_LOG_WARN(
+          "Video stream '{}' (display='{}') initialized with SOFTWARE fallback '{}' "
+          "(codec={}, render={}x{}, aligned={}x{}, fps={}, kbps={}, ch={}) — "
+          "hardware GPU encode unavailable or rejected params!",
+          sid, desc, dev_name, static_cast<int>(effective_params.codec), raw_w, raw_h, aligned_w,
+          aligned_h, effective_fps, effective_kbps,
+          static_cast<unsigned>(bound_ch->LocalChannelId()));
+    } else {
+      OPENPICO_LOG_INFO(
+          "Video stream '{}' initialized (display='{}', backend={}, device='{}', codec={}, "
+          "bit_depth={}, render={}x{}, aligned={}x{}, fps={}, kbps={}, ch={})",
+          sid, desc, media::video::ToString(backend), dev_name,
+          static_cast<int>(effective_params.codec), static_cast<int>(effective_params.bit_depth),
+          raw_w, raw_h, aligned_w, aligned_h, effective_fps, effective_kbps,
+          static_cast<unsigned>(bound_ch->LocalChannelId()));
+    }
+    if (built.encoder_device_name.empty()) {
+      built.encoder_device_name = std::move(dev_name);
+      built.encoder_backend_name = std::string(media::video::ToString(backend));
+    }
+
+    // Wire reverse 0xBD 0x01 IDR keyframe control packets directly into VideoSendStream.
+    std::weak_ptr<media::video::VideoSendStream> weak_sender = sender;
+    bound_ch->SetReceiveCallback([weak_sender](std::vector<std::byte> ctrl_pkt) {
+      if (auto locked = weak_sender.lock()) {
+        (void)locked->OnControlPacket(ctrl_pkt, base::TimestampMs());
+      }
+    });
+
+    common::VideoStream vs_proto{};
+    vs_proto.stream_id = sid;
+    vs_proto.description = desc;
+    vs_proto.video_codec_config.codec_type = effective_params.codec;
+    vs_proto.video_codec_config.bit_depth = effective_params.bit_depth;
+    vs_proto.video_codec_config.width = static_cast<int32_t>(aligned_w);
+    vs_proto.video_codec_config.height = static_cast<int32_t>(aligned_h);
+    vs_proto.video_codec_config.fps = static_cast<int32_t>(effective_fps);
+    vs_proto.video_codec_config.bitrate_kbps = static_cast<int32_t>(effective_kbps);
+    vs_proto.video_codec_config.slice_enabled = false;
+    vs_proto.connection_config.connection_type = conn_type;
+    vs_proto.connection_config.direction = common::Direction::kSend;
+    vs_proto.connection_config.channel = bound_ch->LocalChannelId();
+    vs_proto.package_config.package_type = disp.package_type;
+    vs_proto.render_width = static_cast<int32_t>(raw_w);
+    vs_proto.render_height = static_cast<int32_t>(raw_h);
+    vs_proto.effective_width = static_cast<int32_t>(raw_w);
+    vs_proto.effective_height = static_cast<int32_t>(raw_h);
+    built.protos.push_back(std::move(vs_proto));
+
+    built.total_ceiling_kbps += static_cast<int32_t>(effective_kbps);
+    built.entries.push_back(VideoStreamEntry{
+        .stream_id = sid,
+        .display_id = desc,
+        .codec = effective_params.codec,
+        .backend = backend,
+        .ceiling_kbps = static_cast<int32_t>(effective_kbps),
+        .render_width = raw_w,
+        .render_height = raw_h,
+        .aligned_width = aligned_w,
+        .aligned_height = aligned_h,
+        .channel = std::move(bound_ch),
+        .sender = std::move(sender),
+        .scale_mutex = std::make_shared<std::mutex>(),
+        .scale_scratch = std::make_shared<std::vector<uint8_t>>(),
+        .mismatch_warn_count = std::make_shared<std::atomic<uint64_t>>(0U),
+    });
+  }
+
+  return built;
+}
+
 std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::StartSession(
     std::shared_ptr<protocol::PeerServiceConnection> conn,
     const SessionStartOptions& options) {
@@ -143,8 +525,18 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     displays.push_back(VideoDisplayRequest{.display_id = "display_0"});
   }
 
-  std::vector<VideoStreamEntry> created_videos;
-  std::vector<uint8_t> allocated_channels;
+  auto built_videos = BuildVideoStreams(mux, conn_type, displays, options.config_json);
+  if (!built_videos.has_value()) {
+    return std::unexpected(built_videos.error());
+  }
+
+  std::vector<VideoStreamEntry> created_videos = std::move(built_videos->entries);
+  std::vector<uint8_t> allocated_channels = std::move(built_videos->allocated_channels);
+  local_param.video_streams = std::move(built_videos->protos);
+  std::string encoder_name = std::move(built_videos->encoder_device_name);
+  std::string encoder_backend_name = std::move(built_videos->encoder_backend_name);
+  const int32_t total_ceiling_kbps = built_videos->total_ceiling_kbps;
+
   std::shared_ptr<protocol::BoundMediaChannel> audio_send_ch;
   std::shared_ptr<media::audio::AudioSendStream> audio_sender;
   std::shared_ptr<protocol::BoundMediaChannel> audio_recv_ch;
@@ -184,94 +576,6 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
       (void)mux->ReleaseChannel(ch);
     }
   };
-
-  std::string encoder_name;
-  int32_t total_ceiling_kbps = 0;
-
-  for (size_t i = 0; i < displays.size(); ++i) {
-    const auto& disp = displays[i];
-    auto ch_res = mux->OpenMediaChannel();
-    if (!ch_res) {
-      rollback_channels();
-      return std::unexpected(ch_res.error());
-    }
-    auto bound_ch = *ch_res;
-    allocated_channels.push_back(bound_ch->LocalChannelId());
-
-    media::video::VideoEncoderParams enc_params{};
-    enc_params.codec = disp.codec;
-    enc_params.bit_depth = disp.bit_depth;
-    enc_params.width = disp.width;
-    enc_params.height = disp.height;
-    enc_params.fps = disp.fps;
-    enc_params.target_kbps = disp.bitrate_kbps;
-    enc_params.low_latency = true;
-    enc_params.allow_software_fallback = true;
-
-    std::unique_ptr<media::video::IVideoEncoder> encoder =
-        config_.custom_encoder_factory ? config_.custom_encoder_factory(enc_params)
-                                       : media::video::CreateBestEncoder(enc_params);
-    if (!encoder) {
-      rollback_channels();
-      return std::unexpected(common::errors::service::kInitVideoSourceFailed.ToResult());
-    }
-    if (encoder_name.empty()) {
-      encoder_name = encoder->DeviceName();
-    }
-
-    const std::string sid = "vid_" + protocol::GenerateRandomId(kDefaultIdLength);
-    media::video::VideoSendStreamConfig vs_cfg{};
-    vs_cfg.stream_id = sid;
-    vs_cfg.description = disp.display_id.empty() ? ("display_" + std::to_string(i))
-                                                 : disp.display_id;
-    vs_cfg.package_type = disp.package_type;
-    vs_cfg.encoder_params = enc_params;
-
-    auto sender = std::make_shared<media::video::VideoSendStream>();
-    const auto vs_res = sender->Initialize(
-        vs_cfg,
-        [bound_ch](std::vector<std::byte> wire_pkt,
-                   const base::TransportMediaMetadata& meta) -> bool {
-          return bound_ch->SendMedia(std::move(wire_pkt), meta);
-        },
-        std::move(encoder));
-    if (!vs_res.ok()) {
-      rollback_channels();
-      return std::unexpected(vs_res);
-    }
-
-    // Wire reverse 0xBD 0x01 IDR keyframe control packets directly into VideoSendStream.
-    std::weak_ptr<media::video::VideoSendStream> weak_sender = sender;
-    bound_ch->SetReceiveCallback([weak_sender](std::vector<std::byte> ctrl_pkt) {
-      if (auto locked = weak_sender.lock()) {
-        (void)locked->OnControlPacket(ctrl_pkt, base::TimestampMs());
-      }
-    });
-
-    common::VideoStream vs_proto{};
-    vs_proto.stream_id = sid;
-    vs_proto.description = vs_cfg.description;
-    vs_proto.video_codec_config.codec_type = disp.codec;
-    vs_proto.video_codec_config.bit_depth = disp.bit_depth;
-    vs_proto.video_codec_config.width = static_cast<int32_t>(disp.width);
-    vs_proto.video_codec_config.height = static_cast<int32_t>(disp.height);
-    vs_proto.video_codec_config.fps = static_cast<int32_t>(disp.fps);
-    vs_proto.video_codec_config.bitrate_kbps = static_cast<int32_t>(disp.bitrate_kbps);
-    vs_proto.connection_config.connection_type = conn_type;
-    vs_proto.connection_config.direction = common::Direction::kSend;
-    vs_proto.connection_config.channel = bound_ch->LocalChannelId();
-    vs_proto.package_config.package_type = disp.package_type;
-    local_param.video_streams.push_back(std::move(vs_proto));
-
-    total_ceiling_kbps += static_cast<int32_t>(disp.bitrate_kbps);
-    created_videos.push_back(VideoStreamEntry{
-        .stream_id = sid,
-        .display_id = vs_cfg.description,
-        .ceiling_kbps = static_cast<int32_t>(disp.bitrate_kbps),
-        .channel = std::move(bound_ch),
-        .sender = std::move(sender),
-    });
-  }
 
   // Audio Send Stream (Host speaker -> HMD, 0-byte header 48kHz/2ch/S16LE PCM)
   const common::AudioCodecConfig pcm_fmt = media::audio::DefaultPcmCodecConfig();
@@ -394,22 +698,20 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     }
   }
 
-  // Parse ABR config from optional session config JSON
-  media::video::AbrConfig abr_cfg{};
-  if (!options.config_json.empty()) {
-    const auto parsed = nlohmann::json::parse(options.config_json, nullptr, false);
-    if (!parsed.is_discarded() && parsed.is_object()) {
-      abr_cfg.MergeFromJson(parsed);
-    }
-  }
+  // Parse ABR config from top-level, nested "game", and nested "desktop" JSON sections.
+  const media::video::AbrConfig abr_cfg =
+      ParseDesktopAbrConfig(options.config_json, options.description, conn_type);
 
   bool start_abr_timer = false;
+  int32_t abr_target_kbps = 0;
+  int32_t abr_floor_kbps = 0;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->active = true;
     state_->connection = std::move(conn);
     state_->local_param = local_param;
     state_->encoder_device_name = std::move(encoder_name);
+    state_->encoder_backend_name = std::move(encoder_backend_name);
     state_->video_streams = std::move(created_videos);
     state_->audio_send_channel = std::move(audio_send_ch);
     state_->audio_recv_channel = std::move(audio_recv_ch);
@@ -420,13 +722,24 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->event_stream = std::move(event_stream);
     state_->udp_probe = std::move(udp_probe);
     state_->tcp_info_tracker.Reset();
+    state_->last_logged_abr_state = media::video::AbrState::kNormal;
+    state_->last_logged_skip_encode = false;
+    state_->abr_timer_running = false;
     state_->latest_qos_rx_kbps = 0;
     state_->latest_qos_ts_ms = -1;
     state_->abr.SetConfig(abr_cfg);
     state_->abr.SetEnabled(abr_cfg.auto_bitrate, total_ceiling_kbps,
                            conn_type == common::ConnectionType::kTcp, base::TimestampMs());
     start_abr_timer = state_->abr.IsEnabled();
+    state_->abr_timer_running = start_abr_timer;
+    abr_target_kbps = state_->abr.TargetKbps();
+    abr_floor_kbps = state_->abr.FloorKbps();
   }
+
+  OPENPICO_LOG_INFO(
+      "ABR {} for '{}' session (conn_type={}, ceiling={} kbps, target={} kbps, floor={} kbps)",
+      start_abr_timer ? "enabled" : "disabled", options.description, static_cast<int>(conn_type),
+      total_ceiling_kbps, abr_target_kbps, abr_floor_kbps);
 
   if (!options.config_json.empty()) {
     (void)ApplyAudioConfigJson(options.config_json);
@@ -436,6 +749,102 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
   }
 
   return local_param;
+}
+
+std::expected<common::SessionParam, common::Result>
+StreamingSessionRuntime::ReconfigureVideoStreams(
+    const std::vector<VideoDisplayRequest>& displays, std::string_view config_json) {
+  if (displays.empty()) {
+    return std::unexpected(common::errors::service::kInvalidStreamingContentParam.ToResult());
+  }
+
+  std::shared_ptr<protocol::PeerServiceConnection> conn;
+  common::ConnectionType conn_type = common::ConnectionType::kUndefined;
+  std::string session_desc;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active || !state_->connection || !state_->connection->Multiplexer()) {
+      return std::unexpected(common::errors::service::kInvalidStreamingSession.ToResult());
+    }
+    conn = state_->connection;
+    conn_type = conn->ConnectionType();
+    session_desc = state_->local_param.description;
+  }
+
+  auto mux = conn->Multiplexer();
+  auto built = BuildVideoStreams(mux, conn_type, displays, config_json);
+  if (!built.has_value()) {
+    return std::unexpected(built.error());
+  }
+
+  const media::video::AbrConfig abr_cfg =
+      ParseDesktopAbrConfig(config_json, session_desc, conn_type);
+
+  std::vector<VideoStreamEntry> old_videos;
+  common::SessionParam updated_param{};
+  bool should_start_abr_timer = false;
+  int32_t abr_target_kbps = 0;
+  int32_t abr_floor_kbps = 0;
+  bool abr_enabled = false;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active || state_->connection != conn) {
+      for (auto& ve : built->entries) {
+        if (ve.channel) ve.channel->SetReceiveCallback(nullptr);
+        if (ve.sender) ve.sender->Shutdown();
+      }
+      for (uint8_t ch : built->allocated_channels) {
+        (void)mux->ReleaseChannel(ch);
+      }
+      return std::unexpected(common::errors::service::kInvalidStreamingSession.ToResult());
+    }
+
+    old_videos = std::move(state_->video_streams);
+    state_->video_streams = std::move(built->entries);
+    state_->local_param.video_streams = std::move(built->protos);
+    if (!built->encoder_device_name.empty()) {
+      state_->encoder_device_name = std::move(built->encoder_device_name);
+      state_->encoder_backend_name = std::move(built->encoder_backend_name);
+    }
+    // New video channels await remote channel ID binding from SetStreamingSessionParamResponse.
+    state_->media_ready = false;
+
+    state_->abr.SetConfig(abr_cfg);
+    state_->abr.SetEnabled(abr_cfg.auto_bitrate, built->total_ceiling_kbps,
+                           conn_type == common::ConnectionType::kTcp, base::TimestampMs());
+    abr_enabled = state_->abr.IsEnabled();
+    abr_target_kbps = state_->abr.TargetKbps();
+    abr_floor_kbps = state_->abr.FloorKbps();
+    if (abr_enabled && !state_->abr_timer_running) {
+      state_->abr_timer_running = true;
+      should_start_abr_timer = true;
+    } else if (!abr_enabled) {
+      state_->abr_timer.Cancel();
+      state_->abr_timer_running = false;
+    }
+    updated_param = state_->local_param;
+  }
+
+  for (auto& ve : old_videos) {
+    if (ve.channel) {
+      ve.channel->SetReceiveCallback(nullptr);
+      (void)mux->ReleaseChannel(ve.channel->LocalChannelId());
+    }
+    if (ve.sender) {
+      ve.sender->Shutdown();
+    }
+  }
+
+  OPENPICO_LOG_INFO(
+      "Reconfigured {} video stream(s) in-place (preserving audio/EventStream/UDP probe; "
+      "ABR={}, ceiling={} kbps, target={} kbps, floor={} kbps)",
+      updated_param.video_streams.size(), abr_enabled ? "enabled" : "disabled",
+      built->total_ceiling_kbps, abr_target_kbps, abr_floor_kbps);
+
+  if (should_start_abr_timer) {
+    ScheduleAbrTick(state_, task_queue_, config_.abr_tick_interval_ms);
+  }
+  return updated_param;
 }
 
 common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
@@ -475,7 +884,10 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
       }
     }
 
-    // Bind remote audio channels
+    // Bind remote audio channels (allow rebinding on in-place video reconfigure without
+    // restarting live audio capture/render).
+    bool bound_audio_send = false;
+    bool bound_audio_recv = false;
     for (const auto& ra : remote_param.audio_streams) {
       const auto ch = static_cast<uint8_t>(ra.connection_config.channel);
       if (!protocol::IsDynamicChannelId(ch)) {
@@ -486,20 +898,20 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
            (ra.stream_id == state_->audio_sender->LocalParam().stream_id ||
             ra.connection_config.direction == common::Direction::kReceive ||
             ra.connection_config.direction == common::Direction::kSendAndReceive));
-      if (matches_send && state_->audio_send_channel &&
-          !protocol::IsDynamicChannelId(state_->audio_send_channel->RemoteChannelId())) {
+      if (matches_send && state_->audio_send_channel && !bound_audio_send) {
         state_->audio_send_channel->SetRemoteChannelId(ch);
         (void)state_->audio_sender->SetRemoteParam(ra);
+        bound_audio_send = true;
       }
       const bool matches_recv =
           (state_->audio_receiver != nullptr &&
            (ra.stream_id == state_->audio_receiver->LocalParam().stream_id ||
             ra.connection_config.direction == common::Direction::kSend ||
             ra.connection_config.direction == common::Direction::kSendAndReceive));
-      if (matches_recv && state_->audio_recv_channel &&
-          !protocol::IsDynamicChannelId(state_->audio_recv_channel->RemoteChannelId())) {
+      if (matches_recv && state_->audio_recv_channel && !bound_audio_recv) {
         state_->audio_recv_channel->SetRemoteChannelId(ch);
         (void)state_->audio_receiver->SetRemoteParam(ra);
+        bound_audio_recv = true;
       }
     }
 
@@ -547,6 +959,7 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
               std::fill(out_samples.begin(), out_samples.end(), static_cast<int16_t>(0));
             }
           });
+      audio_device_mgr_->ApplyCachedMicrophoneVolumeAndMute();
     }
   }
 
@@ -576,6 +989,7 @@ void StreamingSessionRuntime::Reset() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->abr_timer.Cancel();
+    state_->abr_timer_running = false;
     state_->active = false;
     stop_audio = state_->audio_started;
     state_->audio_started = false;
@@ -593,11 +1007,19 @@ void StreamingSessionRuntime::Reset() {
     state_->local_param = {};
     state_->remote_param = {};
     state_->encoder_device_name.clear();
+    state_->encoder_backend_name.clear();
+    state_->abr.SetEnabled(false, 0, false, base::TimestampMs());
   }
 
-  if (stop_audio && audio_backend_) {
-    audio_backend_->StopSpeakerCapture();
-    audio_backend_->StopVirtualMicrophone();
+  if (stop_audio) {
+    if (audio_device_mgr_) {
+      (void)audio_device_mgr_->ResetSpeakerDeviceSelect();
+      (void)audio_device_mgr_->ResetMicrophoneDeviceSelect();
+    }
+    if (audio_backend_) {
+      audio_backend_->StopSpeakerCapture();
+      audio_backend_->StopVirtualMicrophone();
+    }
   }
   if (udp_probe) {
     udp_probe->Stop();
@@ -637,32 +1059,157 @@ void StreamingSessionRuntime::Reset() {
   }
 }
 
+std::optional<common::SessionParam> StreamingSessionRuntime::StopDisplayStreams(
+    bool stop_all, const std::vector<std::string>& display_ids) {
+  std::shared_ptr<protocol::PeerServiceConnection> conn;
+  std::vector<VideoStreamEntry> removed_videos;
+  common::SessionParam result_param{};
+  bool should_full_reset = false;
+
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active) {
+      return std::nullopt;
+    }
+
+    if (stop_all || display_ids.empty()) {
+      result_param.session_id = state_->local_param.session_id;
+      result_param.description = state_->local_param.description;
+      result_param.connection_type = state_->local_param.connection_type;
+      should_full_reset = true;
+    } else {
+      auto matches = [&](const std::string& display_id, const std::string& stream_id) {
+        return std::find(display_ids.begin(), display_ids.end(), display_id) != display_ids.end() ||
+               std::find(display_ids.begin(), display_ids.end(), stream_id) != display_ids.end();
+      };
+
+      std::vector<VideoStreamEntry> kept_videos;
+      kept_videos.reserve(state_->video_streams.size());
+      for (auto& ve : state_->video_streams) {
+        if (matches(ve.display_id, ve.stream_id)) {
+          removed_videos.push_back(std::move(ve));
+        } else {
+          kept_videos.push_back(std::move(ve));
+        }
+      }
+
+      if (kept_videos.empty()) {
+        state_->video_streams = std::move(removed_videos);
+        removed_videos.clear();
+        result_param.session_id = state_->local_param.session_id;
+        result_param.description = state_->local_param.description;
+        result_param.connection_type = state_->local_param.connection_type;
+        should_full_reset = true;
+      } else {
+        state_->video_streams = std::move(kept_videos);
+        auto& lp_vids = state_->local_param.video_streams;
+        lp_vids.erase(std::remove_if(lp_vids.begin(), lp_vids.end(),
+                                     [&](const common::VideoStream& vs) {
+                                       return matches(vs.description, vs.stream_id);
+                                     }),
+                      lp_vids.end());
+        conn = state_->connection;
+        result_param = state_->local_param;
+      }
+    }
+  }
+
+  if (should_full_reset) {
+    Reset();
+    return result_param;
+  }
+
+  auto mux = conn ? conn->Multiplexer() : nullptr;
+  for (auto& ve : removed_videos) {
+    if (ve.channel) {
+      ve.channel->SetReceiveCallback(nullptr);
+      if (mux) (void)mux->ReleaseChannel(ve.channel->LocalChannelId());
+    }
+    if (ve.sender) {
+      ve.sender->Shutdown();
+    }
+  }
+  return result_param;
+}
+
 common::Result StreamingSessionRuntime::SubmitVideoFrame(
     std::string_view stream_or_display_id, const media::video::RawVideoSurface& surface,
     const common::VideoFrameExtensionList& extensions) {
   std::shared_ptr<media::video::VideoSendStream> sender;
+  std::string matched_display;
+  uint32_t render_w = 0U;
+  uint32_t render_h = 0U;
+  uint32_t aligned_w = 0U;
+  uint32_t aligned_h = 0U;
+  std::shared_ptr<std::mutex> scale_mutex;
+  std::shared_ptr<std::vector<uint8_t>> scale_scratch;
+  std::shared_ptr<std::atomic<uint64_t>> mismatch_warn_count;
+
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->active || state_->video_streams.empty()) {
       return common::errors::service::kInvalidStreamingSession.ToResult();
     }
+    const VideoStreamEntry* matched = nullptr;
     if (stream_or_display_id.empty()) {
-      sender = state_->video_streams.front().sender;
+      matched = &state_->video_streams.front();
     } else {
       for (const auto& ve : state_->video_streams) {
         if (ve.stream_id == stream_or_display_id || ve.display_id == stream_or_display_id) {
-          sender = ve.sender;
+          matched = &ve;
           break;
         }
       }
-      if (!sender) {
-        sender = state_->video_streams.front().sender;
+      if (matched == nullptr && state_->video_streams.size() == 1U) {
+        matched = &state_->video_streams.front();
       }
+    }
+    if (matched != nullptr) {
+      sender = matched->sender;
+      matched_display = matched->display_id;
+      render_w = matched->render_width;
+      render_h = matched->render_height;
+      aligned_w = matched->aligned_width;
+      aligned_h = matched->aligned_height;
+      scale_mutex = matched->scale_mutex;
+      scale_scratch = matched->scale_scratch;
+      mismatch_warn_count = matched->mismatch_warn_count;
     }
   }
   if (!sender) {
     return common::errors::service::kInvalidVideoSource.ToResult();
   }
+
+  // Safety net: if an incoming CPU BGRA frame exceeds the hardware encoder's aligned surface
+  // dimensions, downscale cleanly to (render_w, render_h) instead of failing Encode() with
+  // kInvalidParam (preventing black screen on capture/stream dimension mismatch).
+  if (surface.storage == media::video::RawVideoSurface::Storage::kCpuBgra &&
+      surface.plane_data[0] != nullptr && aligned_w > 0U && aligned_h > 0U && render_w > 0U &&
+      render_h > 0U && (surface.width > aligned_w || surface.height > aligned_h) &&
+      scale_mutex && scale_scratch) {
+    if (mismatch_warn_count) {
+      const uint64_t wcount = mismatch_warn_count->fetch_add(1U, std::memory_order_relaxed);
+      if (wcount < 3U || (wcount % 120U) == 0U) {
+        OPENPICO_LOG_WARN(
+            "Desktop frame {}x{} for display='{}' exceeds encoder surface {}x{}; "
+            "downscaling to {}x{}",
+            surface.width, surface.height, matched_display, aligned_w, aligned_h, render_w,
+            render_h);
+      }
+    }
+    std::lock_guard<std::mutex> slock(*scale_mutex);
+    const size_t dst_bytes = static_cast<size_t>(render_w) * render_h * 4U;
+    scale_scratch->resize(dst_bytes);
+    DownscaleBgraNearest(surface.plane_data[0], surface.stride[0], surface.width, surface.height,
+                         scale_scratch->data(), render_w, render_h);
+    media::video::RawVideoSurface scaled = surface;
+    scaled.plane_data[0] = scale_scratch->data();
+    scaled.stride[0] = render_w * 4U;
+    scaled.width = render_w;
+    scaled.height = render_h;
+    return sender->SubmitFrame(scaled, extensions, base::TimestampMs());
+  }
+
   return sender->SubmitFrame(surface, extensions, base::TimestampMs());
 }
 
@@ -711,7 +1258,9 @@ common::Result StreamingSessionRuntime::ApplyAudioConfigJson(std::string_view js
   if (receiver) {
     receiver->EnableBypass(cfg.bypass);
     receiver->SetMicMute(!cfg.mic_enabled);
-    receiver->SetMicVolume(cfg.mic_volume);
+    // Keep AudioReceiveStream at unity gain; mic_volume is applied in a single stage via
+    // AudioDeviceManager -> IAudioBackend::SetMicVolume (avoiding vol^2 double-attenuation).
+    receiver->SetMicVolume(1.0F);
   }
   return res;
 }
@@ -791,6 +1340,108 @@ common::SessionParam StreamingSessionRuntime::LocalSessionParam() const {
 std::string StreamingSessionRuntime::ActiveEncoderDeviceName() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->encoder_device_name;
+}
+
+std::string StreamingSessionRuntime::ActiveEncoderBackendName() const {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->encoder_backend_name;
+}
+
+bool StreamingSessionRuntime::IsAbrEnabled() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->active && state_->abr.IsEnabled();
+}
+
+int32_t StreamingSessionRuntime::AbrTargetKbps() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->active ? state_->abr.TargetKbps() : 0;
+}
+
+int32_t StreamingSessionRuntime::AbrCeilingKbps() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->active ? state_->abr.CeilingKbps() : 0;
+}
+
+std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
+StreamingSessionRuntime::BuildDesktopStreamingStatsProto() const {
+  struct StreamSnapshot {
+    std::string display_id;
+    uint32_t render_width = 0U;
+    uint32_t render_height = 0U;
+    common::VideoCodecType codec = common::VideoCodecType::kH264;
+    std::shared_ptr<media::video::VideoSendStream> sender;
+  };
+
+  std::vector<StreamSnapshot> streams;
+  std::shared_ptr<protocol::PeerServiceConnection> conn;
+  std::string gpu_device;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->active || state_->video_streams.empty()) {
+      return std::nullopt;
+    }
+    conn = state_->connection;
+    gpu_device = state_->encoder_device_name;
+    streams.reserve(state_->video_streams.size());
+    for (const auto& ve : state_->video_streams) {
+      if (ve.sender) {
+        streams.push_back(StreamSnapshot{
+            .display_id = ve.display_id,
+            .render_width = ve.render_width,
+            .render_height = ve.render_height,
+            .codec = ve.codec,
+            .sender = ve.sender,
+        });
+      }
+    }
+  }
+  if (streams.empty()) {
+    return std::nullopt;
+  }
+
+  const int64_t now_ms = base::TimestampMs();
+  const int64_t transport_delay_ms = conn ? static_cast<int64_t>(conn->LatestKeepAliveRttMs()) : 0;
+
+  ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent ev;
+  ev.set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
+  ev.set_gpu_device_type(gpu_device);
+
+  int64_t total_bitrate_kbps = 0;
+  int64_t max_fps = 0;
+  int64_t max_encode_ms = 0;
+
+  for (const auto& s : streams) {
+    const auto snap = s.sender->Stats(now_ms);
+    const auto ctrs = s.sender->Counters();
+    const int64_t enc_ms = (snap.avg_encode_ms > 0)
+                               ? snap.avg_encode_ms
+                               : static_cast<int64_t>(std::llround(ctrs.ema_encode_ms));
+    const int64_t stream_kbps = static_cast<int64_t>(snap.bitrate_kibps);
+    const int64_t stream_fps = static_cast<int64_t>(snap.fps);
+    const int64_t stream_total_ms = enc_ms + transport_delay_ms;
+
+    auto* vs = ev.add_video_stream_stats();
+    vs->set_description(s.display_id);
+    vs->set_bitrate_kbps(stream_kbps);
+    vs->set_frame_rate(stream_fps);
+    vs->set_encode_time_cost(enc_ms);
+    vs->set_transport_delay(transport_delay_ms);
+    vs->set_total_delay(stream_total_ms);
+    vs->set_width(static_cast<int64_t>(s.render_width));
+    vs->set_height(static_cast<int64_t>(s.render_height));
+    vs->set_video_codec_type(common::cvt::ToProto(s.codec));
+
+    total_bitrate_kbps += stream_kbps;
+    max_fps = std::max(max_fps, stream_fps);
+    max_encode_ms = std::max(max_encode_ms, enc_ms);
+  }
+
+  ev.set_bitrate_kbps(total_bitrate_kbps);
+  ev.set_frame_rate(max_fps);
+  ev.set_encode_time_cost(max_encode_ms);
+  ev.set_transport_delay(transport_delay_ms);
+  ev.set_total_delay(max_encode_ms + transport_delay_ms);
+  return ev;
 }
 
 std::optional<media::video::VideoSendStreamCounters> StreamingSessionRuntime::VideoCounters(
@@ -920,20 +1571,38 @@ void StreamingSessionRuntime::RunAbrTick(const std::shared_ptr<SharedState>& sta
 
   media::video::AbrTickResult tick_res{};
   std::vector<media::video::StreamBitrateAllocation> allocs;
+  media::video::AbrState prev_abr_state = media::video::AbrState::kNormal;
+  bool prev_skip_encode = false;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->active) {
       return;
     }
+    prev_abr_state = state->last_logged_abr_state;
+    prev_skip_encode = state->last_logged_skip_encode;
     tick_res = state->abr.Tick(sample);
+    state->last_logged_abr_state = tick_res.state;
+    state->last_logged_skip_encode = tick_res.skip_encode;
     if (tick_res.bitrate_changed) {
       allocs = state->abr.AllocateStreamBitrates(weights);
     }
   }
 
+  if (tick_res.bitrate_changed || tick_res.state != prev_abr_state ||
+      tick_res.skip_encode != prev_skip_encode || tick_res.should_purge_stale_queue) {
+    OPENPICO_LOG_INFO(
+        "ABR update: state={}->{} decision={} target={}kbps floor={}kbps skip_encode={} "
+        "purge={} queue={}B/{}ms ka_rtt={}ms reason='{}'",
+        media::video::ToString(prev_abr_state), media::video::ToString(tick_res.state),
+        media::video::ToString(tick_res.decision), tick_res.target_kbps, tick_res.floor_kbps,
+        tick_res.skip_encode, tick_res.should_purge_stale_queue, sample.queued_send_bytes,
+        sample.queue_sojourn_ms, sample.keepalive_rtt_ms, tick_res.reason);
+  }
+
   if (tick_res.should_purge_stale_queue && first_video_ch) {
     const size_t dropped = first_video_ch->DropQueuedMedia(/*skip_front=*/true);
     if (dropped > 0U) {
+      OPENPICO_LOG_WARN("ABR purged {} stale queued video packet(s); arming IDR gate", dropped);
       for (auto& s : senders) {
         if (s) s->RequestKeyframe(/*arm_idr_gate=*/true, now_ms);
       }

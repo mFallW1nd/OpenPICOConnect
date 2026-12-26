@@ -80,6 +80,25 @@ struct AudioJitterBufferConfig {
   common::AudioCodecConfig codec = DefaultPcmCodecConfig();
 };
 
+// Wait-free atomic health counters exported by AudioJitterBufferSimple for non-RT telemetry.
+struct AudioJitterBufferStats {
+  uint64_t inserted_packets = 0;
+  uint64_t inserted_bytes = 0;
+  uint64_t ring_overflow_packets = 0;
+  uint64_t malformed_packets = 0;
+  uint64_t pull_count = 0;
+  uint64_t normal_pulls = 0;
+  uint64_t underrun_events = 0;
+  uint64_t mute_pulls = 0;
+  uint64_t fade_in_events = 0;
+  uint64_t crossfade_events = 0;
+  uint64_t overrun_drop_chunks = 0;
+  int32_t net_jitter_ms = 0;
+  int32_t dev_jitter_ms = 0;
+  int32_t target_ms = 0;
+  uint64_t buffered_ms = 0;
+};
+
 // Exact clean-room port of ps_engine::AudioJitterBufferSimple (WP-6 §4.4, 0x1002d92a0).
 // Lock-free SPSC between InsertPacket() (network thread) and PullAudioData() (audio RT thread).
 class AudioJitterBufferSimple {
@@ -123,6 +142,7 @@ class AudioJitterBufferSimple {
   [[nodiscard]] uint64_t PullCount() const noexcept {
     return pull_count_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] AudioJitterBufferStats StatsSnapshot() const noexcept;
   [[nodiscard]] bool Initialized() const noexcept { return initialized_; }
 
  private:
@@ -140,6 +160,7 @@ class AudioJitterBufferSimple {
   uint32_t max_buffer_size_ms_ = 0;
   common::AudioCodecConfig codec_{};
   size_t max_buffer_bytes_ = 0;
+  size_t bytes_per_frame_ = 4;
   bool initialized_ = false;
 
   std::unique_ptr<std::byte[]> ring_;
@@ -161,7 +182,17 @@ class AudioJitterBufferSimple {
   SmoothMuteWorkspace smooth_mute_workspace_;
   uint32_t last_state_ = kStateContinuousUnderrun;
   uint32_t curr_state_ = kStateContinuousUnderrun;
+  std::atomic<uint64_t> inserted_packets_{0};
+  std::atomic<uint64_t> inserted_bytes_{0};
+  std::atomic<uint64_t> ring_overflow_packets_{0};
+  std::atomic<uint64_t> malformed_packets_{0};
   std::atomic<uint64_t> pull_count_{0};
+  std::atomic<uint64_t> normal_pulls_{0};
+  std::atomic<uint64_t> underrun_events_{0};
+  std::atomic<uint64_t> mute_pulls_{0};
+  std::atomic<uint64_t> fade_in_events_{0};
+  std::atomic<uint64_t> crossfade_events_{0};
+  std::atomic<uint64_t> overrun_drop_chunks_{0};
   std::atomic<int32_t> last_target_ms_{40};
 };
 
@@ -171,6 +202,7 @@ class AudioSink {
   static constexpr int64_t kStartupHoldoffMs = 1000;  // 0x3e8
   static constexpr uint32_t kDefaultMaxDelayMs = 100;  // 0x64
   static constexpr uint32_t kStatsLogInterval = 3000;  // 30 s @ 10 ms/chunk
+  static constexpr int64_t kHealthWarnIntervalMs = 10000;  // rate-limited non-RT warnings
 
   explicit AudioSink(AudioClockFn clock_fn = {});
 
@@ -197,10 +229,15 @@ class AudioSink {
   [[nodiscard]] const AudioJitterBufferSimple& JitterBuffer() const noexcept {
     return jitter_buffer_;
   }
+  [[nodiscard]] AudioJitterBufferStats JitterStats() const noexcept {
+    return jitter_buffer_.StatsSnapshot();
+  }
   [[nodiscard]] const AudioStatistic& InputStats() const noexcept { return input_stats_; }
   [[nodiscard]] const AudioStatistic& OutputStats() const noexcept { return output_stats_; }
 
  private:
+  void MaybeLogHealthOnNetworkThread(int64_t now_ms) noexcept;
+
   AudioClockFn clock_fn_;
   common::AudioCodecConfig codec_{};
   AudioJitterBufferSimple jitter_buffer_;
@@ -212,6 +249,12 @@ class AudioSink {
   std::atomic<int64_t> start_time_ms_{0};
   std::atomic<uint64_t> rx_packet_count_{0};
   std::atomic<uint64_t> pull_callback_count_{0};
+
+  // Network-thread-only health-logging watermarks (never touched from RT audio thread).
+  int64_t last_health_warn_ms_ = 0;
+  uint64_t last_warn_underruns_ = 0;
+  uint64_t last_warn_overruns_ = 0;
+  uint64_t last_warn_overflows_ = 0;
 };
 
 }  // namespace openpico::media::audio

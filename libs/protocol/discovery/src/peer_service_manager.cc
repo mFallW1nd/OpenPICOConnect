@@ -159,6 +159,12 @@ bool PeerServiceManager::StartLocked() {
           self->HandlePicoConnectSwitchPeerEvent(conn_id, event);
         }
       });
+  pico_connect_switch_->SetPeerPreparedCallback(
+      [weak_self](const SwitchPeerChannelState& state) {
+        if (auto self = weak_self.lock()) {
+          self->HandlePicoConnectPeerPrepared(state);
+        }
+      });
 
   std::shared_ptr<ServiceDetector> det;
   std::shared_ptr<DetectorObserverAdapter> det_obs;
@@ -206,6 +212,8 @@ void PeerServiceManager::StopLocked() {
     pending_connections_.clear();
 
     for (auto& [conn_id, rec] : active_connections_) {
+      rec.pico_switch_alloc_retry_timer.Cancel();
+      rec.pdc_switch_alloc_retry_timer.Cancel();
       switch_peer_ids.push_back(conn_id);
       if (rec.connection) {
         to_stop.push_back(std::move(rec.connection));
@@ -216,6 +224,8 @@ void PeerServiceManager::StopLocked() {
     for (auto& [dev_id, grace] : pending_usb_grace_) {
       (void)dev_id;
       grace.timeout_timer.Cancel();
+      grace.record.pico_switch_alloc_retry_timer.Cancel();
+      grace.record.pdc_switch_alloc_retry_timer.Cancel();
       switch_peer_ids.push_back(grace.connection_id);
       if (grace.record.connection) {
         to_stop.push_back(std::move(grace.record.connection));
@@ -231,12 +241,17 @@ void PeerServiceManager::StopLocked() {
 
     target_connection_id_.clear();
     target_connection_type_ = common::ConnectionType::kUndefined;
-    if (connect_client_inited_) {
-      connect_state_ = ps_rpc::pico_connect::kPICOConnectStateIdle;
-    }
+    target_hmd_device_info_.Clear();
+    target_app_info_.Clear();
+    connect_client_inited_ = false;
+    connect_state_ = ps_rpc::pico_connect::kPICOConnectStateUndef;
+    local_app_info_.Clear();
+    config_json_string_ = "{}";
+    connect_config_ = ConnectConfigFields{};
   }
 
   pico_connect_switch_->SetPeerEventCallback(nullptr);
+  pico_connect_switch_->SetPeerPreparedCallback(nullptr);
   for (const auto& peer_id : switch_peer_ids) {
     pico_connect_switch_->RemovePeerConnection(peer_id);
     pdc_switch_->RemovePeerConnection(peer_id);
@@ -471,7 +486,7 @@ common::Result PeerServiceManager::InitializeConnectClient(
     connect_config_ = ParseConnectConfigFields(config_json_string_);
   }
 
-  BroadcastResetConnectPermission();
+  BroadcastResetConnectPermission(common::errors::service::kConnectPermissionInited.ToResult());
   return common::Result::Ok();
 }
 
@@ -493,12 +508,33 @@ common::Result PeerServiceManager::UpdateConnectConfig(std::string_view config_j
   }
 
   if (reset_permission) {
-    BroadcastResetConnectPermission();
+    BroadcastResetConnectPermission(common::errors::service::kConnectPermissionReset.ToResult());
   }
   if (broadcast_state) {
     BroadcastUpdateDeviceState();
   }
   return common::Result::Ok();
+}
+
+void PeerServiceManager::ResetConnectClient() {
+  bool was_inited = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    was_inited = connect_client_inited_;
+    connect_client_inited_ = false;
+    connect_state_ = ps_rpc::pico_connect::kPICOConnectStateUndef;
+    local_app_info_.Clear();
+    config_json_string_ = "{}";
+    connect_config_ = ConnectConfigFields{};
+    target_connection_id_.clear();
+    target_connection_type_ = common::ConnectionType::kUndefined;
+    target_hmd_device_info_.Clear();
+    target_app_info_.Clear();
+  }
+
+  if (was_inited && running_.load(std::memory_order_acquire)) {
+    BroadcastResetConnectPermission(common::errors::service::kConnectPermissionReset.ToResult());
+  }
 }
 
 ps_rpc::pico_connect::ApplyConnectPermissionResponse
@@ -508,19 +544,22 @@ PeerServiceManager::HandleApplyConnectPermissionRequest(
   ps_rpc::pico_connect::ApplyConnectPermissionResponse resp;
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (!connect_client_inited_) {
-    common::cvt::ToProto(common::errors::service::kConnectClientNotInited.ToResult(),
-                         resp.mutable_result());
-    return resp;
-  }
-
   // Exact upstream ProcessPeerApplyConnectPermissionRequest (0x1000bbdd8):
   // Derive connection type from authoritative server-side ConnectionInfo (never trust peer's
-  // request field, so a TCP peer cannot spoof kConnectionUsb to bypass verification).
+  // request field, so a TCP peer cannot spoof kConnectionUsb to bypass verification) and populate
+  // device_info / connection_type on all responses including error paths.
   ps_rpc::ConnectionType authoritative_type = req.connection_type();
   if (auto act_it = active_connections_.find(connection_id);
       act_it != active_connections_.end() && act_it->second.connection != nullptr) {
     authoritative_type = common::cvt::ToProto(act_it->second.connection->ConnectionType());
+  }
+  common::cvt::ToProto(config_.local_device_info, resp.mutable_device_info());
+  resp.set_connection_type(authoritative_type);
+
+  if (!connect_client_inited_) {
+    common::cvt::ToProto(common::errors::service::kConnectClientNotInited.ToResult(),
+                         resp.mutable_result());
+    return resp;
   }
 
   const bool is_usb = (authoritative_type == ps_rpc::kConnectionUsb);
@@ -530,8 +569,6 @@ PeerServiceManager::HandleApplyConnectPermissionRequest(
   }
 
   common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
-  common::cvt::ToProto(config_.local_device_info, resp.mutable_device_info());
-  resp.set_connection_type(authoritative_type);
   resp.set_state_type(connect_state_);
   *resp.mutable_app_info() = local_app_info_;
   resp.set_config_json_string(config_json_string_);
@@ -1001,8 +1038,8 @@ void PeerServiceManager::HandlePeerConnectedInternal(
     pdc_switch_->RemovePeerConnection(conn_id);
     return;
   }
-  pico_connect_switch_->AllocateLocalChannel(conn_id);
-  pdc_switch_->AllocateLocalChannel(conn_id);
+  AllocateSwitchLocalChannelWithRetry(pico_connect_switch_, conn_id, kSwitchAllocMaxRetries);
+  AllocateSwitchLocalChannelWithRetry(pdc_switch_, conn_id, kSwitchAllocMaxRetries);
 
   if (obs != nullptr) {
     obs->OnPeerConnected(conn);
@@ -1067,6 +1104,9 @@ void PeerServiceManager::HandlePeerDisconnectedInternal(
           budget_it->second.stability_timer.Cancel();
         }
 
+        act_it->second.pico_switch_alloc_retry_timer.Cancel();
+        act_it->second.pdc_switch_alloc_retry_timer.Cancel();
+
         PendingUsbGrace grace{};
         grace.record = std::move(act_it->second);
         grace.device_id = grace_key;
@@ -1096,6 +1136,8 @@ void PeerServiceManager::HandlePeerDisconnectedInternal(
             .elapsed_ms = 0,
         };
       } else {
+        act_it->second.pico_switch_alloc_retry_timer.Cancel();
+        act_it->second.pdc_switch_alloc_retry_timer.Cancel();
         was_pending_outbound = act_it->second.outbound;
         pending_remote_svc_id = act_it->second.remote_service_id;
         grace_telemetry = act_it->second.usb_telemetry;
@@ -1195,6 +1237,114 @@ void PeerServiceManager::HandlePicoConnectSwitchPeerEvent(const std::string& con
   }
 }
 
+void PeerServiceManager::HandlePicoConnectPeerPrepared(const SwitchPeerChannelState& state) {
+  if (!running_.load(std::memory_order_acquire) || state.peer_id.empty()) {
+    return;
+  }
+
+  bool client_inited = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client_inited = connect_client_inited_;
+  }
+  if (!client_inited) {
+    return;
+  }
+
+  // Post onto task_queue_ so any in-progress HandleChannel0ServiceRequest finishes replying
+  // to the peer's AllocateSwitchChannelEvent on ch=0 BEFORE we transmit
+  // ResetConnectPermissionEvent on the peer's dynamic "PICOConnect" channel.
+  const std::string peer_id = state.peer_id;
+  if (task_queue_ != nullptr && task_queue_->IsRunning()) {
+    auto weak_self = weak_from_this();
+    task_queue_->Post([weak_self, peer_id]() {
+      if (auto self = weak_self.lock()) {
+        self->SendPeerResetConnectPermission(
+            peer_id, common::errors::service::kConnectPermissionInited.ToResult());
+      }
+    });
+    return;
+  }
+  SendPeerResetConnectPermission(peer_id,
+                                 common::errors::service::kConnectPermissionInited.ToResult());
+}
+
+void PeerServiceManager::AllocateSwitchLocalChannelWithRetry(
+    const std::shared_ptr<SwitchConnectionManager>& sw, const std::string& connection_id,
+    uint32_t remaining_retries) {
+  if (!sw || connection_id.empty() || !running_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  auto weak_self = weak_from_this();
+  const auto timeout = std::chrono::milliseconds(config_.switch_alloc_rpc_timeout_ms);
+  sw->AllocateLocalChannel(
+      connection_id,
+      [weak_self, sw, remaining_retries](const std::string& peer_id, const common::Result& result) {
+        if (result.ok() || remaining_retries == 0U ||
+            result == common::errors::service::kLocalChannelExisted ||
+            result == common::errors::service::kConnectionNotExisted) {
+          return;
+        }
+        auto self = weak_self.lock();
+        if (!self || !self->running_.load(std::memory_order_acquire)) {
+          return;
+        }
+        self->ScheduleSwitchAllocRetry(sw, peer_id, remaining_retries - 1U, result);
+      },
+      timeout);
+}
+
+void PeerServiceManager::ScheduleSwitchAllocRetry(
+    const std::shared_ptr<SwitchConnectionManager>& sw, const std::string& connection_id,
+    uint32_t next_retries, const common::Result& last_error) {
+  if (!sw || connection_id.empty() || !running_.load(std::memory_order_acquire) ||
+      task_queue_ == nullptr || !task_queue_->IsRunning()) {
+    return;
+  }
+
+  const uint32_t delay_ms = config_.switch_alloc_retry_delay_ms;
+  OPENPICO_LOG_WARN(
+      "AllocateLocalChannel({}) for peer {} failed ({}); scheduling 1-shot retry in {} ms",
+      sw->SwitchType(), connection_id, last_error.ToString(), delay_ms);
+
+  auto weak_self = weak_from_this();
+  auto timer = task_queue_->PostDelayed(
+      std::chrono::milliseconds(delay_ms), [weak_self, sw, connection_id, next_retries]() {
+        auto self = weak_self.lock();
+        if (!self || !self->running_.load(std::memory_order_acquire)) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(self->mutex_);
+          if (!self->active_connections_.contains(connection_id)) {
+            return;
+          }
+        }
+        if (const auto st = sw->GetPeerState(connection_id);
+            !st.has_value() || st->local_allocated) {
+          return;
+        }
+        self->AllocateSwitchLocalChannelWithRetry(sw, connection_id, next_retries);
+      });
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = active_connections_.find(connection_id);
+  if (!running_.load(std::memory_order_acquire) || it == active_connections_.end()) {
+    timer.Cancel();
+    return;
+  }
+  if (sw == pico_connect_switch_) {
+    it->second.pico_switch_alloc_retry_timer.Cancel();
+    it->second.pico_switch_alloc_retry_timer = std::move(timer);
+  } else if (sw == pdc_switch_) {
+    it->second.pdc_switch_alloc_retry_timer.Cancel();
+    it->second.pdc_switch_alloc_retry_timer = std::move(timer);
+  } else {
+    timer.Cancel();
+  }
+}
+
 void PeerServiceManager::HandleUsbGraceTimeout(const std::string& device_id,
                                                const std::string& connection_id) {
   const int64_t now_ms = base::TimestampMs();
@@ -1256,12 +1406,34 @@ void PeerServiceManager::HandleUsbGraceTimeout(const std::string& device_id,
   }
 }
 
-void PeerServiceManager::BroadcastResetConnectPermission() {
+void PeerServiceManager::SendPeerResetConnectPermission(const std::string& connection_id,
+                                                        const common::Result& reason) {
+  if (!running_.load(std::memory_order_acquire) || connection_id.empty()) {
+    return;
+  }
+
   ps_rpc::pico_connect::ResetConnectPermissionEvent evt;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    common::cvt::ToProto(common::errors::service::kConnectPermissionReset.ToResult(),
-                         evt.mutable_reason());
+    if (!connect_client_inited_) {
+      return;
+    }
+    common::cvt::ToProto(reason, evt.mutable_reason());
+    evt.set_state_type(connect_state_);
+  }
+
+  const common::Result send_res = pico_connect_switch_->SendProtoToPeer(connection_id, evt);
+  if (!send_res.ok()) {
+    OPENPICO_LOG_WARN("SendPeerResetConnectPermission(peer={}, code=0x{:x}) failed: {}",
+                      connection_id, reason.code(), send_res.ToString());
+  }
+}
+
+void PeerServiceManager::BroadcastResetConnectPermission(const common::Result& reason) {
+  ps_rpc::pico_connect::ResetConnectPermissionEvent evt;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    common::cvt::ToProto(reason, evt.mutable_reason());
     evt.set_state_type(connect_state_);
   }
 

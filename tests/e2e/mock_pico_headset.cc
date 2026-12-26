@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -412,6 +413,23 @@ std::vector<std::vector<std::byte>> MockPICOHeadset::ReceivedAudioPayloads() con
   return state_->audio_payloads;
 }
 
+double MockPICOHeadset::ReceivedAudioRms() const {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  double sum_sq = 0.0;
+  size_t count = 0U;
+  for (const auto& pkt : state_->audio_payloads) {
+    const size_t n = pkt.size() / sizeof(int16_t);
+    for (size_t i = 0; i < n; ++i) {
+      int16_t sample = 0;
+      std::memcpy(&sample, pkt.data() + i * sizeof(int16_t), sizeof(int16_t));
+      const double v = static_cast<double>(sample);
+      sum_sq += v * v;
+      ++count;
+    }
+  }
+  return (count > 0U) ? std::sqrt(sum_sq / static_cast<double>(count)) : 0.0;
+}
+
 bool MockPICOHeadset::SessionParamNegotiated() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->session_param_negotiated;
@@ -568,8 +586,9 @@ void MockPICOHeadset::HandleSetStreamingSessionParamRequest(
     const auto codec = vs.video_codec_config.codec_type;
     const auto pkg_type = vs.package_config.package_type;
     const uint32_t stream_idx = static_cast<uint32_t>(i);
+    const bool capture_bs = config_.capture_video_bitstream;
     bch->SetReceiveCallback(
-        [weak_state, stream_idx, codec, pkg_type](std::vector<std::byte> payload) {
+        [weak_state, stream_idx, codec, pkg_type, capture_bs](std::vector<std::byte> payload) {
           auto st = weak_state.lock();
           if (!st) return;
           media::video::ReceivedFrameTiming timing{};
@@ -586,8 +605,11 @@ void MockPICOHeadset::HandleSetStreamingSessionParamRequest(
           rec.is_keyframe = media::video::IsKeyFrame(codec, parsed->data);
           rec.is_closed_rap = media::video::IsClosedRandomAccessPoint(codec, parsed->data);
           rec.timing = timing;
+          if (capture_bs) {
+            rec.bitstream = std::move(parsed->data);
+          }
           std::lock_guard<std::mutex> lock(st->mutex);
-          st->video_frames.push_back(rec);
+          st->video_frames.push_back(std::move(rec));
         });
 
     common::VideoStream hmd_vs = vs;
@@ -678,7 +700,7 @@ void MockPICOHeadset::HandleSetStreamingSessionParamRequest(
     state_->event_channel = std::move(evt_ch);
     state_->event_stream = std::move(evt_stream);
     state_->udp_probe = std::move(probe);
-    state_->session_param_negotiated = true;
+    state_->session_param_negotiated = !host_param.video_streams.empty();
   }
 
   ps_rpc::pico_connect::SetStreamingSessionParamResponse resp;

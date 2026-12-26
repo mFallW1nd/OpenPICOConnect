@@ -8,9 +8,11 @@ import type {
   CodecType,
   ColorMode,
   ControllerPose,
+  DesktopStreamingStats,
   GameSettings,
   LocaleCode,
   PlatformType,
+  ProtoInt64,
   RefreshRateHz,
   ResolutionPresetId,
   RgbNormalized,
@@ -18,6 +20,7 @@ import type {
   Settings,
   SettingsSection,
   SteamVrStreamingConfigSnapshot,
+  VideoStreamStat,
   VstChromaKeyConfig,
 } from '../bridge/contract';
 
@@ -981,9 +984,28 @@ export function normalizeDeviceName(rawName: string): string {
   return trimmed.replace(/Pico/g, 'PICO');
 }
 
-export function formatBitrateKbps(kbps: number | string | undefined): string {
-  const numeric = typeof kbps === 'string' ? Number(kbps) : kbps;
-  if (numeric === undefined || !Number.isFinite(numeric) || numeric < 0) {
+export function parseProtoInt64(value: ProtoInt64 | undefined): number | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function isDesktopStreamingContentType(contentType: string | number | undefined): boolean {
+  return contentType === 'kStreamingContentDesktop' || contentType === 1 || contentType === '1';
+}
+
+export function formatBitrateKbps(kbps: ProtoInt64 | undefined): string {
+  const numeric = parseProtoInt64(kbps);
+  if (numeric === null || numeric < 0) {
     return 'N/A';
   }
   if (numeric >= 1024) {
@@ -992,16 +1014,179 @@ export function formatBitrateKbps(kbps: number | string | undefined): string {
   return `${Math.round(numeric)} Kbps`;
 }
 
-/** Decodes base64 ASCII display ID from `VideoStreamStat.description`, stripping NUL padding. */
+function isPrintableAsciiWithOptionalTrailingNul(bytes: string): boolean {
+  const stripped = bytes.replace(/\0+$/g, '');
+  if (!stripped) {
+    return false;
+  }
+  for (let i = 0; i < stripped.length; i += 1) {
+    const code = stripped.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function decodeBase64Uint64LittleEndian(binary: string): string | null {
+  if (binary.length !== 8) {
+    return null;
+  }
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  for (let i = 0; i < 8; i += 1) {
+    view.setUint8(i, binary.charCodeAt(i) & 0xff);
+  }
+  return view.getBigUint64(0, true).toString(10);
+}
+
+/**
+ * Decodes `VideoStreamStatisticData.description` (`bytes` in proto3):
+ * - Base64-encoded printable ASCII display IDs (stripping trailing NULs), e.g. `"RFAtMQ==" -> "DP-1"`
+ * - Base64-encoded raw 8-byte little-endian uint64 display IDs
+ * - Plain raw display ID strings (e.g. `"DP-1"`, `"1001"`) passed directly
+ */
 export function decodeDisplayIdBase64(encoded: string | undefined): string {
   if (!encoded) {
     return '';
   }
-  try {
-    return atob(encoded).replace(/\0+$/g, '');
-  } catch {
-    return encoded.replace(/\0+$/g, '');
+  const trimmed = encoded.replace(/\0+$/g, '').trim();
+  if (!trimmed) {
+    return '';
   }
+  const base64Candidate =
+    trimmed.length >= 4 && trimmed.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed);
+  if (base64Candidate) {
+    try {
+      const decoded = atob(trimmed);
+      if (isPrintableAsciiWithOptionalTrailingNul(decoded)) {
+        return decoded.replace(/\0+$/g, '').trim();
+      }
+      const asUint64 = decodeBase64Uint64LittleEndian(decoded);
+      if (asUint64 !== null) {
+        return asUint64;
+      }
+    } catch {
+      // Fall through to raw string
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Matches a display ID from `DesktopStreamingHmdEvent.display_id` against
+ * `UpdateDesktopStreamingStatisticsEvent.video_stream_stats[].description`,
+ * supporting raw string/numeric IDs, base64-encoded ASCII IDs, and base64 64-bit binary IDs.
+ */
+export function matchVideoStreamStatForDisplay(
+  stats: readonly VideoStreamStat[] | undefined,
+  displayId: string | number | undefined,
+): VideoStreamStat | undefined {
+  if (!stats || stats.length === 0 || displayId === undefined) {
+    return undefined;
+  }
+  const target = String(displayId).replace(/\0+$/g, '').trim();
+  if (!target) {
+    return undefined;
+  }
+  for (const stat of stats) {
+    const raw = stat.description?.replace(/\0+$/g, '').trim() ?? '';
+    if (!raw) {
+      continue;
+    }
+    if (raw === target) {
+      return stat;
+    }
+    if (decodeDisplayIdBase64(raw) === target) {
+      return stat;
+    }
+  }
+  return undefined;
+}
+
+export interface DesktopTelemetrySummary {
+  bitrateKbps: number | null;
+  bitrateLimitKbps: number | null;
+  frameRate: number | null;
+  encodeTimeMs: number | null;
+  transportDelayMs: number | null;
+  decodeTimeMs: number | null;
+  totalDelayMs: number | null;
+  gameRenderTimeMs: number | null;
+}
+
+/**
+ * Normalizes `UpdateDesktopStreamingStatisticsEvent` proto3 JSON fields
+ * (handling both int64-as-string and numeric representations, with fallback to
+ * `video_stream_stats[0]` when top-level aggregates are omitted).
+ */
+export function extractDesktopTelemetrySummary(
+  stats: DesktopStreamingStats | null,
+): DesktopTelemetrySummary {
+  if (!stats) {
+    return {
+      bitrateKbps: null,
+      bitrateLimitKbps: null,
+      frameRate: null,
+      encodeTimeMs: null,
+      transportDelayMs: null,
+      decodeTimeMs: null,
+      totalDelayMs: null,
+      gameRenderTimeMs: null,
+    };
+  }
+
+  const streamStats = stats.video_stream_stats ?? [];
+  const firstStream = streamStats[0];
+
+  const sumLimit = streamStats.reduce((sum, item) => {
+    const val = parseProtoInt64(item.bitrate_kbps);
+    return sum + (val !== null && val > 0 ? val : 0);
+  }, 0);
+
+  const pickPositiveOrPresent = (
+    top: ProtoInt64 | undefined,
+    nested: ProtoInt64 | undefined,
+  ): number | null => {
+    const topNum = parseProtoInt64(top);
+    if (topNum !== null && topNum > 0) {
+      return topNum;
+    }
+    const nestedNum = parseProtoInt64(nested);
+    if (nestedNum !== null && nestedNum > 0) {
+      return nestedNum;
+    }
+    return topNum ?? nestedNum;
+  };
+
+  const bitrateKbps = pickPositiveOrPresent(stats.bitrate_kbps, firstStream?.bitrate_kbps);
+  const frameRate = pickPositiveOrPresent(stats.frame_rate, firstStream?.frame_rate);
+  const encodeTimeMs = pickPositiveOrPresent(stats.encode_time_cost, firstStream?.encode_time_cost);
+  const transportDelayMs = pickPositiveOrPresent(
+    stats.transport_delay,
+    firstStream?.transport_delay,
+  );
+  const decodeTimeMs = pickPositiveOrPresent(stats.decode_time_cost, firstStream?.decode_time_cost);
+  const gameRenderTimeMs = pickPositiveOrPresent(
+    stats.game_render_time_cost,
+    firstStream?.game_render_time_cost,
+  );
+  const rawTotalDelay = pickPositiveOrPresent(stats.total_delay, firstStream?.total_delay);
+  const computedSum =
+    encodeTimeMs !== null || transportDelayMs !== null || decodeTimeMs !== null
+      ? (encodeTimeMs ?? 0) + (transportDelayMs ?? 0) + (decodeTimeMs ?? 0)
+      : null;
+
+  return {
+    bitrateKbps,
+    bitrateLimitKbps: sumLimit > 0 ? sumLimit : null,
+    frameRate,
+    encodeTimeMs,
+    transportDelayMs,
+    decodeTimeMs,
+    totalDelayMs: rawTotalDelay !== null && rawTotalDelay > 0 ? rawTotalDelay : computedSum,
+    gameRenderTimeMs,
+  };
 }
 
 export function isUltraSilhouetteDevice(deviceName: string): boolean {

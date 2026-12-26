@@ -99,10 +99,13 @@ struct DisplayInfo {
 struct CapturedFrame {
   uint64_t object_id = 0;
   int64_t timestamp_ms = 0;
+  uint32_t frame_index = 0;
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t stride = 0;
   uint32_t ring_slot = 0;
+  uint32_t drm_fourcc = 0;    // e.g., DRM_FORMAT_ARGB8888 (0x34325241) for BGRA8888
+  uint64_t drm_modifier = 0;  // 0 = DRM_FORMAT_MOD_LINEAR
   common::GraphicsImage image{};
   std::vector<uint8_t> bgra_pixels;  // Populated for CPU/SHM/synthetic frames
   std::optional<MouseCursorStyle> cursor_style;

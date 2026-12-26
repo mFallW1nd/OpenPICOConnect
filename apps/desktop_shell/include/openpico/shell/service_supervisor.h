@@ -7,6 +7,9 @@
 #include <string_view>
 #include <vector>
 
+#include "openpico/base/net_utils.h"
+#include "openpico/capture/system_info.h"
+
 namespace openpico::shell {
 
 struct ServiceStatusSnapshot {
@@ -27,6 +30,15 @@ struct LocalNetworkSnapshot {
   std::string interface_or_ssid;
   std::vector<std::string> ipv4_addresses;
   bool wired = false;
+};
+
+struct EncoderCapabilityFlags {
+  bool nvenc = false;
+  bool vaapi = false;
+  bool vulkan_video = false;
+  bool software = true;
+  bool av1 = false;
+  bool hevc10 = false;
 };
 
 struct LogExportResult {
@@ -87,10 +99,18 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
       const std::filesystem::path& config_dir,
       const std::filesystem::path& log_dir) override;
 
-  // Exposed pure helper for unit-testing POSIX USTAR .tar.gz creation.
+  // Exposed pure helpers for deterministic unit-testing of archive, network filtering,
+  // and hardware encoder capability classification.
   [[nodiscard]] static bool WriteTarGzArchive(
       const std::filesystem::path& destination_path,
       const std::vector<std::pair<std::string, std::string>>& entries);
+
+  [[nodiscard]] static LocalNetworkSnapshot SelectBestLocalNetwork(
+      const std::vector<base::LocalInterfaceInfo>& interfaces);
+
+  [[nodiscard]] static EncoderCapabilityFlags EvaluateEncoderCapabilities(
+      const capture::CodecSupportReport& codecs, std::string_view gpu_name,
+      bool render_node_exists);
 
  private:
   [[nodiscard]] bool IsPipeConnectable() const;

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,70 @@ class ICaptureBackend {
   virtual void SetShowCursor(bool show) = 0;
   virtual void RequestPermission(bool reset) = 0;
 };
+
+// Packed 32-bit capture pixel formats produced by Wayland PipeWire / X11 backends.
+enum class PixelFormat32 : uint32_t {
+  kBgra = 0,  // B, G, R, A
+  kBgrx = 1,  // B, G, R, X (alpha forced to 0xFF)
+  kRgba = 2,  // R, G, B, A (R <-> B swapped)
+  kRgbx = 3,  // R, G, B, X (R <-> B swapped, alpha forced to 0xFF)
+};
+
+// DRM_FORMAT_ARGB8888 ('A','R','2','4' = little-endian BGRA8888).
+inline constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;
+
+// Reusable fixed-point horizontal LUT scratch space for zero-allocation steady-state resizes.
+struct BgraResizeScratch {
+  struct AxisSample {
+    uint32_t i0 = 0;
+    uint32_t i1 = 0;
+    uint32_t frac = 0;  // Fixed-point [0..256]
+  };
+  uint32_t cached_src_width = 0;
+  uint32_t cached_dst_width = 0;
+  std::vector<AxisSample> x_lut;
+};
+
+// Converts strided 32-bit pixels into tightly-packed BGRA (stride == width * 4).
+[[nodiscard]] bool NormalizeRowMajorToBgra(const uint8_t* src, uint32_t width, uint32_t height,
+                                           uint32_t src_stride, PixelFormat32 src_format,
+                                           std::vector<uint8_t>* out_bgra);
+
+// Single-pass format conversion (BGRA/BGRx/RGBA/RGBx -> BGRA) and fixed-point bilinear resize
+// to tightly-packed dst_width x dst_height BGRA (exact 2x2 box average on 2x downscales).
+// Pass a persistent BgraResizeScratch to eliminate per-frame LUT allocations.
+[[nodiscard]] bool ConvertAndResizeToBgra(const uint8_t* src, uint32_t src_width,
+                                          uint32_t src_height, uint32_t src_stride,
+                                          PixelFormat32 src_format, uint32_t dst_width,
+                                          uint32_t dst_height, std::vector<uint8_t>* out_bgra,
+                                          BgraResizeScratch* scratch = nullptr);
+
+// Alpha-composites a 32-bit cursor bitmap onto a tightly-packed BGRA frame (scaled from
+// src_w x src_h into dst_w x dst_h) when a compositor uses metadata-only cursor mode.
+[[nodiscard]] bool CompositeCursorBitmapToBgra(const uint8_t* cursor_pixels, uint32_t cursor_w,
+                                               uint32_t cursor_h, uint32_t cursor_stride,
+                                               PixelFormat32 cursor_format, int32_t cursor_x,
+                                               int32_t cursor_y, int32_t hotspot_x,
+                                               int32_t hotspot_y, uint32_t src_w, uint32_t src_h,
+                                               uint32_t dst_w, uint32_t dst_h,
+                                               std::vector<uint8_t>* dst_bgra);
+
+// Selects XDG ScreenCast portal cursor_mode from AvailableCursorModes bitmask
+// (prefers Embedded=2 > Metadata=4 > Hidden=1 so the cursor is visible on Wayland).
+[[nodiscard]] uint32_t SelectPortalCursorMode(uint32_t available_modes) noexcept;
+
+// XDG ScreenCast portal restore token persistence helpers (atomic JSON write with fsync,
+// keyed by per-display "<kind>_<object_id>" with fallback to "<kind>" / legacy key).
+[[nodiscard]] std::filesystem::path DefaultPortalTokenFilePath();
+[[nodiscard]] std::string MakePortalTokenKey(bool is_virtual, uint64_t object_id);
+[[nodiscard]] std::string LoadPortalRestoreToken(const std::filesystem::path& path,
+                                                 std::string_view key);
+[[nodiscard]] std::string LoadPortalRestoreTokenForDisplay(const std::filesystem::path& path,
+                                                           bool is_virtual, uint64_t object_id);
+[[nodiscard]] bool SavePortalRestoreToken(const std::filesystem::path& path, std::string_view key,
+                                          std::string_view token);
+void ClearPortalRestoreToken(const std::filesystem::path& path, std::string_view key);
+void ClearAllPortalRestoreTokens(const std::filesystem::path& path);
 
 // Concrete Linux capture backend factories.
 [[nodiscard]] std::unique_ptr<ICaptureBackend> CreatePortalPipeWireCapture();

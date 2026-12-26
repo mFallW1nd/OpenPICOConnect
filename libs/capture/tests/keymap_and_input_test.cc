@@ -1,3 +1,5 @@
+#include <unistd.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -373,6 +375,110 @@ TEST(InputProcessorTest, RemoteAndHostModifierStateAreIsolated) {
   EXPECT_TRUE(backend.Keys()[0].down);
   EXPECT_EQ(backend.Keys()[1].evdev_code, 16u);
   EXPECT_FALSE(backend.Keys()[1].down);
+}
+
+TEST(InputProcessorTest, WaylandBackendSelectionNeverPicksXTest) {
+  const auto wayland_default =
+      SelectInputBackendOrder(/*has_wayland=*/true, /*has_x11=*/true, /*has_libei_socket=*/false);
+  ASSERT_EQ(wayland_default.size(), 1u);
+  EXPECT_EQ(wayland_default[0], "uinput");
+
+  const auto wayland_with_eis =
+      SelectInputBackendOrder(/*has_wayland=*/true, /*has_x11=*/true, /*has_libei_socket=*/true);
+  ASSERT_EQ(wayland_with_eis.size(), 2u);
+  EXPECT_EQ(wayland_with_eis[0], "libei");
+  EXPECT_EQ(wayland_with_eis[1], "uinput");
+
+  const auto x11_only =
+      SelectInputBackendOrder(/*has_wayland=*/false, /*has_x11=*/true, /*has_libei_socket=*/false);
+  ASSERT_EQ(x11_only.size(), 2u);
+  EXPECT_EQ(x11_only[0], "xtest");
+  EXPECT_EQ(x11_only[1], "uinput");
+}
+
+TEST(InputProcessorTest, MultiMonitor4KDisplayIdMappingAndIncomingUInputKeyboard) {
+  MockInputBackend backend;
+  ASSERT_TRUE(backend.Initialize().ok());
+  InputProcessor proc(&backend);
+
+  const uint64_t d1_id = MakeCaptureObjectId(1u, DisplayType::kPhysical);
+  const uint64_t d2_id = MakeCaptureObjectId(2u, DisplayType::kPhysical);
+  proc.SetDisplayGeometries({
+      DisplayGeometry{d1_id, 0.0, 0.0, 1920.0, 1080.0, true},
+      DisplayGeometry{d2_id, 1920.0, 0.0, 2560.0, 1440.0, false},
+  });
+
+  // Full 64-bit display_id on Monitor 2 center -> (1920 + 1280, 720) in 4480x1440 desktop stage.
+  MotionInputEvent m2{};
+  m2.display_id = d2_id;
+  m2.x_ratio = 0.5F;
+  m2.y_ratio = 0.5F;
+  proc.ProcessMotionEvent(m2, 100);
+
+  // Raw 32-bit fallback display_id for Monitor 1 bottom-right -> (1920, 1080) in 4480x1440 stage.
+  MotionInputEvent m1{};
+  m1.display_id = 1u;
+  m1.x_ratio = 1.0F;
+  m1.y_ratio = 1.0F;
+  proc.ProcessMotionEvent(m1, 110);
+
+  const auto moves = backend.PointerMoves();
+  ASSERT_EQ(moves.size(), 2u);
+  EXPECT_DOUBLE_EQ(moves[0].x, 3200.0);
+  EXPECT_DOUBLE_EQ(moves[0].y, 720.0);
+  EXPECT_DOUBLE_EQ(moves[0].display_w, 4480.0);
+  EXPECT_DOUBLE_EQ(moves[0].display_h, 1440.0);
+  EXPECT_DOUBLE_EQ(moves[1].x, 1920.0);
+  EXPECT_DOUBLE_EQ(moves[1].y, 1080.0);
+  EXPECT_DOUBLE_EQ(moves[1].display_w, 4480.0);
+  EXPECT_DOUBLE_EQ(moves[1].display_h, 1440.0);
+
+  // Single 4K display (3840x2160) maps 0.75, 0.5 -> (2880, 1080).
+  backend.Clear();
+  proc.SetActiveDisplayGeometry(0.0, 0.0, 3840.0, 2160.0);
+  MotionInputEvent m4k{};
+  m4k.x_ratio = 0.75F;
+  m4k.y_ratio = 0.5F;
+  proc.ProcessMotionEvent(m4k, 120);
+  ASSERT_EQ(backend.PointerMoves().size(), 1u);
+  EXPECT_DOUBLE_EQ(backend.PointerMoves()[0].x, 2880.0);
+  EXPECT_DOUBLE_EQ(backend.PointerMoves()[0].y, 1080.0);
+  EXPECT_DOUBLE_EQ(backend.PointerMoves()[0].display_w, 3840.0);
+  EXPECT_DOUBLE_EQ(backend.PointerMoves()[0].display_h, 2160.0);
+
+  // Incoming kKeyboardUInput (evdev) passthrough + Cmd+Q suppression still enforced.
+  common::InputDeviceEvent ev_a{};
+  ev_a.SetDeviceTypeEnum(common::InputDeviceType::kKeyboardUInput);
+  ev_a.keycode = 30;  // KEY_A
+  ev_a.SetDown(true);
+  proc.ProcessInputDeviceEvent(ev_a, 200);
+  ev_a.SetDown(false);
+  proc.ProcessInputDeviceEvent(ev_a, 210);
+  ASSERT_EQ(backend.Keys().size(), 2u);
+  EXPECT_EQ(backend.Keys()[0].evdev_code, 30u);
+  EXPECT_TRUE(backend.Keys()[0].down);
+  EXPECT_EQ(backend.Keys()[1].evdev_code, 30u);
+  EXPECT_FALSE(backend.Keys()[1].down);
+}
+
+TEST(InputProcessorTest, LiveUinputBackendCreatesSeparateDevicesAndInjectsEvents) {
+  if (::access("/dev/uinput", R_OK | W_OK) != 0) {
+    GTEST_SKIP() << "/dev/uinput not writable in this environment";
+  }
+  auto backend = CreateUinputInputBackend();
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Initialize().ok());
+  EXPECT_EQ(backend->Name(), "uinput");
+  EXPECT_TRUE(backend->InjectPointerAbsolute(1920.0, 1080.0, 3840.0, 2160.0, false, 0.0, 0.0));
+  EXPECT_TRUE(backend->InjectPointerButton(1u, true, 1u));
+  EXPECT_TRUE(backend->InjectPointerButton(1u, false, 1u));
+  EXPECT_TRUE(backend->InjectScroll(0.0, -32.0, false, 0));
+  EXPECT_TRUE(backend->InjectScroll(0.5, 0.5, true, 2));
+  EXPECT_TRUE(backend->InjectScroll(0.0, 0.0, true, 4));
+  EXPECT_TRUE(backend->InjectKey(30u, true, false));
+  EXPECT_TRUE(backend->InjectKey(30u, false, false));
+  EXPECT_FALSE(backend->InjectKey(0u, true, false));
+  backend->Shutdown();
 }
 
 }  // namespace

@@ -28,9 +28,10 @@
 
 #if defined(__SANITIZE_THREAD__)
 extern "C" const char* __tsan_default_suppressions() {
-  // Uninstrumented system GLib/GIO (libglib-2.0 / libgio-2.0) spawns an internal 'gdbus' worker
-  // synchronized via uninstrumented g_mutex calls during AvahiMdnsBrowser system D-Bus probing.
+  // Uninstrumented system GLib/GObject/GIO (libglib-2.0 / libgobject-2.0 / libgio-2.0) spawns an
+  // internal 'gdbus' worker using uninstrumented g_mutex/g_rec_mutex during Avahi D-Bus I/O.
   return "called_from_lib:libglib-2.0.so.0\n"
+         "called_from_lib:libgobject-2.0.so.0\n"
          "called_from_lib:libgio-2.0.so.0\n";
 }
 #endif
@@ -282,6 +283,78 @@ TEST(BroadcastServerTest, Udp2LoopbackDiscoveryExchange) {
   tq->Stop();
 }
 
+TEST(BroadcastServerTest, DirectedBroadcastResolutionAndExplicitTargetWithBroadcastFlag) {
+  const std::vector<std::string> local_bcasts = {
+      "192.168.1.255", "10.0.0.255", "192.168.1.255", "255.255.255.255", "fe80::1", "",
+  };
+  const auto multi = ResolveBroadcastDestinations(true, "broadcast", local_bcasts);
+  ASSERT_EQ(multi.size(), 3U);
+  EXPECT_EQ(multi[0], "192.168.1.255");
+  EXPECT_EQ(multi[1], "10.0.0.255");
+  EXPECT_EQ(multi[2], "255.255.255.255");
+
+  const auto from_empty = ResolveBroadcastDestinations(true, "", local_bcasts);
+  ASSERT_EQ(from_empty.size(), 3U);
+  EXPECT_EQ(from_empty[0], "192.168.1.255");
+  EXPECT_EQ(from_empty[2], "255.255.255.255");
+
+  const auto explicit_ip = ResolveBroadcastDestinations(true, "192.168.1.255", local_bcasts);
+  ASSERT_EQ(explicit_ip.size(), 1U);
+  EXPECT_EQ(explicit_ip[0], "192.168.1.255");
+
+  const auto disabled_bcast = ResolveBroadcastDestinations(false, "broadcast", local_bcasts);
+  ASSERT_EQ(disabled_bcast.size(), 1U);
+  EXPECT_EQ(disabled_bcast[0], "broadcast");
+
+  // Live UDP2 loopback check: enable_broadcast=true must preserve explicit destination IP.
+  auto tq = std::make_shared<base::TaskQueue>("bcast-directed-test");
+  tq->Start();
+
+  BroadcastServerConfig cfg_rx{};
+  cfg_rx.bind_host = "127.0.0.1";
+  cfg_rx.port = 0U;
+  cfg_rx.enable_broadcast = false;
+  cfg_rx.target_host = "127.0.0.1";
+  cfg_rx.tx_interval_ms = 200U;
+  auto server_rx = std::make_shared<BroadcastServer>(cfg_rx, tq);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  DiscoveredPeer received{};
+  bool got_peer = false;
+  ASSERT_TRUE(server_rx->Start("hmd_dir00001", 42223U, [&](const DiscoveredPeer& peer, bool added) {
+    if (added) {
+      std::lock_guard<std::mutex> lock(mu);
+      received = peer;
+      got_peer = true;
+      cv.notify_all();
+    }
+  }));
+  const uint16_t rx_port = server_rx->BoundPort();
+  ASSERT_GT(rx_port, 0U);
+
+  BroadcastServerConfig cfg_tx{};
+  cfg_tx.bind_host = "127.0.0.1";
+  cfg_tx.port = 0U;
+  cfg_tx.enable_broadcast = true;
+  cfg_tx.target_host = "127.0.0.1";
+  cfg_tx.target_port = rx_port;
+  cfg_tx.tx_interval_ms = 50U;
+  auto server_tx = std::make_shared<BroadcastServer>(cfg_tx, tq);
+  ASSERT_TRUE(server_tx->Start("xre_dir00001", 43334U, nullptr));
+
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, 2s, [&]() { return got_peer; }));
+  }
+  EXPECT_EQ(received.remote_id, "xre_dir00001");
+  EXPECT_EQ(received.tcp_port, 43334U);
+
+  server_tx->Stop();
+  server_rx->Stop();
+  tq->Stop();
+}
+
 TEST(ManualServerTest, ParseManualDetectLineValidation) {
   const auto ok1 = ParseManualDetectLine("hmd_abcd1234 45678\n");
   ASSERT_TRUE(ok1.has_value());
@@ -383,19 +456,24 @@ TEST(MdnsBrowserTest, ExtractIdFilterAndGracefulLifecycle) {
   EXPECT_FALSE(ShouldAcceptMdnsPeer("hmd_12345678", "xre_87654321", "192.168.1.99", 0U));
   EXPECT_FALSE(ShouldAcceptMdnsPeer("", "xre_87654321", "192.168.1.99", 41234U));
 
+  EXPECT_TRUE(ShouldPublishMdnsService("xre_12345678", 41234U));
+  EXPECT_FALSE(ShouldPublishMdnsService("", 41234U));
+  EXPECT_FALSE(ShouldPublishMdnsService("xre_12345678", 0U));
+  EXPECT_EQ(FormatMdnsTxtIdRecord("xre_12345678"), "id=xre_12345678");
+
   AvahiMdnsBrowser browser;
   int added_count = 0;
   int removed_count = 0;
-  ASSERT_TRUE(browser.Start("xre_local001", 40000U,
-                            [&](const DiscoveredPeer& peer, bool added) {
-                              EXPECT_EQ(peer.method, "mdns");
-                              EXPECT_EQ(peer.remote_id, "hmd_mdns0001");
-                              if (added) {
-                                ++added_count;
-                              } else {
-                                ++removed_count;
-                              }
-                            }));
+  // Pass port=0 so this pure deterministic filter test does not publish on _picoxrss2._tcp.
+  ASSERT_TRUE(browser.Start("xre_local001", 0U, [&](const DiscoveredPeer& peer, bool added) {
+    EXPECT_EQ(peer.method, "mdns");
+    EXPECT_EQ(peer.remote_id, "hmd_mdns0001");
+    if (added) {
+      ++added_count;
+    } else {
+      ++removed_count;
+    }
+  }));
 
   // IPv6 and self records are dropped; valid IPv4 record is accepted.
   browser.HandleResolvedPeer("hmd_mdns0001._picoxrss2._tcp.local.", "fe80::2", 42000U, 100);
@@ -412,6 +490,64 @@ TEST(MdnsBrowserTest, ExtractIdFilterAndGracefulLifecycle) {
   EXPECT_TRUE(browser.SnapshotPeers().empty());
 
   browser.Stop();
+  EXPECT_FALSE(browser.IsAvahiPublished());
+}
+
+TEST(MdnsBrowserTest, AvahiEntryGroupPublishAndCrossPeerBrowseRoundTrip) {
+  // Use an isolated DNS-SD service type and unique random IDs so concurrent tests never collide
+  // or interfere with real PICO headsets on the LAN.
+  const std::string pub_id = GenerateServiceId(common::StreamingServiceType::kMrExternal);
+  const std::string sub_id = GenerateServiceId(common::StreamingServiceType::kMr);
+  const std::string test_type = "_openpicotest._tcp";
+  constexpr uint16_t kTestPort = 44567U;
+
+  AvahiMdnsBrowser publisher(test_type);
+  ASSERT_TRUE(publisher.Start(pub_id, kTestPort, nullptr));
+
+  // Wait briefly for D-Bus connection (or graceful no-op in headless containers without Avahi).
+  const auto connect_deadline = std::chrono::steady_clock::now() + 1500ms;
+  while (std::chrono::steady_clock::now() < connect_deadline) {
+    if (publisher.IsAvahiConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(20ms);
+  }
+
+  if (publisher.IsAvahiConnected()) {
+    EXPECT_TRUE(publisher.IsAvahiPublished());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    DiscoveredPeer discovered{};
+    bool found = false;
+
+    AvahiMdnsBrowser observer(test_type);
+    ASSERT_TRUE(observer.Start(sub_id, 0U, [&](const DiscoveredPeer& peer, bool added) {
+      if (added && peer.remote_id == pub_id) {
+        std::lock_guard<std::mutex> lock(mu);
+        discovered = peer;
+        found = true;
+        cv.notify_all();
+      }
+    }));
+
+    DiscoveredPeer snapshot{};
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, 3s, [&]() { return found; }));
+      snapshot = discovered;
+    }
+    observer.Stop();
+
+    EXPECT_EQ(snapshot.method, "mdns");
+    EXPECT_EQ(snapshot.remote_id, pub_id);
+    EXPECT_EQ(snapshot.tcp_port, kTestPort);
+    EXPECT_TRUE(IsValidIpv4Address(snapshot.ipv4));
+  }
+
+  publisher.Stop();
+  EXPECT_FALSE(publisher.IsAvahiConnected());
+  EXPECT_FALSE(publisher.IsAvahiPublished());
 }
 
 TEST(ServiceDetectorTest, TieBreakerAllowlistAndOutboundTcp3Reconnect) {

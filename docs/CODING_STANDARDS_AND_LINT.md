@@ -109,6 +109,7 @@
 - [ ] Bounds checking and endianness conversion verified on all wire/IPC/SHM parsing paths.
 - [ ] Resource cleanup verified on error and disconnect paths (sockets, USB handles, PipeWire nodes, GPU surfaces, virtual displays).
 - [ ] Any newly discovered platform quirk or protocol edge case logged in [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md).
+- [ ] Passes all **5 Permanent Structural Quality Gates** (§10: Zero Silent Stubs, Binary-Oracle/Real-Decoder Verification, Single-Source `libs/common` Contracts, Mandatory Pipeline Observability, Real Cross-Process + OS-Reality Testing).
 
 ---
 
@@ -140,3 +141,22 @@ OpenPICOConnect is licensed under **`Apache-2.0`** (permissive, zero copyleft co
    - **Video Software Fallback Rule:** Prefer hardware NVENC (`nv-codec-headers` MIT + `dlopen`), VA-API (`MIT`), and Vulkan Video (`Apache-2.0`). For headless CI software encode, use permissive **`OpenH264` (`BSD-2-Clause`)** or **`SVT-AV1` (`BSD-3-Clause-Clear`)** rather than static GPL `libx264`/`libx265`.
 3. **Frontend / npm Hygiene:** Enforce 0 GPL/AGPL/LGPL packages in `ui/package.json` (allowlist includes MIT `react`, `@douyinfe/semi-ui`, `lottie-web`, `react-i18next`); keep `typescript`, `vite`, and linters strictly in `devDependencies` (avoiding upstream's ~69 MB production bloat).
 4. **Automated Gate:** `scripts/lint.sh` and CI verify license headers/SPDX identifiers and reject unapproved copyleft dependencies.
+
+---
+
+## 10. Permanent Structural Quality Gates (RSI-1 Mandate)
+
+Derived from the `v0.1.0 -> v0.1.1` real physical PICO headset postmortem ([RSI_LOG.md](RSI_LOG.md)), the following **5 non-negotiable engineering gates** govern every PR, refactor, and future upstream DMG upgrade (`v20.7.x+`):
+
+1. **QG-1 — Zero Silent Production Stubs:**
+   - Production backends and protocol handlers MUST NEVER silently `return;`, `return false;`, or emit fake black/gray video frames for unimplemented paths.
+   - Unsupported code paths MUST explicitly return a typed error (`kNotSupported` / `kInvalidParam`) AND emit a `WARN`/`ERROR` log. Delete dead scaffold `stub.cc` files once a module is implemented.
+2. **QG-2 — Strict Binary-Oracle & Real-Decoder Verification:**
+   - Never rely solely on self-authored mocks that share the implementation's assumptions. Every wire sequence, enum/unit rule, and hand-written external C ABI struct (`NVENC`, `VA-API`, `libusb`, `PipeWire`, `Portal` D-Bus) MUST cite verified binary addresses or upstream headers AND enforce strict protocol ordering in `MockPICOHeadset`.
+   - Hardware video encoders MUST test **mid-stream forced IDRs (`frame >= 2`, `0xBD 0x01`)** AND verify actual encoded bitstreams through an independent real decoder (**`ffmpeg`**) confirming non-black RGB pixel fidelity.
+3. **QG-3 — Single-Source Shared Contracts in `libs/common`:**
+   - Cross-process wire contracts — unit normalizers (`Hz` vs `mHz`, `micVolume 0..100`, `sharpenRate <= 0.95`), hardware-safe desktop resolution clamping, 64-bit `display_id` helpers, `DesktopFrameIpc` POD headers, and canonical JSON/proto constants — MUST live in a **single shared header** under `libs/common/include/openpico/common/`. Duplicate clamping or wire-conversion helpers across `daemons/` and `apps/` are forbidden.
+4. **QG-4 — Mandatory Pipeline Observability:**
+   - Every streaming lifecycle milestone (`Start/Change/StopDisplayStreaming`, active encoder backend/device/codec/render-vs-aligned dims/fps, loud `WARN` on `SoftwareFallbackEncoder` fallback, first N `DesktopFrameIpc` frames & `Video TX` packets, rate-limited drop/error counters, and real encode latency ms) MUST be logged at `INFO`/`WARN` (never buried at `DEBUG`) and exposed to UI stats / CLI diagnostics.
+5. **QG-5 — Real Cross-Process & OS-Reality Testing:**
+   - Beyond in-process unit tests, the CI gate MUST exercise real multi-process boundaries (`openpico-server` <-> `openpico-connect` / `openpico-cli` over real `/tmp/pico_connect_pipe` + `frames.sock` `memfd`/`SCM_RIGHTS`) and verify real Linux host realities (active TUN/VPN directed subnet broadcasts, Wayland `ScreenCast` portal tokens, PipeWire arbitrary quanta, `openpico-cli doctor` live encode-decode & route checks) via a single-command `scripts/ci.sh`.

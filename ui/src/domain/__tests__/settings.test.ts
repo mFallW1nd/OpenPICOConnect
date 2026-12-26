@@ -10,15 +10,19 @@ import {
   decodeDisplayIdBase64,
   doesSteamVrConfigDiffer,
   evaluateBitrateGuard,
+  extractDesktopTelemetrySummary,
   formatBitrateKbps,
   getAudioOutputOptions,
   getMaxBitrateMbps,
   hsvToRgbNormalized,
+  isDesktopStreamingContentType,
   isSettingsDirty,
+  matchVideoStreamStatForDisplay,
   normalizeControllerSensitivityForWire,
   normalizeDeviceName,
   normalizeGammaForWire,
   normalizeSharpenRateForWire,
+  parseProtoInt64,
   prependVstHistoryColor,
   RESOLUTION_PRESETS,
   rgbNormalizedToHsv,
@@ -200,15 +204,80 @@ describe('WP-9 & WP-8 Settings Schema, Presets & Wire Serializers', () => {
     expect(enUS.connect.guideWifiTitle).toBe('Wireless Connection');
   });
 
-  it('normalizes device names, formats bitrates, and decodes base64 display IDs', () => {
+  it('normalizes device names, formats bitrates, parses proto3 int64 strings, and matches raw/base64 display IDs', () => {
     expect(normalizeDeviceName('swan')).toBe('PICO Space Pro');
     expect(normalizeDeviceName('SPARROW')).toBe('PICO 4 Ultra');
     expect(normalizeDeviceName('Pico 4 Pro')).toBe('PICO 4 Pro');
 
     expect(formatBitrateKbps(512)).toBe('512 Kbps');
-    expect(formatBitrateKbps(61440)).toBe('60 Mbps');
+    expect(formatBitrateKbps('61440')).toBe('60 Mbps');
     expect(formatBitrateKbps(undefined)).toBe('N/A');
 
+    expect(parseProtoInt64('51200')).toBe(51200);
+    expect(parseProtoInt64(90)).toBe(90);
+    expect(parseProtoInt64('')).toBeNull();
+    expect(parseProtoInt64(undefined)).toBeNull();
+
+    expect(isDesktopStreamingContentType('kStreamingContentDesktop')).toBe(true);
+    expect(isDesktopStreamingContentType(1)).toBe(true);
+    expect(isDesktopStreamingContentType('kStreamingContentSteamVRApp')).toBe(false);
+
+    // Base64 ASCII, raw decimal ID, and 8-byte little-endian uint64 base64
     expect(decodeDisplayIdBase64(btoa('DP-1\0\0'))).toBe('DP-1');
+    expect(decodeDisplayIdBase64('1001')).toBe('1001');
+    const le8 = new Uint8Array(8);
+    new DataView(le8.buffer).setBigUint64(0, 4294967297n, true);
+    const b64Le8 = btoa(String.fromCharCode(...le8));
+    expect(decodeDisplayIdBase64(b64Le8)).toBe('4294967297');
+
+    const streamStats = [
+      {
+        description: btoa('DP-1\0'),
+        width: '3840',
+        height: '2160',
+        frame_rate: '90',
+        bitrate_kbps: '61440',
+      },
+      {
+        description: '1001',
+        width: '2560',
+        height: '1440',
+        frame_rate: '90',
+        bitrate_kbps: '40960',
+      },
+      {
+        description: b64Le8,
+        width: '1920',
+        height: '1080',
+        frame_rate: '60',
+        bitrate_kbps: '20480',
+      },
+    ];
+    expect(matchVideoStreamStatForDisplay(streamStats, 'DP-1')?.width).toBe('3840');
+    expect(matchVideoStreamStatForDisplay(streamStats, 1001)?.width).toBe('2560');
+    expect(matchVideoStreamStatForDisplay(streamStats, '4294967297')?.width).toBe('1920');
+
+    const summary = extractDesktopTelemetrySummary({
+      bitrate_kbps: '51200',
+      frame_rate: '90',
+      total_delay: '15',
+      game_render_time_cost: '0',
+      encode_time_cost: '4',
+      decode_time_cost: '5',
+      transport_delay: '6',
+      content_type: 'kStreamingContentDesktop',
+      gpu_device_type: 'NVIDIA GeForce RTX 3060',
+      video_stream_stats: streamStats,
+    });
+    expect(summary).toEqual({
+      bitrateKbps: 51200,
+      bitrateLimitKbps: 122880,
+      frameRate: 90,
+      encodeTimeMs: 4,
+      transportDelayMs: 6,
+      decodeTimeMs: 5,
+      totalDelayMs: 15,
+      gameRenderTimeMs: 0,
+    });
   });
 });

@@ -173,14 +173,25 @@ bool TransportSessionUdp2::SendTo(const NetworkEndpoint& dest,
     return false;
   }
 
-  NetworkEndpoint resolved = dest.IsValid() ? dest : RemoteEndpoint();
+  NetworkEndpoint resolved = dest;
+  if (resolved.port == 0) {
+    const NetworkEndpoint fallback = RemoteEndpoint();
+    resolved.port = fallback.port;
+    if (resolved.host.empty()) {
+      resolved.host = fallback.host;
+    }
+  } else if (resolved.host.empty() && !config_.broadcast_flag) {
+    resolved.host = RemoteEndpoint().host;
+  }
   if (resolved.port == 0) {
     return false;
   }
 
   boost::system::error_code ec;
   boost::asio::ip::address_v4 target_ip;
-  if (config_.broadcast_flag) {
+  if (config_.broadcast_flag &&
+      (resolved.host.empty() || resolved.host == "0.0.0.0" ||
+       resolved.host == "255.255.255.255" || resolved.host == "broadcast")) {
     target_ip = boost::asio::ip::address_v4::broadcast();
   } else {
     if (resolved.host.empty()) {

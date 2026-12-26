@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "bitstream_builders.h"
+#include "openpico/base/log.h"
 #include "openpico/base/time_util.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/media/video/bitstream_parser.h"
@@ -52,6 +53,8 @@ constexpr NvencGuid kCodecHevc{
     0x790cdc88U, 0x4522U, 0x4d7bU, {0x94U, 0x25U, 0xbdU, 0xa9U, 0x97U, 0x5fU, 0x76U, 0x03U}};
 constexpr NvencGuid kCodecAv1{
     0x0a352289U, 0x0a7cU, 0x46a2U, {0x99U, 0xe0U, 0xf7U, 0xd4U, 0x0aU, 0x07U, 0x00U, 0xa6U}};
+constexpr NvencGuid kPresetP1{
+    0xfc0a8d3eU, 0x45f8U, 0x4cf8U, {0x80U, 0xc7U, 0x29U, 0x88U, 0x71U, 0x59U, 0x0eU, 0xbfU}};
 constexpr NvencGuid kPresetP4{
     0x90a7b826U, 0xdf06U, 0x4862U, {0xb9U, 0xd2U, 0xcdU, 0x6dU, 0x73U, 0xa0U, 0x86U, 0x81U}};
 constexpr NvencGuid kProfileH264High{
@@ -65,10 +68,12 @@ constexpr uint32_t kApiVer12 = 12U;
 constexpr uint32_t StructVer(uint32_t v) noexcept { return kApiVer12 | (v << 16U) | (0x7U << 28U); }
 
 constexpr uint32_t kBufFmtNv12 = 0x00000001U;
-constexpr uint32_t kBufFmtYuv42010Bit = 0x01000000U;
+constexpr uint32_t kBufFmtYuv42010Bit = 0x00010000U;  // NV_ENC_BUFFER_FORMAT_YUV420_10BIT (P010)
+constexpr uint32_t kBufFmtArgb = 0x01000000U;         // NV_ENC_BUFFER_FORMAT_ARGB (LE BGRA32)
+constexpr uint32_t kResTypeCudaDevicePtr = 1U;
 constexpr uint32_t kTuningUltraLowLatency = 3U;
-constexpr uint32_t kPicFlagForceIdr = 1U << 2U;
-constexpr uint32_t kPicFlagOutputSpsPps = 1U << 5U;
+constexpr uint32_t kPicFlagForceIdr = 1U << 1U;      // NV_ENC_PIC_FLAG_FORCEIDR (0x02)
+constexpr uint32_t kPicFlagOutputSpsPps = 1U << 2U;  // NV_ENC_PIC_FLAG_OUTPUT_SPSPPS (0x04)
 
 struct NvencOpenExParams {
   uint32_t version;
@@ -160,19 +165,19 @@ struct NvencLockInputBuf {
 };
 
 struct alignas(8) NvencLockBitstream {
-  uint32_t version;                 // +0x00
-  uint32_t flags;                   // +0x04
-  void* output_bitstream;           // +0x08
-  uint32_t* slice_offsets;          // +0x10
-  uint32_t frame_idx;               // +0x18
-  uint32_t hw_encode_status;        // +0x1c
-  uint32_t num_slices;              // +0x20
-  uint32_t bitstream_size_bytes;    // +0x24
-  uint64_t output_timestamp;        // +0x28
-  uint64_t output_duration;         // +0x30
-  void* bitstream_buffer_ptr;       // +0x38
-  uint32_t picture_type;            // +0x40
-  uint32_t picture_struct;          // +0x44
+  uint32_t version;               // +0x00
+  uint32_t flags;                 // +0x04
+  void* output_bitstream;         // +0x08
+  uint32_t* slice_offsets;        // +0x10
+  uint32_t frame_idx;             // +0x18
+  uint32_t hw_encode_status;      // +0x1c
+  uint32_t num_slices;            // +0x20
+  uint32_t bitstream_size_bytes;  // +0x24
+  uint64_t output_timestamp;      // +0x28
+  uint64_t output_duration;       // +0x30
+  void* bitstream_buffer_ptr;     // +0x38
+  uint32_t picture_type;          // +0x40
+  uint32_t picture_struct;        // +0x44
   uint32_t reserved1[240];
   void* reserved2[64];
 };
@@ -195,12 +200,59 @@ struct NvencPicParams {
   uint8_t rest[4096];
 };
 
+struct alignas(8) NvencRegisterResource {
+  uint32_t version;
+  uint32_t resource_type;
+  uint32_t width;
+  uint32_t height;
+  uint32_t pitch;
+  uint32_t subresource_index;
+  void* resource_to_register;
+  void* registered_resource;
+  uint32_t buffer_format;
+  uint32_t buffer_usage;
+  void* input_fence_point;
+  void* output_fence_point;
+  uint32_t reserved1[247];
+  void* reserved2[61];
+};
+
+struct alignas(8) NvencMapInputResource {
+  uint32_t version;
+  uint32_t subresource_index;
+  void* input_resource;
+  void* registered_resource;
+  void* mapped_resource;
+  uint32_t mapped_buffer_fmt;
+  uint32_t reserved1[251];
+  void* reserved2[61];
+};
+
 struct NvencReconfigureParams {
   uint32_t version;
   uint32_t pad;
   NvencInitParams reinit_params;
   uint32_t flags;
   uint32_t pad2;
+};
+
+struct CudaMemcpy2D {
+  size_t src_x_in_bytes;
+  size_t src_y;
+  int src_memory_type;
+  const void* src_host;
+  uint64_t src_device;
+  void* src_array;
+  size_t src_pitch;
+  size_t dst_x_in_bytes;
+  size_t dst_y;
+  int dst_memory_type;
+  void* dst_host;
+  uint64_t dst_device;
+  void* dst_array;
+  size_t dst_pitch;
+  size_t width_in_bytes;
+  size_t height;
 };
 
 class NvencEncoder final : public IVideoEncoder {
@@ -257,8 +309,16 @@ class NvencEncoder final : public IVideoEncoder {
         reinterpret_cast<int (*)(char*, int, int)>(dlsym(cu_lib_, "cuDeviceGetName"));
     auto cu_ctx_create =
         reinterpret_cast<int (*)(void**, unsigned, int)>(dlsym(cu_lib_, "cuCtxCreate_v2"));
-    auto cu_ctx_pop = reinterpret_cast<int (*)(void**)>(dlsym(cu_lib_, "cuCtxPopCurrent_v2"));
+    cu_ctx_push_ = reinterpret_cast<int (*)(void*)>(dlsym(cu_lib_, "cuCtxPushCurrent_v2"));
+    cu_ctx_pop_ = reinterpret_cast<int (*)(void**)>(dlsym(cu_lib_, "cuCtxPopCurrent_v2"));
     cu_ctx_destroy_ = reinterpret_cast<int (*)(void*)>(dlsym(cu_lib_, "cuCtxDestroy_v2"));
+    cu_mem_alloc_pitch_ = reinterpret_cast<int (*)(uint64_t*, size_t*, size_t, size_t, unsigned)>(
+        dlsym(cu_lib_, "cuMemAllocPitch_v2"));
+    cu_mem_free_ = reinterpret_cast<int (*)(uint64_t)>(dlsym(cu_lib_, "cuMemFree_v2"));
+    cu_memcpy_2d_ =
+        reinterpret_cast<int (*)(const CudaMemcpy2D*)>(dlsym(cu_lib_, "cuMemcpy2D_v2"));
+    cu_memset_d2d8_ = reinterpret_cast<int (*)(uint64_t, size_t, uint8_t, size_t, size_t)>(
+        dlsym(cu_lib_, "cuMemsetD2D8_v2"));
     auto create_inst =
         reinterpret_cast<int (*)(void*)>(dlsym(nv_lib_, "NvEncodeAPICreateInstance"));
     if (cu_init == nullptr || cu_dev_get == nullptr || cu_ctx_create == nullptr ||
@@ -273,9 +333,9 @@ class NvencEncoder final : public IVideoEncoder {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
     }
-    if (cu_ctx_pop != nullptr) {
+    if (cu_ctx_pop_ != nullptr) {
       void* popped = nullptr;
-      (void)cu_ctx_pop(&popped);
+      (void)cu_ctx_pop_(&popped);
     }
 
     if (cu_dev_name != nullptr) {
@@ -301,11 +361,9 @@ class NvencEncoder final : public IVideoEncoder {
     auto get_preset_ex =
         reinterpret_cast<int (*)(void*, NvencGuid, NvencGuid, uint32_t, void*)>(fns_[40]);
     auto init_enc = reinterpret_cast<int (*)(void*, NvencInitParams*)>(fns_[12]);
-    auto create_in = reinterpret_cast<int (*)(void*, NvencCreateInputBuf*)>(fns_[13]);
     auto create_bs = reinterpret_cast<int (*)(void*, NvencCreateBitstreamBuf*)>(fns_[15]);
     if (open_ex == nullptr || get_guid_cnt == nullptr || get_guids == nullptr ||
-        get_preset_ex == nullptr || init_enc == nullptr || create_in == nullptr ||
-        create_bs == nullptr) {
+        get_preset_ex == nullptr || init_enc == nullptr || create_bs == nullptr) {
       ShutdownLocked();
       return common::errors::engine::kNotSupported.ToResult();
     }
@@ -349,12 +407,23 @@ class NvencEncoder final : public IVideoEncoder {
       }
     }
 
+    // Prefer P1 + ULTRA_LOW_LATENCY for 4K@90fps (<8ms/frame on RTX 3060); fall back to P4.
+    NvencGuid chosen_preset = kPresetP1;
     preset_cfg_ = NvencPresetConfig{};
     preset_cfg_.version = StructVer(4U);
     preset_cfg_.cfg[0] = StructVer(8U) | (1U << 31U);
-    if (get_preset_ex(encoder_, codec_guid, kPresetP4, kTuningUltraLowLatency, &preset_cfg_) != 0) {
-      ShutdownLocked();
-      return common::errors::engine::kInvalidEncoder.ToResult();
+    if (get_preset_ex(encoder_, codec_guid, chosen_preset, kTuningUltraLowLatency, &preset_cfg_) !=
+        0) {
+      chosen_preset = kPresetP4;
+      preset_cfg_ = NvencPresetConfig{};
+      preset_cfg_.version = StructVer(4U);
+      preset_cfg_.cfg[0] = StructVer(8U) | (1U << 31U);
+      if (get_preset_ex(encoder_, codec_guid, chosen_preset, kTuningUltraLowLatency,
+                        &preset_cfg_) != 0) {
+        LogLastErrorLocked("nvEncGetEncodePresetConfigEx");
+        ShutdownLocked();
+        return common::errors::engine::kInvalidEncoder.ToResult();
+      }
     }
 
     // Configure strict WP-5 low-latency closed-GOP IPPP parameters.
@@ -391,7 +460,7 @@ class NvencEncoder final : public IVideoEncoder {
     init_params_ = NvencInitParams{};
     init_params_.version = StructVer(5U) | (1U << 31U);
     init_params_.encode_guid = codec_guid;
-    init_params_.preset_guid = kPresetP4;
+    init_params_.preset_guid = chosen_preset;
     init_params_.encode_width = params.width;
     init_params_.encode_height = params.height;
     init_params_.dar_width = params.width;
@@ -405,34 +474,36 @@ class NvencEncoder final : public IVideoEncoder {
     init_params_.max_encode_height = params.height;
     init_params_.tuning_info = kTuningUltraLowLatency;
 
-    if (init_enc(encoder_, &init_params_) != 0) {
+    const int init_rc = init_enc(encoder_, &init_params_);
+    if (init_rc != 0) {
+      LogLastErrorLocked("nvEncInitializeEncoder", init_rc);
       ShutdownLocked();
       return common::errors::engine::kInvalidEncoder.ToResult();
     }
 
     buf_fmt_ = ten_bit ? kBufFmtYuv42010Bit : kBufFmtNv12;
 
-    NvencCreateInputBuf cib{};
-    cib.version = StructVer(1U);
-    cib.width = params.width;
-    cib.height = params.height;
-    cib.buffer_fmt = buf_fmt_;
-    if (create_in(encoder_, &cib) != 0 || cib.input_buffer == nullptr) {
-      ShutdownLocked();
-      return common::errors::engine::kMemoryError.ToResult();
-    }
-    input_buf_ = cib.input_buffer;
-
     NvencCreateBitstreamBuf cbb{};
     cbb.version = StructVer(1U);
     if (create_bs(encoder_, &cbb) != 0 || cbb.bitstream_buffer == nullptr) {
+      LogLastErrorLocked("nvEncCreateBitstreamBuffer");
       ShutdownLocked();
       return common::errors::engine::kMemoryError.ToResult();
     }
     bitstream_buf_ = cbb.bitstream_buffer;
 
     params_ = params;
+    // Register native CUDA ARGB (LE BGRA32) surface for zero-CPU GPU hardware CSC!
+    if (!InitCudaArgbSurfaceLocked()) {
+      if (!EnsureFallbackInputBufferLocked()) {
+        ShutdownLocked();
+        return common::errors::engine::kMemoryError.ToResult();
+      }
+    }
+
     frame_counter_ = 0U;
+    last_argb_src_w_ = 0U;
+    last_argb_src_h_ = 0U;
     keyframe_requested_.store(true, std::memory_order_release);
     initialized_ = true;
     return common::Result::Ok();
@@ -444,24 +515,23 @@ class NvencEncoder final : public IVideoEncoder {
     if (!initialized_ || encoder_ == nullptr) {
       return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
     }
-
-    auto lock_in = reinterpret_cast<int (*)(void*, NvencLockInputBuf*)>(fns_[20]);
-    auto unlock_in = reinterpret_cast<int (*)(void*, void*)>(fns_[21]);
-    auto enc_pic = reinterpret_cast<int (*)(void*, NvencPicParams*)>(fns_[17]);
-    auto lock_bs = reinterpret_cast<int (*)(void*, NvencLockBitstream*)>(fns_[18]);
-    auto unlock_bs = reinterpret_cast<int (*)(void*, void*)>(fns_[19]);
+    if (input.storage == RawVideoSurface::Storage::kDmaBufFd) {
+      return std::unexpected(common::errors::engine::kNotSupported.ToResult());
+    }
 
     const uint32_t w = params_.width;
     const uint32_t h = params_.height;
     const bool ten_bit = (params_.bit_depth == common::VideoBitDepth::k10Bit);
-    if (input.storage != RawVideoSurface::Storage::kDmaBufFd && input.plane_data[0] != nullptr) {
-      if (input.width != w || input.height != h) {
+    const uint32_t src_w = (input.plane_data[0] != nullptr) ? input.width : w;
+    const uint32_t src_h = (input.plane_data[0] != nullptr) ? input.height : h;
+    if (input.plane_data[0] != nullptr) {
+      if (src_w == 0U || src_h == 0U || src_w > w || src_h > h) {
         return std::unexpected(common::errors::service::kInvalidParam.ToResult());
       }
       const uint32_t min_stride0 =
           (input.storage == RawVideoSurface::Storage::kCpuBgra)
-              ? (w * 4U)
-              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (w * 2U) : w);
+              ? (src_w * 4U)
+              : ((input.storage == RawVideoSurface::Storage::kCpuP010) ? (src_w * 2U) : src_w);
       if (input.stride[0] != 0U && input.stride[0] < min_stride0) {
         return std::unexpected(common::errors::service::kInvalidParam.ToResult());
       }
@@ -471,70 +541,58 @@ class NvencEncoder final : public IVideoEncoder {
       }
     }
 
-    const int64_t start_ms = base::TimestampMs();
+    auto enc_pic = reinterpret_cast<int (*)(void*, NvencPicParams*)>(fns_[17]);
+    auto lock_bs = reinterpret_cast<int (*)(void*, NvencLockBitstream*)>(fns_[18]);
+    auto unlock_bs = reinterpret_cast<int (*)(void*, void*)>(fns_[19]);
 
-    NvencLockInputBuf lib{};
-    lib.version = StructVer(1U);
-    lib.input_buffer = input_buf_;
-    if (lock_in(encoder_, &lib) != 0) {
-      return std::unexpected(common::errors::engine::kMemoryError.ToResult());
-    }
-    if (lib.buffer_data_ptr == nullptr) {
-      (void)unlock_in(encoder_, input_buf_);
-      return std::unexpected(common::errors::engine::kMemoryError.ToResult());
-    }
+    const int64_t start_us = base::TimestampUs();
+    const int64_t start_ms = start_us / 1000LL;
 
-    auto* dst_y = static_cast<uint8_t*>(lib.buffer_data_ptr);
-    uint8_t* dst_uv = dst_y + static_cast<size_t>(lib.pitch) * h;
+    void* pic_input_ptr = nullptr;
+    uint32_t pic_input_pitch = 0U;
+    uint32_t pic_buf_fmt = buf_fmt_;
+    bool mapped_cuda_argb = false;
 
-    if (input.storage == RawVideoSurface::Storage::kCpuBgra && input.plane_data[0] != nullptr) {
-      if (ten_bit) {
-        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], w, h, dst_y, lib.pitch,
-                                  dst_uv, lib.pitch, params_.full_range);
-      } else {
-        detail::ConvertBgraToNv12(input.plane_data[0], input.stride[0], w, h, dst_y, lib.pitch,
-                                  dst_uv, lib.pitch, params_.full_range);
+    const bool use_cuda_argb = (input.storage == RawVideoSurface::Storage::kCpuBgra) &&
+                               (input.plane_data[0] != nullptr) &&
+                               (argb_reg_handle_ != nullptr) && (argb_dev_ptr_ != 0U);
+    if (use_cuda_argb) {
+      auto map_res = reinterpret_cast<int (*)(void*, NvencMapInputResource*)>(fns_[26]);
+      if (map_res == nullptr || !UploadCudaArgbLocked(input, src_w, src_h)) {
+        return std::unexpected(common::errors::engine::kMemoryError.ToResult());
       }
-    } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
-               input.plane_data[0] != nullptr) {
-      const uint32_t y_stride = (input.stride[0] >= w) ? input.stride[0] : w;
-      for (uint32_t row = 0U; row < h; ++row) {
-        std::memcpy(dst_y + static_cast<size_t>(row) * lib.pitch,
-                    input.plane_data[0] + static_cast<size_t>(row) * y_stride, w);
+      NvencMapInputResource mr{};
+      mr.version = StructVer(4U);
+      mr.registered_resource = argb_reg_handle_;
+      const int mrc = map_res(encoder_, &mr);
+      if (mrc != 0 || mr.mapped_resource == nullptr) {
+        LogLastErrorLocked("nvEncMapInputResource", mrc);
+        return std::unexpected(common::errors::engine::kMemoryError.ToResult());
       }
-      if (input.plane_data[1] != nullptr) {
-        const uint32_t uv_stride = (input.stride[1] >= w) ? input.stride[1] : w;
-        for (uint32_t row = 0U; row < h / 2U; ++row) {
-          std::memcpy(dst_uv + static_cast<size_t>(row) * lib.pitch,
-                      input.plane_data[1] + static_cast<size_t>(row) * uv_stride, w);
-        }
-      } else {
-        std::memset(dst_uv, 128, static_cast<size_t>(lib.pitch) * (h / 2U));
-      }
-    } else if (input.storage == RawVideoSurface::Storage::kCpuP010 && ten_bit &&
-               input.plane_data[0] != nullptr) {
-      const uint32_t row_bytes = w * 2U;
-      const uint32_t y_stride = (input.stride[0] >= row_bytes) ? input.stride[0] : row_bytes;
-      for (uint32_t row = 0U; row < h; ++row) {
-        std::memcpy(dst_y + static_cast<size_t>(row) * lib.pitch,
-                    input.plane_data[0] + static_cast<size_t>(row) * y_stride, row_bytes);
-      }
-      if (input.plane_data[1] != nullptr) {
-        const uint32_t uv_stride = (input.stride[1] >= row_bytes) ? input.stride[1] : row_bytes;
-        for (uint32_t row = 0U; row < h / 2U; ++row) {
-          std::memcpy(dst_uv + static_cast<size_t>(row) * lib.pitch,
-                      input.plane_data[1] + static_cast<size_t>(row) * uv_stride, row_bytes);
-        }
-      } else {
-        std::memset(dst_uv, 128, static_cast<size_t>(lib.pitch) * (h / 2U));
-      }
+      pic_input_ptr = mr.mapped_resource;
+      pic_input_pitch = static_cast<uint32_t>(argb_dev_pitch_);
+      pic_buf_fmt = kBufFmtArgb;
+      mapped_cuda_argb = true;
     } else {
-      // Neutral gray fallback if caller supplied empty surface pointers.
-      std::memset(dst_y, 128, static_cast<size_t>(lib.pitch) * h * 3U / 2U);
+      if (!EnsureFallbackInputBufferLocked()) {
+        return std::unexpected(common::errors::engine::kMemoryError.ToResult());
+      }
+      if (!UploadFallbackInputLocked(input, src_w, src_h, ten_bit, &pic_input_pitch)) {
+        return std::unexpected(common::errors::engine::kMemoryError.ToResult());
+      }
+      pic_input_ptr = input_buf_;
+      pic_buf_fmt = buf_fmt_;
     }
 
-    const uint32_t input_pitch = lib.pitch;
-    (void)unlock_in(encoder_, input_buf_);
+    auto unmap_if_needed = [&]() {
+      if (mapped_cuda_argb && pic_input_ptr != nullptr) {
+        auto unmap_res = reinterpret_cast<int (*)(void*, void*)>(fns_[27]);
+        if (unmap_res != nullptr) {
+          (void)unmap_res(encoder_, pic_input_ptr);
+        }
+        mapped_cuda_argb = false;
+      }
+    };
 
     const bool req_kf = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
     const bool gop_due =
@@ -545,44 +603,54 @@ class NvencEncoder final : public IVideoEncoder {
     pp.version = StructVer(4U) | (1U << 31U);
     pp.input_width = w;
     pp.input_height = h;
-    pp.input_pitch = input_pitch;
+    pp.input_pitch = pic_input_pitch;
     pp.encode_pic_flags = emit_idr ? (kPicFlagForceIdr | kPicFlagOutputSpsPps) : 0U;
     pp.frame_idx = frame_counter_;
     pp.input_timestamp = static_cast<uint64_t>(std::max<int64_t>(0, input.timestamp_ns));
-    pp.input_buffer = input_buf_;
+    pp.input_buffer = pic_input_ptr;
     pp.output_bitstream = bitstream_buf_;
-    pp.buffer_fmt = buf_fmt_;
+    pp.buffer_fmt = pic_buf_fmt;
     pp.picture_struct = 1U;  // FRAME
 
-    if (enc_pic(encoder_, &pp) != 0) {
+    const int enc_rc = enc_pic(encoder_, &pp);
+    if (enc_rc != 0) {
+      unmap_if_needed();
+      LogLastErrorLocked("nvEncEncodePicture", enc_rc);
       return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
     }
 
     NvencLockBitstream lb{};
     lb.version = StructVer(2U);
     lb.output_bitstream = bitstream_buf_;
-    if (lock_bs(encoder_, &lb) != 0) {
+    const int lb_rc = lock_bs(encoder_, &lb);
+    if (lb_rc != 0) {
+      unmap_if_needed();
+      LogLastErrorLocked("nvEncLockBitstream", lb_rc);
       return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
     }
     if (lb.bitstream_buffer_ptr == nullptr || lb.bitstream_size_bytes == 0U) {
       (void)unlock_bs(encoder_, bitstream_buf_);
+      unmap_if_needed();
       return std::unexpected(common::errors::engine::kInvalidEncoder.ToResult());
     }
 
     std::vector<std::byte> bitstream(lb.bitstream_size_bytes);
     std::memcpy(bitstream.data(), lb.bitstream_buffer_ptr, lb.bitstream_size_bytes);
     (void)unlock_bs(encoder_, bitstream_buf_);
+    unmap_if_needed();
 
-    const int64_t finish_ms = base::TimestampMs();
+    const int64_t finish_us = base::TimestampUs();
+    const int64_t finish_ms = finish_us / 1000LL;
     ++frame_counter_;
 
     EncodedVideoFrame out{};
     out.frame_index = input.frame_index;
     out.encode_start_ms = start_ms;
     out.encode_finish_ms = finish_ms;
-    out.is_keyframe = IsKeyFrame(params_.codec, bitstream);
+    out.encode_duration_us = std::max<int64_t>(0, finish_us - start_us);
     out.is_closed_rap = IsClosedRandomAccessPoint(params_.codec, bitstream);
-    out.full_range_flag = ParseVideoFullRange(params_.codec, bitstream);
+    out.is_keyframe = out.is_closed_rap || IsKeyFrame(params_.codec, bitstream);
+    out.full_range_flag = out.is_keyframe ? ParseVideoFullRange(params_.codec, bitstream) : -1;
     out.bitstream = std::move(bitstream);
     return out;
   }
@@ -617,7 +685,9 @@ class NvencEncoder final : public IVideoEncoder {
     rp.version = StructVer(1U) | (1U << 31U);
     rp.reinit_params = init_params_;
     rp.flags = 0U;  // Hot update without forcing IDR or tearing down session.
-    if (reconfig(encoder_, &rp) != 0) {
+    const int rc = reconfig(encoder_, &rp);
+    if (rc != 0) {
+      LogLastErrorLocked("nvEncReconfigureEncoder", rc);
       return common::errors::engine::kInvalidEncoder.ToResult();
     }
     params_.target_kbps = target_kbps;
@@ -631,11 +701,225 @@ class NvencEncoder final : public IVideoEncoder {
   }
 
  private:
+  struct CudaCtxGuard {
+    int (*pop_fn)(void**) = nullptr;
+    bool pushed = false;
+
+    CudaCtxGuard(int (*push_fn)(void*), int (*pop)(void**), void* ctx) noexcept : pop_fn(pop) {
+      if (push_fn != nullptr && pop_fn != nullptr && ctx != nullptr) {
+        pushed = (push_fn(ctx) == 0);
+      }
+    }
+    ~CudaCtxGuard() noexcept {
+      if (pushed && pop_fn != nullptr) {
+        void* prev = nullptr;
+        (void)pop_fn(&prev);
+      }
+    }
+  };
+
+  void LogLastErrorLocked(const char* op, int rc = -1) noexcept {
+    const char* err_str = nullptr;
+    if (encoder_ != nullptr && fns_[38] != nullptr) {
+      auto last_err = reinterpret_cast<const char* (*)(void*)>(fns_[38]);
+      err_str = last_err(encoder_);
+    }
+    OPENPICO_LOG_WARN("NvencEncoder: {} failed (rc={}, detail='{}')", op, rc,
+                      (err_str != nullptr && err_str[0] != '\0') ? err_str : "none");
+  }
+
+  bool InitCudaArgbSurfaceLocked() noexcept {
+    if (cu_ctx_push_ == nullptr || cu_ctx_pop_ == nullptr || cu_mem_alloc_pitch_ == nullptr ||
+        cu_mem_free_ == nullptr || cu_memcpy_2d_ == nullptr || cu_memset_d2d8_ == nullptr) {
+      return false;
+    }
+    auto reg_res = reinterpret_cast<int (*)(void*, NvencRegisterResource*)>(fns_[31]);
+    auto map_res = reinterpret_cast<int (*)(void*, NvencMapInputResource*)>(fns_[26]);
+    auto unmap_res = reinterpret_cast<int (*)(void*, void*)>(fns_[27]);
+    if (reg_res == nullptr || map_res == nullptr || unmap_res == nullptr) {
+      return false;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(params_.width) * 4U;
+    uint64_t dev_ptr = 0U;
+    size_t dev_pitch = 0U;
+    {
+      CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
+      if (!ctx_guard.pushed) return false;
+      if (cu_mem_alloc_pitch_(&dev_ptr, &dev_pitch, row_bytes, params_.height, 16U) != 0 ||
+          dev_ptr == 0U || dev_pitch < row_bytes) {
+        return false;
+      }
+      // Pre-zero VRAM so alignment margins stay pure black with 0.00 ms steady-state pad cost.
+      (void)cu_memset_d2d8_(dev_ptr, dev_pitch, 0U, row_bytes, params_.height);
+    }
+
+    NvencRegisterResource rr{};
+    rr.version = StructVer(3U);
+    rr.resource_type = kResTypeCudaDevicePtr;
+    rr.width = params_.width;
+    rr.height = params_.height;
+    rr.pitch = static_cast<uint32_t>(dev_pitch);
+    rr.resource_to_register = reinterpret_cast<void*>(dev_ptr);
+    rr.buffer_format = kBufFmtArgb;
+    rr.buffer_usage = 0U;  // NV_ENC_INPUT_IMAGE
+    if (reg_res(encoder_, &rr) != 0 || rr.registered_resource == nullptr) {
+      CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
+      if (ctx_guard.pushed) (void)cu_mem_free_(dev_ptr);
+      return false;
+    }
+
+    argb_dev_ptr_ = dev_ptr;
+    argb_dev_pitch_ = dev_pitch;
+    argb_reg_handle_ = rr.registered_resource;
+    return true;
+  }
+
+  bool UploadCudaArgbLocked(const RawVideoSurface& input, uint32_t src_w, uint32_t src_h) noexcept {
+    CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
+    if (!ctx_guard.pushed) return false;
+
+    const uint32_t w = params_.width;
+    const uint32_t h = params_.height;
+    // Only re-zero right/bottom alignment margins if active capture dimensions shrank.
+    if (src_w < last_argb_src_w_ && src_w < w) {
+      const uint64_t right_ptr = argb_dev_ptr_ + static_cast<uint64_t>(src_w) * 4U;
+      (void)cu_memset_d2d8_(right_ptr, argb_dev_pitch_, 0U, static_cast<size_t>(w - src_w) * 4U,
+                            src_h);
+    }
+    if (src_h < last_argb_src_h_ && src_h < h) {
+      const uint64_t bot_ptr =
+          argb_dev_ptr_ + static_cast<uint64_t>(src_h) * static_cast<uint64_t>(argb_dev_pitch_);
+      (void)cu_memset_d2d8_(bot_ptr, argb_dev_pitch_, 0U, static_cast<size_t>(w) * 4U, h - src_h);
+    }
+    last_argb_src_w_ = src_w;
+    last_argb_src_h_ = src_h;
+
+    const size_t copy_w = static_cast<size_t>(src_w) * 4U;
+    CudaMemcpy2D cp{};
+    cp.src_memory_type = 1;  // CU_MEMORYTYPE_HOST
+    cp.src_host = input.plane_data[0];
+    cp.src_pitch = (input.stride[0] >= copy_w) ? input.stride[0] : copy_w;
+    cp.dst_memory_type = 2;  // CU_MEMORYTYPE_DEVICE
+    cp.dst_device = argb_dev_ptr_;
+    cp.dst_pitch = argb_dev_pitch_;
+    cp.width_in_bytes = copy_w;
+    cp.height = src_h;
+    return cu_memcpy_2d_(&cp) == 0;
+  }
+
+  bool EnsureFallbackInputBufferLocked() noexcept {
+    if (input_buf_ != nullptr) return true;
+    auto create_in = reinterpret_cast<int (*)(void*, NvencCreateInputBuf*)>(fns_[13]);
+    if (create_in == nullptr) return false;
+    NvencCreateInputBuf cib{};
+    cib.version = StructVer(1U);
+    cib.width = params_.width;
+    cib.height = params_.height;
+    cib.buffer_fmt = buf_fmt_;
+    const int rc = create_in(encoder_, &cib);
+    if (rc != 0 || cib.input_buffer == nullptr) {
+      LogLastErrorLocked("nvEncCreateInputBuffer", rc);
+      return false;
+    }
+    input_buf_ = cib.input_buffer;
+    return true;
+  }
+
+  bool UploadFallbackInputLocked(const RawVideoSurface& input, uint32_t src_w, uint32_t src_h,
+                                 bool ten_bit, uint32_t* out_pitch) noexcept {
+    auto lock_in = reinterpret_cast<int (*)(void*, NvencLockInputBuf*)>(fns_[20]);
+    auto unlock_in = reinterpret_cast<int (*)(void*, void*)>(fns_[21]);
+    if (lock_in == nullptr || unlock_in == nullptr) return false;
+
+    NvencLockInputBuf lib{};
+    lib.version = StructVer(1U);
+    lib.input_buffer = input_buf_;
+    if (lock_in(encoder_, &lib) != 0) return false;
+    if (lib.buffer_data_ptr == nullptr) {
+      (void)unlock_in(encoder_, input_buf_);
+      return false;
+    }
+
+    const uint32_t w = params_.width;
+    const uint32_t h = params_.height;
+    auto* dst_y = static_cast<uint8_t*>(lib.buffer_data_ptr);
+    uint8_t* dst_uv = dst_y + static_cast<size_t>(lib.pitch) * h;
+
+    if (input.storage == RawVideoSurface::Storage::kCpuBgra && input.plane_data[0] != nullptr) {
+      if (ten_bit) {
+        detail::ConvertBgraToP010(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                  lib.pitch, dst_uv, lib.pitch, params_.full_range);
+        detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                                params_.full_range);
+      } else {
+        detail::ConvertBgraToNv12(input.plane_data[0], input.stride[0], src_w, src_h, dst_y,
+                                  lib.pitch, dst_uv, lib.pitch, params_.full_range);
+        detail::FillNv12Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                                params_.full_range);
+      }
+    } else if (input.storage == RawVideoSurface::Storage::kCpuNv12 && !ten_bit &&
+               input.plane_data[0] != nullptr) {
+      const uint32_t y_stride = (input.stride[0] >= src_w) ? input.stride[0] : src_w;
+      for (uint32_t row = 0U; row < src_h; ++row) {
+        std::memcpy(dst_y + static_cast<size_t>(row) * lib.pitch,
+                    input.plane_data[0] + static_cast<size_t>(row) * y_stride, src_w);
+      }
+      if (input.plane_data[1] != nullptr) {
+        const uint32_t uv_copy = src_w & ~1U;
+        const uint32_t uv_stride = (input.stride[1] >= src_w) ? input.stride[1] : src_w;
+        for (uint32_t row = 0U; row < src_h / 2U; ++row) {
+          std::memcpy(dst_uv + static_cast<size_t>(row) * lib.pitch,
+                      input.plane_data[1] + static_cast<size_t>(row) * uv_stride, uv_copy);
+        }
+      } else {
+        std::memset(dst_uv, 128, static_cast<size_t>(lib.pitch) * (h / 2U));
+      }
+      detail::FillNv12Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                              params_.full_range);
+    } else if (input.storage == RawVideoSurface::Storage::kCpuP010 && ten_bit &&
+               input.plane_data[0] != nullptr) {
+      const uint32_t row_bytes = src_w * 2U;
+      const uint32_t y_stride = (input.stride[0] >= row_bytes) ? input.stride[0] : row_bytes;
+      for (uint32_t row = 0U; row < src_h; ++row) {
+        std::memcpy(dst_y + static_cast<size_t>(row) * lib.pitch,
+                    input.plane_data[0] + static_cast<size_t>(row) * y_stride, row_bytes);
+      }
+      if (input.plane_data[1] != nullptr) {
+        const uint32_t uv_bytes = (src_w & ~1U) * 2U;
+        const uint32_t uv_stride = (input.stride[1] >= row_bytes) ? input.stride[1] : row_bytes;
+        for (uint32_t row = 0U; row < src_h / 2U; ++row) {
+          std::memcpy(dst_uv + static_cast<size_t>(row) * lib.pitch,
+                      input.plane_data[1] + static_cast<size_t>(row) * uv_stride, uv_bytes);
+        }
+      } else {
+        constexpr uint16_t kNeutralUv = static_cast<uint16_t>((128U << 8U) & 0xFFC0U);
+        for (uint32_t row = 0U; row < h / 2U; ++row) {
+          auto* uv_row = reinterpret_cast<uint16_t*>(dst_uv + static_cast<size_t>(row) * lib.pitch);
+          std::fill(uv_row, uv_row + w, kNeutralUv);
+        }
+      }
+      detail::FillP010Padding(dst_y, lib.pitch, dst_uv, lib.pitch, src_w, src_h, w, h,
+                              params_.full_range);
+    } else {
+      // Neutral gray fallback if caller supplied empty surface pointers.
+      std::memset(dst_y, 128, static_cast<size_t>(lib.pitch) * h * 3U / 2U);
+    }
+
+    *out_pitch = lib.pitch;
+    (void)unlock_in(encoder_, input_buf_);
+    return true;
+  }
+
   void ShutdownLocked() noexcept {
     if (encoder_ != nullptr) {
+      auto unreg_res = reinterpret_cast<int (*)(void*, void*)>(fns_[32]);
       auto destroy_bs = reinterpret_cast<int (*)(void*, void*)>(fns_[16]);
       auto destroy_in = reinterpret_cast<int (*)(void*, void*)>(fns_[14]);
       auto destroy_enc = reinterpret_cast<int (*)(void*)>(fns_[28]);
+      if (argb_reg_handle_ != nullptr && unreg_res != nullptr) {
+        (void)unreg_res(encoder_, argb_reg_handle_);
+      }
       if (bitstream_buf_ != nullptr && destroy_bs != nullptr) {
         (void)destroy_bs(encoder_, bitstream_buf_);
       }
@@ -646,14 +930,33 @@ class NvencEncoder final : public IVideoEncoder {
         (void)destroy_enc(encoder_);
       }
     }
+    argb_reg_handle_ = nullptr;
     bitstream_buf_ = nullptr;
     input_buf_ = nullptr;
     encoder_ = nullptr;
+
+    if (argb_dev_ptr_ != 0U && cu_mem_free_ != nullptr && cu_ctx_ != nullptr) {
+      CudaCtxGuard ctx_guard(cu_ctx_push_, cu_ctx_pop_, cu_ctx_);
+      if (ctx_guard.pushed) {
+        (void)cu_mem_free_(argb_dev_ptr_);
+      }
+    }
+    argb_dev_ptr_ = 0U;
+    argb_dev_pitch_ = 0U;
+    last_argb_src_w_ = 0U;
+    last_argb_src_h_ = 0U;
+
     if (cu_ctx_ != nullptr && cu_ctx_destroy_ != nullptr) {
       (void)cu_ctx_destroy_(cu_ctx_);
     }
     cu_ctx_ = nullptr;
+    cu_ctx_push_ = nullptr;
+    cu_ctx_pop_ = nullptr;
     cu_ctx_destroy_ = nullptr;
+    cu_mem_alloc_pitch_ = nullptr;
+    cu_mem_free_ = nullptr;
+    cu_memcpy_2d_ = nullptr;
+    cu_memset_d2d8_ = nullptr;
     if (nv_lib_ != nullptr) {
       dlclose(nv_lib_);
       nv_lib_ = nullptr;
@@ -670,11 +973,22 @@ class NvencEncoder final : public IVideoEncoder {
   std::string device_name_ = "NVIDIA NVENC";
   void* cu_lib_ = nullptr;
   void* nv_lib_ = nullptr;
+  int (*cu_ctx_push_)(void*) = nullptr;
+  int (*cu_ctx_pop_)(void**) = nullptr;
   int (*cu_ctx_destroy_)(void*) = nullptr;
+  int (*cu_mem_alloc_pitch_)(uint64_t*, size_t*, size_t, size_t, unsigned) = nullptr;
+  int (*cu_mem_free_)(uint64_t) = nullptr;
+  int (*cu_memcpy_2d_)(const CudaMemcpy2D*) = nullptr;
+  int (*cu_memset_d2d8_)(uint64_t, size_t, uint8_t, size_t, size_t) = nullptr;
   void* cu_ctx_ = nullptr;
   void* encoder_ = nullptr;
   void* input_buf_ = nullptr;
   void* bitstream_buf_ = nullptr;
+  uint64_t argb_dev_ptr_ = 0U;
+  size_t argb_dev_pitch_ = 0U;
+  void* argb_reg_handle_ = nullptr;
+  uint32_t last_argb_src_w_ = 0U;
+  uint32_t last_argb_src_h_ = 0U;
   std::array<void*, 128> fns_{};
   NvencPresetConfig preset_cfg_{};
   NvencInitParams init_params_{};

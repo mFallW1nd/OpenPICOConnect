@@ -13,7 +13,9 @@
 #include "openpico/base/local_stream_transport.h"
 #include "openpico/base/net_utils.h"
 #include "openpico/capture/system_info.h"
+#include "openpico/cli/control_shim_client.h"
 #include "openpico/client/pico_connect_external.h"
+#include "openpico/common/error_codes.h"
 #include "openpico/common/proto_cvt.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 #include "ps_rpc/pico_connect/pico_connect.pb.h"
@@ -75,6 +77,7 @@ client::PicoConnectExternalConfig BuildClientConfig(const CliOptions& opts) {
 CommandResult MakeConnectErrorResult(std::string_view action, const CliOptions& opts,
                                      const common::Result& err) {
   const std::string ep = EndpointLabel(opts);
+  const bool primary_busy = (err == common::errors::service::kClientExisted);
   CommandResult out{};
   out.exit_code = kExitError;
   out.json_output = {
@@ -83,9 +86,16 @@ CommandResult MakeConnectErrorResult(std::string_view action, const CliOptions& 
       {"endpoint", ep},
       {"error_code", err.code()},
       {"error", std::string(err.description())},
+      {"primary_client_busy", primary_busy},
   };
-  out.human_output = "Error: failed to connect to openpico-server at " + ep + ": " +
-                     std::string(err.description()) + "\n";
+  if (primary_busy) {
+    out.human_output =
+        "Error: openpico-connect GUI already owns the primary IPC session at " + ep +
+        "; close openpico-connect or perform '" + std::string(action) + "' via the GUI.\n";
+  } else {
+    out.human_output = "Error: failed to connect to openpico-server at " + ep + ": " +
+                       std::string(err.description()) + "\n";
+  }
   return out;
 }
 
@@ -143,8 +153,70 @@ nlohmann::json BuildStreamConfigJson(const CliOptions& opts) {
   return nlohmann::json{{"game", std::move(game)}};
 }
 
-CommandResult RunStatusCommand(const CliOptions& opts) {
+CommandResult RunStatusCommand(const CliOptions& opts, const CliRuntimeConfig& runtime) {
   const std::string ep = EndpointLabel(opts);
+
+  // Prefer the daemon's read-only ControlShimServer when querying the default local daemon
+  // (or an explicit test shim override) so `status` never competes with openpico-connect GUI
+  // for the singleton PICOConnectExternal IPC slot.
+  const bool try_shim = !runtime.control_shim_override.empty() ||
+                        (opts.tcp_endpoint.empty() && opts.pipe_path.empty());
+  if (try_shim) {
+    const std::string shim_path = runtime.control_shim_override.empty()
+                                      ? std::string(kDefaultControlShimPath)
+                                      : runtime.control_shim_override;
+    const auto shim =
+        QueryControlShimStatus(shim_path, std::chrono::milliseconds{opts.timeout_ms});
+    if (shim.has_value() && shim->running) {
+      const std::string resolved_ep = shim->pipe_path.empty() ? ep : shim->pipe_path;
+      CommandResult out{};
+      out.exit_code = kExitOk;
+      out.json_output = {
+          {"online", true},
+          {"endpoint", resolved_ep},
+          {"control_shim", shim_path},
+          {"transport", "ControlShim"},
+          {"primary_client_busy", shim->primary_client_attached},
+          {"service_id", shim->service_id},
+          {"service_version", shim->service_version},
+          {"manual_detect_port", shim->manual_detect_port},
+          {"major_service_port", shim->major_service_port},
+          {"frame_socket_path", shim->frame_socket_path},
+          {"local_clients", shim->local_clients},
+          {"connected_peers", shim->connected_peers},
+          {"session_active", shim->session_active},
+          {"peers", shim->peers},
+      };
+      if (!shim->connect_state.empty()) {
+        out.json_output["connect_state"] = shim->connect_state;
+      }
+      if (!shim->encoder_backend.empty()) {
+        out.json_output["encoder_backend"] = shim->encoder_backend;
+      }
+
+      std::ostringstream oss;
+      oss << "Daemon Status  : ONLINE\n"
+          << "Endpoint       : " << resolved_ep << " (ControlShim)\n"
+          << "Service ID     : "
+          << (shim->service_id.empty() ? "(not reported)" : shim->service_id) << "\n"
+          << "Service Version: "
+          << (shim->service_version.empty() ? "(not reported)" : shim->service_version) << "\n"
+          << "Primary Client : " << (shim->primary_client_attached ? "attached" : "idle")
+          << " (local_clients=" << shim->local_clients << ")\n"
+          << "Connected Peers: " << shim->connected_peers << "\n";
+      if (shim->manual_detect_port != 0U) {
+        oss << "Manual Port    : " << shim->manual_detect_port << "\n";
+      }
+      if (!shim->frame_socket_path.empty()) {
+        oss << "Frame IPC      : " << shim->frame_socket_path << "\n";
+      }
+      if (shim->session_active) {
+        oss << "Session Active : yes\n";
+      }
+      out.human_output = oss.str();
+      return out;
+    }
+  }
 
   struct StatusCollector {
     std::mutex mutex;
@@ -188,10 +260,28 @@ CommandResult RunStatusCommand(const CliOptions& opts) {
 
   CommandResult out{};
   if (!res.ok()) {
+    if (res == common::errors::service::kClientExisted) {
+      out.exit_code = kExitOk;
+      out.json_output = {
+          {"online", true},
+          {"endpoint", ep},
+          {"transport", opts.tcp_endpoint.empty() ? "LocalStream" : "Tcp"},
+          {"primary_client_busy", true},
+          {"error_code", res.code()},
+          {"note", "Primary PICOConnectExternal IPC slot is held by an active client"},
+          {"peers", nlohmann::json::array()},
+      };
+      out.human_output =
+          "Daemon Status  : ONLINE (primary IPC slot held by openpico-connect GUI)\n"
+          "Endpoint       : " +
+          ep + "\n";
+      return out;
+    }
     out.exit_code = opts.require_online ? kExitError : kExitOk;
     out.json_output = {
         {"online", false},
         {"endpoint", ep},
+        {"primary_client_busy", false},
         {"error_code", res.code()},
         {"error", std::string(res.description())},
         {"peers", nlohmann::json::array()},
@@ -224,6 +314,7 @@ CommandResult RunStatusCommand(const CliOptions& opts) {
       {"online", true},
       {"endpoint", ep},
       {"transport", transport_mode},
+      {"primary_client_busy", false},
       {"client_id", client_id},
       {"service_id", service_id},
       {"service_version", service_version},

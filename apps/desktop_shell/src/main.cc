@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "openpico/shell/asset_resolver.h"
+#include "openpico/shell/cli_args.h"
 #include "openpico/shell/client_sdk_service_bridge.h"
 #include "openpico/shell/connect_core_adapter.h"
 #include "openpico/shell/desktop_orchestrator.h"
@@ -57,7 +58,7 @@ class HeadlessSmokeSink final : public IUiEventSink {
 };
 
 void PrintUsage() {
-  std::cout << "Usage: openpico-connect [OPTIONS]\n"
+  std::cout << "Usage: openpico-connect [OPTIONS] [URI]\n"
             << "Options:\n"
             << "  --version, -v          Print version and exit\n"
             << "  --help, -h             Show this help message\n"
@@ -66,9 +67,12 @@ void PrintUsage() {
             << "  --config-dir <dir>     Override XDG config directory\n"
             << "  --log-dir <dir>        Override log directory\n"
             << "  --pipe-path <path>     Override openpico-server IPC socket path\n"
+            << "  --frame-socket-path <p> Override desktop frame IPC socket path\n"
             << "  --offscreen            Launch offscreen VR overlay page (880x600)\n"
             << "  --open-as-hidden       Start minimized to system tray\n"
-            << "  --devtools             Enable WebKitGTK inspector\n";
+            << "  --devtools             Enable WebKitGTK inspector\n"
+            << "URI:\n"
+            << "  picoconnectpcswan://... or pico-connect-sw://... deep-link URI\n";
 }
 
 int RunHeadlessSmokeTest(const ShellAppOptions& opts) {
@@ -147,62 +151,34 @@ int RunHeadlessSmokeTest(const ShellAppOptions& opts) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  ShellAppOptions options{};
-  if (argc > 0 && argv[0] != nullptr) {
-    std::error_code ec;
-    options.executable_path = std::filesystem::weakly_canonical(argv[0], ec);
+  openpico::shell::ShellCliParseResult parsed{};
+  if (!openpico::shell::ParseShellCliArgs(argc, argv, &parsed)) {
+    std::cerr << parsed.error_message << "\n";
+    PrintUsage();
+    return parsed.exit_code != 0 ? parsed.exit_code : 2;
   }
 
-  bool show_version = false;
-  bool show_help = false;
-  bool smoke_test = false;
-
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
-    if (arg == "--version" || arg == "-v") {
-      show_version = true;
-    } else if (arg == "--help" || arg == "-h") {
-      show_help = true;
-    } else if (arg == "--smoke-test") {
-      smoke_test = true;
-    } else if (arg == "--offscreen") {
-      options.offscreen = true;
-    } else if (arg == "--open-as-hidden" || arg == "--openAsHidden") {
-      options.open_as_hidden = true;
-    } else if (arg == "--devtools") {
-      options.enable_devtools = true;
-    } else if (arg == "--ui-dir" && i + 1 < argc) {
-      options.ui_dir = argv[++i];
-    } else if (arg == "--config-dir" && i + 1 < argc) {
-      options.config_dir = argv[++i];
-    } else if (arg == "--log-dir" && i + 1 < argc) {
-      options.log_dir = argv[++i];
-    } else if (arg == "--pipe-path" && i + 1 < argc) {
-      options.pipe_path = argv[++i];
-    } else {
-      std::cerr << "Unknown option: " << arg << "\n";
-      PrintUsage();
-      return 2;
-    }
-  }
-
-  if (show_version) {
+  if (parsed.show_version) {
     std::cout << "openpico-connect " << openpico::shell::kProjectVersion
               << " (protocol " << openpico::shell::kAppVersion << ")\n";
     return 0;
   }
-  if (show_help) {
+  if (parsed.show_help) {
     PrintUsage();
     return 0;
   }
-  if (smoke_test) {
-    return RunHeadlessSmokeTest(options);
+  if (parsed.smoke_test) {
+    return RunHeadlessSmokeTest(parsed.options);
+  }
+  if (!parsed.options.launch_uri.empty()) {
+    spdlog::info("openpico-connect: launched with deep-link URI '{}'", parsed.options.launch_uri);
   }
 
   // Wire libs/capture's service bridge directly to libs/client_sdk::PICOConnectExternal
   // so openpico-connect attaches to openpico-server over /tmp/pico_connect_pipe.
-  openpico::shell::RegisterClientSdkServiceBridgeFactory(options.pipe_path);
+  openpico::shell::RegisterClientSdkServiceBridgeFactory(parsed.options.pipe_path,
+                                                         parsed.options.frame_socket_path);
 
-  ShellWindow shell(std::move(options));
+  ShellWindow shell(std::move(parsed.options));
   return shell.Run(argc, argv);
 }

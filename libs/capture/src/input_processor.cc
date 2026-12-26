@@ -179,20 +179,57 @@ void MockInputBackend::Clear() {
   keys_.clear();
 }
 
+std::vector<std::string_view> SelectInputBackendOrder(bool has_wayland, bool has_x11,
+                                                      bool has_libei_socket) {
+  std::vector<std::string_view> order;
+  if (has_wayland) {
+    // On Wayland, NEVER select XWayland XTest (it drops events for native Wayland windows and
+    // GNOME Shell!). Prefer EIS when LIBEI_SOCKET is explicitly provisioned, otherwise /dev/uinput.
+    if (has_libei_socket) {
+      order.push_back("libei");
+    }
+    order.push_back("uinput");
+    return order;
+  }
+  if (has_x11) {
+    order.push_back("xtest");
+    order.push_back("uinput");
+    return order;
+  }
+  order.push_back("uinput");
+  return order;
+}
+
 std::unique_ptr<IInputBackend> CreateBestInputBackend() {
-  if (std::getenv("WAYLAND_DISPLAY") != nullptr) {
-    if (auto b = CreateLibeiInputBackend(); b != nullptr && b->Initialize().ok()) {
-      return b;
+  const char* wl = std::getenv("WAYLAND_DISPLAY");
+  const char* disp = std::getenv("DISPLAY");
+  const char* ei_sock = std::getenv("LIBEI_SOCKET");
+  const bool has_wayland = (wl != nullptr && *wl != '\0');
+  const bool has_x11 = (disp != nullptr && *disp != '\0');
+  const bool has_libei_socket = (ei_sock != nullptr && *ei_sock != '\0');
+
+  for (const std::string_view candidate :
+       SelectInputBackendOrder(has_wayland, has_x11, has_libei_socket)) {
+    std::unique_ptr<IInputBackend> backend;
+    if (candidate == "libei") {
+      backend = CreateLibeiInputBackend();
+    } else if (candidate == "uinput") {
+      backend = CreateUinputInputBackend();
+    } else if (candidate == "xtest") {
+      backend = CreateXTestInputBackend();
+    }
+    if (backend != nullptr && backend->Initialize().ok()) {
+      OPENPICO_LOG_INFO(
+          "CreateBestInputBackend: selected '{}' (wayland={}, x11={}, libei_socket={})",
+          backend->Name(), has_wayland, has_x11, has_libei_socket);
+      return backend;
     }
   }
-  if (std::getenv("DISPLAY") != nullptr) {
-    if (auto b = CreateXTestInputBackend(); b != nullptr && b->Initialize().ok()) {
-      return b;
-    }
-  }
-  if (auto b = CreateUinputInputBackend(); b != nullptr && b->Initialize().ok()) {
-    return b;
-  }
+
+  OPENPICO_LOG_WARN(
+      "CreateBestInputBackend: all native input backends failed (wayland={}, x11={}); falling back "
+      "to no-op mock input backend (check /dev/uinput permissions or 99-pico-vr.rules)",
+      has_wayland, has_x11);
   auto mock = std::make_unique<MockInputBackend>();
   (void)mock->Initialize();
   return mock;
@@ -229,6 +266,45 @@ void InputProcessor::SetActiveDisplayGeometry(double origin_x, double origin_y, 
   display_origin_y_ = origin_y;
   display_width_ = width > 0.0 ? width : 1920.0;
   display_height_ = height > 0.0 ? height : 1080.0;
+  desktop_origin_x_ = display_origin_x_;
+  desktop_origin_y_ = display_origin_y_;
+  desktop_width_ = display_width_;
+  desktop_height_ = display_height_;
+  display_geometries_.clear();
+}
+
+void InputProcessor::SetDisplayGeometries(std::vector<DisplayGeometry> geometries) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  display_geometries_.clear();
+  for (const auto& g : geometries) {
+    if (g.width > 0.0 && g.height > 0.0) {
+      display_geometries_.push_back(g);
+    }
+  }
+  if (display_geometries_.empty()) return;
+
+  double min_x = display_geometries_[0].origin_x;
+  double min_y = display_geometries_[0].origin_y;
+  double max_x = display_geometries_[0].origin_x + display_geometries_[0].width;
+  double max_y = display_geometries_[0].origin_y + display_geometries_[0].height;
+  const DisplayGeometry* primary = &display_geometries_[0];
+  for (const auto& g : display_geometries_) {
+    min_x = std::min(min_x, g.origin_x);
+    min_y = std::min(min_y, g.origin_y);
+    max_x = std::max(max_x, g.origin_x + g.width);
+    max_y = std::max(max_y, g.origin_y + g.height);
+    if (g.primary) {
+      primary = &g;
+    }
+  }
+  display_origin_x_ = primary->origin_x;
+  display_origin_y_ = primary->origin_y;
+  display_width_ = primary->width;
+  display_height_ = primary->height;
+  desktop_origin_x_ = min_x;
+  desktop_origin_y_ = min_y;
+  desktop_width_ = std::max(1.0, max_x - min_x);
+  desktop_height_ = std::max(1.0, max_y - min_y);
 }
 
 void InputProcessor::ProcessInputDeviceEvent(const common::InputDeviceEvent& event,
@@ -269,8 +345,17 @@ void InputProcessor::ProcessInputDeviceEvent(const common::InputDeviceEvent& eve
       }
       break;
     }
+    case common::InputDeviceType::kKeyboardUInput: {
+      // Native Linux evdev keycodes (1..248 or KEY_FN=464) forwarded directly on Linux hosts.
+      if ((event.keycode >= 1 && event.keycode <= 248) ||
+          event.keycode == static_cast<int32_t>(kEvdevKeyFn)) {
+        ProcessKeyboardEventLocked(static_cast<uint16_t>(event.keycode), event.IsDown(),
+                                   /*is_android=*/false, /*is_media=*/false,
+                                   /*raw_android_key=*/0, now_ms);
+      }
+      break;
+    }
     case common::InputDeviceType::kKeyboardWindows:
-    case common::InputDeviceType::kKeyboardUInput:
     default:
       // Ignored on incoming path per WP-7 §6.1.
       break;
@@ -403,10 +488,48 @@ void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t n
       backend_->InjectScroll(0.0, static_cast<double>(event.scroll_v), /*is_precise=*/false, 0,
                              kAntiEchoTag);
     } else {
+      double target_origin_x = display_origin_x_;
+      double target_origin_y = display_origin_y_;
+      double target_width = display_width_;
+      double target_height = display_height_;
+      double stage_origin_x = desktop_origin_x_;
+      double stage_origin_y = desktop_origin_y_;
+      double stage_width = desktop_width_;
+      double stage_height = desktop_height_;
+
+      if (!display_geometries_.empty()) {
+        const DisplayGeometry* matched = nullptr;
+        if (event.display_id != 0) {
+          for (const auto& g : display_geometries_) {
+            if (g.display_id == event.display_id) {
+              matched = &g;
+              break;
+            }
+          }
+          if (matched == nullptr) {
+            const uint32_t want_raw = ExtractRawDisplayId(event.display_id);
+            for (const auto& g : display_geometries_) {
+              if (ExtractRawDisplayId(g.display_id) == want_raw) {
+                matched = &g;
+                break;
+              }
+            }
+          }
+        }
+        if (matched != nullptr) {
+          target_origin_x = matched->origin_x;
+          target_origin_y = matched->origin_y;
+          target_width = matched->width;
+          target_height = matched->height;
+        }
+      }
+
       const double rx = std::clamp(static_cast<double>(event.x_ratio), 0.0, 1.0);
       const double ry = std::clamp(static_cast<double>(event.y_ratio), 0.0, 1.0);
-      const double abs_x = display_origin_x_ + rx * display_width_;
-      const double abs_y = display_origin_y_ + ry * display_height_;
+      const double abs_x = target_origin_x + rx * target_width;
+      const double abs_y = target_origin_y + ry * target_height;
+      const double stage_x = abs_x - stage_origin_x;
+      const double stage_y = abs_y - stage_origin_y;
 
       const bool is_drag =
           left_button_down_ || right_button_down_ || event.left_down || event.right_down;
@@ -427,8 +550,8 @@ void InputProcessor::ProcessMotionEvent(const MotionInputEvent& event, int64_t n
       last_cursor_x_ = abs_x;
       last_cursor_y_ = abs_y;
 
-      backend_->InjectPointerAbsolute(abs_x, abs_y, display_width_, display_height_, is_drag,
-                                      rel_dx, rel_dy, kAntiEchoTag);
+      backend_->InjectPointerAbsolute(stage_x, stage_y, stage_width, stage_height, is_drag, rel_dx,
+                                      rel_dy, kAntiEchoTag);
     }
   }
   if (show_cb) show_cb(false);

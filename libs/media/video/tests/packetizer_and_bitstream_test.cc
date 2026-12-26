@@ -139,6 +139,54 @@ TEST(VideoPacketizerTest, DynamicPacket60ByteMixedEndianLayoutAndGpuTimeQuirk) {
   EXPECT_FALSE(header_only.has_value());
 }
 
+TEST(VideoPacketizerTest, DynamicPacketGuardsUnsetCaptureTimestamp) {
+  common::VideoFrame frame{};
+  frame.frame_index = 7U;
+  frame.data = Bytes({0x00, 0x00, 0x00, 0x01, 0x65});
+
+  auto ts = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+  ts->pose_generated_timestamp_ns = 1700000000123456789LL;
+  ts->capture_start_timestamp_ns = 0;  // Unset on desktop ingress (must NOT underflow/overflow!)
+  frame.extensions.Set(std::move(ts));
+
+  auto ci = std::make_unique<common::VideoFrameExtensionCodecInfo>();
+  ci->start_timestamp_ms = 1700000000120LL;
+  ci->finish_timestamp_ms = 1700000000125LL;
+  frame.extensions.Set(std::move(ci));
+
+  const auto wire = SerializeVideoPacket(common::PackageType::kDynamic, frame);
+  ASSERT_EQ(wire.size(), kDynamicVideoHeaderSize + frame.data.size());
+
+  ReceivedFrameTiming timing{};
+  auto parsed = DeserializeVideoPacket(common::PackageType::kDynamic, wire, &timing);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(timing.valid);
+  EXPECT_EQ(timing.pre_encode_ms, 0);
+  EXPECT_EQ(timing.encode_duration_ms, 5);
+  EXPECT_EQ(timing.pose_generated_tm_ns, 1700000000123456789LL);
+
+  // Also verify kDynamicExtension deserializer guards capture_start_timestamp_ns == 0.
+  const auto ext_wire = SerializeVideoPacket(common::PackageType::kDynamicExtension, frame);
+  ReceivedFrameTiming ext_timing{};
+  auto ext_parsed =
+      DeserializeVideoPacket(common::PackageType::kDynamicExtension, ext_wire, &ext_timing, true);
+  ASSERT_TRUE(ext_parsed.has_value());
+  EXPECT_TRUE(ext_timing.valid);
+  EXPECT_EQ(ext_timing.pre_encode_ms, 0);
+  EXPECT_EQ(ext_timing.encode_duration_ms, 5);
+
+  // Negative pre-encode delta (skewed capture clock ahead of encode start) clamps to 0.
+  auto skewed = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+  skewed->pose_generated_timestamp_ns = 2000000000LL;
+  skewed->capture_start_timestamp_ns = 1700000000500LL * 1000000LL;
+  frame.extensions.Set(std::move(skewed));
+  const auto skewed_wire = SerializeVideoPacket(common::PackageType::kDynamic, frame);
+  ReceivedFrameTiming skewed_timing{};
+  ASSERT_TRUE(DeserializeVideoPacket(common::PackageType::kDynamic, skewed_wire, &skewed_timing)
+                  .has_value());
+  EXPECT_EQ(skewed_timing.pre_encode_ms, 0);
+}
+
 TEST(VideoPacketizerTest, ExtensionPacketAllSevenWireTypesAndLocalSkipAndCodecInfoStrip) {
   common::VideoFrame frame{};
   frame.frame_index = 99U;

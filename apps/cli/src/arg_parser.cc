@@ -165,10 +165,11 @@ int TryConsumeCommonFlag(std::span<const std::string_view> args, size_t* index,
 std::string FormatUsage(std::string_view topic) {
   std::ostringstream oss;
   if (topic == "doctor") {
-    oss << "Usage: openpico-cli doctor [--json] [--pipe <path>] [--tcp <host:port>]\n"
+    oss << "Usage: openpico-cli doctor [--json] [--deep] [--pipe <path>] [--tcp <host:port>]\n"
         << "                           [--timeout-ms <ms>] [--skip-hw-probe]\n\n"
-        << "Run live Linux environment diagnostics (OS/Wayland, GPUs, NVENC/VA-API/Vulkan\n"
-        << "encoders, PipeWire, /dev/uinput & /dev/dri ACLs, libusb + udev, network, daemon).\n";
+        << "Run live Linux environment diagnostics (OS/Wayland, GPUs, NVENC/VA-API encoders,\n"
+        << "PipeWire, /dev/uinput & /dev/dri ACLs, libusb + udev, LAN/VPN routing, frames.sock,\n"
+        << "daemon). Pass --deep for a live hardware encode + ffmpeg pixel-decode self-test.\n";
     return oss.str();
   }
   if (topic == "status") {
@@ -332,6 +333,8 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
       if (common_rc > 0) continue;
       if (args[i] == "--skip-hw-probe") {
         opts.skip_hw_probe = true;
+      } else if (args[i] == "--deep") {
+        opts.deep = true;
       } else {
         return std::unexpected(ParseError{
             "Unknown option '" + std::string(args[i]) + "' for 'doctor'",

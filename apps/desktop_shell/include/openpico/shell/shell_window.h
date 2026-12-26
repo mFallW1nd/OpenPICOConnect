@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 
+#include "openpico/shell/cli_args.h"
 #include "openpico/shell/desktop_orchestrator.h"
 #include "openpico/shell/tray_icon.h"
 #include "openpico/shell/webkit_bridge.h"
@@ -16,17 +17,6 @@ typedef union _GdkEvent GdkEvent;
 typedef struct _GdkEventKey GdkEventKey;
 
 namespace openpico::shell {
-
-struct ShellAppOptions {
-  std::filesystem::path ui_dir;
-  std::filesystem::path config_dir;
-  std::filesystem::path log_dir;
-  std::filesystem::path executable_path;
-  std::string pipe_path;
-  bool offscreen = false;
-  bool open_as_hidden = false;
-  bool enable_devtools = false;
-};
 
 // Native GTK3 + WebKitGTK-4.1 + Ayatana AppIndicator3 desktop application host.
 class ShellWindow final : public IUiEventSink {

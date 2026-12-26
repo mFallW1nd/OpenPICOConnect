@@ -3,12 +3,22 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 #include "openpico/base/log.h"
+#include "openpico/base/net_utils.h"
 #include "openpico/base/time_util.h"
 
 namespace openpico::protocol {
+namespace {
+
+[[nodiscard]] bool IsGlobalBroadcastTarget(std::string_view target_host) noexcept {
+  return target_host.empty() || target_host == "broadcast" || target_host == "0.0.0.0" ||
+         target_host == "255.255.255.255";
+}
+
+}  // namespace
 
 std::vector<std::byte> EncodeBroadcastMessage(std::string_view service_id, uint16_t tcp_port,
                                               std::string_view password) {
@@ -62,6 +72,31 @@ std::optional<ps_service::BroadcastMessage> DecodeAndValidateBroadcastMessage(
   }
 
   return msg;
+}
+
+std::vector<std::string> ResolveBroadcastDestinations(
+    bool enable_broadcast, std::string_view target_host,
+    std::span<const std::string> local_directed_broadcasts) {
+  std::vector<std::string> targets;
+  if (!enable_broadcast || !IsGlobalBroadcastTarget(target_host)) {
+    if (!target_host.empty()) {
+      targets.emplace_back(target_host);
+    }
+    return targets;
+  }
+
+  std::unordered_set<std::string> seen;
+  targets.reserve(local_directed_broadcasts.size() + 1U);
+  for (const std::string& addr : local_directed_broadcasts) {
+    if (addr.empty() || addr == "255.255.255.255" || !IsValidIpv4Address(addr)) {
+      continue;
+    }
+    if (seen.insert(addr).second) {
+      targets.push_back(addr);
+    }
+  }
+  targets.emplace_back("255.255.255.255");
+  return targets;
 }
 
 BroadcastServer::BroadcastServer(BroadcastServerConfig config,
@@ -225,8 +260,21 @@ bool BroadcastServer::SendBroadcastNow() {
 
   const uint16_t dst_port =
       (config_.target_port != 0U) ? config_.target_port : sess->LocalEndpoint().port;
-  const base::NetworkEndpoint dest{.host = config_.target_host, .port = dst_port};
-  return sess->SendTo(dest, wire);
+  const bool use_multi_iface =
+      config_.enable_broadcast && IsGlobalBroadcastTarget(config_.target_host);
+  const std::vector<std::string> local_directed =
+      use_multi_iface ? base::GetLocalBroadcastAddresses() : std::vector<std::string>{};
+  const std::vector<std::string> dest_hosts =
+      ResolveBroadcastDestinations(config_.enable_broadcast, config_.target_host, local_directed);
+
+  bool any_sent = false;
+  for (const std::string& host : dest_hosts) {
+    const base::NetworkEndpoint dest{.host = host, .port = dst_port};
+    if (sess->SendTo(dest, wire)) {
+      any_sent = true;
+    }
+  }
+  return any_sent;
 }
 
 void BroadcastServer::ProcessDatagramAt(std::span<const std::byte> datagram,

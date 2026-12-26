@@ -342,6 +342,170 @@ TEST(CapturePipelineTest, ThreadedBackendStopAndDestroyDoNotDeadlockWithCallback
   EXPECT_GT(err_cb_count.load(), 0);
 }
 
+TEST(CapturePipelineTest, PixelFormatSwizzleFastBgraResizeAndPortalTokens) {
+  // 1. RGBA/RGBx/BGRx -> tightly-packed BGRA with strided source.
+  constexpr uint32_t kSmallW = 2;
+  constexpr uint32_t kSmallH = 2;
+  constexpr uint32_t kPaddedStride = 16;  // 8 bytes active + 8 bytes padding
+  std::vector<uint8_t> rgba_src(static_cast<size_t>(kPaddedStride) * kSmallH, 0xAAu);
+  for (uint32_t y = 0; y < kSmallH; ++y) {
+    uint8_t* row = rgba_src.data() + static_cast<size_t>(y) * kPaddedStride;
+    for (uint32_t x = 0; x < kSmallW; ++x) {
+      row[x * 4u + 0u] = 0x11u;  // R
+      row[x * 4u + 1u] = 0x22u;  // G
+      row[x * 4u + 2u] = 0x33u;  // B
+      row[x * 4u + 3u] = 0x44u;  // A
+    }
+  }
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(NormalizeRowMajorToBgra(rgba_src.data(), kSmallW, kSmallH, kPaddedStride,
+                                      PixelFormat32::kRgba, &out));
+  ASSERT_EQ(out.size(), kSmallW * kSmallH * 4u);
+  EXPECT_EQ(out[0], 0x33u);  // B
+  EXPECT_EQ(out[1], 0x22u);  // G
+  EXPECT_EQ(out[2], 0x11u);  // R
+  EXPECT_EQ(out[3], 0x44u);  // A preserved for RGBA
+
+  ASSERT_TRUE(NormalizeRowMajorToBgra(rgba_src.data(), kSmallW, kSmallH, kPaddedStride,
+                                      PixelFormat32::kRgbx, &out));
+  EXPECT_EQ(out[0], 0x33u);
+  EXPECT_EQ(out[1], 0x22u);
+  EXPECT_EQ(out[2], 0x11u);
+  EXPECT_EQ(out[3], 0xFFu);  // Alpha forced opaque for RGBx
+
+  ASSERT_TRUE(NormalizeRowMajorToBgra(rgba_src.data(), kSmallW, kSmallH, kPaddedStride,
+                                      PixelFormat32::kBgrx, &out));
+  EXPECT_EQ(out[0], 0x11u);
+  EXPECT_EQ(out[1], 0x22u);
+  EXPECT_EQ(out[2], 0x33u);
+  EXPECT_EQ(out[3], 0xFFu);
+
+  // Reject invalid stride / zero dimensions cleanly.
+  EXPECT_FALSE(
+      NormalizeRowMajorToBgra(rgba_src.data(), kSmallW, kSmallH, 4u, PixelFormat32::kBgra, &out));
+  EXPECT_FALSE(
+      ConvertAndResizeToBgra(rgba_src.data(), 0u, kSmallH, 8u, PixelFormat32::kBgra, 2u, 2u, &out));
+
+  // 2. Fast 4K (3840x2160) -> 1920x1080 & 1280x720 single-pass RGBx->BGRA downscale.
+  constexpr uint32_t kUhdW = 3840;
+  constexpr uint32_t kUhdH = 2160;
+  constexpr uint32_t kUhdStride = kUhdW * 4u;
+  std::vector<uint8_t> uhd_rgbx(static_cast<size_t>(kUhdStride) * kUhdH, 0u);
+  for (uint32_t y = 0; y < kUhdH; ++y) {
+    uint8_t* row = uhd_rgbx.data() + static_cast<size_t>(y) * kUhdStride;
+    const bool bottom = (y >= kUhdH / 2u);
+    for (uint32_t x = 0; x < kUhdW; ++x) {
+      const bool right = (x >= kUhdW / 2u);
+      // Four distinct solid quadrants in RGBx: TL=(200,40,10), TR=(10,200,40),
+      // BL=(40,10,200), BR=(180,180,180).
+      row[x * 4u + 0u] = bottom ? (right ? 180u : 40u) : (right ? 10u : 200u);
+      row[x * 4u + 1u] = bottom ? (right ? 180u : 10u) : (right ? 200u : 40u);
+      row[x * 4u + 2u] = bottom ? (right ? 180u : 200u) : (right ? 40u : 10u);
+      row[x * 4u + 3u] = 0x00u;
+    }
+  }
+
+  std::vector<uint8_t> fhd_bgra;
+  ASSERT_TRUE(ConvertAndResizeToBgra(uhd_rgbx.data(), kUhdW, kUhdH, kUhdStride,
+                                     PixelFormat32::kRgbx, 1920u, 1080u, &fhd_bgra));
+  ASSERT_EQ(fhd_bgra.size(), 1920u * 1080u * 4u);
+  auto expect_bgra = [](const std::vector<uint8_t>& buf, uint32_t w, uint32_t x, uint32_t y,
+                        uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+    const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+    EXPECT_EQ(buf[off + 0u], b);
+    EXPECT_EQ(buf[off + 1u], g);
+    EXPECT_EQ(buf[off + 2u], r);
+    EXPECT_EQ(buf[off + 3u], a);
+  };
+  expect_bgra(fhd_bgra, 1920u, 100u, 100u, 10u, 40u, 200u, 0xFFu);    // Top-Left
+  expect_bgra(fhd_bgra, 1920u, 1500u, 100u, 40u, 200u, 10u, 0xFFu);   // Top-Right
+  expect_bgra(fhd_bgra, 1920u, 100u, 800u, 200u, 10u, 40u, 0xFFu);    // Bottom-Left
+  expect_bgra(fhd_bgra, 1920u, 1500u, 800u, 180u, 180u, 180u, 0xFFu); // Bottom-Right
+
+  std::vector<uint8_t> hd_bgra;
+  ASSERT_TRUE(ConvertAndResizeToBgra(uhd_rgbx.data(), kUhdW, kUhdH, kUhdStride,
+                                     PixelFormat32::kRgbx, 1280u, 720u, &hd_bgra));
+  ASSERT_EQ(hd_bgra.size(), 1280u * 720u * 4u);
+  expect_bgra(hd_bgra, 1280u, 100u, 100u, 10u, 40u, 200u, 0xFFu);
+  expect_bgra(hd_bgra, 1280u, 1000u, 500u, 180u, 180u, 180u, 0xFFu);
+
+  // 3. Atomic portal_tokens.json persistence (separate "monitor" / "virtual" keys + clear).
+  const auto token_file =
+      std::filesystem::temp_directory_path() / "openpico_portal_tokens_unit_test.json";
+  ClearAllPortalRestoreTokens(token_file);
+  EXPECT_TRUE(LoadPortalRestoreToken(token_file, "monitor").empty());
+
+  ASSERT_TRUE(SavePortalRestoreToken(token_file, "monitor", "tok-mon-123"));
+  ASSERT_TRUE(SavePortalRestoreToken(token_file, "virtual", "tok-virt-456"));
+  EXPECT_EQ(LoadPortalRestoreToken(token_file, "monitor"), "tok-mon-123");
+  EXPECT_EQ(LoadPortalRestoreToken(token_file, "virtual"), "tok-virt-456");
+
+  ClearPortalRestoreToken(token_file, "monitor");
+  EXPECT_TRUE(LoadPortalRestoreToken(token_file, "monitor").empty());
+  EXPECT_EQ(LoadPortalRestoreToken(token_file, "virtual"), "tok-virt-456");
+
+  ClearAllPortalRestoreTokens(token_file);
+  EXPECT_FALSE(std::filesystem::exists(token_file));
+
+  // 4. Per-display portal token keying + fallback to legacy "monitor" key.
+  const uint64_t mon1 = MakeCaptureObjectId(1u, DisplayType::kPhysical);
+  const uint64_t mon2 = MakeCaptureObjectId(2u, DisplayType::kPhysical);
+  ASSERT_TRUE(SavePortalRestoreToken(token_file, "monitor", "legacy-mon-tok"));
+  EXPECT_EQ(LoadPortalRestoreTokenForDisplay(token_file, false, mon1), "legacy-mon-tok");
+  ASSERT_TRUE(
+      SavePortalRestoreToken(token_file, MakePortalTokenKey(false, mon1), "specific-mon1-tok"));
+  ASSERT_TRUE(
+      SavePortalRestoreToken(token_file, MakePortalTokenKey(false, mon2), "specific-mon2-tok"));
+  EXPECT_EQ(LoadPortalRestoreTokenForDisplay(token_file, false, mon1), "specific-mon1-tok");
+  EXPECT_EQ(LoadPortalRestoreTokenForDisplay(token_file, false, mon2), "specific-mon2-tok");
+  ClearAllPortalRestoreTokens(token_file);
+}
+
+TEST(CapturePipelineTest, PortalCursorModeEmbeddedPreferredZeroAllocResizeAndCursorComposite) {
+  // Embedded (2) preferred over Metadata (4) over Hidden (1) so Wayland cursor is visible.
+  EXPECT_EQ(SelectPortalCursorMode(1u | 2u | 4u), 2u);
+  EXPECT_EQ(SelectPortalCursorMode(1u | 4u), 4u);
+  EXPECT_EQ(SelectPortalCursorMode(1u), 1u);
+
+  // Reusable BgraResizeScratch avoids per-frame LUT & output buffer reallocations.
+  std::vector<uint8_t> src(64u * 64u * 4u, 0x20u);
+  std::vector<uint8_t> dst;
+  BgraResizeScratch scratch{};
+  ASSERT_TRUE(ConvertAndResizeToBgra(src.data(), 64u, 64u, 64u * 4u, PixelFormat32::kBgrx, 32u,
+                                     32u, &dst, &scratch));
+  const uint8_t* first_buf_ptr = dst.data();
+  const auto* first_lut_ptr = scratch.x_lut.data();
+  ASSERT_TRUE(ConvertAndResizeToBgra(src.data(), 64u, 64u, 64u * 4u, PixelFormat32::kBgrx, 32u,
+                                     32u, &dst, &scratch));
+  EXPECT_EQ(dst.data(), first_buf_ptr);
+  EXPECT_EQ(scratch.x_lut.data(), first_lut_ptr);
+
+  // Cursor bitmap alpha-compositing onto a 2x downscaled BGRA frame (64x64 -> 32x32).
+  // 4x4 RGBA cursor: top-left 2x2 opaque red (R=250,G=10,B=20,A=255), rest transparent (A=0).
+  std::vector<uint8_t> cursor(4u * 4u * 4u, 0u);
+  for (uint32_t y = 0; y < 2u; ++y) {
+    for (uint32_t x = 0; x < 2u; ++x) {
+      const size_t off = (static_cast<size_t>(y) * 4u + x) * 4u;
+      cursor[off + 0u] = 250u;  // R
+      cursor[off + 1u] = 10u;   // G
+      cursor[off + 2u] = 20u;   // B
+      cursor[off + 3u] = 255u;  // A
+    }
+  }
+  ASSERT_TRUE(CompositeCursorBitmapToBgra(cursor.data(), 4u, 4u, 4u * 4u, PixelFormat32::kRgba,
+                                          20, 20, 0, 0, 64u, 64u, 32u, 32u, &dst));
+  // Cursor at (20, 20) in 64x64 maps to (10, 10) in 32x32 -> BGRA=(20, 10, 250, 255).
+  const size_t hit = (10u * 32u + 10u) * 4u;
+  EXPECT_EQ(dst[hit + 0u], 20u);
+  EXPECT_EQ(dst[hit + 1u], 10u);
+  EXPECT_EQ(dst[hit + 2u], 250u);
+  EXPECT_EQ(dst[hit + 3u], 255u);
+  // Outside cursor remains untouched background (0x20, 0x20, 0x20, 0xFF).
+  const size_t bg = (0u * 32u + 0u) * 4u;
+  EXPECT_EQ(dst[bg + 0u], 0x20u);
+  EXPECT_EQ(dst[bg + 2u], 0x20u);
+}
+
 TEST(ClipboardTest, EchoSuppressionAnd1MiBCap) {
   auto mock = std::make_unique<MockClipboardBackend>();
   MockClipboardBackend* raw = mock.get();
@@ -367,6 +531,13 @@ TEST(ClipboardTest, EchoSuppressionAnd1MiBCap) {
   mon.PollOnce();
   EXPECT_EQ(local_callbacks, 1);
   mon.Stop();
+
+  // LinuxClipboardBackend input validation (empty mime / >1 MiB rejected cleanly).
+  auto linux_clip = CreateLinuxClipboardBackend();
+  ASSERT_NE(linux_clip, nullptr);
+  EXPECT_EQ(linux_clip->Name(), "linux-clipboard");
+  EXPECT_FALSE(linux_clip->WriteClipboard("", "tag", remote_data));
+  EXPECT_FALSE(linux_clip->WriteClipboard("text/plain", "tag", too_big));
 }
 
 TEST(LiveHostProbeTest, SystemInfoGpuMonitorAndHardwareCodecProbe) {

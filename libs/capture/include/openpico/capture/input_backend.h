@@ -55,7 +55,19 @@ class IInputBackend {
 [[nodiscard]] std::unique_ptr<IInputBackend> CreateLibeiInputBackend();
 [[nodiscard]] std::unique_ptr<IInputBackend> CreateUinputInputBackend();
 [[nodiscard]] std::unique_ptr<IInputBackend> CreateXTestInputBackend();
+[[nodiscard]] std::vector<std::string_view> SelectInputBackendOrder(bool has_wayland, bool has_x11,
+                                                                    bool has_libei_socket);
 [[nodiscard]] std::unique_ptr<IInputBackend> CreateBestInputBackend();
+
+// Logical display rectangle in desktop compositor coordinates for absolute pointer mapping.
+struct DisplayGeometry {
+  uint64_t display_id = 0;
+  double origin_x = 0.0;
+  double origin_y = 0.0;
+  double width = 1920.0;
+  double height = 1080.0;
+  bool primary = false;
+};
 
 // Deterministic recording backend for unit tests & headless CI.
 class MockInputBackend final : public IInputBackend {
@@ -179,6 +191,7 @@ class InputProcessor {
                     CursorStyleCallback on_cursor_style, ShowCursorCallback on_show_cursor);
   void SetKeyboardLayout(KeyboardLayoutKind layout) noexcept;
   void SetActiveDisplayGeometry(double origin_x, double origin_y, double width, double height);
+  void SetDisplayGeometries(std::vector<DisplayGeometry> geometries);
 
   // Incoming HMD -> PC dispatchers.
   void ProcessInputDeviceEvent(const common::InputDeviceEvent& event, int64_t now_ms);
@@ -237,6 +250,11 @@ class InputProcessor {
   double display_origin_y_ = 0.0;
   double display_width_ = 1920.0;
   double display_height_ = 1080.0;
+  double desktop_origin_x_ = 0.0;
+  double desktop_origin_y_ = 0.0;
+  double desktop_width_ = 1920.0;
+  double desktop_height_ = 1080.0;
+  std::vector<DisplayGeometry> display_geometries_;
 
   // Incoming state.
   bool left_button_down_ = false;

@@ -5,7 +5,9 @@
 #include <net/if.h>
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 #include <boost/asio/error.hpp>
 
@@ -37,21 +40,35 @@ bool IsTransientPosixErrno(int err) noexcept {
   }
 }
 
-bool IsVirtualInterfaceName(std::string_view name) noexcept {
-  static constexpr std::array<std::string_view, 18> kVirtualPrefixes = {
-      "lo",      "tun",     "tap",     "wg",       "utun",    "docker",
-      "br-",     "virbr",   "lxc",     "lxd",      "podman",  "veth",
-      "cni",     "flannel", "kube",    "flclash",  "clash",   "mihomo",
+bool IsWirelessInterface(std::string_view name) {
+  std::error_code ec;
+  const std::filesystem::path wireless_path =
+      std::filesystem::path("/sys/class/net") / name / "wireless";
+  return std::filesystem::exists(wireless_path, ec);
+}
+
+}  // namespace
+
+bool IsVirtualInterfaceName(std::string_view name) {
+  std::string lower;
+  lower.reserve(name.size());
+  for (char ch : name) {
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  static constexpr std::array<std::string_view, 20> kVirtualPrefixes = {
+      "lo",      "tun",     "tap",     "wg",       "utun",    "docker",  "br-",
+      "virbr",   "lxc",     "lxd",     "podman",   "veth",    "cni",     "flannel",
+      "kube",    "flclash", "clash",   "mihomo",   "tailscale", "zt",
   };
   for (std::string_view prefix : kVirtualPrefixes) {
-    if (name.starts_with(prefix)) {
+    if (lower.starts_with(prefix)) {
       return true;
     }
   }
-  return name.starts_with("tailscale") || name.starts_with("zt");
+  return false;
 }
 
-std::string FindDefaultRouteInterface() {
+std::string GetDefaultRouteInterface() {
   std::ifstream route_file("/proc/net/route");
   if (!route_file.is_open()) {
     return {};
@@ -71,15 +88,6 @@ std::string FindDefaultRouteInterface() {
   }
   return {};
 }
-
-bool IsWirelessInterface(std::string_view name) {
-  std::error_code ec;
-  const std::filesystem::path wireless_path =
-      std::filesystem::path("/sys/class/net") / name / "wireless";
-  return std::filesystem::exists(wireless_path, ec);
-}
-
-}  // namespace
 
 std::error_code MakeWatchdogNoDataError() noexcept {
   return std::error_code(kWatchdogNoDataErrorCode, std::generic_category());
@@ -141,7 +149,7 @@ std::vector<LocalInterfaceInfo> GetLocalInterfaces(bool include_virtual) {
     return result;
   }
   const std::unique_ptr<ifaddrs, decltype(&::freeifaddrs)> guard(raw_list, &::freeifaddrs);
-  const std::string default_iface = FindDefaultRouteInterface();
+  const std::string default_iface = GetDefaultRouteInterface();
 
   for (const ifaddrs* ifa = raw_list; ifa != nullptr; ifa = ifa->ifa_next) {
     if (ifa->ifa_name == nullptr || ifa->ifa_addr == nullptr) {
@@ -170,9 +178,23 @@ std::vector<LocalInterfaceInfo> GetLocalInterfaces(bool include_virtual) {
       continue;
     }
 
+    std::string broadcast_ip;
+    if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && (ifa->ifa_flags & IFF_POINTOPOINT) == 0 &&
+        ifa->ifa_broadaddr != nullptr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+      char bcast_buf[INET_ADDRSTRLEN] = {};
+      const auto* bsin = reinterpret_cast<const sockaddr_in*>(ifa->ifa_broadaddr);
+      if (::inet_ntop(AF_INET, &bsin->sin_addr, bcast_buf, sizeof(bcast_buf)) != nullptr) {
+        const std::string_view candidate(bcast_buf);
+        if (!candidate.empty() && candidate != "0.0.0.0") {
+          broadcast_ip = std::string(candidate);
+        }
+      }
+    }
+
     result.push_back(LocalInterfaceInfo{
         .name = std::string(name),
         .ipv4 = std::string(ip_buf),
+        .broadcast_address = std::move(broadcast_ip),
         .is_wireless = IsWirelessInterface(name),
         .is_default_route = (!default_iface.empty() && name == default_iface),
     });
@@ -189,6 +211,22 @@ std::vector<std::string> GetLocalIps(bool include_virtual) {
     ips.push_back(info.ipv4);
   }
   return ips;
+}
+
+std::vector<std::string> GetLocalBroadcastAddresses(bool include_virtual) {
+  const auto interfaces = GetLocalInterfaces(include_virtual);
+  std::vector<std::string> addresses;
+  std::unordered_set<std::string> seen;
+  addresses.reserve(interfaces.size());
+  for (const auto& info : interfaces) {
+    if (info.broadcast_address.empty() || info.broadcast_address == "0.0.0.0") {
+      continue;
+    }
+    if (seen.insert(info.broadcast_address).second) {
+      addresses.push_back(info.broadcast_address);
+    }
+  }
+  return addresses;
 }
 
 }  // namespace openpico::base

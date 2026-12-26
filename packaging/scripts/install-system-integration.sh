@@ -126,12 +126,14 @@ if [[ "${INSTALL_UDEV}" -eq 1 ]]; then
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd udevadm control --reload-rules
       run_cmd udevadm trigger --subsystem-match=usb
+      run_cmd udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   elif command -v sudo >/dev/null 2>&1; then
     run_cmd sudo install -Dm644 "${UDEV_SRC}" "${UDEV_DST}"
     if command -v udevadm >/dev/null 2>&1; then
       run_cmd sudo udevadm control --reload-rules
       run_cmd sudo udevadm trigger --subsystem-match=usb
+      run_cmd sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
     fi
   else
     echo "Warning: neither root nor sudo available; install udev rules manually:" >&2

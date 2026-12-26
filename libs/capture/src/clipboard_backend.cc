@@ -1,18 +1,213 @@
 #include "openpico/capture/clipboard_backend.h"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "openpico/base/log.h"
-
-#if defined(OPENPICO_HAS_X11)
-#include <X11/Xatom.h>
-#include <X11/Xlib.h>
-#endif
+#include "openpico/base/time_util.h"
 
 namespace openpico::capture {
 namespace {
+
+constexpr int kClipboardCmdTimeoutMs = 400;
+constexpr int64_t kClipboardWriteGraceMs = 300;
+
+uint64_t HashBytesFnv1a(std::span<const uint8_t> data) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  for (const uint8_t b : data) {
+    h ^= static_cast<uint64_t>(b);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+bool HasNonEmptyEnv(const char* name) noexcept {
+  const char* val = std::getenv(name);
+  return val != nullptr && *val != '\0';
+}
+
+bool RunSubprocessRead(const char* const argv[], int timeout_ms, size_t max_bytes,
+                       std::vector<uint8_t>* out) {
+  if (argv == nullptr || argv[0] == nullptr || out == nullptr) return false;
+  int pipe_fd[2] = {-1, -1};
+  if (::pipe2(pipe_fd, O_CLOEXEC) != 0) return false;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipe_fd[0]);
+    ::close(pipe_fd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      (void)::dup2(devnull, STDIN_FILENO);
+      (void)::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) ::close(devnull);
+    }
+    (void)::dup2(pipe_fd[1], STDOUT_FILENO);
+    ::close(pipe_fd[0]);
+    ::close(pipe_fd[1]);
+    ::execvp(argv[0], const_cast<char* const*>(argv));
+    ::_exit(127);
+  }
+
+  ::close(pipe_fd[1]);
+  const int flags = ::fcntl(pipe_fd[0], F_GETFL, 0);
+  if (flags >= 0) {
+    (void)::fcntl(pipe_fd[0], F_SETFL, flags | O_NONBLOCK);
+  }
+
+  std::vector<uint8_t> buf;
+  bool timed_out = false;
+  bool overflow = false;
+  const int64_t deadline_ms = base::TimestampMs() + timeout_ms;
+  uint8_t chunk[4096];
+
+  while (true) {
+    const int64_t rem_ms = deadline_ms - base::TimestampMs();
+    if (rem_ms <= 0) {
+      timed_out = true;
+      break;
+    }
+    pollfd pfd{};
+    pfd.fd = pipe_fd[0];
+    pfd.events = POLLIN;
+    const int prc = ::poll(&pfd, 1, static_cast<int>(rem_ms));
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (prc == 0) {
+      timed_out = true;
+      break;
+    }
+    const ssize_t n = ::read(pipe_fd[0], chunk, sizeof(chunk));
+    if (n > 0) {
+      if (buf.size() + static_cast<size_t>(n) > max_bytes) {
+        overflow = true;
+        break;
+      }
+      buf.insert(buf.end(), chunk, chunk + n);
+    } else if (n == 0) {
+      break;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      break;
+    }
+  }
+  ::close(pipe_fd[0]);
+
+  if (timed_out || overflow) {
+    (void)::kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (timed_out || overflow) return false;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+  *out = std::move(buf);
+  return true;
+}
+
+bool RunSubprocessWrite(const char* const argv[], std::span<const uint8_t> data, int timeout_ms) {
+  if (argv == nullptr || argv[0] == nullptr) return false;
+  // Use a Unix stream socketpair so parent writes with MSG_NOSIGNAL (zero SIGPIPE risk).
+  int sv[2] = {-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(sv[0]);
+    ::close(sv[1]);
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      // Redirect stdout/stderr to /dev/null so wl-copy/xclip daemonized children do not hold
+      // parent FDs open.
+      (void)::dup2(devnull, STDOUT_FILENO);
+      (void)::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) ::close(devnull);
+    }
+    (void)::dup2(sv[1], STDIN_FILENO);
+    ::close(sv[0]);
+    ::close(sv[1]);
+    ::execvp(argv[0], const_cast<char* const*>(argv));
+    ::_exit(127);
+  }
+
+  ::close(sv[1]);
+  const int flags = ::fcntl(sv[0], F_GETFL, 0);
+  if (flags >= 0) {
+    (void)::fcntl(sv[0], F_SETFL, flags | O_NONBLOCK);
+  }
+
+  size_t sent = 0;
+  bool write_ok = true;
+  const int64_t deadline_ms = base::TimestampMs() + timeout_ms;
+  while (sent < data.size()) {
+    const int64_t rem_ms = deadline_ms - base::TimestampMs();
+    if (rem_ms <= 0) {
+      write_ok = false;
+      break;
+    }
+    pollfd pfd{};
+    pfd.fd = sv[0];
+    pfd.events = POLLOUT;
+    const int prc = ::poll(&pfd, 1, static_cast<int>(rem_ms));
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      write_ok = false;
+      break;
+    }
+    if (prc == 0) {
+      write_ok = false;
+      break;
+    }
+    const ssize_t n = ::send(sv[0], data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      continue;
+    } else {
+      write_ok = false;
+      break;
+    }
+  }
+  (void)::shutdown(sv[0], SHUT_WR);
+  ::close(sv[0]);
+
+  int status = 0;
+  bool reaped = false;
+  while (base::TimestampMs() < deadline_ms) {
+    const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+    if (wr == pid) {
+      reaped = true;
+      break;
+    }
+    if (wr < 0 && errno != EINTR) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (!reaped) {
+    (void)::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return false;
+  }
+  return write_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
 
 class LinuxClipboardBackend final : public IClipboardBackend {
  public:
@@ -23,24 +218,13 @@ class LinuxClipboardBackend final : public IClipboardBackend {
 
   int64_t GetChangeCount() override {
     std::lock_guard<std::mutex> lock(mutex_);
-#if defined(OPENPICO_HAS_X11)
-    if (std::getenv("DISPLAY") != nullptr) {
-      if (Display* dpy = XOpenDisplay(nullptr); dpy != nullptr) {
-        const Atom clip_atom = XInternAtom(dpy, "CLIPBOARD", False);
-        const Window owner = XGetSelectionOwner(dpy, clip_atom);
-        XCloseDisplay(dpy);
-        if (owner != last_x11_owner_) {
-          last_x11_owner_ = owner;
-          ++change_count_;
-        }
-      }
-    }
-#endif
+    RefreshFromOsLocked();
     return change_count_;
   }
 
   std::optional<ClipboardContent> ReadClipboard() override {
     std::lock_guard<std::mutex> lock(mutex_);
+    RefreshFromOsLocked();
     return cached_;
   }
 
@@ -48,21 +232,90 @@ class LinuxClipboardBackend final : public IClipboardBackend {
                       std::span<const uint8_t> data) override {
     if (mime.empty() || data.size() > kMaxClipboardPayloadBytes) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+
+    const std::string mime_str(mime);
+    bool os_attempted = false;
+    bool os_ok = true;
+    if (HasNonEmptyEnv("WAYLAND_DISPLAY")) {
+      os_attempted = true;
+      const char* const argv[] = {"wl-copy", "--type", mime_str.c_str(), nullptr};
+      os_ok = RunSubprocessWrite(argv, data, kClipboardCmdTimeoutMs);
+    } else if (HasNonEmptyEnv("DISPLAY")) {
+      os_attempted = true;
+      const char* const argv[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
+      os_ok = RunSubprocessWrite(argv, data, kClipboardCmdTimeoutMs);
+    }
+    if (os_attempted && !os_ok && !logged_write_warn_) {
+      logged_write_warn_ = true;
+      OPENPICO_LOG_WARN(
+          "LinuxClipboardBackend: OS clipboard write failed (ensure wl-clipboard or xclip is "
+          "installed)");
+    }
+
     cached_ = ClipboardContent{
-        .mime = std::string(mime),
+        .mime = mime_str,
         .tag = std::string(tag),
         .data = std::vector<uint8_t>(data.begin(), data.end()),
     };
+    has_os_hash_ = true;
+    last_os_hash_ = HashBytesFnv1a(data);
+    last_os_size_ = data.size();
+    last_write_ms_ = base::TimestampMs();
     ++change_count_;
     return true;
   }
 
  private:
+  void RefreshFromOsLocked() {
+    const bool has_wayland = HasNonEmptyEnv("WAYLAND_DISPLAY");
+    const bool has_x11 = HasNonEmptyEnv("DISPLAY");
+    if (!has_wayland && !has_x11) return;
+
+    // Brief grace window after WriteClipboard so wl-copy/xclip finishes claiming selection.
+    const int64_t now_ms = base::TimestampMs();
+    if (last_write_ms_ > 0 && (now_ms - last_write_ms_) < kClipboardWriteGraceMs) {
+      return;
+    }
+
+    std::vector<uint8_t> bytes;
+    bool ok = false;
+    if (has_wayland) {
+      const char* const argv_utf8[] = {"wl-paste", "--no-newline", "--type",
+                                       "text/plain;charset=utf-8", nullptr};
+      ok = RunSubprocessRead(argv_utf8, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes, &bytes);
+      if (!ok) {
+        const char* const argv_plain[] = {"wl-paste", "--no-newline", nullptr};
+        ok = RunSubprocessRead(argv_plain, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes,
+                               &bytes);
+      }
+    } else if (has_x11) {
+      const char* const argv_xclip[] = {"xclip", "-o", "-selection", "clipboard", nullptr};
+      ok =
+          RunSubprocessRead(argv_xclip, kClipboardCmdTimeoutMs, kMaxClipboardPayloadBytes, &bytes);
+    }
+    if (!ok) return;
+
+    const uint64_t h = HashBytesFnv1a(bytes);
+    if (!has_os_hash_ || h != last_os_hash_ || bytes.size() != last_os_size_) {
+      has_os_hash_ = true;
+      last_os_hash_ = h;
+      last_os_size_ = bytes.size();
+      cached_ = ClipboardContent{
+          .mime = "text/plain",
+          .tag = {},
+          .data = std::move(bytes),
+      };
+      ++change_count_;
+    }
+  }
+
   mutable std::mutex mutex_;
   int64_t change_count_ = 0;
-#if defined(OPENPICO_HAS_X11)
-  Window last_x11_owner_ = 0;
-#endif
+  bool has_os_hash_ = false;
+  uint64_t last_os_hash_ = 0;
+  size_t last_os_size_ = 0;
+  int64_t last_write_ms_ = 0;
+  bool logged_write_warn_ = false;
   std::optional<ClipboardContent> cached_;
 };
 

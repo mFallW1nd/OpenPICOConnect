@@ -1,7 +1,7 @@
 # OpenPICOConnect Engineering Roadmap
 
 > **Baseline Target:** `PICO Connect v20.6.7.8` (macOS universal CN) -> Native Linux (Wayland-first + X11 fallback)
-> **Live Status:** Tracked in [PROGRESS.md](PROGRESS.md) · **Coding Standards:** [CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md) · **Known Traps:** [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md)
+> **Live Status:** Tracked in [PROGRESS.md](PROGRESS.md) · **Coding Standards:** [CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md) · **Known Traps:** [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md) · **RSI & Postmortem:** [RSI_LOG.md](RSI_LOG.md)
 
 ---
 
@@ -177,6 +177,18 @@ mkdir -p -m 0700 "$SCRATCH_DIR"/{extracted_dmg,zword_store,protos_new,diff_repor
 - Diff `_unpacked_asar/preload/index.js` and base64-stripped `pages/{app,offscreen}/*.js` to detect new IPC channels, settings keys, codec options, or preset limits.
 
 ### Step 6: Update Knowledge Base, ADRs & Conformance Tests
-1. Record all verified deltas in `docs/kb/01`..`09` with the updated baseline version tag and `VERIFIED_*` citations.
-2. Add any new breaking behaviors or quirks to [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md).
-3. Add golden wire test vectors for the new protocol version and update [PROGRESS.md](PROGRESS.md) parity status.
+1. Record all verified deltas in `docs/kb/01`..`10` with the updated baseline version tag and `VERIFIED_*` citations.
+2. Add any new breaking behaviors or quirks to [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md) and update [RSI_LOG.md](RSI_LOG.md) if a new real-hardware regression occurred.
+3. Add golden wire test vectors for the new protocol version, re-run all **5 Permanent Release Quality Gates (§5)**, and update [PROGRESS.md](PROGRESS.md) parity status.
+
+---
+
+## 5. Permanent Release & Upgrade Quality Gates (Enforced on Every Iteration & `v20.7.x+` Upgrade)
+
+Every release candidate, RSI cycle, and upstream PICO firmware migration MUST pass all 5 structural gates codified in [CODING_STANDARDS_AND_LINT.md](CODING_STANDARDS_AND_LINT.md) §10 and [RSI_LOG.md](RSI_LOG.md):
+
+1. **Zero Silent Production Stubs (`QG-1`):** Every unimplemented backend or unsupported pixel/transport format returns a typed error and logs a loud `WARN`/`ERROR` — zero silent `return;`/`return false;` or fake gray frames.
+2. **Binary-Oracle & Real-Decoder Conformance (`QG-2`):** Every protocol state transition in `MockPICOHeadset` enforces exact `zword`-verified `ps_server`/HMD ordering (`ResetConnectPermissionEvent(0x100003fd)`, `SetStreamingSessionParamRequest`-before-response, `kDynamic(3)`), and live GPU encoder tests verify mid-stream IDRs (`frame >= 2`) decoded back to RGB pixels via **`ffmpeg`**.
+3. **Single-Source Shared Contracts (`QG-3`):** Desktop resolution clamping, FPS/unit normalizers, 64-bit `display_id` formatting, and `DesktopFrameIpc` live once in `libs/common` — zero duplicated wire/unit helpers across processes.
+4. **Mandatory Pipeline Observability (`QG-4`):** Live `INFO`/`WARN` telemetry covers stream negotiation, active GPU backend/dimensions/fps, `SoftwareFallbackEncoder` warnings, first-frame ingress/TX confirmation, and rate-limited drop counters.
+5. **Real Cross-Process & OS-Reality Gate (`QG-5`):** Real multi-process `openpico-server` <-> `openpico-connect`/`openpico-cli` E2E over Unix sockets + `frames.sock` `memfd`, live `openpico-cli doctor` GPU encode-decode & VPN-route checks, 4-preset C++ sanitizers, UI tests, CPack `.deb`/`.tar.gz`, and `scripts/lint.sh` all pass via `scripts/ci.sh`.

@@ -33,6 +33,8 @@ struct CoreHandlerDependencies {
   std::unique_ptr<IGpuMonitorBackend> gpu_monitor_backend;
   std::function<bool(CodecType)> codec_probe_override;
   bool enable_background_clipboard_poll = false;
+  bool enable_maintenance_timer = true;
+  int64_t maintenance_tick_interval_ms = 50;
   int64_t gpu_poll_interval_ms = kGpuMonitorPollIntervalMs;
 };
 
@@ -164,8 +166,11 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
     std::shared_ptr<InputProcessor> input_processor;
   };
 
+  class MaintenanceLoop;
+
   HmdControlTransition ComputeHmdControlTransitionLocked();
   void ApplyHmdControlTransition(HmdControlTransition transition);
+  void SyncInputDisplayGeometries();
   void HandleIncomingJsonOnCenter(std::string type, std::string json);
   void LoadRemoteConfigFromFileAsync(std::filesystem::path file_path);
 
@@ -179,7 +184,20 @@ class CoreHandler final : public ICoreServiceBridgeObserver {
   std::string cached_client_id_;
   std::function<bool(CodecType)> codec_probe_override_;
   bool enable_background_clipboard_poll_ = false;
+  bool enable_maintenance_timer_ = true;
+  int64_t maintenance_tick_interval_ms_ = 50;
   int64_t gpu_poll_interval_ms_ = kGpuMonitorPollIntervalMs;
+
+  // Periodic maintenance loop driving CaptureSessionController & InputProcessor timers.
+  std::shared_ptr<MaintenanceLoop> maintenance_loop_;
+
+  // Runtime observability counters (rate-limited logging on hot paths).
+  std::atomic<uint64_t> frames_submitted_{0};
+  std::atomic<uint64_t> frames_dropped_{0};
+  std::atomic<uint64_t> motion_events_logged_{0};
+  std::atomic<uint64_t> input_device_events_logged_{0};
+  std::atomic<uint64_t> controller_events_logged_{0};
+  std::atomic<uint64_t> xr_shell_events_logged_{0};
 
   // HMD control state machine flags (WP-7 §3.2).
   bool hmd_wearing_ = false;

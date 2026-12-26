@@ -142,7 +142,9 @@ class SwitchConnectionManager {
   // ---------------------------------------------------------------------------
   // Validates client_description belongs to this switch_type ("PICOConnect" vs "PDC").
   // Registers local IPC handlers on client.rpc (0x7D3 notify + 0x7D1 OpenXR sync request).
-  // Replaces/kicks previous singleton occupant of the same slot (Connect/Control or Driver/OpenXR).
+  // Rejects a second live primary occupant (PICOConnectExternal / StreamingControl) with
+  // kClientExisted (matching upstream SwitchPicoConnectExternal::AddConnectClient 0x10007ed18);
+  // driver/OpenXR runtime slot still allows replacing the previous occupant.
   common::Result RegisterLocalClient(SwitchLocalClient client);
   void UnregisterLocalClient(const std::string& client_id);
   [[nodiscard]] std::optional<ClientRole> GetLocalClientRole(const std::string& client_id) const;
@@ -227,6 +229,11 @@ class SwitchConnectionManager {
   static common::Result SendEventToClientRpc(const std::shared_ptr<RpcEndpoint>& rpc,
                                              const ps_rpc::EventMessage& event);
   static void ReplyWithResultEvent(const RpcReplyFn& reply, const common::Result& res);
+
+  common::Result HandleRemoteAllocateSwitchChannelInternal(
+      const std::string& peer_id, const ps_rpc::AllocateSwitchChannelEvent& req,
+      PeerPreparedCallback* out_prepared_cb,
+      std::optional<SwitchPeerChannelState>* out_prepared_snapshot);
 
   std::string switch_type_;
   std::shared_ptr<SharedState> state_;

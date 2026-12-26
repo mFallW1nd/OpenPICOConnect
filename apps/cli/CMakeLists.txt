@@ -3,6 +3,7 @@
 add_library(openpico_cli_lib STATIC
   src/arg_parser.cc
   src/cli_app.cc
+  src/control_shim_client.cc
   src/doctor.cc
   src/ipc_commands.cc
   src/logs_export.cc

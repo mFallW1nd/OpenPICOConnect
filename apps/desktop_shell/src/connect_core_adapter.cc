@@ -181,7 +181,6 @@ void RealConnectCoreAdapter::RefreshCaptureObjectList() {
 }
 
 std::vector<CaptureObject> RealConnectCoreAdapter::GetCaptureObjectList() {
-  ::RefreshCaptureObjectList();
   uint64_t count = capture::kMaxCaptureObjects;
   std::vector<CaptureObject> objs(static_cast<size_t>(count));
   ::GetCaptureObjectList(objs.data(), &count);

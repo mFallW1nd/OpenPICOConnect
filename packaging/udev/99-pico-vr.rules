@@ -55,3 +55,8 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="2d40", ATTR{idProduct}=="00b7", MODE="0660", 
 # --- Group 5: Qualcomm Composite (VID 0x05c6, PID 0x9101..0x9102, iface 1, 2 entries) ---
 SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", ATTR{idProduct}=="9101", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", ATTR{idProduct}=="9102", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# --- Virtual Input Injection (/dev/uinput for Wayland/X11 desktop control) ---
+# Grants active desktop session users read/write access to /dev/uinput so
+# OpenPICOConnect can inject virtual keyboard/pointer/scroll events via libinput.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess"

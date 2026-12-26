@@ -30,6 +30,11 @@ inline constexpr int64_t kUsbGraceCumulativeBudgetMs = 5000;
 inline constexpr int64_t kUsbGraceKeepAliveFreshMs = 2000;
 inline constexpr int64_t kUsbGraceStabilityResetMs = 5000;
 
+// Switch AllocateLocalChannel RPC timeout and 1-shot retry delay on transient Wi-Fi RTT spikes.
+inline constexpr uint32_t kSwitchAllocRpcTimeoutMs = 500U;
+inline constexpr uint32_t kSwitchAllocRetryDelayMs = 500U;
+inline constexpr uint32_t kSwitchAllocMaxRetries = 1U;
+
 struct UsbFallbackTelemetryEvent {
   std::string stage;  // "fallback_occur" | "fallback_success" | "fallback_fail"
   std::string device_id;
@@ -59,6 +64,10 @@ struct PeerServiceManagerConfig {
   int64_t usb_grace_budget_ms = kUsbGraceCumulativeBudgetMs;
   int64_t usb_grace_ka_fresh_ms = kUsbGraceKeepAliveFreshMs;
   int64_t usb_grace_stability_reset_ms = kUsbGraceStabilityResetMs;
+
+  // Switch AllocateLocalChannel timeout and 1-shot timeout retry delay.
+  uint32_t switch_alloc_rpc_timeout_ms = kSwitchAllocRpcTimeoutMs;
+  uint32_t switch_alloc_retry_delay_ms = kSwitchAllocRetryDelayMs;
 };
 
 class IPeerServiceManagerObserver {
@@ -130,6 +139,11 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
   common::Result InitializeConnectClient(const ps_rpc::pico_connect::PICOConnectAppInfo& app_info,
                                          std::string_view config_json_string);
   common::Result UpdateConnectConfig(std::string_view config_json_string);
+  // Resets PICO Connect client initialization and cached verification/token state when the
+  // primary PICOConnectExternal client disconnects (matches ps_server RemoveConnectClient
+  // 0x100085810). Broadcasts ResetConnectPermissionEvent(kConnectPermissionReset) to prepared
+  // peers if any are connected.
+  void ResetConnectClient();
 
   // Evaluates ApplyConnectPermissionRequest:
   // - kConnectClientNotInited if client not initialized
@@ -210,6 +224,8 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
     bool outbound = false;
     std::string remote_service_id;
     bool is_streaming = false;
+    base::TaskQueue::TimerHandle pico_switch_alloc_retry_timer{};
+    base::TaskQueue::TimerHandle pdc_switch_alloc_retry_timer{};
   };
 
   struct PendingUsbGrace {
@@ -240,8 +256,17 @@ class PeerServiceManager : public std::enable_shared_from_this<PeerServiceManage
                                         const ps_rpc::EventMessage& req, RpcReplyFn reply);
   void HandlePicoConnectSwitchPeerEvent(const std::string& connection_id,
                                         const ps_rpc::EventMessage& event);
+  void HandlePicoConnectPeerPrepared(const SwitchPeerChannelState& state);
+  void AllocateSwitchLocalChannelWithRetry(const std::shared_ptr<SwitchConnectionManager>& sw,
+                                           const std::string& connection_id,
+                                           uint32_t remaining_retries);
+  void ScheduleSwitchAllocRetry(const std::shared_ptr<SwitchConnectionManager>& sw,
+                                const std::string& connection_id, uint32_t next_retries,
+                                const common::Result& last_error);
   void HandleUsbGraceTimeout(const std::string& device_id, const std::string& connection_id);
-  void BroadcastResetConnectPermission();
+  void SendPeerResetConnectPermission(const std::string& connection_id,
+                                      const common::Result& reason);
+  void BroadcastResetConnectPermission(const common::Result& reason);
   void BroadcastUpdateDeviceState();
   bool StartLocked();
   void StopLocked();

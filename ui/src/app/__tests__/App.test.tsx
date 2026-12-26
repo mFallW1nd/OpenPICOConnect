@@ -235,4 +235,152 @@ describe('OpenPICOConnect Main Desktop App', () => {
       expect(screen.getByRole('button', { name: '设置' })).toBeInTheDocument();
     });
   });
+
+  it('renders real proto3 MessageToJsonString stats, avoids fake initial battery, resets state on disconnect, and caps only virtual displays at 3', async () => {
+    // Provide 3 physical displays initially so P1-6 canAddVirtual must STILL allow 3 virtual displays
+    const threePhysical = [
+      {
+        displayId: '1001',
+        name: 'Monitor 1',
+        width: 3840,
+        height: 2160,
+        frameRate: 90,
+        positionX: 0,
+        positionY: 0,
+        isVirtual: false,
+        active: true,
+      },
+      {
+        displayId: '1002',
+        name: 'Monitor 2',
+        width: 2560,
+        height: 1440,
+        frameRate: 60,
+        positionX: 3840,
+        positionY: 0,
+        isVirtual: false,
+        active: true,
+      },
+      {
+        displayId: '1003',
+        name: 'Monitor 3',
+        width: 1920,
+        height: 1080,
+        frameRate: 60,
+        positionX: 6400,
+        positionY: 0,
+        isVirtual: false,
+        active: true,
+      },
+    ];
+    let currentDisplays = [...threePhysical];
+    bridge.linux.getVirtualDisplays = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(currentDisplays));
+    bridge.linux.addVirtualDisplay = vi
+      .fn()
+      .mockImplementation((w: number, h: number, fps: number) => {
+        const vCount = currentDisplays.filter((d) => d.isVirtual).length;
+        if (vCount < 3) {
+          currentDisplays = [
+            ...currentDisplays,
+            {
+              displayId: `VIRTUAL-${vCount + 1}`,
+              name: `Virtual ${vCount + 1}`,
+              width: w,
+              height: h,
+              frameRate: fps,
+              positionX: 8320 + vCount * w,
+              positionY: 0,
+              isVirtual: true,
+              active: true,
+            },
+          ];
+        }
+        return Promise.resolve(currentDisplays);
+      });
+
+    render(<App />);
+    expect(await screen.findByTestId('service-banner')).toBeInTheDocument();
+
+    // Direct hmd-connect with NO battery events yet -> MUST show unknown '—' (never fake 75%/25%)
+    act(() => {
+      bridge.emit('hmd-connect', 1, 'SPARROW');
+    });
+    expect(await screen.findByTestId('connected-device-name')).toHaveTextContent('PICO 4 Ultra');
+    expect(screen.getByTestId('battery-hmd')).toHaveTextContent('—');
+    expect(screen.getByTestId('battery-left')).toHaveTextContent('—');
+    expect(screen.getByTestId('battery-right')).toHaveTextContent('—');
+
+    // Feed real C++ MessageToJsonString output (proto3 int64 as strings + raw/base64 display IDs)
+    act(() => {
+      bridge.emit('update-battery-info', 'kDeviceTypeHead', '', 91);
+      bridge.emit('update-desktop-streaming-statistics', {
+        bitrate_kbps: '61440',
+        frame_rate: '90',
+        total_delay: '15',
+        game_render_time_cost: '0',
+        encode_time_cost: '4',
+        decode_time_cost: '5',
+        transport_delay: '6',
+        content_type: 'kStreamingContentDesktop',
+        gpu_device_type: 'NVIDIA GeForce RTX 3060',
+        video_stream_stats: [
+          {
+            description: '1001',
+            bitrate_kbps: '61440',
+            frame_rate: '90',
+            width: '3840',
+            height: '2160',
+            encode_time_cost: '4',
+            transport_delay: '6',
+            decode_time_cost: '5',
+            total_delay: '15',
+          },
+          {
+            description: btoa('1002\0'),
+            bitrate_kbps: '40960',
+            frame_rate: '60',
+            width: '2560',
+            height: '1440',
+          },
+        ],
+      });
+      bridge.emit('update-desktop-streaming-hmd-event', {
+        wireless_channel: 'Ch 36',
+        wireless_frequency: '5 GHz',
+        wireless_speed: '1200 Mbps',
+        wireless_rssi: '-44 dBm',
+        display_names: ['Monitor 1', 'Monitor 2'],
+        display_id: ['1001', '1002'],
+      });
+    });
+
+    expect(screen.getByTestId('battery-hmd')).toHaveTextContent('91%');
+    expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('60 Mbps');
+    expect(screen.getByTestId('perf-bitrate-limit')).toHaveTextContent('100 Mbps');
+    expect(screen.getByTestId('perf-fps')).toHaveTextContent('90 fps');
+    expect(screen.getByTestId('perf-latency-breakdown')).toHaveTextContent('4 / 6 / 5 ms');
+    expect(screen.getByTestId('perf-total-latency')).toHaveTextContent('15 ms');
+    expect(screen.getByTestId('display-slot-0')).toHaveTextContent('3840 × 2160');
+    expect(screen.getByTestId('display-slot-1')).toHaveTextContent('2560 × 1440');
+
+    // Even with 3 physical displays, Add Virtual Display MUST stay enabled!
+    const addBtn = screen.getByRole('button', { name: 'Add Virtual Display (2560×1440)' });
+    expect(addBtn).not.toBeDisabled();
+
+    // Disconnect clears battery, stats, hmdEvent, and wirelessConfirm cleanly; reconnect starts fresh!
+    act(() => {
+      bridge.emit('wireless-connect-confirm', true, 'Stale HMD');
+      bridge.emit('hmd-disconnect');
+    });
+    expect(screen.queryByTestId('wireless-countdown')).not.toBeInTheDocument();
+
+    act(() => {
+      bridge.emit('hmd-connect', 3, 'swan');
+    });
+    expect(await screen.findByTestId('connected-device-name')).toHaveTextContent('PICO Space Pro');
+    expect(screen.getByTestId('battery-hmd')).toHaveTextContent('—');
+    expect(screen.queryByTestId('desktop-perf-panel')).not.toBeInTheDocument();
+  });
 });

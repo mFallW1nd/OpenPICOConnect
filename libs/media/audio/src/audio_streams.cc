@@ -25,7 +25,10 @@ common::Result AudioSendStream::SetLocalParam(const common::AudioStream& param) 
   }
   std::lock_guard<std::mutex> lock(mutex_);
   local_param_ = param;
-  configured_ = true;
+  expected_sample_rate_.store(param.audio_codec_config.sample_rate, std::memory_order_release);
+  channel_id_.store(static_cast<uint8_t>(param.connection_config.channel & 0xFFu),
+                    std::memory_order_release);
+  configured_.store(true, std::memory_order_release);
   return common::Result::Ok();
 }
 
@@ -42,17 +45,30 @@ common::Result AudioSendStream::SetRemoteParam(const common::AudioStream& param)
 }
 
 void AudioSendStream::Reset() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  configured_ = false;
-  local_param_ = {};
-  remote_param_ = {};
+  configured_.store(false, std::memory_order_release);
+  expected_sample_rate_.store(0, std::memory_order_release);
+  channel_id_.store(0, std::memory_order_release);
+  send_callback_.store(nullptr, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_param_ = {};
+    remote_param_ = {};
+  }
   stats_.Reset();
   bypass_.store(false, std::memory_order_release);
+  sent_packets_.store(0, std::memory_order_relaxed);
+  sent_bytes_.store(0, std::memory_order_relaxed);
+  failed_sends_.store(0, std::memory_order_relaxed);
+  rate_mismatches_.store(0, std::memory_order_relaxed);
 }
 
 void AudioSendStream::SetSendCallback(MediaSendCallback callback) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  send_callback_ = std::move(callback);
+  if (callback) {
+    auto wrapped = std::make_shared<const MediaSendCallback>(std::move(callback));
+    send_callback_.store(std::move(wrapped), std::memory_order_release);
+  } else {
+    send_callback_.store(nullptr, std::memory_order_release);
+  }
 }
 
 bool AudioSendStream::OnCapturedAudio(std::span<const std::byte> pcm_s16le,
@@ -63,34 +79,41 @@ bool AudioSendStream::OnCapturedAudio(std::span<const std::byte> pcm_s16le,
   if (bypass_.load(std::memory_order_acquire)) {
     return true;
   }
-
-  MediaSendCallback cb;
-  uint8_t channel_id = 0;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!configured_) {
-      return false;
-    }
-    if (format.sample_rate != local_param_.audio_codec_config.sample_rate) {
-      OPENPICO_LOG_WARN("AudioSendStream sample rate mismatch: got {} expected {}",
-                        format.sample_rate, local_param_.audio_codec_config.sample_rate);
-      return false;
-    }
-    stats_.InputAudio(pcm_s16le);
-    cb = send_callback_;
-    channel_id = static_cast<uint8_t>(local_param_.connection_config.channel & 0xFFu);
-  }
-
-  if (!cb) {
+  if (!configured_.load(std::memory_order_acquire)) {
     return false;
   }
 
+  const uint32_t expected_rate = expected_sample_rate_.load(std::memory_order_acquire);
+  if (format.sample_rate != expected_rate) {
+    const uint64_t mismatches = rate_mismatches_.fetch_add(1, std::memory_order_relaxed);
+    if (mismatches < 3u || (mismatches % 1000u) == 0u) {
+      OPENPICO_LOG_WARN("AudioSendStream sample rate mismatch #{}: got {} expected {}",
+                        mismatches + 1u, format.sample_rate, expected_rate);
+    }
+    return false;
+  }
+
+  const std::shared_ptr<const MediaSendCallback> cb =
+      send_callback_.load(std::memory_order_acquire);
+  if (!cb || !(*cb)) {
+    return false;
+  }
+
+  stats_.InputAudio(pcm_s16le);
+  const uint8_t channel_id = channel_id_.load(std::memory_order_acquire);
+
   // Exact WP-6 §4.2 wire format: ZERO audio-layer header bytes — raw PCM payload verbatim.
   base::DataBuffer wire_payload(pcm_s16le);
-  const bool ok = cb(channel_id, std::move(wire_payload));
+  const bool ok = (*cb)(channel_id, std::move(wire_payload));
   if (ok) {
     sent_packets_.fetch_add(1, std::memory_order_relaxed);
     sent_bytes_.fetch_add(pcm_s16le.size(), std::memory_order_relaxed);
+  } else {
+    const uint64_t fails = failed_sends_.fetch_add(1, std::memory_order_relaxed);
+    if (fails < 3u || (fails % 500u) == 0u) {
+      OPENPICO_LOG_WARN("AudioSendStream send failed #{} on ch={} ({} B)", fails + 1u,
+                        static_cast<unsigned>(channel_id), pcm_s16le.size());
+    }
   }
   return ok;
 }
@@ -107,7 +130,6 @@ common::AudioStream AudioSendStream::LocalParam() const {
 }
 
 AudioStatistic AudioSendStream::StatsSnapshot() const {
-  std::lock_guard<std::mutex> lock(mutex_);
   return stats_;
 }
 
@@ -126,7 +148,8 @@ common::Result AudioReceiveStream::SetLocalParam(const common::AudioStream& para
   }
   std::lock_guard<std::mutex> lock(mutex_);
   local_param_ = param;
-  configured_ = true;
+  expected_channel_.store(param.connection_config.channel, std::memory_order_release);
+  configured_.store(true, std::memory_order_release);
   return common::Result::Ok();
 }
 
@@ -143,14 +166,18 @@ common::Result AudioReceiveStream::SetRemoteParam(const common::AudioStream& par
 }
 
 void AudioReceiveStream::Reset() {
+  configured_.store(false, std::memory_order_release);
+  expected_channel_.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    configured_ = false;
     local_param_ = {};
     remote_param_ = {};
   }
   sink_.store(nullptr, std::memory_order_release);
   bypass_.store(false, std::memory_order_release);
+  received_packets_.store(0, std::memory_order_relaxed);
+  received_bytes_.store(0, std::memory_order_relaxed);
+  channel_mismatches_.store(0, std::memory_order_relaxed);
 }
 
 void AudioReceiveStream::AttachSink(std::shared_ptr<AudioSink> sink) {
@@ -162,7 +189,7 @@ std::shared_ptr<AudioSink> AudioReceiveStream::Sink() const {
 }
 
 void AudioReceiveStream::SetMicVolume(float volume_0_to_1) noexcept {
-  if (std::isnan(volume_0_to_1)) {
+  if (!std::isfinite(volume_0_to_1)) {
     return;
   }
   mic_volume_.store(std::clamp(volume_0_to_1, 0.0F, 1.0F), std::memory_order_release);
@@ -176,16 +203,14 @@ bool AudioReceiveStream::OnReceiveMediaData(uint8_t channel_id,
   if (bypass_.load(std::memory_order_acquire)) {
     return true;
   }
+  if (!configured_.load(std::memory_order_acquire)) {
+    return false;
+  }
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!configured_) {
-      return false;
-    }
-    const uint32_t expected_ch = local_param_.connection_config.channel;
-    if (expected_ch != 0 && static_cast<uint32_t>(channel_id) != expected_ch) {
-      return false;
-    }
+  const uint32_t expected_ch = expected_channel_.load(std::memory_order_acquire);
+  if (expected_ch != 0 && static_cast<uint32_t>(channel_id) != expected_ch) {
+    channel_mismatches_.fetch_add(1, std::memory_order_relaxed);
+    return false;
   }
 
   const std::shared_ptr<AudioSink> sink = sink_.load(std::memory_order_acquire);

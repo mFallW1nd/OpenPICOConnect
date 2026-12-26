@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <google/protobuf/message.h>
@@ -30,13 +31,45 @@
 #include "openpico/protocol/peer_service_connection.h"
 #include "openpico/protocol/udp_probe_session.h"
 #include "ps_rpc/event/event.pb.h"
+#include "ps_rpc/pico_connect/pico_connect.pb.h"
 
 namespace openpico::server {
+
+inline constexpr uint32_t kMaxDesktopLongEdge = 3840U;
+inline constexpr uint32_t kMaxDesktopShortEdge = 2160U;
+inline constexpr uint32_t kMinDesktopFps = 15U;
+inline constexpr uint32_t kMaxDesktopFps = 240U;
+inline constexpr uint32_t kDefaultDesktopBitrateKbps = 30000U;
+inline constexpr uint32_t kMinDesktopBitrateKbps = 5000U;
+inline constexpr uint32_t kMaxWifiDesktopBitrateKbps = 80000U;
+inline constexpr uint32_t kMaxUsbDesktopBitrateKbps = 204800U;
+
+// Normalizes desktop frame rate: converts millihertz (> 1000, e.g. 90000 -> 90) and
+// clamps into [kMinDesktopFps, kMaxDesktopFps] (defaulting to 60 when <= 0).
+[[nodiscard]] uint32_t NormalizeDesktopFps(int32_t raw_fps) noexcept;
+
+// Clamps desktop resolution to hardware-encodable bounds (<= 3840x2160 landscape or
+// 2160x3840 portrait) while preserving aspect ratio and rounding to even dims >= 64.
+[[nodiscard]] std::pair<uint32_t, uint32_t> ClampDesktopResolution(uint32_t width,
+                                                                   uint32_t height) noexcept;
+
+// Clamps desktop stream bitrate sanely per transport (default <= 80 Mbps on Wi-Fi/TCP,
+// <= 204.8 Mbps on USB) while respecting explicit desktop config overrides when present.
+[[nodiscard]] uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps,
+                                               common::ConnectionType conn_type,
+                                               std::string_view config_json = {}) noexcept;
+
+// Parses ABR config from top-level, nested "game", and nested "desktop" JSON sections.
+// Auto-enables ABR on TCP desktop sessions unless explicitly disabled via "autoBitrate": false.
+[[nodiscard]] media::video::AbrConfig ParseDesktopAbrConfig(
+    std::string_view config_json, std::string_view description,
+    common::ConnectionType conn_type) noexcept;
 
 struct SessionRuntimeConfig {
   bool enable_pipewire = true;
   bool allow_pipewire_default_switch = true;
   bool enable_udp_probe = true;
+  bool allow_software_fallback = false;
   std::string udp_probe_bind_host = "0.0.0.0";
   uint32_t abr_tick_interval_ms = 50U;
   media::audio::AudioDeviceManagerOptions audio_device_options{};
@@ -55,7 +88,7 @@ struct VideoDisplayRequest {
   uint32_t bitrate_kbps = 30000U;
   common::VideoCodecType codec = common::VideoCodecType::kH264;
   common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
-  common::PackageType package_type = common::PackageType::kDynamicExtension;
+  common::PackageType package_type = common::PackageType::kDynamic;
 };
 
 struct SessionStartOptions {
@@ -103,8 +136,19 @@ class StreamingSessionRuntime {
   [[nodiscard]] common::Result ApplyRemoteSessionParam(
       const common::SessionParam& remote_param);
 
+  // Reconfigures active desktop video streams in-place while preserving live audio streams,
+  // EventStream (0x20C9), and UdpProbeSession channels without full session teardown.
+  [[nodiscard]] std::expected<common::SessionParam, common::Result> ReconfigureVideoStreams(
+      const std::vector<VideoDisplayRequest>& displays, std::string_view config_json = {});
+
   // Tears down all active media streams, EventStream, UdpProbeSession, and releases channels.
   void Reset();
+
+  // Stops all streams (when stop_all is true, display_ids is empty, or all streams are stopped)
+  // or tears down only the named display video streams. Returns the updated local SessionParam
+  // (with empty stream lists when fully stopped), or std::nullopt if no session was active.
+  [[nodiscard]] std::optional<common::SessionParam> StopDisplayStreams(
+      bool stop_all, const std::vector<std::string>& display_ids);
 
   // Video frame ingress (routes to named stream/display or first active video stream).
   [[nodiscard]] common::Result SubmitVideoFrame(
@@ -131,6 +175,12 @@ class StreamingSessionRuntime {
   [[nodiscard]] std::string ActiveConnectionId() const;
   [[nodiscard]] common::SessionParam LocalSessionParam() const;
   [[nodiscard]] std::string ActiveEncoderDeviceName() const;
+  [[nodiscard]] std::string ActiveEncoderBackendName() const;
+  [[nodiscard]] bool IsAbrEnabled() const noexcept;
+  [[nodiscard]] int32_t AbrTargetKbps() const noexcept;
+  [[nodiscard]] int32_t AbrCeilingKbps() const noexcept;
+  [[nodiscard]] std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
+  BuildDesktopStreamingStatsProto() const;
   [[nodiscard]] std::optional<media::video::VideoSendStreamCounters> VideoCounters(
       std::string_view stream_or_display_id = {}) const;
 
@@ -149,9 +199,27 @@ class StreamingSessionRuntime {
   struct VideoStreamEntry {
     std::string stream_id;
     std::string display_id;
+    common::VideoCodecType codec = common::VideoCodecType::kH264;
+    media::video::EncoderBackendType backend = media::video::EncoderBackendType::kSoftware;
     int32_t ceiling_kbps = 0;
+    uint32_t render_width = 0U;
+    uint32_t render_height = 0U;
+    uint32_t aligned_width = 0U;
+    uint32_t aligned_height = 0U;
     std::shared_ptr<protocol::BoundMediaChannel> channel;
     std::shared_ptr<media::video::VideoSendStream> sender;
+    std::shared_ptr<std::mutex> scale_mutex;
+    std::shared_ptr<std::vector<uint8_t>> scale_scratch;
+    std::shared_ptr<std::atomic<uint64_t>> mismatch_warn_count;
+  };
+
+  struct BuiltVideoStreams {
+    std::vector<VideoStreamEntry> entries;
+    std::vector<common::VideoStream> protos;
+    std::vector<uint8_t> allocated_channels;
+    std::string encoder_device_name;
+    std::string encoder_backend_name;
+    int32_t total_ceiling_kbps = 0;
   };
 
   struct SharedState {
@@ -165,6 +233,7 @@ class StreamingSessionRuntime {
     common::SessionParam local_param{};
     common::SessionParam remote_param{};
     std::string encoder_device_name;
+    std::string encoder_backend_name;
 
     std::vector<VideoStreamEntry> video_streams;
     std::shared_ptr<protocol::BoundMediaChannel> audio_send_channel;
@@ -179,12 +248,20 @@ class StreamingSessionRuntime {
 
     media::video::AbrController abr;
     media::video::TcpInfoDeltaTracker tcp_info_tracker;
+    media::video::AbrState last_logged_abr_state = media::video::AbrState::kNormal;
+    bool last_logged_skip_encode = false;
+    bool abr_timer_running = false;
     int32_t latest_qos_rx_kbps = 0;
     int64_t latest_qos_ts_ms = -1;
     base::TaskQueue::TimerHandle abr_timer;
 
     EventStreamNotifyCallback event_stream_notify_cb;
   };
+
+  [[nodiscard]] std::expected<BuiltVideoStreams, common::Result> BuildVideoStreams(
+      const std::shared_ptr<protocol::ChannelMultiplexer>& mux,
+      common::ConnectionType conn_type, const std::vector<VideoDisplayRequest>& displays,
+      std::string_view config_json);
 
   static void ScheduleAbrTick(const std::weak_ptr<SharedState>& weak_state,
                               const std::shared_ptr<base::TaskQueue>& task_queue,

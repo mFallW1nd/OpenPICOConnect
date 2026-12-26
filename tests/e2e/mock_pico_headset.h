@@ -43,6 +43,7 @@ struct MockPICOHeadsetConfig {
   uint32_t clock_sync_initial_delay_ms = 50U;
   uint32_t clock_sync_interval_ms = 100U;
   bool auto_accept_session_param = true;
+  bool capture_video_bitstream = false;
 };
 
 struct ReceivedVideoFrameRecord {
@@ -54,6 +55,7 @@ struct ReceivedVideoFrameRecord {
   bool is_closed_rap = false;
   common::VideoCodecType codec = common::VideoCodecType::kH264;
   media::video::ReceivedFrameTiming timing{};
+  std::vector<std::byte> bitstream;
 };
 
 // Full protocol-level mock PICO headset (service_type = kMr = 0) for headless CI E2E testing:
@@ -127,6 +129,7 @@ class MockPICOHeadset {
   [[nodiscard]] std::vector<ps_rpc::EventMessage> ReceivedEventStreamEvents() const;
   [[nodiscard]] std::vector<ReceivedVideoFrameRecord> ReceivedVideoFrames() const;
   [[nodiscard]] std::vector<std::vector<std::byte>> ReceivedAudioPayloads() const;
+  [[nodiscard]] double ReceivedAudioRms() const;
   [[nodiscard]] bool SessionParamNegotiated() const;
   [[nodiscard]] std::shared_ptr<protocol::UdpProbeSession> ActiveUdpProbe() const;
 
@@ -137,7 +140,7 @@ class MockPICOHeadset {
   struct VideoRxBinding {
     std::string stream_id;
     common::VideoCodecType codec = common::VideoCodecType::kH264;
-    common::PackageType package_type = common::PackageType::kDynamicExtension;
+    common::PackageType package_type = common::PackageType::kDynamic;
     std::shared_ptr<protocol::BoundMediaChannel> channel;
   };
 

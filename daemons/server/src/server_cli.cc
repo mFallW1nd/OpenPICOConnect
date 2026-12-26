@@ -109,6 +109,10 @@ std::expected<ServerCliOptions, std::string> ParseServerCliArgs(
       auto val = require_value(i, arg);
       if (!val) return std::unexpected(val.error());
       opts.control_shim_path = std::string(*val);
+    } else if (arg == "--frame-socket-path") {
+      auto val = require_value(i, arg);
+      if (!val) return std::unexpected(val.error());
+      opts.frame_socket_path = std::string(*val);
     } else if (arg == "--region") {
       auto val = require_value(i, arg);
       if (!val) return std::unexpected(val.error());
@@ -128,6 +132,8 @@ std::expected<ServerCliOptions, std::string> ParseServerCliArgs(
       opts.enable_manual = false;
     } else if (arg == "--no-pipewire") {
       opts.enable_pipewire = false;
+    } else if (arg == "--allow-software-fallback") {
+      opts.allow_software_fallback = true;
     } else if (arg == "--log-level") {
       auto val = require_value(i, arg);
       if (!val) return std::unexpected(val.error());
@@ -158,12 +164,15 @@ std::string FormatServerHelpText() {
       << "(default: 0 / disabled; upstream compat: 54000)\n"
       << "  --control-shim-path <path>  Control shim Unix socket path "
       << "(default: " << kDefaultControlShimPath << ", empty disables)\n"
+      << "  --frame-socket-path <path>  Desktop frame IPC seqpacket socket path "
+      << "(default: " << common::DefaultFrameSocketPath() << ", empty disables)\n"
       << "  --region <CN|OVERSEA|TTP>   Region profile (default: $PICO_REGION or CN)\n"
       << "  --no-usb                    Disable USB2 direct bulk transport\n"
       << "  --no-mdns                   Disable Avahi/mDNS _picoxrss2._tcp discovery\n"
       << "  --no-broadcast              Disable UDP 61537 broadcast discovery\n"
       << "  --no-manual                 Disable Manual TCP IP discovery server\n"
       << "  --no-pipewire               Disable PipeWire audio (headless/null backend)\n"
+      << "  --allow-software-fallback   Opt-in stub SW encoder for headless CI tests only\n"
       << "  --log-level <level>         Log verbosity: trace|debug|info|warn|error\n"
       << "  --version, -V               Print version and protocol target\n"
       << "  --help, -h                  Print this help message\n";

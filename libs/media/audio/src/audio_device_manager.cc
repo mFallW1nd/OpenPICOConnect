@@ -132,17 +132,42 @@ common::Result AudioDeviceManager::Init() {
   UpdateHistoryAvailabilityLocked(/*force=*/true);
 
   // Layer-3 crash safety (PIT-AUDIO-01): check & recover stale audio_restore.json from dead PID.
-  RecoverStaleRestoreFileLocked();
+  const bool owned_by_other_live_pid = RecoverStaleRestoreFileLocked();
 
   // Refresh availability after any recovery switch and snapshot initial default speaker & mic.
   UpdateHistoryAvailabilityLocked(/*force=*/true);
 
-  const std::string def_spk = backend_->GetDefaultSpeakerId();
+  // Reboot/tmpfs crash safety: if audio_restore.json vanished on reboot while WirePlumber
+  // persisted default.configured.audio.{sink,source} = pico_virtual_*, recover immediately.
+  std::string def_spk = backend_->GetDefaultSpeakerId();
+  if (!owned_by_other_live_pid && IsPicoDeviceId(def_spk)) {
+    if (const auto fb = PickFallbackLocked(AudioDeviceRole::kSpeaker); fb.has_value()) {
+      OPENPICO_LOG_WARN(
+          "AudioDeviceManager::Init recovering orphaned PICO default speaker '{}' -> '{}'",
+          def_spk, fb->id);
+      if (backend_->SetDefaultSpeaker(fb->id).ok()) {
+        recovered_from_stale_restore_ = true;
+        def_spk = fb->id;
+      }
+    }
+  }
   if (!def_spk.empty() && !IsPicoDeviceId(def_spk)) {
     const auto found = FindDeviceInSnapshotLocked(def_spk, AudioDeviceRole::kSpeaker);
     PushDefaultHistoryLocked(def_spk, found ? found->name : def_spk, AudioDeviceRole::kSpeaker);
   }
-  const std::string def_mic = backend_->GetDefaultMicrophoneId();
+
+  std::string def_mic = backend_->GetDefaultMicrophoneId();
+  if (!owned_by_other_live_pid && IsPicoDeviceId(def_mic)) {
+    if (const auto fb = PickFallbackLocked(AudioDeviceRole::kMicrophone); fb.has_value()) {
+      OPENPICO_LOG_WARN(
+          "AudioDeviceManager::Init recovering orphaned PICO default mic '{}' -> '{}'",
+          def_mic, fb->id);
+      if (backend_->SetDefaultMicrophone(fb->id).ok()) {
+        recovered_from_stale_restore_ = true;
+        def_mic = fb->id;
+      }
+    }
+  }
   if (!def_mic.empty() && !IsPicoDeviceId(def_mic)) {
     const auto found = FindDeviceInSnapshotLocked(def_mic, AudioDeviceRole::kMicrophone);
     PushDefaultHistoryLocked(def_mic, found ? found->name : def_mic, AudioDeviceRole::kMicrophone);
@@ -353,6 +378,8 @@ common::Result AudioDeviceManager::SetVirtualSpeakerDefault() {
   PersistRestoreFileLocked();
   const common::Result res = backend_->SetDefaultSpeaker(kPicoVirtualSpeakerNodeName);
   if (!res) {
+    OPENPICO_LOG_WARN("AudioDeviceManager failed to set virtual speaker default: {}",
+                      res.ToString());
     need_reset_speaker_ = prev_need_reset;
     saved_prev_speaker_id_ = prev_saved_id;
     if (!need_reset_speaker_ && !need_reset_mic_) {
@@ -362,6 +389,9 @@ common::Result AudioDeviceManager::SetVirtualSpeakerDefault() {
     } else if (owns_restore_file_) {
       PersistRestoreFileLocked();
     }
+  } else {
+    OPENPICO_LOG_INFO("AudioDeviceManager switched default speaker '{}' -> '{}'", cur_spk,
+                      kPicoVirtualSpeakerNodeName);
   }
   return res;
 }
@@ -388,6 +418,7 @@ common::Result AudioDeviceManager::SetVirtualMicrophoneDefault() {
   PersistRestoreFileLocked();
   const common::Result res = backend_->SetDefaultMicrophone(kPicoVirtualMicNodeName);
   if (!res) {
+    OPENPICO_LOG_WARN("AudioDeviceManager failed to set virtual mic default: {}", res.ToString());
     need_reset_mic_ = prev_need_reset;
     saved_prev_mic_id_ = prev_saved_id;
     if (!need_reset_speaker_ && !need_reset_mic_) {
@@ -397,6 +428,9 @@ common::Result AudioDeviceManager::SetVirtualMicrophoneDefault() {
     } else if (owns_restore_file_) {
       PersistRestoreFileLocked();
     }
+  } else {
+    OPENPICO_LOG_INFO("AudioDeviceManager switched default mic '{}' -> '{}'", cur_mic,
+                      kPicoVirtualMicNodeName);
   }
   return res;
 }
@@ -421,8 +455,14 @@ common::Result AudioDeviceManager::RestoreRoleLocked(AudioDeviceRole role, bool*
   }
 
   if (role == AudioDeviceRole::kSpeaker) {
-    saved_prev_speaker_id_.clear();
     const common::Result res = backend_->SetDefaultSpeaker(target->id);
+    if (!res) {
+      OPENPICO_LOG_WARN("AudioDeviceManager failed to restore default speaker '{}': {}",
+                        target->id, res.ToString());
+    } else {
+      OPENPICO_LOG_INFO("AudioDeviceManager restored default speaker -> '{}'", target->id);
+    }
+    saved_prev_speaker_id_.clear();
     if (!need_reset_mic_) {
       RemoveRestoreFileLocked();
     } else {
@@ -431,8 +471,14 @@ common::Result AudioDeviceManager::RestoreRoleLocked(AudioDeviceRole role, bool*
     return res;
   }
 
-  saved_prev_mic_id_.clear();
   const common::Result res = backend_->SetDefaultMicrophone(target->id);
+  if (!res) {
+    OPENPICO_LOG_WARN("AudioDeviceManager failed to restore default mic '{}': {}", target->id,
+                      res.ToString());
+  } else {
+    OPENPICO_LOG_INFO("AudioDeviceManager restored default mic -> '{}'", target->id);
+  }
+  saved_prev_mic_id_.clear();
   if (!need_reset_speaker_) {
     RemoveRestoreFileLocked();
   } else {
@@ -452,7 +498,7 @@ common::Result AudioDeviceManager::ResetMicrophoneDeviceSelect() {
 }
 
 common::Result AudioDeviceManager::SetMicrophoneVolume(float volume_0_to_1) {
-  if (std::isnan(volume_0_to_1) || volume_0_to_1 < 0.0F || volume_0_to_1 > 1.0F) {
+  if (!std::isfinite(volume_0_to_1) || volume_0_to_1 < 0.0F || volume_0_to_1 > 1.0F) {
     return common::errors::engine::kAudioDeviceInvalidParam;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -513,11 +559,12 @@ common::Result AudioDeviceManager::ApplyChangeAudioConfigJson(std::string_view j
   if (const auto it = doc.find("micVolume"); it != doc.end() && it->is_number()) {
     // Upstream ps_server (0x10015c524..0x10015c530) divides JSON micVolume [0, 100] by 100.0f
     // before passing [0.0, 1.0] into AudioDeviceManager::SetMicrophoneVolume.
-    const float vol_pct = it->get<float>();
-    if (std::isnan(vol_pct) || vol_pct < 0.0F || vol_pct > 100.0F) {
+    // Parse as double first so out-of-range JSON exponents never trigger float-cast-overflow UB.
+    const double vol_pct = it->get<double>();
+    if (!std::isfinite(vol_pct) || vol_pct < 0.0 || vol_pct > 100.0) {
       return common::errors::engine::kAudioDeviceInvalidParam;
     }
-    const common::Result r = SetMicrophoneVolume(vol_pct / 100.0F);
+    const common::Result r = SetMicrophoneVolume(static_cast<float>(vol_pct / 100.0));
     if (!r) {
       return r;
     }
@@ -531,6 +578,11 @@ common::Result AudioDeviceManager::ApplyChangeAudioConfigJson(std::string_view j
     }
     if (change_default) {
       const common::Result r = SetVirtualMicrophoneDefault();
+      if (!r) {
+        return r;
+      }
+    } else {
+      const common::Result r = ResetMicrophoneDeviceSelect();
       if (!r) {
         return r;
       }
@@ -656,6 +708,10 @@ void AudioDeviceManager::PersistRestoreFileLocked() {
     out << doc.dump(2) << '\n';
     out.flush();
   }
+  std::filesystem::permissions(
+      tmp_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::replace, ec);
+  ec.clear();
   std::filesystem::rename(tmp_path, restore_state_path_, ec);
   if (ec) {
     OPENPICO_LOG_WARN("Failed to atomically rename audio restore file: {}", ec.message());
@@ -670,13 +726,13 @@ void AudioDeviceManager::RemoveRestoreFileLocked() {
   owns_restore_file_ = false;
 }
 
-void AudioDeviceManager::RecoverStaleRestoreFileLocked() {
+bool AudioDeviceManager::RecoverStaleRestoreFileLocked() {
   const auto stale = ReadRestoreFileLocked();
   if (!stale.has_value()) {
-    return;
+    return false;
   }
   if (stale->pid != current_pid_ && is_pid_alive_fn_ && is_pid_alive_fn_(stale->pid)) {
-    return;  // Another live OpenPICOConnect instance owns this file.
+    return true;  // Another live OpenPICOConnect instance owns this file.
   }
 
   OPENPICO_LOG_WARN("Recovering stale audio_restore.json from crashed pid={}", stale->pid);
@@ -718,6 +774,7 @@ void AudioDeviceManager::RecoverStaleRestoreFileLocked() {
   }
 
   RemoveRestoreFileLocked();
+  return false;
 }
 
 }  // namespace openpico::media::audio

@@ -19,6 +19,7 @@
 
 #include "openpico/client/pico_connect_external.h"
 #include "openpico/client/streaming_client.h"
+#include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/common/proto_cvt.h"
 #include "openpico/media/audio/audio_backend.h"
@@ -62,10 +63,16 @@ std::string SendControlShimCommand(const std::string& sock_path, std::string_vie
     return {};
   }
   std::string reply;
-  char buf[512]{};
-  const ssize_t rd = ::recv(fd, buf, sizeof(buf) - 1U, 0);
-  if (rd > 0) {
-    reply.assign(buf, static_cast<size_t>(rd));
+  char buf[4096]{};
+  while (true) {
+    const ssize_t rd = ::recv(fd, buf, sizeof(buf) - 1U, 0);
+    if (rd <= 0) {
+      break;
+    }
+    reply.append(buf, static_cast<size_t>(rd));
+    if (reply.find('\n') != std::string::npos) {
+      break;
+    }
   }
   ::close(fd);
   while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
@@ -87,10 +94,12 @@ bool WaitUntil(Pred&& pred, std::chrono::milliseconds timeout = 3000ms) {
 }
 
 StreamingServiceDaemonConfig MakeIsolatedDaemonConfig(const std::string& pipe_path,
-                                                      const std::string& shim_path = {}) {
+                                                      const std::string& shim_path = {},
+                                                      const std::string& frame_socket_path = {}) {
   StreamingServiceDaemonConfig cfg{};
   cfg.pipe_path = pipe_path;
   cfg.control_shim_path = shim_path;
+  cfg.frame_socket_path = frame_socket_path;
   cfg.region = "CN";
   cfg.acquire_instance_lock = false;
 
@@ -127,36 +136,45 @@ TEST(ServerCliTest, DefaultsAndEnvFallback) {
   EXPECT_EQ(parsed->pipe_path, "/tmp/pico_connect_pipe");
   EXPECT_EQ(parsed->tcp_ipc_port, 0U);
   EXPECT_EQ(parsed->control_shim_path, "/tmp/ps_server_control_swan");
+  EXPECT_EQ(parsed->frame_socket_path, common::DefaultFrameSocketPath());
   EXPECT_EQ(parsed->region, "OVERSEA");
   EXPECT_TRUE(parsed->enable_usb);
   EXPECT_TRUE(parsed->enable_mdns);
   EXPECT_TRUE(parsed->enable_broadcast);
   EXPECT_TRUE(parsed->enable_manual);
   EXPECT_TRUE(parsed->enable_pipewire);
+  EXPECT_FALSE(parsed->allow_software_fallback);
   EXPECT_FALSE(parsed->show_help);
   EXPECT_FALSE(parsed->show_version);
+  const auto daemon_cfg = StreamingServiceDaemonConfig::FromCliOptions(*parsed);
+  EXPECT_FALSE(daemon_cfg.session_config.allow_software_fallback);
 }
 
 TEST(ServerCliTest, ExplicitFlagsHelpVersionAndValidation) {
   {
     const char* argv[] = {
         "openpico-server", "--pipe-path",     "/tmp/custom.sock", "--tcp-ipc-port", "54000",
-        "--control-shim-path", "",            "--region",         "ttp",            "--no-usb",
-        "--no-mdns",       "--no-broadcast",  "--no-manual",      "--no-pipewire",  "--log-level",
-        "debug",
+        "--control-shim-path", "",            "--frame-socket-path", "/tmp/custom_frames.sock",
+        "--region",        "ttp",             "--no-usb",         "--no-mdns",
+        "--no-broadcast",  "--no-manual",     "--no-pipewire",    "--allow-software-fallback",
+        "--log-level",     "debug",
     };
     auto parsed = ParseServerCliArgs(static_cast<int>(std::size(argv)), argv, "CN");
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->pipe_path, "/tmp/custom.sock");
     EXPECT_EQ(parsed->tcp_ipc_port, 54000U);
     EXPECT_TRUE(parsed->control_shim_path.empty());
+    EXPECT_EQ(parsed->frame_socket_path, "/tmp/custom_frames.sock");
     EXPECT_EQ(parsed->region, "TTP");
     EXPECT_FALSE(parsed->enable_usb);
     EXPECT_FALSE(parsed->enable_mdns);
     EXPECT_FALSE(parsed->enable_broadcast);
     EXPECT_FALSE(parsed->enable_manual);
     EXPECT_FALSE(parsed->enable_pipewire);
+    EXPECT_TRUE(parsed->allow_software_fallback);
     EXPECT_EQ(parsed->log_level, spdlog::level::debug);
+    const auto daemon_cfg = StreamingServiceDaemonConfig::FromCliOptions(*parsed);
+    EXPECT_TRUE(daemon_cfg.session_config.allow_software_fallback);
   }
   {
     const char* argv[] = {"openpico-server", "--version"};
@@ -171,6 +189,13 @@ TEST(ServerCliTest, ExplicitFlagsHelpVersionAndValidation) {
     ASSERT_TRUE(parsed.has_value());
     EXPECT_TRUE(parsed->show_help);
     EXPECT_NE(FormatServerHelpText().find("--pipe-path"), std::string::npos);
+    EXPECT_NE(FormatServerHelpText().find("--frame-socket-path"), std::string::npos);
+  }
+  {
+    const char* argv[] = {"openpico-server", "--frame-socket-path", ""};
+    auto parsed = ParseServerCliArgs(3, argv);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->frame_socket_path.empty());
   }
   {
     const char* argv[] = {"openpico-server", "--region", "MARS"};
@@ -220,7 +245,8 @@ TEST(ControlShimServerTest, HandlesPermissionStatusUnknownAndUnlinks) {
 TEST(StreamingServiceDaemonTest, AllSixRolesLazyPeerLifecycleAndInvalidRoleRejection) {
   const std::string pipe_path = UniqueTempPath("openpico_ipc", ".sock");
   const std::string shim_path = UniqueTempPath("openpico_ctrl", ".sock");
-  auto cfg = MakeIsolatedDaemonConfig(pipe_path, shim_path);
+  const std::string frame_path = UniqueTempPath("openpico_frames", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path, shim_path, frame_path);
   cfg.enable_tcp_ipc = true;
   cfg.tcp_ipc_port = 0U;
 
@@ -228,6 +254,8 @@ TEST(StreamingServiceDaemonTest, AllSixRolesLazyPeerLifecycleAndInvalidRoleRejec
   ASSERT_TRUE(daemon.Start().ok());
   ASSERT_TRUE(daemon.IsRunning());
   EXPECT_EQ(daemon.ResolvedPipePath(), pipe_path);
+  EXPECT_EQ(daemon.ResolvedFrameSocketPath(), frame_path);
+  EXPECT_TRUE(std::filesystem::exists(frame_path));
   EXPECT_GT(daemon.BoundTcpIpcPort(), 0U);
 
   // PeerServiceManager must NOT be running until first local client attaches (WP-3 §5.2).
@@ -278,12 +306,19 @@ TEST(StreamingServiceDaemonTest, AllSixRolesLazyPeerLifecycleAndInvalidRoleRejec
   EXPECT_TRUE(daemon.PeerManager()->IsRunning());
   EXPECT_EQ(daemon.ConnectedLocalClientCount(), roles.size());
 
-  // Verify live StatusJson via control shim reflects 6 local clients.
+  // Verify live StatusJson via control shim reflects 6 local clients + enriched P0-1 fields.
   const std::string status_str = SendControlShimCommand(shim_path, "status");
   const auto status_json = nlohmann::json::parse(status_str, nullptr, false);
   ASSERT_FALSE(status_json.is_discarded());
   EXPECT_EQ(status_json.value("local_clients", 0U), roles.size());
+  EXPECT_TRUE(status_json.value("primary_client_attached", false));
   EXPECT_EQ(status_json.value("service_id", ""), daemon.LocalServiceId());
+  EXPECT_TRUE(status_json.contains("connect_state"));
+  EXPECT_TRUE(status_json.contains("encoder_device"));
+  EXPECT_TRUE(status_json.contains("encoder_backend"));
+  EXPECT_TRUE(status_json.contains("frame_ipc_rx_frames"));
+  ASSERT_TRUE(status_json.contains("peers"));
+  EXPECT_TRUE(status_json["peers"].is_array());
 
   // Disconnect all clients and verify lazy PeerServiceManager stop.
   for (auto& cli : clients) {
@@ -297,6 +332,7 @@ TEST(StreamingServiceDaemonTest, AllSixRolesLazyPeerLifecycleAndInvalidRoleRejec
   daemon.Stop();
   EXPECT_FALSE(std::filesystem::exists(pipe_path));
   EXPECT_FALSE(std::filesystem::exists(shim_path));
+  EXPECT_FALSE(std::filesystem::exists(frame_path));
   std::error_code ec;
   std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
   std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
@@ -552,6 +588,11 @@ TEST(StreamingServiceDaemonTest, Malformed0x7D1EventMessageRejectedOnNonOpenXrCl
   ASSERT_EQ(fut.wait_for(2s), std::future_status::ready);
   (void)fut.get();
 
+  // Disconnect first PICOConnectExternal client before opening the raw probe client
+  // (upstream AddConnectClient 0x10007ed18 rejects a second concurrent PICOConnectExternal).
+  cli.reset();
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.ConnectedLocalClientCount() == 0U; }));
+
   // Direct check with raw CreateSessionResp decoding on cmd_id = 0x7D1:
   std::promise<common::Result> raw_prom;
   auto raw_fut = raw_prom.get_future();
@@ -631,6 +672,200 @@ TEST(StreamingServiceDaemonTest, NotifyLocalClientConnectedFailureRollsBackRegis
   EXPECT_FALSE(daemon.PeerManager()->IsRunning());
 
   cli.reset();
+  daemon.Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingServiceDaemonTest, HmdIdentityParityAndDuplicatePrimaryClientRejection) {
+  const std::string pipe_path = UniqueTempPath("openpico_parity", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+
+  StreamingServiceDaemon daemon1(cfg);
+  StreamingServiceDaemon daemon2(cfg);
+  ASSERT_NE(daemon1.PeerManager(), nullptr);
+  ASSERT_NE(daemon2.PeerManager(), nullptr);
+
+  // Upstream ps_server _main (0x100022564): service_name == device_name == hostname,
+  // service_version == "2.5.6.7", device_version == "n/a", stable per-host device_id.
+  const auto& svc1 = daemon1.ResolvedConfig().peer_config.local_service_info;
+  const auto& dev1 = daemon1.ResolvedConfig().peer_config.local_device_info;
+  const auto& dev2 = daemon2.ResolvedConfig().peer_config.local_device_info;
+  EXPECT_FALSE(dev1.device_name.empty());
+  EXPECT_EQ(svc1.service_name, dev1.device_name);
+  EXPECT_NE(svc1.service_name, "ps_server");
+  EXPECT_EQ(svc1.service_version, "2.5.6.7");
+  EXPECT_EQ(dev1.device_version, "n/a");
+  EXPECT_FALSE(dev1.device_id.empty());
+  EXPECT_EQ(dev1.device_id, dev2.device_id);
+
+  ASSERT_TRUE(daemon1.Start().ok());
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  auto primary_app = client::PICOConnectExternal::Create(ext_cfg);
+  ASSERT_TRUE(primary_app->ConnectToServiceSync().ok());
+  EXPECT_EQ(daemon1.ConnectedLocalClientCount(), 1U);
+
+  // A transient second PICOConnectExternal client MUST be rejected with kClientExisted
+  // and MUST NOT evict or deafen the live desktop app client!
+  auto second_app = client::PICOConnectExternal::Create(ext_cfg);
+  const auto second_res = second_app->ConnectToServiceSync();
+  EXPECT_EQ(second_res, common::errors::service::kClientExisted);
+  second_app.reset();
+  EXPECT_EQ(daemon1.ConnectedLocalClientCount(), 1U);
+
+  // Primary app must still deliver InitializePICOConnectInfoEvent cleanly after rogue disconnect,
+  // and ApplyConnectPermissionResponse must carry the real hostname & device_version == "n/a".
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  app_info.set_app_version_code(10);
+  app_info.set_app_version_name("20.6.7");
+  ASSERT_TRUE(
+      primary_app->InitializeAppInfo(app_info, R"({"connect":{"verification":false}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon1.PeerManager()->IsConnectClientInitialized(); }));
+
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest perm_req;
+  perm_req.set_connection_type(ps_rpc::kConnectionTcp);
+  const auto perm_resp =
+      daemon1.PeerManager()->HandleApplyConnectPermissionRequest("conn_live", perm_req);
+  EXPECT_TRUE(common::cvt::FromProto(perm_resp.result()).ok());
+  EXPECT_EQ(perm_resp.device_info().device_name(), dev1.device_name);
+  EXPECT_EQ(perm_resp.device_info().device_version(), "n/a");
+  EXPECT_EQ(perm_resp.device_info().device_id(), dev1.device_id);
+
+  primary_app.reset();
+  daemon1.Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingSessionRuntimeTest, NormalizeDesktopFpsAndClampResolutionBounds) {
+  // Millihertz normalization (live HMD sent 90000 = 90 Hz) and bounds clamping [15, 240].
+  EXPECT_EQ(NormalizeDesktopFps(0), 60U);
+  EXPECT_EQ(NormalizeDesktopFps(-30), 60U);
+  EXPECT_EQ(NormalizeDesktopFps(60), 60U);
+  EXPECT_EQ(NormalizeDesktopFps(90), 90U);
+  EXPECT_EQ(NormalizeDesktopFps(90000), 90U);
+  EXPECT_EQ(NormalizeDesktopFps(59940), 60U);
+  EXPECT_EQ(NormalizeDesktopFps(120000), 120U);
+  EXPECT_EQ(NormalizeDesktopFps(5), 15U);
+  EXPECT_EQ(NormalizeDesktopFps(500), 240U);
+  EXPECT_EQ(NormalizeDesktopFps(999000), 240U);
+
+  // Resolution bounds clamping (<= 3840x2160 landscape / 2160x3840 portrait, aspect-preserving).
+  EXPECT_EQ(ClampDesktopResolution(0U, 0U), (std::pair<uint32_t, uint32_t>{1920U, 1080U}));
+  EXPECT_EQ(ClampDesktopResolution(1280U, 720U), (std::pair<uint32_t, uint32_t>{1280U, 720U}));
+  EXPECT_EQ(ClampDesktopResolution(1920U, 1080U), (std::pair<uint32_t, uint32_t>{1920U, 1080U}));
+  EXPECT_EQ(ClampDesktopResolution(3840U, 2160U), (std::pair<uint32_t, uint32_t>{3840U, 2160U}));
+  EXPECT_EQ(ClampDesktopResolution(5400U, 3037U), (std::pair<uint32_t, uint32_t>{3840U, 2160U}));
+  EXPECT_EQ(ClampDesktopResolution(5120U, 1440U), (std::pair<uint32_t, uint32_t>{3840U, 1080U}));
+  EXPECT_EQ(ClampDesktopResolution(3037U, 5400U), (std::pair<uint32_t, uint32_t>{2160U, 3840U}));
+
+  // Wi-Fi vs USB desktop bitrate clamping + explicit config override (#238).
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp), 80000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(25000U, common::ConnectionType::kTcp), 25000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(0U, common::ConnectionType::kTcp), 30000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kUsb), 204800U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp,
+                                    R"({"desktop":{"bitrateMbps":100}})"),
+            100000U);
+  EXPECT_EQ(ClampDesktopBitrateKbps(204800U, common::ConnectionType::kTcp,
+                                    R"({"desktop":{"bitrateKbps":45000}})"),
+            45000U);
+
+  // Nested ABR config parsing (top-level, game, desktop) + desktop TCP auto-enable (#238).
+  {
+    const auto def_tcp =
+        ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp);
+    EXPECT_TRUE(def_tcp.auto_bitrate);
+
+    const auto def_usb =
+        ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kUsb);
+    EXPECT_FALSE(def_usb.auto_bitrate);
+
+    const auto nested_game = ParseDesktopAbrConfig(
+        R"({"game":{"autoBitrate":true,"abrFloorMinKbps":12000}})", "desktop",
+        common::ConnectionType::kTcp);
+    EXPECT_TRUE(nested_game.auto_bitrate);
+    EXPECT_EQ(nested_game.floor_min_kbps, 12000);
+
+    const auto explicit_off = ParseDesktopAbrConfig(
+        R"({"game":{"autoBitrate":true},"desktop":{"autoBitrate":false}})", "desktop",
+        common::ConnectionType::kTcp);
+    EXPECT_FALSE(explicit_off.auto_bitrate);
+  }
+}
+
+TEST(ControlShimServerTest, RefusesToUnlinkNonSocketRegularFile) {
+  const std::string regular_path = UniqueTempPath("openpico_shim_reg", ".txt");
+  {
+    std::ofstream ofs(regular_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.good());
+    ofs << "do-not-delete";
+  }
+  ASSERT_TRUE(std::filesystem::exists(regular_path));
+
+  ControlShimServer shim(regular_path, nullptr, []() { return "{}"; });
+  EXPECT_FALSE(shim.Start());
+  EXPECT_FALSE(shim.IsRunning());
+  EXPECT_TRUE(std::filesystem::exists(regular_path));
+
+  std::ifstream ifs(regular_path, std::ios::binary);
+  std::string content;
+  ifs >> content;
+  EXPECT_EQ(content, "do-not-delete");
+
+  std::error_code ec;
+  std::filesystem::remove(regular_path, ec);
+}
+
+TEST(StreamingServiceDaemonTest, PrimaryClientDisconnectResetsConnectClientInited) {
+  const std::string pipe_path = UniqueTempPath("openpico_reset_cli", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  // Keep PeerServiceManager alive with a secondary SteamVRDriver client so we directly observe
+  // ResetConnectClient() semantics across PICOConnectExternal disconnect (P0-2).
+  client::StreamingClientConfig drv_cfg{};
+  drv_cfg.mode = client::StreamingClientMode::kLocalStream;
+  drv_cfg.endpoint_host = pipe_path;
+  auto driver = client::StreamingClient::Create(drv_cfg);
+  ASSERT_TRUE(driver->ConnectToServiceSync("drv", protocol::ClientRole::kSteamVrDriver).ok());
+
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  auto app = client::PICOConnectExternal::Create(ext_cfg);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+  ps_rpc::pico_connect::PICOConnectAppInfo app_info;
+  app_info.set_app_version_code(200607);
+  app_info.set_app_version_name("20.6.7.8");
+  ASSERT_TRUE(
+      app->InitializeAppInfo(app_info, R"({"connect":{"verification":true,"token":"tok123"}})")
+          .ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  ASSERT_TRUE(app->DisconnectFromService().ok());
+  ASSERT_TRUE(WaitUntil([&]() { return !daemon.PeerManager()->IsConnectClientInitialized(); }));
+  EXPECT_EQ(daemon.PeerManager()->ConnectState(), ps_rpc::pico_connect::kPICOConnectStateUndef);
+
+  // ApplyConnectPermissionRequest MUST now return kConnectClientNotInited!
+  ps_rpc::pico_connect::ApplyConnectPermissionRequest perm_req;
+  perm_req.set_connection_type(ps_rpc::kConnectionTcp);
+  perm_req.set_token("tok123");
+  const auto perm_resp =
+      daemon.PeerManager()->HandleApplyConnectPermissionRequest("conn_after_disc", perm_req);
+  EXPECT_EQ(common::cvt::FromProto(perm_resp.result()),
+            common::errors::service::kConnectClientNotInited);
+
+  app.reset();
+  driver.reset();
   daemon.Stop();
   std::error_code ec;
   std::filesystem::remove(cfg.remote_config.cache_file_path, ec);

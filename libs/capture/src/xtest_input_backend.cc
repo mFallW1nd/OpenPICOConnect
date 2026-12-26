@@ -4,6 +4,7 @@
 #include <mutex>
 #include <utility>
 
+#include "openpico/base/log.h"
 #include "openpico/common/error_codes.h"
 
 #if defined(OPENPICO_HAS_X11)
@@ -114,11 +115,11 @@ class XTestInputBackend final : public IInputBackend {
     return true;
   }
 
-  bool StartCapture(CapturedEventCallback on_event, ShortcutCallback on_shortcut) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_event_ = std::move(on_event);
-    on_shortcut_ = std::move(on_shortcut);
-    return true;
+  bool StartCapture(CapturedEventCallback /*on_event*/, ShortcutCallback /*on_shortcut*/) override {
+    // OPENPICO_OPTIONAL_BACKEND: XTest is injection-only; PC->HMD capture requires XInput2 grab.
+    OPENPICO_LOG_WARN(
+        "XTestInputBackend: reverse PC->HMD input capture is unsupported on XTest backend");
+    return false;
   }
 
   void StopCapture() override {}

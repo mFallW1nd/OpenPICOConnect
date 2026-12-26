@@ -1,28 +1,45 @@
 #include "openpico/cli/doctor.h"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "openpico/base/local_stream_transport.h"
 #include "openpico/base/net_utils.h"
+#include "openpico/base/unique_handle.h"
 #include "openpico/base/usb2_transport.h"
 #include "openpico/capture/gpu_monitor.h"
 #include "openpico/capture/system_info.h"
+#include "openpico/cli/control_shim_client.h"
 #include "openpico/client/pico_connect_external.h"
+#include "openpico/common/desktop_frame_ipc.h"
+#include "openpico/common/error_codes.h"
 #include "openpico/media/audio/pipewire_audio_backend.h"
 #include "openpico/media/video/encoder_probe.h"
+#include "openpico/media/video/video_encoder.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 
 namespace openpico::cli {
@@ -96,6 +113,513 @@ std::string ResolveEndpointDisplay(const CliOptions& opts) {
     return base::ResolveLocalStreamPath(opts.pipe_path);
   }
   return std::string(protocol::ipc_constants::kLocalStreamPath);
+}
+
+// Queries Linux kernel FIB (including policy routing rules like VPN/TUN tables)
+// for the source IPv4 used to send UDP broadcasts to 255.255.255.255:61537.
+// Sends zero packets on the wire.
+std::string ProbeBroadcastRouteSourceIp() {
+  base::UniqueFd fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+  if (!fd.Valid()) {
+    return {};
+  }
+  int enable = 1;
+  (void)::setsockopt(fd.Get(), SOL_SOCKET, SO_BROADCAST, &enable, sizeof(enable));
+
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(61537U);
+  dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+  if (::connect(fd.Get(), reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+    return {};
+  }
+
+  sockaddr_in local{};
+  socklen_t len = sizeof(local);
+  if (::getsockname(fd.Get(), reinterpret_cast<sockaddr*>(&local), &len) != 0) {
+    return {};
+  }
+  char buf[INET_ADDRSTRLEN] = {};
+  if (::inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf)) == nullptr) {
+    return {};
+  }
+  return std::string(buf);
+}
+
+std::string ReadProcDefaultRouteInterface() {
+  std::ifstream in("/proc/net/route");
+  if (!in.is_open()) {
+    return {};
+  }
+  std::string line;
+  std::getline(in, line);  // header
+  std::string best_iface;
+  uint32_t best_metric = 0xFFFFFFFFU;
+  while (std::getline(in, line)) {
+    std::istringstream iss(line);
+    std::string iface;
+    std::string dest_hex;
+    std::string gw_hex;
+    std::string flags_hex;
+    uint32_t refcnt = 0U;
+    uint32_t use = 0U;
+    uint32_t metric = 0U;
+    if (!(iss >> iface >> dest_hex >> gw_hex >> flags_hex >> refcnt >> use >> metric)) {
+      continue;
+    }
+    if (dest_hex != "00000000") {
+      continue;
+    }
+    unsigned long flags = std::strtoul(flags_hex.c_str(), nullptr, 16);
+    if ((flags & 0x1UL) == 0UL) {  // RTF_UP
+      continue;
+    }
+    if (best_iface.empty() || metric < best_metric) {
+      best_iface = iface;
+      best_metric = metric;
+    }
+  }
+  return best_iface;
+}
+
+std::string JoinStrings(const std::vector<std::string>& items, std::string_view sep) {
+  std::ostringstream oss;
+  for (size_t i = 0U; i < items.size(); ++i) {
+    if (i > 0U) {
+      oss << sep;
+    }
+    oss << items[i];
+  }
+  return oss.str();
+}
+
+bool CheckUnixSocketReady(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) {
+    return false;
+  }
+  return ::access(path.c_str(), R_OK | W_OK) == 0;
+}
+
+std::string FindExecutableInPath(std::string_view name) {
+  const std::string path_env = ReadEnvOrEmpty("PATH");
+  if (path_env.empty()) {
+    return {};
+  }
+  size_t pos = 0U;
+  while (pos <= path_env.size()) {
+    const size_t colon = path_env.find(':', pos);
+    const std::string dir = (colon == std::string::npos) ? path_env.substr(pos)
+                                                         : path_env.substr(pos, colon - pos);
+    if (!dir.empty()) {
+      const std::filesystem::path cand = std::filesystem::path(dir) / std::string(name);
+      if (::access(cand.c_str(), X_OK) == 0) {
+        return cand.string();
+      }
+    }
+    if (colon == std::string::npos) {
+      break;
+    }
+    pos = colon + 1U;
+  }
+  return {};
+}
+
+enum class FfmpegDecodeStatus {
+  kOk = 0,
+  kNotFound = 1,
+  kFailed = 2,
+};
+
+bool SetNonBlocking(int fd) {
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return false;
+  }
+  return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+// Decodes a single H.264 Annex-B frame to raw RGB24 using ffmpeg via async-signal-safe
+// fork/execv with non-deadlocking poll() I/O and a bounded 5-second deadline.
+FfmpegDecodeStatus DecodeH264FrameWithFfmpeg(std::span<const std::byte> annex_b, uint32_t width,
+                                             uint32_t height, std::vector<uint8_t>* out_rgb) {
+  if (annex_b.empty() || out_rgb == nullptr) {
+    return FfmpegDecodeStatus::kFailed;
+  }
+  const std::string ffmpeg_bin = FindExecutableInPath("ffmpeg");
+  if (ffmpeg_bin.empty()) {
+    return FfmpegDecodeStatus::kNotFound;
+  }
+
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  if (::pipe2(in_pipe, O_CLOEXEC) != 0) {
+    return FfmpegDecodeStatus::kFailed;
+  }
+  if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    return FfmpegDecodeStatus::kFailed;
+  }
+
+  // Construct argv strings strictly BEFORE fork() (async-signal safety, PIT-IMPL-11).
+  std::array<std::string, 15> arg_storage = {
+      ffmpeg_bin,  "-hide_banner", "-loglevel", "error",   "-f",
+      "h264",      "-i",           "pipe:0",    "-frames:v", "1",
+      "-f",        "rawvideo",     "-pix_fmt",  "rgb24",   "pipe:1",
+  };
+  std::array<char*, 16> argv{};
+  for (size_t i = 0U; i < arg_storage.size(); ++i) {
+    argv[i] = arg_storage[i].data();
+  }
+  argv[arg_storage.size()] = nullptr;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    return FfmpegDecodeStatus::kFailed;
+  }
+
+  if (pid == 0) {
+    (void)::dup2(in_pipe[0], STDIN_FILENO);
+    (void)::dup2(out_pipe[1], STDOUT_FILENO);
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      (void)::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) {
+        ::close(devnull);
+      }
+    }
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    ::execv(argv[0], argv.data());
+    ::_exit(127);
+  }
+
+  ::close(in_pipe[0]);
+  ::close(out_pipe[1]);
+  base::UniqueFd write_fd(in_pipe[1]);
+  base::UniqueFd read_fd(out_pipe[0]);
+  (void)SetNonBlocking(write_fd.Get());
+  (void)SetNonBlocking(read_fd.Get());
+
+  const size_t expected_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;
+  out_rgb->clear();
+  out_rgb->reserve(expected_bytes);
+
+  size_t written = 0U;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool timed_out = false;
+  std::array<uint8_t, 16384> rbuf{};
+
+  while (read_fd.Valid() || write_fd.Valid()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int rem_ms = static_cast<int>(std::clamp<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count(), 1, 5000));
+
+    pollfd pfds[2] = {};
+    nfds_t nfds = 0U;
+    int write_idx = -1;
+    int read_idx = -1;
+    if (write_fd.Valid()) {
+      write_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = write_fd.Get();
+      pfds[nfds].events = POLLOUT;
+      ++nfds;
+    }
+    if (read_fd.Valid()) {
+      read_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = read_fd.Get();
+      pfds[nfds].events = POLLIN;
+      ++nfds;
+    }
+
+    const int rc = ::poll(pfds, nfds, rem_ms);
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (rc == 0) {
+      timed_out = true;
+      break;
+    }
+
+    if (write_idx >= 0 && (pfds[write_idx].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+      const ssize_t n =
+          ::write(write_fd.Get(), annex_b.data() + written, annex_b.size() - written);
+      if (n > 0) {
+        written += static_cast<size_t>(n);
+        if (written >= annex_b.size()) {
+          write_fd.Reset();
+        }
+      } else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        write_fd.Reset();
+      }
+    }
+
+    if (read_idx >= 0 && (pfds[read_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      const ssize_t n = ::read(read_fd.Get(), rbuf.data(), rbuf.size());
+      if (n > 0) {
+        const size_t avail = static_cast<size_t>(n);
+        if (out_rgb->size() < expected_bytes) {
+          const size_t take = std::min(avail, expected_bytes - out_rgb->size());
+          out_rgb->insert(out_rgb->end(), rbuf.begin(),
+                          rbuf.begin() + static_cast<std::ptrdiff_t>(take));
+        }
+      } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        read_fd.Reset();
+      }
+    }
+  }
+
+  write_fd.Reset();
+  read_fd.Reset();
+
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return FfmpegDecodeStatus::kFailed;
+    }
+  }
+
+  if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return FfmpegDecodeStatus::kFailed;
+  }
+  if (out_rgb->size() != expected_bytes) {
+    return FfmpegDecodeStatus::kFailed;
+  }
+  return FfmpegDecodeStatus::kOk;
+}
+
+struct RgbAvg {
+  double r = 0.0;
+  double g = 0.0;
+  double b = 0.0;
+};
+
+RgbAvg AverageRgbRect(const std::vector<uint8_t>& rgb, uint32_t width, uint32_t x0, uint32_t y0,
+                      uint32_t x1, uint32_t y1) {
+  double sum_r = 0.0;
+  double sum_g = 0.0;
+  double sum_b = 0.0;
+  uint64_t count = 0U;
+  for (uint32_t y = y0; y < y1; ++y) {
+    const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(width) * 3U;
+    for (uint32_t x = x0; x < x1; ++x) {
+      const size_t off = row_off + static_cast<size_t>(x) * 3U;
+      sum_r += static_cast<double>(rgb[off]);
+      sum_g += static_cast<double>(rgb[off + 1U]);
+      sum_b += static_cast<double>(rgb[off + 2U]);
+      ++count;
+    }
+  }
+  if (count == 0U) {
+    return {};
+  }
+  const double denom = static_cast<double>(count);
+  return RgbAvg{sum_r / denom, sum_g / denom, sum_b / denom};
+}
+
+void RunDeepHardwareEncodeCheck(DoctorReport* report) {
+  report->deep_encode_ran = true;
+  constexpr uint32_t kWidth = 640U;
+  constexpr uint32_t kHeight = 384U;
+
+  media::video::VideoEncoderParams params{};
+  params.codec = common::VideoCodecType::kH264;
+  params.bit_depth = common::VideoBitDepth::k8Bit;
+  params.width = kWidth;
+  params.height = kHeight;
+  params.fps = 60U;
+  params.target_kbps = 10000U;
+  params.low_latency = true;
+  params.allow_software_fallback = false;
+
+  auto encoder = media::video::CreateBestEncoder(params);
+  if (encoder == nullptr) {
+    RecordCheck(report,
+                DoctorCheck{
+                    .id = "deep_video_encode",
+                    .category = "video",
+                    .status = "error",
+                    .summary = "Deep HW encode failed: no active hardware encoder initialized",
+                    .detail = "NVENC and VA-API both failed to initialize 640x384 H.264",
+                    .remediation = "Verify NVIDIA NVENC or Mesa VA-API drivers and /dev/dri.",
+                });
+    return;
+  }
+
+  const std::string backend_tag(media::video::ToString(encoder->BackendType()));
+  const std::string dev_name = encoder->DeviceName();
+  if (dev_name.empty()) {
+    report->deep_encode_backend = backend_tag;
+  } else if (dev_name.rfind(backend_tag, 0U) == 0U) {
+    report->deep_encode_backend = dev_name;
+  } else {
+    report->deep_encode_backend = backend_tag + " (" + dev_name + ")";
+  }
+
+  // Build 4-quadrant high-contrast BGRA test pattern (Red / Green / Blue / White).
+  std::vector<uint8_t> bgra(static_cast<size_t>(kWidth) * kHeight * 4U);
+  for (uint32_t y = 0U; y < kHeight; ++y) {
+    for (uint32_t x = 0U; x < kWidth; ++x) {
+      uint8_t r = 10U;
+      uint8_t g = 10U;
+      uint8_t b = 10U;
+      if (y < kHeight / 2U && x < kWidth / 2U) {
+        r = 240U;  // Top-left: Red
+      } else if (y < kHeight / 2U && x >= kWidth / 2U) {
+        g = 240U;  // Top-right: Green
+      } else if (y >= kHeight / 2U && x < kWidth / 2U) {
+        b = 240U;  // Bottom-left: Blue
+      } else {
+        r = 240U;
+        g = 240U;
+        b = 240U;  // Bottom-right: White
+      }
+      const size_t off = (static_cast<size_t>(y) * kWidth + x) * 4U;
+      bgra[off + 0U] = b;
+      bgra[off + 1U] = g;
+      bgra[off + 2U] = r;
+      bgra[off + 3U] = 255U;
+    }
+  }
+
+  media::video::RawVideoSurface surface{};
+  surface.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+  surface.plane_data[0] = bgra.data();
+  surface.stride[0] = kWidth * 4U;
+  surface.width = kWidth;
+  surface.height = kHeight;
+
+  // Encode 3 frames: f0 (IDR), f1 (P), f2 (forced mid-stream IDR — validates NV_ENC_PIC_FLAGS!).
+  const auto t0 = std::chrono::steady_clock::now();
+  surface.frame_index = 0U;
+  surface.timestamp_ns = 0;
+  const auto f0 = encoder->Encode(surface, /*force_idr=*/true);
+  surface.frame_index = 1U;
+  surface.timestamp_ns = 16666667;
+  const auto f1 = encoder->Encode(surface, /*force_idr=*/false);
+  surface.frame_index = 2U;
+  surface.timestamp_ns = 33333333;
+  const auto f2 = encoder->Encode(surface, /*force_idr=*/true);
+  const auto t1 = std::chrono::steady_clock::now();
+  encoder->Shutdown();
+
+  report->deep_encode_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count() / 3.0;
+
+  if (!f0.has_value() || !f1.has_value() || !f2.has_value() || f0->bitstream.empty() ||
+      f2->bitstream.empty() || !f0->is_closed_rap || !f2->is_closed_rap) {
+    std::ostringstream detail;
+    detail << "backend=" << report->deep_encode_backend
+           << ", f0_ok=" << f0.has_value()
+           << ", f0_rap=" << (f0.has_value() && f0->is_closed_rap)
+           << ", f2_ok=" << f2.has_value()
+           << ", f2_forced_rap=" << (f2.has_value() && f2->is_closed_rap);
+    RecordCheck(report, DoctorCheck{
+                            .id = "deep_video_encode",
+                            .category = "video",
+                            .status = "error",
+                            .summary = "Deep HW encode failed closed-RAP / forced-IDR verification",
+                            .detail = detail.str(),
+                            .remediation = "Inspect GPU encoder driver / NV_ENC_PIC_FLAGS ABI.",
+                        });
+    return;
+  }
+
+  report->deep_encode_ok = true;
+
+  std::vector<uint8_t> rgb;
+  const FfmpegDecodeStatus dec_status =
+      DecodeH264FrameWithFfmpeg(f2->bitstream, kWidth, kHeight, &rgb);
+  if (dec_status == FfmpegDecodeStatus::kNotFound) {
+    std::ostringstream detail;
+    detail << std::fixed << std::setprecision(2) << report->deep_encode_backend
+           << " avg=" << report->deep_encode_ms << " ms/frame, forced-IDR=" << f2->bitstream.size()
+           << " B (install ffmpeg for pixel decode verification)";
+    RecordCheck(report, DoctorCheck{
+                            .id = "deep_video_encode",
+                            .category = "video",
+                            .status = "warn",
+                            .summary = "HW closed-RAP & forced-IDR OK (ffmpeg not installed)",
+                            .detail = detail.str(),
+                            .remediation = "Install ffmpeg to enable pixel-accurate decode checks.",
+                        });
+    return;
+  }
+  if (dec_status != FfmpegDecodeStatus::kOk) {
+    RecordCheck(report, DoctorCheck{
+                            .id = "deep_video_encode",
+                            .category = "video",
+                            .status = "error",
+                            .summary = "ffmpeg failed to decode HW-encoded H.264 bitstream",
+                            .detail = "backend=" + report->deep_encode_backend +
+                                      ", bytes=" + std::to_string(f2->bitstream.size()),
+                            .remediation = "Encoded Annex-B stream is invalid or missing SPS/PPS.",
+                        });
+    return;
+  }
+
+  // Verify interior center of all 4 quadrants (margin 32px avoids chroma subsampling border).
+  const RgbAvg tl = AverageRgbRect(rgb, kWidth, 32U, 32U, kWidth / 2U - 32U, kHeight / 2U - 32U);
+  const RgbAvg tr =
+      AverageRgbRect(rgb, kWidth, kWidth / 2U + 32U, 32U, kWidth - 32U, kHeight / 2U - 32U);
+  const RgbAvg bl =
+      AverageRgbRect(rgb, kWidth, 32U, kHeight / 2U + 32U, kWidth / 2U - 32U, kHeight - 32U);
+  const RgbAvg br = AverageRgbRect(rgb, kWidth, kWidth / 2U + 32U, kHeight / 2U + 32U,
+                                   kWidth - 32U, kHeight - 32U);
+
+  const bool colors_ok = (tl.r > 160.0 && tl.g < 80.0 && tl.b < 80.0) &&
+                         (tr.g > 160.0 && tr.r < 80.0 && tr.b < 80.0) &&
+                         (bl.b > 160.0 && bl.r < 80.0 && bl.g < 80.0) &&
+                         (br.r > 160.0 && br.g > 160.0 && br.b > 160.0);
+
+  std::ostringstream detail;
+  detail << std::fixed << std::setprecision(2) << report->deep_encode_backend
+         << ", avg=" << report->deep_encode_ms << " ms/frame, forced-IDR=" << f2->bitstream.size()
+         << " B, decoded RGB TL=(" << static_cast<int>(tl.r) << "," << static_cast<int>(tl.g)
+         << "," << static_cast<int>(tl.b) << ") BR=(" << static_cast<int>(br.r) << ","
+         << static_cast<int>(br.g) << "," << static_cast<int>(br.b) << ")";
+
+  if (!colors_ok) {
+    RecordCheck(report, DoctorCheck{
+                            .id = "deep_video_encode",
+                            .category = "video",
+                            .status = "error",
+                            .summary = "Decoded HW video pixels mismatched (black/gray/corrupt)",
+                            .detail = detail.str(),
+                            .remediation = "Check BGRA->NV12 CSC / NVENC surface upload path.",
+                        });
+    return;
+  }
+
+  report->deep_decode_verified = true;
+  RecordCheck(report, DoctorCheck{
+                          .id = "deep_video_encode",
+                          .category = "video",
+                          .status = "ok",
+                          .summary = "Live HW encode + forced-IDR + ffmpeg RGB pixel decode PASS",
+                          .detail = detail.str(),
+                          .remediation = "",
+                      });
 }
 
 }  // namespace
@@ -186,12 +710,12 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                     .category = "gpu",
                     .status = "warn",
                     .summary = "No GPU detected via DRM/NVML",
-                    .detail = "Hardware encoding may fall back to software",
+                    .detail = "Hardware encoding unavailable without GPU access",
                     .remediation = "Verify GPU kernel drivers and /dev/dri permissions.",
                 });
   }
 
-  // 3. Hardware Video Encoders
+  // 3. Hardware Video Encoders (report scaffolded VulkanVideo honestly!)
   bool any_hw_h264 = false;
   bool any_hw_hevc = false;
   bool any_hw_hevc10 = false;
@@ -204,23 +728,31 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
       entry.gpu_name = cap.gpu_name;
       entry.driver_name = cap.driver_name;
       entry.backend = std::string(media::video::ToString(cap.backend));
-      entry.h264 = cap.supports_h264;
-      entry.hevc_8bit = cap.supports_hevc_8bit;
-      entry.hevc_10bit = cap.supports_hevc_10bit;
-      entry.av1 = cap.supports_av1;
-      if (cap.backend != media::video::EncoderBackendType::kSoftware &&
-          cap.backend != media::video::EncoderBackendType::kMock) {
-        any_hw_h264 = any_hw_h264 || cap.supports_h264;
-        any_hw_hevc = any_hw_hevc || cap.supports_hevc_8bit;
-        any_hw_hevc10 = any_hw_hevc10 || cap.supports_hevc_10bit;
-        any_hw_av1 = any_hw_av1 || cap.supports_av1;
+      if (cap.backend == media::video::EncoderBackendType::kNvenc ||
+          cap.backend == media::video::EncoderBackendType::kVaapi) {
+        entry.implemented = true;
+        entry.status = "active";
+        entry.h264 = cap.supports_h264;
+        entry.hevc_8bit = cap.supports_hevc_8bit;
+        entry.hevc_10bit = cap.supports_hevc_10bit;
+        entry.av1 = cap.supports_av1;
+        any_hw_h264 = any_hw_h264 || entry.h264;
+        any_hw_hevc = any_hw_hevc || entry.hevc_8bit;
+        any_hw_hevc10 = any_hw_hevc10 || entry.hevc_10bit;
+        any_hw_av1 = any_hw_av1 || entry.av1;
+      } else if (cap.backend == media::video::EncoderBackendType::kVulkanVideo) {
+        entry.implemented = false;
+        entry.status = "scaffold (not enabled)";
+      } else {
+        entry.implemented = false;
+        entry.status = "stub (test only)";
       }
       report.encoders.push_back(std::move(entry));
     }
   }
   {
     std::ostringstream summary;
-    summary << "HW codecs: H.264=" << (any_hw_h264 ? "yes" : "no")
+    summary << "Active HW codecs: H.264=" << (any_hw_h264 ? "yes" : "no")
             << ", HEVC=" << (any_hw_hevc ? "yes" : "no")
             << ", HEVC-10=" << (any_hw_hevc10 ? "yes" : "no")
             << ", AV1=" << (any_hw_av1 ? "yes" : "no");
@@ -234,9 +766,14 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
             .detail = std::to_string(report.encoders.size()) + " encoder backend entry(ies) probed",
             .remediation = (any_hw_h264 || any_hw_hevc || opts.skip_hw_probe)
                                ? ""
-                               : "Install NVIDIA driver (libnvidia-encode.so.1) or Mesa VA-API / "
-                                 "Vulkan Video drivers for zero-copy hardware encoding.",
+                               : "Install NVIDIA driver (libnvidia-encode.so.1) or Mesa VA-API "
+                                 "drivers for hardware encoding.",
         });
+  }
+
+  // Optional --deep live hardware encode + ffmpeg RGB pixel-decode round-trip check
+  if (opts.deep && !opts.skip_hw_probe) {
+    RunDeepHardwareEncodeCheck(&report);
   }
 
   // 4. PipeWire Audio Daemon
@@ -308,11 +845,11 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                   .status = report.uinput_rw ? "ok" : "warn",
                   .summary = report.uinput_rw ? "/dev/uinput readable & writable"
                                               : "/dev/uinput not writable by current user",
-                  .detail = "Required for uinput fallback input injection",
-                  .remediation =
-                      report.uinput_rw
-                          ? ""
-                          : "Add user to 'input' group or configure udev uaccess for /dev/uinput.",
+                  .detail = "Required for Wayland/X11 uinput virtual keyboard & pointer injection",
+                  .remediation = report.uinput_rw
+                                     ? ""
+                                     : "Install 99-pico-vr.rules or add user to 'input' group for "
+                                       "/dev/uinput.",
               });
   RecordCheck(&report,
               DoctorCheck{
@@ -373,12 +910,14 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                report.udev_rules_matched_count == base::kDefaultUsbDeviceDescriptorInfoList.size())
                   ? ""
                   : "Install libusb-1.0-0 and run packaging/scripts/install-system-integration.sh "
-                    "to install /etc/udev/rules.d/99-pico-vr.rules.",
+                    "to install 99-pico-vr.rules.",
       });
 
-  // 7. Network Interfaces (non-loopback, non-TUN, non-container bridges)
-  const auto ifaces = base::GetLocalInterfaces(/*include_virtual=*/false);
-  for (const auto& iface : ifaces) {
+  // 7. Network Interfaces & VPN/TUN Broadcast-Hijack Check
+  const auto phys_ifaces = base::GetLocalInterfaces(/*include_virtual=*/false);
+  const auto all_ifaces = base::GetLocalInterfaces(/*include_virtual=*/true);
+  report.directed_broadcast_addresses = base::GetLocalBroadcastAddresses(/*include_virtual=*/false);
+  for (const auto& iface : phys_ifaces) {
     report.network_interfaces.push_back(DoctorNetworkInterface{
         .name = iface.name,
         .ipv4 = iface.ipv4,
@@ -403,6 +942,67 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                                      : "Connect to Wi-Fi/Ethernet for wireless HMD discovery.",
               });
 
+  {
+    report.broadcast_route_source_ip = ProbeBroadcastRouteSourceIp();
+    for (const auto& iface : all_ifaces) {
+      if (!report.broadcast_route_source_ip.empty() &&
+          iface.ipv4 == report.broadcast_route_source_ip) {
+        report.broadcast_route_interface = iface.name;
+        break;
+      }
+    }
+    if (report.broadcast_route_interface.empty()) {
+      report.broadcast_route_interface = ReadProcDefaultRouteInterface();
+    }
+
+    auto is_physical = [&phys_ifaces](std::string_view name) {
+      for (const auto& p : phys_ifaces) {
+        if (p.name == name) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const bool route_is_virtual = !report.broadcast_route_interface.empty() &&
+                                  !is_physical(report.broadcast_route_interface);
+    report.vpn_broadcast_hijacked = route_is_virtual;
+
+    const std::string bcast_list = report.directed_broadcast_addresses.empty()
+                                       ? "(none)"
+                                       : JoinStrings(report.directed_broadcast_addresses, ", ");
+    if (route_is_virtual) {
+      RecordCheck(
+          &report,
+          DoctorCheck{
+              .id = "vpn_route",
+              .category = "network",
+              .status = "warn",
+              .summary = "255.255.255.255 routes via VPN/virtual interface '" +
+                         report.broadcast_route_interface + "'" +
+                         (report.broadcast_route_source_ip.empty()
+                              ? ""
+                              : (" (" + report.broadcast_route_source_ip + ")")),
+              .detail = "Directed subnet broadcast targets active: " + bcast_list +
+                        " (bypasses TUN for LAN UDP 61537 discovery)",
+              .remediation = "If HMD discovery fails, bypass LAN subnets & UDP 61537 in your VPN.",
+          });
+    } else {
+      RecordCheck(
+          &report,
+          DoctorCheck{
+              .id = "vpn_route",
+              .category = "network",
+              .status = "ok",
+              .summary = report.broadcast_route_interface.empty()
+                             ? "No VPN/TUN broadcast hijack detected"
+                             : ("UDP broadcast routes via physical interface '" +
+                                report.broadcast_route_interface + "'"),
+              .detail = "Directed subnet broadcast targets: " + bcast_list,
+              .remediation = "",
+          });
+    }
+  }
+
   // 8. Wayland XDG Desktop Portal hint
   if (report.session_type == "wayland") {
     const bool has_dbus = !ReadEnvOrEmpty("DBUS_SESSION_BUS_ADDRESS").empty();
@@ -421,47 +1021,118 @@ DoctorReport RunDoctor(const CliOptions& opts, const CliRuntimeConfig& runtime) 
                 });
   }
 
-  // 9. Daemon Reachability (/tmp/pico_connect_pipe or --pipe / --tcp)
+  // 9. Daemon Reachability (prefer read-only ControlShimServer so live GUI stays undisturbed)
   report.daemon_endpoint = ResolveEndpointDisplay(opts);
+  std::string shim_frame_sock;
   {
-    client::PicoConnectExternalConfig cfg{};
-    if (!opts.tcp_endpoint.empty()) {
-      cfg.client_config.mode = client::StreamingClientMode::kTcp;
-      cfg.client_config.endpoint_host = opts.tcp_host;
-      cfg.client_config.endpoint_port = opts.tcp_port;
-    } else {
-      cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
-      if (!opts.pipe_path.empty()) {
-        cfg.client_config.endpoint_host = opts.pipe_path;
+    const bool try_shim = !runtime.control_shim_override.empty() ||
+                          (opts.tcp_endpoint.empty() && opts.pipe_path.empty());
+    bool queried_shim = false;
+    if (try_shim) {
+      const std::string shim_path = runtime.control_shim_override.empty()
+                                        ? std::string(kDefaultControlShimPath)
+                                        : runtime.control_shim_override;
+      const auto shim =
+          QueryControlShimStatus(shim_path, std::chrono::milliseconds{opts.timeout_ms});
+      if (shim.has_value() && shim->running) {
+        queried_shim = true;
+        report.daemon_online = true;
+        report.daemon_primary_client_busy = shim->primary_client_attached;
+        report.daemon_service_id = shim->service_id;
+        report.daemon_service_version = shim->service_version;
+        report.daemon_connected_peers = shim->connected_peers;
+        if (!shim->pipe_path.empty()) {
+          report.daemon_endpoint = shim->pipe_path;
+        }
+        shim_frame_sock = shim->frame_socket_path;
       }
     }
-    cfg.client_config.connect_timeout = std::chrono::milliseconds{opts.timeout_ms};
-    client::PICOConnectExternal ext(std::move(cfg));
-    const common::Result conn_res =
-        ext.ConnectToServiceSync(std::chrono::milliseconds{opts.timeout_ms});
-    if (conn_res.ok()) {
-      report.daemon_online = true;
-      report.daemon_service_id = ext.GetServiceId();
-      report.daemon_service_version = ext.GetServiceVersion();
-      (void)ext.DisconnectFromService();
+
+    if (!queried_shim) {
+      client::PicoConnectExternalConfig cfg{};
+      if (!opts.tcp_endpoint.empty()) {
+        cfg.client_config.mode = client::StreamingClientMode::kTcp;
+        cfg.client_config.endpoint_host = opts.tcp_host;
+        cfg.client_config.endpoint_port = opts.tcp_port;
+      } else {
+        cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+        if (!opts.pipe_path.empty()) {
+          cfg.client_config.endpoint_host = opts.pipe_path;
+        }
+      }
+      cfg.client_config.connect_timeout = std::chrono::milliseconds{opts.timeout_ms};
+      client::PICOConnectExternal ext(std::move(cfg));
+      const common::Result conn_res =
+          ext.ConnectToServiceSync(std::chrono::milliseconds{opts.timeout_ms});
+      if (conn_res.ok()) {
+        report.daemon_online = true;
+        report.daemon_service_id = ext.GetServiceId();
+        report.daemon_service_version = ext.GetServiceVersion();
+        (void)ext.DisconnectFromService();
+      } else if (conn_res == common::errors::service::kClientExisted) {
+        report.daemon_online = true;
+        report.daemon_primary_client_busy = true;
+      }
     }
   }
+  {
+    std::ostringstream detail;
+    if (report.daemon_online) {
+      if (!report.daemon_service_id.empty()) {
+        detail << "service_id=" << report.daemon_service_id;
+      }
+      if (!report.daemon_service_version.empty()) {
+        if (!detail.str().empty()) detail << ", ";
+        detail << "version=" << report.daemon_service_version;
+      }
+      if (report.daemon_primary_client_busy) {
+        if (!detail.str().empty()) detail << ", ";
+        detail << "primary_gui=attached";
+      }
+      if (report.daemon_connected_peers > 0U) {
+        if (!detail.str().empty()) detail << ", ";
+        detail << "peers=" << report.daemon_connected_peers;
+      }
+    }
+    RecordCheck(&report,
+                DoctorCheck{
+                    .id = "daemon",
+                    .category = "daemon",
+                    .status = report.daemon_online ? "ok" : "warn",
+                    .summary = report.daemon_online
+                                   ? ("openpico-server online at " + report.daemon_endpoint)
+                                   : ("openpico-server not reachable at " + report.daemon_endpoint),
+                    .detail = detail.str(),
+                    .remediation = report.daemon_online
+                                       ? ""
+                                       : "Start daemon via 'systemctl --user start "
+                                         "openpico-server.service' or run 'openpico-server'.",
+                });
+  }
+
+  // 10. Desktop Frame IPC Socket ($XDG_RUNTIME_DIR/openpicoconnect/frames.sock)
+  if (!runtime.frame_socket_override.empty()) {
+    report.frame_socket_path = runtime.frame_socket_override;
+  } else if (!shim_frame_sock.empty()) {
+    report.frame_socket_path = shim_frame_sock;
+  } else {
+    report.frame_socket_path = common::DefaultFrameSocketPath();
+  }
+  report.frame_socket_ready = CheckUnixSocketReady(report.frame_socket_path);
   RecordCheck(&report,
               DoctorCheck{
-                  .id = "daemon",
+                  .id = "frame_ipc",
                   .category = "daemon",
-                  .status = report.daemon_online ? "ok" : "warn",
-                  .summary = report.daemon_online
-                                 ? ("openpico-server online at " + report.daemon_endpoint)
-                                 : ("openpico-server not reachable at " + report.daemon_endpoint),
-                  .detail = report.daemon_online
-                                ? ("service_id=" + report.daemon_service_id +
-                                   ", version=" + report.daemon_service_version)
-                                : "",
-                  .remediation = report.daemon_online
-                                     ? ""
-                                     : "Start daemon via 'systemctl --user start "
-                                       "openpico-server.service' or run 'openpico-server'.",
+                  .status = report.frame_socket_ready ? "ok" : "warn",
+                  .summary = report.frame_socket_ready
+                                 ? ("Desktop frame IPC socket ready at " + report.frame_socket_path)
+                                 : ("Desktop frame IPC socket not found at " +
+                                    report.frame_socket_path),
+                  .detail = "AF_UNIX SOCK_SEQPACKET zero-copy memfd channel for Wayland/X11 video",
+                  .remediation =
+                      report.frame_socket_ready
+                          ? ""
+                          : "Start or restart openpico-server.service to create frames.sock.",
               });
 
   return report;
@@ -475,6 +1146,8 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
         {"gpu_name", enc.gpu_name},
         {"driver_name", enc.driver_name},
         {"backend", enc.backend},
+        {"implemented", enc.implemented},
+        {"status", enc.status},
         {"h264", enc.h264},
         {"hevc_8bit", enc.hevc_8bit},
         {"hevc_10bit", enc.hevc_10bit},
@@ -527,6 +1200,14 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
            {"percent_memory", report.gpu_percent_memory},
        }},
       {"encoders", encoders},
+      {"deep_encode",
+       {
+           {"ran", report.deep_encode_ran},
+           {"ok", report.deep_encode_ok},
+           {"decode_verified", report.deep_decode_verified},
+           {"backend", report.deep_encode_backend},
+           {"avg_encode_ms", report.deep_encode_ms},
+       }},
       {"audio",
        {
            {"pipewire_compiled", report.pipewire_compiled},
@@ -551,12 +1232,26 @@ nlohmann::json DoctorReportToJson(const DoctorReport& report) {
            {"udev_rules_expected", base::kDefaultUsbDeviceDescriptorInfoList.size()},
        }},
       {"network_interfaces", net},
+      {"vpn_route",
+       {
+           {"broadcast_hijacked", report.vpn_broadcast_hijacked},
+           {"broadcast_interface", report.broadcast_route_interface},
+           {"broadcast_source_ip", report.broadcast_route_source_ip},
+           {"directed_broadcast_addresses", report.directed_broadcast_addresses},
+       }},
+      {"frame_ipc",
+       {
+           {"socket_path", report.frame_socket_path},
+           {"ready", report.frame_socket_ready},
+       }},
       {"daemon",
        {
            {"endpoint", report.daemon_endpoint},
            {"online", report.daemon_online},
+           {"primary_client_busy", report.daemon_primary_client_busy},
            {"service_id", report.daemon_service_id},
            {"service_version", report.daemon_service_version},
+           {"connected_peers", report.daemon_connected_peers},
        }},
       {"summary",
        {
@@ -576,12 +1271,12 @@ std::string FormatDoctorReportHuman(const DoctorReport& report) {
   for (const auto& chk : report.checks) {
     const std::string tag =
         chk.status == "ok" ? "[ OK ]" : (chk.status == "warn" ? "[WARN]" : "[FAIL]");
-    oss << tag << " " << std::left << std::setw(15) << chk.id << " " << chk.summary << "\n";
+    oss << tag << " " << std::left << std::setw(18) << chk.id << " " << chk.summary << "\n";
     if (!chk.detail.empty()) {
-      oss << "                       " << chk.detail << "\n";
+      oss << "                          " << chk.detail << "\n";
     }
     if (!chk.remediation.empty()) {
-      oss << "                       -> Fix: " << chk.remediation << "\n";
+      oss << "                          -> Fix: " << chk.remediation << "\n";
     }
   }
 
@@ -589,11 +1284,15 @@ std::string FormatDoctorReportHuman(const DoctorReport& report) {
     oss << "\nProbed Video Encoders:\n";
     for (const auto& enc : report.encoders) {
       oss << "  - " << enc.render_node << " [" << enc.backend << "] " << enc.gpu_name
-          << " (driver=" << enc.driver_name << "):"
-          << " H.264=" << (enc.h264 ? "Y" : "N")
-          << " HEVC=" << (enc.hevc_8bit ? "Y" : "N")
-          << " HEVC10=" << (enc.hevc_10bit ? "Y" : "N")
-          << " AV1=" << (enc.av1 ? "Y" : "N") << "\n";
+          << " (driver=" << enc.driver_name << "): ";
+      if (!enc.implemented) {
+        oss << enc.status << "\n";
+      } else {
+        oss << "H.264=" << (enc.h264 ? "Y" : "N")
+            << " HEVC=" << (enc.hevc_8bit ? "Y" : "N")
+            << " HEVC10=" << (enc.hevc_10bit ? "Y" : "N")
+            << " AV1=" << (enc.av1 ? "Y" : "N") << "\n";
+      }
     }
   }
 

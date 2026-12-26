@@ -1,18 +1,24 @@
 #include "openpico/server/streaming_service_daemon.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
+#include <sstream>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -22,6 +28,7 @@
 #include "openpico/base/time_util.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/common/proto_cvt.h"
+#include "openpico/protocol/broadcast_server.h"
 #include "openpico/protocol/rpc_framing.h"
 #include "ps_rpc/client.pb.h"
 #include "ps_rpc/pico_connect/desktop.pb.h"
@@ -46,6 +53,38 @@ std::string DetectHostname() {
     return std::string(buf);
   }
   return "openpico-linux";
+}
+
+// Mirrors upstream ps_server _main (0x100022564) deriving a stable machine UUID
+// via gethostuuid() + uuid_unparse(), using Linux /etc/machine-id.
+std::string DetectMachineDeviceId() {
+  static constexpr const char* kMachineIdPaths[] = {
+      "/etc/machine-id",
+      "/var/lib/dbus/machine-id",
+  };
+  for (const char* path : kMachineIdPaths) {
+    std::ifstream in(path);
+    if (!in.is_open()) {
+      continue;
+    }
+    std::string raw;
+    if (!std::getline(in, raw)) {
+      continue;
+    }
+    std::string hex;
+    hex.reserve(32U);
+    for (char ch : raw) {
+      const auto uch = static_cast<unsigned char>(ch);
+      if (std::isxdigit(uch) != 0) {
+        hex.push_back(static_cast<char>(std::tolower(uch)));
+      }
+    }
+    if (hex.size() == 32U) {
+      return hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) + "-" +
+             hex.substr(16, 4) + "-" + hex.substr(20, 12);
+    }
+  }
+  return protocol::GenerateRandomId(kDefaultDeviceIdLen);
 }
 
 std::vector<std::byte> StringToBytes(const std::string& str) {
@@ -74,12 +113,16 @@ void ReplyResultEvent(const protocol::RpcReplyFn& reply, const common::Result& r
   }
   ps_rpc::Result proto_res;
   common::cvt::ToProto(res, &proto_res);
-  auto ev = protocol::MakeEventMessage(proto_res);
-  if (!ev) {
+  // Upstream ProcessAllocateSwitchChannelReq (0x1000723fc) & ProcessReleaseSwitchChannelReq
+  // (0x100073130) reply with EventMessage { event_type: "", contents: Result.SerializeAsString() }.
+  std::string res_wire;
+  if (!proto_res.SerializeToString(&res_wire)) {
     reply(static_cast<int32_t>(protocol::RpcError::kParseResponseFailed), {});
     return;
   }
-  ReplyProto(reply, *ev);
+  ps_rpc::EventMessage ev;
+  ev.set_contents(std::move(res_wire));
+  ReplyProto(reply, ev);
 }
 
 std::filesystem::path ResolveLockFilePath() {
@@ -96,31 +139,235 @@ std::filesystem::path ResolveLockFilePath() {
          ("openpico-server-" + std::to_string(::getuid()) + ".lock");
 }
 
-std::vector<VideoDisplayRequest> BuildDisplayRequests(
+std::string ExtractSubObjectJson(std::string_view full_json, std::string_view key,
+                                 std::string_view fallback) {
+  if (full_json.empty()) {
+    return std::string(fallback);
+  }
+  const auto parsed = nlohmann::json::parse(full_json, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return std::string(fallback);
+  }
+  const auto it = parsed.find(std::string(key));
+  if (it != parsed.end() && it->is_object()) {
+    return it->dump();
+  }
+  return std::string(fallback);
+}
+
+std::string ToLowerAscii(std::string_view raw) {
+  std::string out(raw);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+std::string_view ConnectStateToString(ps_rpc::pico_connect::PICOConnectStateType st) noexcept {
+  switch (st) {
+    case ps_rpc::pico_connect::kPICOConnectStateIdle:
+      return "idle";
+    case ps_rpc::pico_connect::kPICOConnectStateConnecting:
+      return "connecting";
+    case ps_rpc::pico_connect::kPICOConnectStateConnected:
+      return "connected";
+    default:
+      return "undef";
+  }
+}
+
+bool IsHmdInputEventType(std::string_view type) noexcept {
+  return type == "MotionEvent" || type == "MultiMotionEvent" || type == "MultipleTouchEvent" ||
+         type == "InputDeviceEvent" || type == "XRShellInputButtonEvent" ||
+         type == "ControllerButtonEvent" || type == "ToggleVirtualKeyboardEvent" ||
+         type == "PCHEnableEvent" || type == "PCHActiveEvent";
+}
+
+void PopulateExternalDeviceListItem(
+    const std::shared_ptr<protocol::PeerServiceConnection>& conn,
+    ps_rpc::pico_connect::ListOperationType op,
+    ps_rpc::pico_connect::PICOConnectStateType state_type,
+    ps_rpc::pico_connect::ExternalDeviceInfoListItem* out) {
+  out->set_operation_type(op);
+  common::cvt::ToProto(conn->RemoteDeviceInfo(), out->mutable_device_info());
+  out->set_connection_type(common::cvt::ToProto(conn->ConnectionType()));
+  out->set_state_type(state_type);
+  out->set_access_permission(true);
+  if (conn->ConnectionType() == common::ConnectionType::kUsb) {
+    out->set_connection_detail("USB");
+  } else {
+    out->set_connection_detail(conn->RemoteEndpoint().host);
+  }
+}
+
+std::pair<std::string, uint16_t> SplitHostAndOptionalPort(std::string_view raw,
+                                                          uint16_t fallback_port) {
+  std::string host(raw);
+  uint16_t port = fallback_port;
+  const size_t colon = host.rfind(':');
+  if (colon != std::string::npos && host.find(':') == colon) {
+    const std::string port_str = host.substr(colon + 1U);
+    if (!port_str.empty()) {
+      char* end = nullptr;
+      const long parsed = std::strtol(port_str.c_str(), &end, 10);
+      if (end != nullptr && *end == '\0' && parsed > 0 && parsed <= 65535) {
+        port = static_cast<uint16_t>(parsed);
+        host.resize(colon);
+      }
+    }
+  }
+  return {host, port};
+}
+
+void ResolveCodecFromConfigJson(std::string_view config_json, common::VideoCodecType* out_codec,
+                                common::VideoBitDepth* out_bit_depth) {
+  *out_codec = common::VideoCodecType::kH264;
+  *out_bit_depth = common::VideoBitDepth::k8Bit;
+  if (config_json.empty()) {
+    return;
+  }
+  const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return;
+  }
+
+  const nlohmann::json* codec_section = nullptr;
+  if (auto it = parsed.find("desktop");
+      it != parsed.end() && it->is_object() && it->contains("codec")) {
+    codec_section = &(*it);
+  } else if (auto it_g = parsed.find("game");
+             it_g != parsed.end() && it_g->is_object() && it_g->contains("codec")) {
+    codec_section = &(*it_g);
+  } else if (parsed.contains("codec")) {
+    codec_section = &parsed;
+  }
+  if (codec_section == nullptr) {
+    return;
+  }
+
+  auto codec_it = codec_section->find("codec");
+  if (codec_it == codec_section->end() || !codec_it->is_string()) {
+    return;
+  }
+  const std::string codec_str = ToLowerAscii(codec_it->get<std::string>());
+  int32_t bit_depth_num = 8;
+  if (auto bd_it = codec_section->find("bitDepth");
+      bd_it != codec_section->end() && bd_it->is_number_integer()) {
+    bit_depth_num = bd_it->get<int32_t>();
+  }
+
+  if (codec_str == "hevc10" || codec_str == "h265_10bit") {
+    *out_codec = common::VideoCodecType::kH265;
+    *out_bit_depth = common::VideoBitDepth::k10Bit;
+  } else if (codec_str == "hevc" || codec_str == "h265" || codec_str == "h.265") {
+    *out_codec = common::VideoCodecType::kH265;
+    *out_bit_depth =
+        (bit_depth_num == 10) ? common::VideoBitDepth::k10Bit : common::VideoBitDepth::k8Bit;
+  } else if (codec_str == "av1") {
+    *out_codec = common::VideoCodecType::kAv1;
+    *out_bit_depth =
+        (bit_depth_num == 10) ? common::VideoBitDepth::k10Bit : common::VideoBitDepth::k8Bit;
+  } else if (codec_str == "avc" || codec_str == "h264" || codec_str == "h.264") {
+    *out_codec = common::VideoCodecType::kH264;
+    *out_bit_depth = common::VideoBitDepth::k8Bit;
+  }
+}
+
+std::string FormatDisplayParamsForLog(
     const google::protobuf::RepeatedPtrField<ps_rpc::pico_connect::DisplayStreamingParam>& params) {
+  std::ostringstream oss;
+  oss << "[";
+  for (int i = 0; i < params.size(); ++i) {
+    if (i > 0) oss << ", ";
+    const auto& p = params.Get(i);
+    oss << "{id=" << p.display_id();
+    if (p.has_resolution()) {
+      oss << " res=" << static_cast<int>(p.resolution().width()) << "x"
+          << static_cast<int>(p.resolution().height());
+    }
+    if (p.has_capture_resolution()) {
+      oss << " cap=" << static_cast<int>(p.capture_resolution().width()) << "x"
+          << static_cast<int>(p.capture_resolution().height());
+    }
+    oss << " fps=" << p.frame_rate() << " kbps=" << p.bitrate_kbps();
+    if (p.has_reason()) {
+      oss << " reason=" << p.reason().result_code();
+    }
+    oss << "}";
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::vector<VideoDisplayRequest> BuildDisplayRequests(
+    const google::protobuf::RepeatedPtrField<ps_rpc::pico_connect::DisplayStreamingParam>& params,
+    std::string_view config_json, bool allow_default_if_empty) {
+  common::VideoCodecType codec = common::VideoCodecType::kH264;
+  common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
+  ResolveCodecFromConfigJson(config_json, &codec, &bit_depth);
+
   std::vector<VideoDisplayRequest> displays;
   displays.reserve(static_cast<size_t>(params.size()));
   for (const auto& p : params) {
+    // Upstream AddDisplayVideoStream (0x10013c2a8): only add displays with OK reason.
+    if (p.has_reason() && p.reason().result_code() != 0) {
+      continue;
+    }
     VideoDisplayRequest req{};
     req.display_id = p.display_id().empty() ? "display_0" : p.display_id();
-    if (p.has_resolution()) {
-      if (p.resolution().width() >= 64.0F) {
-        req.width = static_cast<uint32_t>(p.resolution().width());
-      }
-      if (p.resolution().height() >= 64.0F) {
-        req.height = static_cast<uint32_t>(p.resolution().height());
-      }
+    req.codec = codec;
+    req.bit_depth = bit_depth;
+    req.package_type = common::PackageType::kDynamic;
+
+    uint32_t res_w = 0U;
+    uint32_t res_h = 0U;
+    if (p.has_resolution() && p.resolution().width() >= 64.0F &&
+        p.resolution().height() >= 64.0F) {
+      res_w = static_cast<uint32_t>(p.resolution().width());
+      res_h = static_cast<uint32_t>(p.resolution().height());
     }
-    if (p.frame_rate() > 0) {
-      req.fps = static_cast<uint32_t>(p.frame_rate());
+    uint32_t cap_w = 0U;
+    uint32_t cap_h = 0U;
+    if (p.has_capture_resolution() && p.capture_resolution().width() >= 64.0F &&
+        p.capture_resolution().height() >= 64.0F) {
+      cap_w = static_cast<uint32_t>(p.capture_resolution().width());
+      cap_h = static_cast<uint32_t>(p.capture_resolution().height());
+    }
+
+    // Prefer capture_resolution when resolution is absent or larger than capture_resolution
+    // so the encoder matches the real captured frame size and never upscales past physical dims.
+    uint32_t raw_w = res_w;
+    uint32_t raw_h = res_h;
+    if (cap_w > 0U && cap_h > 0U &&
+        (raw_w == 0U || raw_h == 0U || cap_w < raw_w || cap_h < raw_h)) {
+      raw_w = cap_w;
+      raw_h = cap_h;
+    }
+    if (raw_w == 0U || raw_h == 0U) {
+      raw_w = 1280U;
+      raw_h = 720U;
+    }
+    const auto [clamped_w, clamped_h] = ClampDesktopResolution(raw_w, raw_h);
+    req.width = clamped_w;
+    req.height = clamped_h;
+    req.fps = NormalizeDesktopFps(p.frame_rate());
+    if (clamped_w != raw_w || clamped_h != raw_h ||
+        (p.frame_rate() > 0 && static_cast<int32_t>(req.fps) != p.frame_rate())) {
+      OPENPICO_LOG_WARN(
+          "BuildDisplayRequests normalized display='{}' from {}x{}@{}fps to {}x{}@{}fps",
+          req.display_id, raw_w, raw_h, p.frame_rate(), clamped_w, clamped_h, req.fps);
     }
     if (p.bitrate_kbps() > 0) {
       req.bitrate_kbps = static_cast<uint32_t>(p.bitrate_kbps());
     }
     displays.push_back(std::move(req));
   }
-  if (displays.empty()) {
-    displays.push_back(VideoDisplayRequest{.display_id = "display_0"});
+  if (displays.empty() && params.empty() && allow_default_if_empty) {
+    VideoDisplayRequest def{};
+    def.display_id = "display_0";
+    def.codec = codec;
+    def.bit_depth = bit_depth;
+    def.package_type = common::PackageType::kDynamic;
+    displays.push_back(std::move(def));
   }
   return displays;
 }
@@ -320,6 +567,7 @@ StreamingServiceDaemonConfig StreamingServiceDaemonConfig::FromCliOptions(
   cfg.enable_tcp_ipc = (opts.tcp_ipc_port != 0U);
   cfg.tcp_ipc_host = std::string(protocol::ipc_constants::kLocalTcpHost);
   cfg.control_shim_path = opts.control_shim_path;
+  cfg.frame_socket_path = opts.frame_socket_path;
   const std::string norm_region = NormalizeRegion(opts.region);
   cfg.region = norm_region.empty() ? "CN" : norm_region;
 
@@ -332,6 +580,7 @@ StreamingServiceDaemonConfig StreamingServiceDaemonConfig::FromCliOptions(
   cfg.remote_config.opt_in_network_fetch = false;
 
   cfg.session_config.enable_pipewire = opts.enable_pipewire;
+  cfg.session_config.allow_software_fallback = opts.allow_software_fallback;
   return cfg;
 }
 
@@ -342,8 +591,10 @@ StreamingServiceDaemon::StreamingServiceDaemon(StreamingServiceDaemonConfig conf
         "xre_" + protocol::GenerateRandomId(kDefaultServiceSuffixLen);
   }
   config_.peer_config.local_service_info.service_type = common::StreamingServiceType::kMrExternal;
+  const std::string hostname = DetectHostname();
   if (config_.peer_config.local_service_info.service_name.empty()) {
-    config_.peer_config.local_service_info.service_name = "ps_server";
+    // Upstream ps_server _main (0x100022564) sets both service_name and device_name to hostname.
+    config_.peer_config.local_service_info.service_name = hostname;
   }
   if (config_.peer_config.local_service_info.service_version.empty()) {
     config_.peer_config.local_service_info.service_version =
@@ -353,14 +604,17 @@ StreamingServiceDaemon::StreamingServiceDaemon(StreamingServiceDaemonConfig conf
       config_.peer_config.local_service_info.service_id;
 
   if (config_.peer_config.local_device_info.device_id.empty()) {
-    config_.peer_config.local_device_info.device_id =
-        protocol::GenerateRandomId(kDefaultDeviceIdLen);
+    config_.peer_config.local_device_info.device_id = DetectMachineDeviceId();
   }
   if (config_.peer_config.local_device_info.device_name.empty()) {
-    config_.peer_config.local_device_info.device_name = DetectHostname();
+    config_.peer_config.local_device_info.device_name = hostname;
   }
   if (config_.peer_config.local_device_info.device_os_type.empty()) {
     config_.peer_config.local_device_info.device_os_type = "Linux";
+  }
+  if (config_.peer_config.local_device_info.device_version.empty()) {
+    // Upstream ps_server _main (0x100022564) populates DeviceInfo.device_version = "n/a".
+    config_.peer_config.local_device_info.device_version = "n/a";
   }
   if (config_.remote_config.pc_device_id.empty()) {
     config_.remote_config.pc_device_id = config_.peer_config.local_device_info.device_id;
@@ -467,6 +721,30 @@ common::Result StreamingServiceDaemon::Start() {
         HandleEventStreamNotifyFromHmd(event);
       });
 
+  if (!config_.frame_socket_path.empty()) {
+    frame_ipc_server_ =
+        std::make_unique<common::DesktopFrameIpcServer>(config_.frame_socket_path);
+    const bool frame_started =
+        frame_ipc_server_->Start([this, weak_state](const common::ReceivedDesktopFrame& frame) {
+          auto st = weak_state.lock();
+          if (!st) return;
+          {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->stopping) return;
+          }
+          HandleIncomingDesktopFrame(frame);
+        });
+    if (!frame_started) {
+      OPENPICO_LOG_ERROR("Failed to start DesktopFrameIpcServer on '{}'",
+                         config_.frame_socket_path);
+      frame_ipc_server_.reset();
+      StopLocked();
+      return common::errors::service::kTransportError.ToResult();
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->resolved_frame_socket_path = frame_ipc_server_->SocketPath();
+  }
+
   peer_observer_adapter_ = std::make_shared<PeerObserverAdapter>(this, state_);
   peer_manager_->SetObserver(peer_observer_adapter_);
   WireSwitchHandlers();
@@ -556,14 +834,17 @@ void StreamingServiceDaemon::StopLocked() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->stopping && !was_running && state_->clients.empty() && !local_stream_server_ &&
-        !tcp_ipc_server_ && !control_shim_) {
+        !tcp_ipc_server_ && !control_shim_ && !frame_ipc_server_) {
       ReleaseInstanceLock();
       return;
     }
     state_->stopping = true;
+    state_->desktop_stats_timer.Cancel();
+    state_->desktop_stats_running = false;
     state_->active_target_conn_id.clear();
     pipe_to_unlink = std::move(state_->resolved_pipe_path);
     state_->resolved_pipe_path.clear();
+    state_->resolved_frame_socket_path.clear();
     active_clients.reserve(state_->clients.size());
     for (auto& [id, cli] : state_->clients) {
       (void)id;
@@ -607,6 +888,10 @@ void StreamingServiceDaemon::StopLocked() {
     (void)fut.wait_for(kDisconnectClientWaitLimit);
   }
 
+  if (frame_ipc_server_) {
+    frame_ipc_server_->Stop();
+    frame_ipc_server_.reset();
+  }
   if (control_shim_) {
     control_shim_->Stop();
     control_shim_.reset();
@@ -686,6 +971,11 @@ std::string StreamingServiceDaemon::ResolvedPipePath() const {
   return state_->resolved_pipe_path;
 }
 
+std::string StreamingServiceDaemon::ResolvedFrameSocketPath() const {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->resolved_frame_socket_path;
+}
+
 uint16_t StreamingServiceDaemon::BoundTcpIpcPort() const noexcept {
   return bound_tcp_ipc_port_.load(std::memory_order_acquire);
 }
@@ -721,14 +1011,307 @@ std::string StreamingServiceDaemon::StatusJson() const {
   j["region"] = config_.region;
   j["service_id"] = LocalServiceId();
   j["pipe_path"] = ResolvedPipePath();
+  j["frame_socket_path"] = ResolvedFrameSocketPath();
   j["tcp_ipc_port"] = BoundTcpIpcPort();
   j["major_service_port"] = MajorServicePort();
   j["manual_detect_port"] = ManualDetectPort();
   j["running"] = IsRunning();
   j["local_clients"] = ConnectedLocalClientCount();
-  j["connected_peers"] = peer_manager_ ? peer_manager_->ConnectedPeers().size() : 0U;
+  j["primary_client_attached"] = HasPrimaryLocalClient();
+  j["connect_state"] =
+      peer_manager_ ? std::string(ConnectStateToString(peer_manager_->ConnectState())) : "undef";
   j["session_active"] = session_runtime_ && session_runtime_->IsActive();
+  j["encoder_device"] = session_runtime_ ? session_runtime_->ActiveEncoderDeviceName() : "";
+  j["encoder_backend"] = session_runtime_ ? session_runtime_->ActiveEncoderBackendName() : "";
+  j["abr_enabled"] = session_runtime_ && session_runtime_->IsAbrEnabled();
+  j["abr_target_kbps"] = session_runtime_ ? session_runtime_->AbrTargetKbps() : 0;
+  j["frame_ipc_rx_frames"] = frame_ipc_rx_count_.load(std::memory_order_relaxed);
+
+  nlohmann::json peers_arr = nlohmann::json::array();
+  if (peer_manager_) {
+    const auto peers = peer_manager_->ConnectedPeers();
+    for (const auto& conn : peers) {
+      if (!conn) {
+        continue;
+      }
+      const auto dev = conn->RemoteDeviceInfo();
+      const auto svc = conn->RemoteServiceInfo();
+      const auto ep = conn->RemoteEndpoint();
+      peers_arr.push_back({
+          {"connection_id", conn->ConnectionId()},
+          {"service_id", svc.service_id},
+          {"device_id", dev.device_id},
+          {"device_name", dev.device_name},
+          {"device_os_type", dev.device_os_type},
+          {"connection_type", static_cast<int>(conn->ConnectionType())},
+          {"remote_ip", ep.host},
+          {"keepalive_rtt_ms", conn->LatestKeepAliveRttMs()},
+      });
+    }
+  }
+  j["connected_peers"] = peers_arr.size();
+  j["peers"] = std::move(peers_arr);
   return j.dump();
+}
+
+bool StreamingServiceDaemon::HasPrimaryLocalClient() const {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  for (const auto& [id, cli] : state_->clients) {
+    (void)id;
+    if (cli && cli->registered && cli->role == protocol::ClientRole::kPicoConnectExternal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void StreamingServiceDaemon::StartDesktopStatsTimer() {
+  if (!task_queue_ || !task_queue_->IsRunning() || config_.desktop_stats_interval_ms == 0U) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->stopping || state_->desktop_stats_running) {
+      return;
+    }
+    state_->desktop_stats_running = true;
+  }
+  ScheduleDesktopStatsTick();
+}
+
+void StreamingServiceDaemon::StopDesktopStatsTimer() {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->desktop_stats_timer.Cancel();
+  state_->desktop_stats_running = false;
+}
+
+void StreamingServiceDaemon::ScheduleDesktopStatsTick() {
+  if (!task_queue_ || !task_queue_->IsRunning() || config_.desktop_stats_interval_ms == 0U) {
+    return;
+  }
+  std::weak_ptr<SharedState> weak_state = state_;
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (state_->stopping || !state_->desktop_stats_running) {
+    return;
+  }
+  state_->desktop_stats_timer = task_queue_->PostDelayed(
+      std::chrono::milliseconds(config_.desktop_stats_interval_ms), [this, weak_state]() {
+        auto st = weak_state.lock();
+        if (!st) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> inner_lock(st->mutex);
+          if (st->stopping || !st->desktop_stats_running) {
+            return;
+          }
+        }
+        if (!session_runtime_ || !session_runtime_->IsActive()) {
+          StopDesktopStatsTimer();
+          return;
+        }
+        if (session_runtime_->IsMediaReady()) {
+          if (auto stats = session_runtime_->BuildDesktopStreamingStatsProto();
+              stats.has_value()) {
+            SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *stats);
+          }
+        }
+        ScheduleDesktopStatsTick();
+      });
+}
+
+void StreamingServiceDaemon::SendStopAllToPrimaryLocalClient() {
+  ps_rpc::pico_connect::StopDisplayStreamingRequest stop_req;
+  stop_req.set_request_id(protocol::GenerateRandomId(kDefaultSessionIdLen));
+  stop_req.set_stop_all_flag(true);
+  SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, stop_req);
+}
+
+void StreamingServiceDaemon::EmitExternalDeviceListItem(
+    const std::shared_ptr<protocol::PeerServiceConnection>& conn,
+    ps_rpc::pico_connect::ListOperationType op) {
+  if (!conn) {
+    return;
+  }
+  std::string active_id;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    active_id = state_->active_target_conn_id;
+  }
+  const auto st =
+      (op != ps_rpc::pico_connect::kListOperationRemove && conn->ConnectionId() == active_id)
+          ? ps_rpc::pico_connect::kPICOConnectStateConnected
+          : ps_rpc::pico_connect::kPICOConnectStateIdle;
+  ps_rpc::pico_connect::UpdateExternalDeviceListEvent ev;
+  PopulateExternalDeviceListItem(conn, op, st, ev.add_device_list());
+  SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, ev);
+}
+
+void StreamingServiceDaemon::SendConnectedPeersSnapshot(
+    const std::shared_ptr<LocalClientSession>& client) {
+  if (!client || !peer_manager_) {
+    return;
+  }
+  const auto peers = peer_manager_->ConnectedPeers();
+  if (peers.empty()) {
+    return;
+  }
+  std::string active_id;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    active_id = state_->active_target_conn_id;
+  }
+  ps_rpc::pico_connect::UpdateExternalDeviceListEvent ev;
+  for (const auto& conn : peers) {
+    if (!conn) {
+      continue;
+    }
+    const auto st = (conn->ConnectionId() == active_id)
+                        ? ps_rpc::pico_connect::kPICOConnectStateConnected
+                        : ps_rpc::pico_connect::kPICOConnectStateIdle;
+    PopulateExternalDeviceListItem(conn, ps_rpc::pico_connect::kListOperationAdd, st,
+                                   ev.add_device_list());
+  }
+  if (ev.device_list_size() > 0) {
+    if (auto msg = protocol::MakeEventMessage(ev)) {
+      SendEventToLocalSession(client, protocol::switch_types::kPicoConnect, *msg);
+    }
+  }
+}
+
+void StreamingServiceDaemon::SendUnicastDiscoveryProbe(std::string_view target_ip) const {
+  const uint16_t major_port = MajorServicePort();
+  const std::string sid = LocalServiceId();
+  if (major_port == 0U || sid.empty() || target_ip.empty()) {
+    return;
+  }
+  const auto payload = protocol::EncodeBroadcastMessage(sid, major_port);
+  if (payload.empty()) {
+    return;
+  }
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(protocol::kDefaultBroadcastPort);
+  if (::inet_pton(AF_INET, std::string(target_ip).c_str(), &dst.sin_addr) != 1) {
+    return;
+  }
+  base::UniqueFd fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+  if (!fd.Valid()) {
+    return;
+  }
+  const ssize_t sent = ::sendto(fd.Get(), payload.data(), payload.size(), MSG_NOSIGNAL,
+                                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+  if (sent == static_cast<ssize_t>(payload.size())) {
+    OPENPICO_LOG_INFO("Sent unicast discovery probe to {}:{} (service_id={}, tcp_port={})",
+                      target_ip, protocol::kDefaultBroadcastPort, sid, major_port);
+  }
+}
+
+bool StreamingServiceDaemon::HandleLocalDynamicCommandAction(const ps_rpc::EventMessage& event) {
+  if (event.event_type() != protocol::switch_types::kEventDynamicCommand) {
+    return false;
+  }
+  auto parsed_ev = protocol::ParseEventMessage<ps_rpc::pico_connect::DynamicCommandEvent>(event);
+  if (!parsed_ev.has_value()) {
+    return false;
+  }
+  const auto j = nlohmann::json::parse(parsed_ev->command(), nullptr, false);
+  if (j.is_discarded() || !j.is_object()) {
+    return false;
+  }
+  const auto action_it = j.find("action");
+  if (action_it == j.end() || !action_it->is_string()) {
+    return false;
+  }
+  const std::string action = action_it->get<std::string>();
+
+  if (action == "connect_device") {
+    const std::string device_id = j.value("device_id", std::string{});
+    if (device_id.empty() || !peer_manager_) {
+      return true;
+    }
+    std::shared_ptr<protocol::PeerServiceConnection> match;
+    for (const auto& conn : peer_manager_->ConnectedPeers()) {
+      if (!conn) {
+        continue;
+      }
+      if (conn->RemoteDeviceInfo().device_id == device_id || conn->ConnectionId() == device_id ||
+          conn->RemoteServiceInfo().service_id == device_id) {
+        match = conn;
+        break;
+      }
+    }
+    if (!match) {
+      OPENPICO_LOG_WARN("DynamicCommand connect_device: peer '{}' not currently connected",
+                        device_id);
+      return true;
+    }
+    const std::string conn_id = match->ConnectionId();
+    (void)peer_manager_->PicoConnectSwitch()->SetActivePeer(conn_id);
+    OPENPICO_LOG_INFO("DynamicCommand connect_device: selected peer conn_id={} device_id={}",
+                      conn_id, match->RemoteDeviceInfo().device_id);
+
+    if (peer_manager_->ConnectState() == ps_rpc::pico_connect::kPICOConnectStateConnected &&
+        peer_manager_->ActiveTargetConnectionId() == conn_id) {
+      ps_rpc::pico_connect::UpdateDeviceStateEvent state_ev;
+      common::cvt::ToProto(match->RemoteDeviceInfo(), state_ev.mutable_hmd_device_info());
+      common::cvt::ToProto(config_.peer_config.local_device_info,
+                           state_ev.mutable_external_device_info());
+      state_ev.set_connection_type(common::cvt::ToProto(match->ConnectionType()));
+      state_ev.set_state_type(ps_rpc::pico_connect::kPICOConnectStateConnected);
+      SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, state_ev);
+    } else {
+      EmitExternalDeviceListItem(match, ps_rpc::pico_connect::kListOperationUpdate);
+    }
+    return true;
+  }
+
+  if (action == "connect_manual_ip") {
+    const std::string raw_ip = j.value("ip", std::string{});
+    const uint16_t json_port = static_cast<uint16_t>(std::clamp(j.value("port", 0), 0, 65535));
+    if (raw_ip.empty() || !peer_manager_) {
+      return true;
+    }
+    const auto [host, port] = SplitHostAndOptionalPort(raw_ip, json_port);
+    if (host.empty()) {
+      return true;
+    }
+
+    for (const auto& conn : peer_manager_->ConnectedPeers()) {
+      if (conn && conn->RemoteEndpoint().host == host) {
+        OPENPICO_LOG_INFO("DynamicCommand connect_manual_ip: reusing existing peer {} ({})",
+                          conn->ConnectionId(), host);
+        (void)peer_manager_->PicoConnectSwitch()->SetActivePeer(conn->ConnectionId());
+        EmitExternalDeviceListItem(conn, ps_rpc::pico_connect::kListOperationUpdate);
+        return true;
+      }
+    }
+
+    const uint16_t local_manual_port = ManualDetectPort();
+    if (port != 0U && port != local_manual_port) {
+      base::TransportClientConfig tcfg{};
+      tcfg.type = base::TransportType::kTcp;
+      tcfg.framing = base::FramingMode{.enable_packet = true, .enable_channel = true};
+      tcfg.remote_addr = base::NetworkEndpoint{.host = host, .port = port};
+      auto cli = std::make_shared<base::TransportClientTcp3>(
+          tcfg, task_queue_, config_.peer_config.detector_config.tcp3_timing);
+      auto attached = peer_manager_->AttachTransportSession(cli, /*outbound=*/true,
+                                                            "manual_" + host);
+      if (attached) {
+        OPENPICO_LOG_INFO("DynamicCommand connect_manual_ip: initiated outbound TCP3 to {}:{}",
+                          host, port);
+      } else {
+        cli->Close();
+        OPENPICO_LOG_WARN("DynamicCommand connect_manual_ip: failed to attach TCP3 to {}:{}",
+                          host, port);
+      }
+    } else {
+      SendUnicastDiscoveryProbe(host);
+    }
+    return true;
+  }
+
+  return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -1150,6 +1733,7 @@ void StreamingServiceDaemon::HandleLocalClientConnect(
         SendEventToLocalSession(client, protocol::switch_types::kPicoConnect, *ev);
       }
     }
+    SendConnectedPeersSnapshot(client);
   }
 }
 
@@ -1178,6 +1762,7 @@ void StreamingServiceDaemon::HandleLocalClientDisconnect(
     }
     if (role == protocol::ClientRole::kPicoConnectExternal && !another_primary_exists) {
       state_->active_target_conn_id.clear();
+      state_->cached_connect_config_json.clear();
     }
   }
 
@@ -1187,6 +1772,7 @@ void StreamingServiceDaemon::HandleLocalClientDisconnect(
   ReplyProto(reply, resp);
 
   if (role == protocol::ClientRole::kPicoConnectExternal && !another_primary_exists) {
+    StopDesktopStatsTimer();
     if (session_runtime_) {
       session_runtime_->Reset();
     }
@@ -1197,6 +1783,7 @@ void StreamingServiceDaemon::HandleLocalClientDisconnect(
         (void)peer_manager_->DisconnectActivePeerByLocalUser(
             common::errors::service::kDisconnectByPeer.ToResult());
       }
+      peer_manager_->ResetConnectClient();
     }
   }
   if (peer_manager_ && !cid.empty()) {
@@ -1470,6 +2057,7 @@ void StreamingServiceDaemon::HandleLocalClientClosed(uint64_t internal_id, int32
     }
     if (role == protocol::ClientRole::kPicoConnectExternal && !another_primary_exists) {
       state_->active_target_conn_id.clear();
+      state_->cached_connect_config_json.clear();
     }
   }
 
@@ -1493,6 +2081,7 @@ void StreamingServiceDaemon::HandleLocalClientClosed(uint64_t internal_id, int32
   }
 
   if (role == protocol::ClientRole::kPicoConnectExternal && !another_primary_exists) {
+    StopDesktopStatsTimer();
     if (session_runtime_) {
       session_runtime_->Reset();
     }
@@ -1503,6 +2092,7 @@ void StreamingServiceDaemon::HandleLocalClientClosed(uint64_t internal_id, int32
         (void)peer_manager_->DisconnectActivePeerByLocalUser(
             common::errors::service::kDisconnectByPeer.ToResult());
       }
+      peer_manager_->ResetConnectClient();
     }
   }
   if (was_registered && !cid.empty() && peer_manager_) {
@@ -1569,11 +2159,17 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
     if (parsed.has_value()) {
       const common::Result res = parsed->has_result() ? common::cvt::FromProto(parsed->result())
                                                       : common::Result::Ok();
-      if (res.ok() && parsed->has_session_param() && session_runtime_) {
+      if (res.ok() && parsed->has_session_param() && session_runtime_ &&
+          session_runtime_->IsActive()) {
         const common::SessionParam remote_param = common::cvt::FromProto(parsed->session_param());
         const auto apply_res = session_runtime_->ApplyRemoteSessionParam(remote_param);
         if (apply_res.ok()) {
           peer_manager_->SetConnectionStreaming(connection_id, true);
+          StartDesktopStatsTimer();
+          OPENPICO_LOG_INFO(
+              "HMD SetStreamingSessionParamResponse applied (conn_id={}, video_streams={}, "
+              "audio_streams={}, media_ready=true)",
+              connection_id, remote_param.video_streams.size(), remote_param.audio_streams.size());
         } else {
           OPENPICO_LOG_WARN("ApplyRemoteSessionParam failed: {}", apply_res.ToString());
         }
@@ -1583,21 +2179,44 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
     return;
   }
 
-  // 3. HMD requests stopping desktop streaming.
+  // 3. HMD requests stopping desktop streaming (upstream ProcessPeerStopDisplayStreamingRequest
+  //    0x1000c35dc: stop stream(s) -> send updated/empty SetStreamingSessionParamRequest to HMD
+  //    -> forward StopDisplayStreamingRequest to desktop app -> reply StopDisplayStreamingResponse).
   if (type == "StopDisplayStreamingRequest") {
     auto parsed =
         protocol::ParseEventMessage<ps_rpc::pico_connect::StopDisplayStreamingRequest>(event);
     if (parsed.has_value()) {
+      std::vector<std::string> display_ids(parsed->display_ids().begin(),
+                                           parsed->display_ids().end());
       if (session_runtime_ && session_runtime_->ActiveConnectionId() == connection_id) {
-        session_runtime_->Reset();
+        auto updated_param =
+            session_runtime_->StopDisplayStreams(parsed->stop_all_flag(), display_ids);
+        if (!session_runtime_->IsActive()) {
+          StopDesktopStatsTimer();
+          peer_manager_->SetConnectionStreaming(connection_id, false);
+        }
+        if (updated_param.has_value()) {
+          std::string cached_cfg;
+          {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            cached_cfg = state_->cached_connect_config_json;
+          }
+          const auto set_req = BuildDesktopSessionParamRequest(*updated_param, cached_cfg);
+          (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(connection_id, set_req);
+        }
+      } else {
+        peer_manager_->SetConnectionStreaming(connection_id, false);
       }
-      peer_manager_->SetConnectionStreaming(connection_id, false);
+
+      SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
+
       ps_rpc::pico_connect::StopDisplayStreamingResponse resp;
       resp.set_request_id(parsed->request_id());
       common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
       (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(connection_id, resp);
+    } else {
+      SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
     }
-    SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
     return;
   }
 
@@ -1611,8 +2230,68 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
     return;
   }
 
-  // 4. Forward all other HMD events (StartDisplayStreamingRequest, InputDeviceEvent,
-  //    ClipboardUpdateEvent, MotionEvent, XRShellInputButtonEvent, etc.) to local app.
+  if (type == "StartDisplayStreamingRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StartDisplayStreamingRequest>(event);
+    if (parsed.has_value()) {
+      OPENPICO_LOG_INFO("HMD StartDisplayStreamingRequest (conn_id={}, req_id={}, params={})",
+                        connection_id, parsed->request_id(),
+                        FormatDisplayParamsForLog(parsed->streaming_params()));
+    }
+    SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
+    return;
+  }
+
+  if (type == "UpdateDesktopStreamingStatisticsEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>(
+            event);
+    if (parsed.has_value() && parsed->gpu_device_type().empty() && session_runtime_) {
+      const std::string gpu = session_runtime_->ActiveEncoderDeviceName();
+      if (!gpu.empty()) {
+        parsed->set_gpu_device_type(gpu);
+        SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *parsed);
+        return;
+      }
+    }
+    SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
+    return;
+  }
+
+  if (type == "UpdateStreamingStatisticsEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::UpdateStreamingStatisticsEvent>(event);
+    if (parsed.has_value() && parsed->gpu_device_type().empty() && session_runtime_) {
+      const std::string gpu = session_runtime_->ActiveEncoderDeviceName();
+      if (!gpu.empty()) {
+        parsed->set_gpu_device_type(gpu);
+        SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, *parsed);
+        return;
+      }
+    }
+    SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
+    return;
+  }
+
+  if (IsHmdInputEventType(type)) {
+    const bool has_primary = HasPrimaryLocalClient();
+    const uint64_t n = input_switch_rx_count_.fetch_add(1U, std::memory_order_relaxed);
+    if (n < 5U) {
+      OPENPICO_LOG_INFO(
+          "HMD input RX #{} (Switch): type={} bytes={} conn_id={} primary_attached={}", n + 1U,
+          type, event.contents().size(), connection_id, has_primary);
+    }
+    if (!has_primary) {
+      const uint64_t w = input_no_client_warn_count_.fetch_add(1U, std::memory_order_relaxed);
+      if (w < 3U || (w % 100U) == 0U) {
+        OPENPICO_LOG_WARN("Dropped HMD Switch input '{}' (count={}): no primary client attached",
+                          type, w + 1U);
+      }
+    }
+  }
+
+  // 4. Forward all other HMD events (InputDeviceEvent, ClipboardUpdateEvent, MotionEvent,
+  //    XRShellInputButtonEvent, etc.) to local app.
   SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
 }
 
@@ -1700,6 +2379,7 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->active_target_conn_id.clear();
       }
+      StopDesktopStatsTimer();
       if (session_runtime_) {
         session_runtime_->Reset();
       }
@@ -1718,53 +2398,240 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
     return;
   }
 
-  if (type == "StartDisplayStreamingRequest" || type == "StartDisplayStreamingResponse") {
-    std::string req_id;
-    std::vector<VideoDisplayRequest> displays;
-    bool start_allowed = true;
-    if (type == "StartDisplayStreamingRequest") {
-      auto parsed =
-          protocol::ParseEventMessage<ps_rpc::pico_connect::StartDisplayStreamingRequest>(event);
-      if (!parsed.has_value()) return;
-      req_id = parsed->request_id();
-      displays = BuildDisplayRequests(parsed->streaming_params());
-    } else {
-      auto parsed =
-          protocol::ParseEventMessage<ps_rpc::pico_connect::StartDisplayStreamingResponse>(event);
-      if (!parsed.has_value()) return;
-      req_id = parsed->request_id();
-      const common::Result res = parsed->has_result() ? common::cvt::FromProto(parsed->result())
-                                                      : common::Result::Ok();
-      start_allowed = res.ok();
-      displays = BuildDisplayRequests(parsed->streaming_params());
+  // Upstream ProcessClientStartDisplayStreamingResponse (0x1000943c4):
+  // Start session FIRST, send SetStreamingSessionParamRequest FIRST, then send
+  // StartDisplayStreamingResponse SECOND; on failure reset session, return
+  // kInvalidStreamingContentParam to HMD, and send StopDisplayStreamingRequest(stop_all=true)
+  // back to the desktop app so capture stops cleanly.
+  if (type == "StartDisplayStreamingResponse") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StartDisplayStreamingResponse>(event);
+    if (!parsed.has_value()) {
+      return;
     }
 
-    const std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    if (active_peer.empty()) {
+      active_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+    }
+    const common::Result res = parsed->has_result() ? common::cvt::FromProto(parsed->result())
+                                                    : common::Result::Ok();
+    OPENPICO_LOG_INFO("App StartDisplayStreamingResponse (req_id={}, result={}, params={})",
+                      parsed->request_id(), res.ToString(),
+                      FormatDisplayParamsForLog(parsed->streaming_params()));
+    if (!res.ok()) {
+      if (!active_peer.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
+      }
+      return;
+    }
+
+    std::string cached_cfg;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      cached_cfg = state_->cached_connect_config_json;
+      state_->pending_start_request_id = parsed->request_id();
+    }
+    if (session_runtime_ && !cached_cfg.empty()) {
+      (void)session_runtime_->ApplyAudioConfigJson(cached_cfg);
+    }
+
+    auto displays = BuildDisplayRequests(parsed->streaming_params(), cached_cfg,
+                                         /*allow_default_if_empty=*/false);
     auto conn = active_peer.empty() ? nullptr : peer_manager_->FindConnection(active_peer);
-    if (!active_peer.empty()) {
-      (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
-    }
 
-    if (start_allowed && conn && session_runtime_) {
+    std::expected<common::SessionParam, common::Result> local_param =
+        std::unexpected(common::errors::service::kInvalidStreamingContentParam.ToResult());
+    if (!displays.empty() && conn && session_runtime_) {
       SessionStartOptions start_opts{};
       start_opts.description = "desktop";
       start_opts.displays = std::move(displays);
-      {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        start_opts.config_json = state_->cached_connect_config_json;
-        state_->pending_start_request_id = req_id;
+      start_opts.config_json = cached_cfg;
+      frame_ipc_rx_count_.store(0U, std::memory_order_relaxed);
+      frame_ipc_not_ready_count_.store(0U, std::memory_order_relaxed);
+      frame_ipc_err_count_.store(0U, std::memory_order_relaxed);
+      local_param = session_runtime_->StartSession(conn, start_opts);
+    }
+
+    if (!local_param.has_value()) {
+      OPENPICO_LOG_ERROR("StartSession for StartDisplayStreamingResponse failed: {}",
+                         local_param.error().ToString());
+      StopDesktopStatsTimer();
+      if (session_runtime_) {
+        session_runtime_->Reset();
       }
+      ps_rpc::pico_connect::StartDisplayStreamingResponse err_resp = *parsed;
+      common::cvt::ToProto(common::errors::service::kInvalidStreamingContentParam.ToResult(),
+                           err_resp.mutable_result());
+      if (!active_peer.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, err_resp);
+      }
+      SendStopAllToPrimaryLocalClient();
+      return;
+    }
+
+    const auto set_req = BuildDesktopSessionParamRequest(*local_param, cached_cfg);
+    const auto set_send_res =
+        peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, set_req);
+    if (!set_send_res.ok()) {
+      OPENPICO_LOG_ERROR("Failed to send SetStreamingSessionParamRequest to HMD: {}",
+                         set_send_res.ToString());
+      StopDesktopStatsTimer();
+      session_runtime_->Reset();
+      SendStopAllToPrimaryLocalClient();
+      return;
+    }
+
+    const auto resp_send_res =
+        peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
+    if (!resp_send_res.ok()) {
+      OPENPICO_LOG_ERROR("Failed to send StartDisplayStreamingResponse to HMD: {}",
+                         resp_send_res.ToString());
+      StopDesktopStatsTimer();
+      session_runtime_->Reset();
+      SendStopAllToPrimaryLocalClient();
+    }
+    return;
+  }
+
+  // App/CLI-initiated StartDisplayStreamingRequest: start session & send
+  // SetStreamingSessionParamRequest before forwarding the request to HMD.
+  if (type == "StartDisplayStreamingRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StartDisplayStreamingRequest>(event);
+    if (!parsed.has_value()) {
+      return;
+    }
+    std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    if (active_peer.empty()) {
+      active_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+    }
+    auto conn = active_peer.empty() ? nullptr : peer_manager_->FindConnection(active_peer);
+
+    std::string cached_cfg;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      cached_cfg = state_->cached_connect_config_json;
+      state_->pending_start_request_id = parsed->request_id();
+    }
+    if (conn && session_runtime_) {
+      if (!cached_cfg.empty()) {
+        (void)session_runtime_->ApplyAudioConfigJson(cached_cfg);
+      }
+      SessionStartOptions start_opts{};
+      start_opts.description = "desktop";
+      start_opts.displays = BuildDisplayRequests(parsed->streaming_params(), cached_cfg,
+                                                 /*allow_default_if_empty=*/true);
+      start_opts.config_json = cached_cfg;
       auto local_param = session_runtime_->StartSession(conn, start_opts);
       if (local_param.has_value()) {
-        ps_rpc::pico_connect::SetStreamingSessionParamRequest set_req;
-        set_req.set_request_id(req_id.empty() ? protocol::GenerateRandomId(8U) : req_id);
-        set_req.set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
-        common::cvt::ToProto(*local_param, set_req.mutable_session_param());
-        set_req.set_config_json(start_opts.config_json);
+        const auto set_req = BuildDesktopSessionParamRequest(*local_param, cached_cfg);
         (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, set_req);
       } else {
         OPENPICO_LOG_ERROR("StartSession failed: {}", local_param.error().ToString());
       }
+    }
+    if (!active_peer.empty()) {
+      (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
+    }
+    return;
+  }
+
+  // Upstream ProcessClientChangeDisplayStreamingParamResponse (0x100096e38):
+  // Reconfigure active desktop streams, send updated SetStreamingSessionParamRequest FIRST,
+  // then forward ChangeDisplayStreamingParamResponse SECOND; on failure reset & stop both ends.
+  if (type == "ChangeDisplayStreamingParamResponse") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeDisplayStreamingParamResponse>(
+            event);
+    if (!parsed.has_value()) {
+      return;
+    }
+    std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    if (active_peer.empty()) {
+      active_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+    }
+    const common::Result res = parsed->has_result() ? common::cvt::FromProto(parsed->result())
+                                                    : common::Result::Ok();
+    OPENPICO_LOG_INFO("App ChangeDisplayStreamingParamResponse (req_id={}, result={}, params={})",
+                      parsed->request_id(), res.ToString(),
+                      FormatDisplayParamsForLog(parsed->streaming_params()));
+    if (!res.ok()) {
+      if (!active_peer.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
+      }
+      return;
+    }
+
+    std::string cached_cfg;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      cached_cfg = state_->cached_connect_config_json;
+    }
+    auto displays = BuildDisplayRequests(parsed->streaming_params(), cached_cfg,
+                                         /*allow_default_if_empty=*/false);
+    auto conn = active_peer.empty() ? nullptr : peer_manager_->FindConnection(active_peer);
+
+    std::expected<common::SessionParam, common::Result> local_param =
+        std::unexpected(common::errors::service::kInvalidStreamingContentParam.ToResult());
+    if (!displays.empty() && conn && session_runtime_) {
+      frame_ipc_rx_count_.store(0U, std::memory_order_relaxed);
+      frame_ipc_not_ready_count_.store(0U, std::memory_order_relaxed);
+      frame_ipc_err_count_.store(0U, std::memory_order_relaxed);
+      if (session_runtime_->IsActive() && session_runtime_->ActiveConnectionId() == active_peer) {
+        local_param = session_runtime_->ReconfigureVideoStreams(displays, cached_cfg);
+      } else {
+        SessionStartOptions start_opts{};
+        start_opts.description = "desktop";
+        start_opts.displays = std::move(displays);
+        start_opts.config_json = cached_cfg;
+        local_param = session_runtime_->StartSession(conn, start_opts);
+      }
+    }
+
+    if (!local_param.has_value()) {
+      OPENPICO_LOG_ERROR("Reconfigure session for ChangeDisplayStreamingParamResponse failed: {}",
+                         local_param.error().ToString());
+      StopDesktopStatsTimer();
+      if (session_runtime_) {
+        session_runtime_->Reset();
+      }
+      ps_rpc::pico_connect::ChangeDisplayStreamingParamResponse err_resp = *parsed;
+      common::cvt::ToProto(common::errors::service::kInvalidStreamingContentParam.ToResult(),
+                           err_resp.mutable_result());
+      if (!active_peer.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, err_resp);
+      }
+      ps_rpc::pico_connect::StopDisplayStreamingRequest stop_req;
+      stop_req.set_request_id(protocol::GenerateRandomId(kDefaultSessionIdLen));
+      stop_req.set_stop_all_flag(true);
+      SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, stop_req);
+      if (!active_peer.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, stop_req);
+      }
+      return;
+    }
+
+    const auto set_req = BuildDesktopSessionParamRequest(*local_param, cached_cfg);
+    const auto set_send_res =
+        peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, set_req);
+    if (!set_send_res.ok()) {
+      OPENPICO_LOG_ERROR("Failed to send reconfigured SetStreamingSessionParamRequest: {}",
+                         set_send_res.ToString());
+      StopDesktopStatsTimer();
+      session_runtime_->Reset();
+      SendStopAllToPrimaryLocalClient();
+      return;
+    }
+
+    const auto resp_send_res =
+        peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
+    if (!resp_send_res.ok()) {
+      OPENPICO_LOG_ERROR("Failed to send ChangeDisplayStreamingParamResponse to HMD: {}",
+                         resp_send_res.ToString());
+      StopDesktopStatsTimer();
+      session_runtime_->Reset();
+      SendStopAllToPrimaryLocalClient();
     }
     return;
   }
@@ -1772,12 +2639,34 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
   if (type == "StopDisplayStreamingRequest") {
     auto parsed =
         protocol::ParseEventMessage<ps_rpc::pico_connect::StopDisplayStreamingRequest>(event);
-    const std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    std::string active_peer = peer_manager_->ActiveTargetConnectionId();
+    if (active_peer.empty()) {
+      active_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+    }
+    const bool stop_all = parsed.has_value() ? parsed->stop_all_flag() : true;
+    std::vector<std::string> display_ids;
+    if (parsed.has_value()) {
+      display_ids.assign(parsed->display_ids().begin(), parsed->display_ids().end());
+    }
+
+    std::optional<common::SessionParam> updated_param;
     if (session_runtime_) {
-      session_runtime_->Reset();
+      updated_param = session_runtime_->StopDisplayStreams(stop_all, display_ids);
     }
     if (!active_peer.empty()) {
-      peer_manager_->SetConnectionStreaming(active_peer, false);
+      if (!session_runtime_ || !session_runtime_->IsActive()) {
+        StopDesktopStatsTimer();
+        peer_manager_->SetConnectionStreaming(active_peer, false);
+      }
+      if (updated_param.has_value()) {
+        std::string cached_cfg;
+        {
+          std::lock_guard<std::mutex> lock(state_->mutex);
+          cached_cfg = state_->cached_connect_config_json;
+        }
+        const auto set_req = BuildDesktopSessionParamRequest(*updated_param, cached_cfg);
+        (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(active_peer, set_req);
+      }
       (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
     }
     if (parsed.has_value()) {
@@ -1831,8 +2720,24 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
     return;
   }
 
+  if (type == protocol::switch_types::kEventDynamicCommand &&
+      HandleLocalDynamicCommandAction(event)) {
+    return;
+  }
+
+  // Upstream SendUnConnectJsonCommandEvent broadcasts to ALL prepared peers, even while idle.
+  if (type == "UnConnectJsonCommandEvent" && peer_manager_) {
+    const auto prepared = peer_manager_->PicoConnectSwitch()->PreparedPeers();
+    for (const auto& peer : prepared) {
+      if (!peer.peer_id.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(peer.peer_id, event);
+      }
+    }
+    return;
+  }
+
   // Forward all other events (InputDeviceEvent, ClipboardUpdateEvent, MouseCursorStyleEvent,
-  // PCHRequestEvent, PCHActiveEvent, UnConnectJsonCommandEvent, etc.) to active HMD peer.
+  // PCHRequestEvent, PCHActiveEvent, etc.) to active HMD peer.
   std::string target_peer = peer_manager_->ActiveTargetConnectionId();
   if (target_peer.empty()) {
     target_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
@@ -1859,7 +2764,117 @@ void StreamingServiceDaemon::HandleEventStreamNotifyFromHmd(const ps_rpc::EventM
       return;
     }
   }
+  const std::string_view type = event.event_type();
+  if (IsHmdInputEventType(type)) {
+    const bool has_primary = HasPrimaryLocalClient();
+    const uint64_t n = input_eventstream_rx_count_.fetch_add(1U, std::memory_order_relaxed);
+    if (n < 5U) {
+      OPENPICO_LOG_INFO(
+          "HMD input RX #{} (EventStream): type={} bytes={} primary_attached={}", n + 1U, type,
+          event.contents().size(), has_primary);
+    }
+    if (!has_primary) {
+      const uint64_t w = input_no_client_warn_count_.fetch_add(1U, std::memory_order_relaxed);
+      if (w < 3U || (w % 100U) == 0U) {
+        OPENPICO_LOG_WARN(
+            "Dropped HMD EventStream input '{}' (count={}): no primary client attached", type,
+            w + 1U);
+      }
+    }
+  }
   SendEventToPrimaryLocalClient(protocol::switch_types::kPicoConnect, event);
+}
+
+ps_rpc::pico_connect::SetStreamingSessionParamRequest
+StreamingServiceDaemon::BuildDesktopSessionParamRequest(
+    const common::SessionParam& local_param, std::string_view cached_config_json) const {
+  ps_rpc::pico_connect::SetStreamingSessionParamRequest set_req;
+  set_req.set_request_id(protocol::GenerateRandomId(kDefaultSessionIdLen));
+  set_req.set_content_type(ps_rpc::pico_connect::kStreamingContentDesktop);
+  common::cvt::ToProto(local_param, set_req.mutable_session_param());
+  set_req.set_config_json(ExtractSubObjectJson(cached_config_json, "desktop", "{}"));
+  const std::string audio_cfg = ExtractSubObjectJson(cached_config_json, "audio", "");
+  if (!audio_cfg.empty()) {
+    set_req.set_audio_config(audio_cfg);
+  }
+  return set_req;
+}
+
+void StreamingServiceDaemon::HandleIncomingDesktopFrame(
+    const common::ReceivedDesktopFrame& frame) {
+  if (!session_runtime_ || !session_runtime_->IsMediaReady()) {
+    const uint64_t nr = frame_ipc_not_ready_count_.fetch_add(1U, std::memory_order_relaxed);
+    if (nr == 0U || (nr % 120U) == 0U) {
+      OPENPICO_LOG_INFO(
+          "DesktopFrameIpc RX ignored before media_ready (count={}, display={}, {}x{}, frame={})",
+          nr + 1U, frame.display_id, frame.width, frame.height, frame.frame_index);
+    }
+    return;
+  }
+  if (frame.width == 0U || frame.height == 0U) {
+    return;
+  }
+
+  media::video::RawVideoSurface surface{};
+  const char* storage_name = "BGRA";
+  if (!frame.bgra_view.empty()) {
+    surface.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+    surface.plane_data[0] = frame.bgra_view.data();
+    surface.stride[0] = (frame.stride > 0U) ? frame.stride : (frame.width * 4U);
+  } else if (frame.IsDmaBuf()) {
+    storage_name = "DMABUF";
+    surface.storage = media::video::RawVideoSurface::Storage::kDmaBufFd;
+    surface.dma_buf_fd = frame.dmabuf_fd;  // Borrowed FD valid during SubmitVideoFrame
+    surface.stride[0] = frame.stride;
+  } else {
+    return;
+  }
+
+  const uint64_t rx_n = frame_ipc_rx_count_.fetch_add(1U, std::memory_order_relaxed);
+  if (rx_n < 3U) {
+    OPENPICO_LOG_INFO(
+        "DesktopFrameIpc RX #{}: display={} {}x{} stride={} frame={} storage={} bytes={}",
+        rx_n + 1U, frame.display_id, frame.width, frame.height, surface.stride[0],
+        frame.frame_index, storage_name,
+        !frame.bgra_view.empty() ? frame.bgra_view.size() : frame.size_bytes);
+  }
+
+  surface.drm_fourcc = frame.fourcc;
+  surface.drm_modifier = frame.drm_modifier;
+  surface.width = frame.width;
+  surface.height = frame.height;
+
+  constexpr uint64_t kMaxSafeTimestampMs =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1'000'000LL);
+  const int64_t ts_ms = (frame.timestamp_ms > 0U && frame.timestamp_ms <= kMaxSafeTimestampMs)
+                            ? static_cast<int64_t>(frame.timestamp_ms)
+                            : base::TimestampMs();
+  const int64_t ts_ns = ts_ms * 1'000'000LL;
+  surface.timestamp_ns = ts_ns;
+  surface.frame_index = static_cast<uint32_t>(frame.frame_index);
+
+  const std::string display_id_str = std::to_string(frame.display_id);
+
+  common::VideoFrameExtensionList extensions;
+  auto disp_ext = std::make_unique<common::VideoFrameExtensionDisplayInfo>();
+  disp_ext->display_id = display_id_str;
+  extensions.Set(std::move(disp_ext));
+
+  auto time_ext = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+  time_ext->capture_start_timestamp_ns = ts_ns;
+  time_ext->pose_generated_timestamp_ns = ts_ns;
+  extensions.Set(std::move(time_ext));
+
+  const auto res = session_runtime_->SubmitVideoFrame(display_id_str, surface, extensions);
+  if (!res.ok()) {
+    const uint64_t err_n = frame_ipc_err_count_.fetch_add(1U, std::memory_order_relaxed);
+    if (err_n < 3U || (err_n % 60U) == 0U) {
+      OPENPICO_LOG_WARN(
+          "DesktopFrameIpc SubmitVideoFrame error #{}: display={} {}x{} frame={} err={}",
+          err_n + 1U, display_id_str, frame.width, frame.height, frame.frame_index,
+          res.ToString());
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1874,6 +2889,7 @@ void StreamingServiceDaemon::HandlePeerConnected(
   OPENPICO_LOG_INFO("Peer connected: conn_id={} service_id={} type={}", conn->ConnectionId(),
                     conn->RemoteServiceInfo().service_id,
                     static_cast<int>(conn->ConnectionType()));
+  EmitExternalDeviceListItem(conn, ps_rpc::pico_connect::kListOperationAdd);
 }
 
 void StreamingServiceDaemon::HandlePeerDisconnected(
@@ -1883,6 +2899,7 @@ void StreamingServiceDaemon::HandlePeerDisconnected(
   }
   const std::string conn_id = conn->ConnectionId();
   OPENPICO_LOG_INFO("Peer disconnected: conn_id={} reason={}", conn_id, reason.ToString());
+  EmitExternalDeviceListItem(conn, ps_rpc::pico_connect::kListOperationRemove);
 
   const bool was_streaming_peer =
       session_runtime_ && session_runtime_->ActiveConnectionId() == conn_id;
@@ -1895,6 +2912,7 @@ void StreamingServiceDaemon::HandlePeerDisconnected(
     }
   }
   if (was_streaming_peer) {
+    StopDesktopStatsTimer();
     session_runtime_->Reset();
   }
   if (!was_target_peer && !was_streaming_peer) {
@@ -1946,6 +2964,7 @@ void StreamingServiceDaemon::HandlePeerDisconnectRequested(
     }
   }
   if (was_streaming_peer) {
+    StopDesktopStatsTimer();
     session_runtime_->Reset();
   }
   if (was_target_peer || was_streaming_peer) {

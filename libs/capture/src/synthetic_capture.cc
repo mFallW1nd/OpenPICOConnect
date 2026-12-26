@@ -109,10 +109,13 @@ bool SyntheticTestCapture::EmitOneFrame(uint64_t object_id, int64_t timestamp_ms
 
     frame.object_id = object_id;
     frame.timestamp_ms = timestamp_ms > 0 ? timestamp_ms : base::TimestampMs();
+    frame.frame_index = static_cast<uint32_t>(seq);
     frame.width = st.width;
     frame.height = st.height;
     frame.stride = st.width * 4u;
     frame.ring_slot = slot;
+    frame.drm_fourcc = kDrmFormatArgb8888;
+    frame.drm_modifier = 0;
     frame.cursor_style = cursor_style_;
 
     if (use_vulkan_fd_mode_) {

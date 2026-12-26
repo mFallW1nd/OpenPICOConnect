@@ -16,6 +16,8 @@ KillMode=mixed
 # override via `systemctl --user edit openpico-server.service` (e.g. OVERSEA / TTP).
 Environment=PICO_REGION=CN
 Environment=XDG_RUNTIME_DIR=%t
+RuntimeDirectory=openpicoconnect
+RuntimeDirectoryMode=0700
 
 # Unprivileged hardening compatible with PipeWire RT audio, USB bulk (/dev/bus/usb),
 # shared local IPC (/tmp/pico_connect_pipe), and GPU DRM/Vulkan/NVENC (/dev/dri, /dev/nvidia*).

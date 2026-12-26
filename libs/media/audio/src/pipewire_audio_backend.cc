@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -58,6 +60,16 @@ std::string ExtractNameFromMetadataJson(std::string_view value) {
   return {};
 }
 
+bool HasNodeWithRole(const std::vector<AudioDeviceInfo>& nodes, std::string_view name,
+                     AudioDeviceRole role) noexcept {
+  if (name.empty()) {
+    return false;
+  }
+  return std::any_of(nodes.begin(), nodes.end(), [&](const AudioDeviceInfo& dev) {
+    return dev.role == role && dev.id == name;
+  });
+}
+
 }  // namespace
 
 AudioDeviceTransportType PipeWireAudioBackend::ClassifyPipeWireTransport(
@@ -95,6 +107,55 @@ AudioDeviceTransportType PipeWireAudioBackend::ClassifyPipeWireTransport(
     return AudioDeviceTransportType::kBuiltIn;
   }
   return AudioDeviceTransportType::kUnknown;
+}
+
+std::string PipeWireAudioBackend::ResolveEffectiveDefaultDevice(
+    std::string_view default_name, std::string_view configured_name,
+    std::string_view pico_virtual_name, AudioDeviceRole role,
+    const std::vector<AudioDeviceInfo>& known_nodes) {
+  // Always surface a configured PICO virtual device so crash/teardown recovery detects it even
+  // if the virtual node is no longer present in the PipeWire registry.
+  if (!pico_virtual_name.empty() && configured_name == pico_virtual_name) {
+    return std::string(configured_name);
+  }
+  // Prefer WirePlumber's actual active default.audio.{sink,source} when it exists with matching
+  // role (avoids both stale unplugged configured sinks and sink-monitor fallback sources).
+  if (HasNodeWithRole(known_nodes, default_name, role)) {
+    return std::string(default_name);
+  }
+  if (HasNodeWithRole(known_nodes, configured_name, role)) {
+    return std::string(configured_name);
+  }
+  if (!default_name.empty()) {
+    return std::string(default_name);
+  }
+  return std::string(configured_name);
+}
+
+std::string PipeWireAudioBackend::ResolveMonitorTargetSink(
+    std::string_view default_sink_name, std::string_view configured_sink_name,
+    std::string_view pico_speaker_name, const std::vector<AudioDeviceInfo>& known_nodes) {
+  if (!default_sink_name.empty() && default_sink_name != pico_speaker_name &&
+      HasNodeWithRole(known_nodes, default_sink_name, AudioDeviceRole::kSpeaker)) {
+    return std::string(default_sink_name);
+  }
+  if (!configured_sink_name.empty() && configured_sink_name != pico_speaker_name &&
+      HasNodeWithRole(known_nodes, configured_sink_name, AudioDeviceRole::kSpeaker)) {
+    return std::string(configured_sink_name);
+  }
+  for (const auto& dev : known_nodes) {
+    if (dev.role == AudioDeviceRole::kSpeaker && !dev.is_virtual &&
+        dev.id != pico_speaker_name) {
+      return dev.id;
+    }
+  }
+  if (!default_sink_name.empty() && default_sink_name != pico_speaker_name) {
+    return std::string(default_sink_name);
+  }
+  if (!configured_sink_name.empty() && configured_sink_name != pico_speaker_name) {
+    return std::string(configured_sink_name);
+  }
+  return {};
 }
 
 bool PipeWireAudioBackend::IsCompiledWithPipeWire() noexcept {
@@ -162,19 +223,40 @@ struct PipeWireAudioBackend::Impl {
   bool core_error = false;
 
   std::atomic<bool> initialized{false};
+  std::atomic<bool> core_disconnected{false};
   std::atomic<bool> capturing{false};
   std::atomic<bool> rendering{false};
   std::atomic<bool> mic_muted{false};
   std::atomic<float> mic_volume{1.0F};
 
-  AudioOutputRoute active_route = AudioOutputRoute::kHmd;
+  std::atomic<AudioOutputRoute> active_route{AudioOutputRoute::kHmd};
   AudioCaptureCallback capture_cb;
   AudioRenderCallback render_cb;
   AudioChunkRepacketizer capture_repacketizer{kChunkBytes10Ms, 65536};
   AudioRenderRepacketizer mic_repacketizer{kChunkBytes10Ms, 65536};
 
+  // Dedicated non-RT dispatch thread isolating PipeWire RT capture callbacks from network I/O.
+  std::thread capture_dispatch_thread;
+  std::atomic<bool> capture_dispatch_stop{false};
+  std::atomic<bool> capture_waiter_sleeping{false};
+  std::atomic<uint64_t> capture_wake_seq{0};
+
+  // Lock-free atomic health telemetry counters.
+  std::atomic<uint64_t> capture_rt_callbacks{0};
+  std::atomic<uint64_t> capture_dispatched_chunks{0};
+  std::atomic<uint64_t> capture_corrupted_chunks{0};
+  std::atomic<uint64_t> capture_stream_errors{0};
+  std::atomic<uint64_t> mic_rt_callbacks{0};
+  std::atomic<uint64_t> mic_pulled_chunks{0};
+  std::atomic<uint64_t> mic_stream_errors{0};
+  std::atomic<uint32_t> negotiated_capture_rate{0};
+  std::atomic<uint32_t> negotiated_capture_channels{0};
+  std::atomic<uint32_t> negotiated_mic_rate{0};
+  std::atomic<uint32_t> negotiated_mic_channels{0};
+
   // Strict lock hierarchy: lifecycle_mutex -> pw_thread_loop_lock(loop) -> state_mutex.
   // RT audio callbacks (OnCaptureProcess / OnMicProcess) NEVER acquire any mutex.
+  // capture_dispatch_thread NEVER acquires lifecycle_mutex, pw_thread_loop_lock, or state_mutex.
   mutable std::mutex lifecycle_mutex;
   mutable std::mutex state_mutex;
   std::map<uint32_t, AudioDeviceInfo> nodes;
@@ -182,6 +264,31 @@ struct PipeWireAudioBackend::Impl {
   std::string configured_sink_name;
   std::string default_source_name;
   std::string configured_source_name;
+  std::string active_monitor_target;
+  std::string saved_prev_sink_before_pico;
+  std::string saved_prev_source_before_pico;
+
+  std::vector<AudioDeviceInfo> SnapshotNodesLocked() const {
+    std::vector<AudioDeviceInfo> out;
+    out.reserve(nodes.size());
+    for (const auto& [id, dev] : nodes) {
+      (void)id;
+      out.push_back(dev);
+    }
+    return out;
+  }
+
+  std::string EffectiveDefaultSpeakerLocked() const {
+    return ResolveEffectiveDefaultDevice(default_sink_name, configured_sink_name,
+                                         options.speaker_node_name, AudioDeviceRole::kSpeaker,
+                                         SnapshotNodesLocked());
+  }
+
+  std::string EffectiveDefaultMicrophoneLocked() const {
+    return ResolveEffectiveDefaultDevice(default_source_name, configured_source_name,
+                                         options.mic_node_name, AudioDeviceRole::kMicrophone,
+                                         SnapshotNodesLocked());
+  }
 
   static void OnCoreDone(void* data, uint32_t id, int seq) {
     auto* self = static_cast<Impl*>(data);
@@ -195,8 +302,9 @@ struct PipeWireAudioBackend::Impl {
     auto* self = static_cast<Impl*>(data);
     OPENPICO_LOG_WARN("PipeWire core error id={} seq={} res={} msg={}", id, seq, res,
                       message != nullptr ? message : "");
-    if (id == PW_ID_CORE) {
+    if (id == PW_ID_CORE || res == -EPIPE) {
       self->core_error = true;
+      self->core_disconnected.store(true, std::memory_order_release);
       pw_thread_loop_signal(self->loop, false);
     }
   }
@@ -212,15 +320,40 @@ struct PipeWireAudioBackend::Impl {
     const std::string parsed_name =
         (value != nullptr) ? ExtractNameFromMetadataJson(value) : std::string{};
 
-    std::lock_guard<std::mutex> lock(self->state_mutex);
-    if (k == "default.audio.sink") {
-      self->default_sink_name = parsed_name;
-    } else if (k == "default.configured.audio.sink") {
-      self->configured_sink_name = parsed_name;
-    } else if (k == "default.audio.source") {
-      self->default_source_name = parsed_name;
-    } else if (k == "default.configured.audio.source") {
-      self->configured_source_name = parsed_name;
+    std::string retarget_sink;
+    {
+      std::lock_guard<std::mutex> lock(self->state_mutex);
+      if (k == "default.audio.sink") {
+        self->default_sink_name = parsed_name;
+        if (self->capturing.load(std::memory_order_acquire) &&
+            self->active_route.load(std::memory_order_acquire) == AudioOutputRoute::kBoth &&
+            !parsed_name.empty() && parsed_name != self->options.speaker_node_name &&
+            parsed_name != self->active_monitor_target) {
+          const auto snap = self->SnapshotNodesLocked();
+          if (HasNodeWithRole(snap, parsed_name, AudioDeviceRole::kSpeaker)) {
+            retarget_sink = parsed_name;
+            self->active_monitor_target = parsed_name;
+          }
+        }
+      } else if (k == "default.configured.audio.sink") {
+        self->configured_sink_name = parsed_name;
+      } else if (k == "default.audio.source") {
+        self->default_source_name = parsed_name;
+      } else if (k == "default.configured.audio.source") {
+        self->configured_source_name = parsed_name;
+      }
+    }
+
+    // Dynamically retarget active "both"-mode monitor capture when the user switches speakers.
+    if (!retarget_sink.empty() && self->capture_stream != nullptr &&
+        self->default_metadata != nullptr) {
+      const uint32_t node_id = pw_stream_get_node_id(self->capture_stream);
+      if (node_id != PW_ID_ANY) {
+        pw_metadata_set_property(self->default_metadata, node_id, "target.object", "Spa:String",
+                                 retarget_sink.c_str());
+        OPENPICO_LOG_INFO("PipeWireAudioBackend: retargeted both-mode monitor capture -> '{}'",
+                          retarget_sink);
+      }
     }
     return 0;
   }
@@ -326,7 +459,77 @@ struct PipeWireAudioBackend::Impl {
 #pragma GCC diagnostic pop
   }
 
-  // Strictly lock-free PipeWire RT capture callback (zero mutexes, zero unaligned casts).
+  static void OnCaptureStateChanged(void* data, enum pw_stream_state old_state,
+                                    enum pw_stream_state state, const char* error) {
+    (void)old_state;
+    auto* self = static_cast<Impl*>(data);
+    if (state == PW_STREAM_STATE_ERROR) {
+      self->capture_stream_errors.fetch_add(1, std::memory_order_relaxed);
+      OPENPICO_LOG_WARN("PipeWire capture stream error: {}", error != nullptr ? error : "unknown");
+    } else if (state == PW_STREAM_STATE_STREAMING) {
+      OPENPICO_LOG_INFO("PipeWire capture stream streaming (route={}, rate={}Hz, ch={})",
+                        static_cast<uint32_t>(self->active_route.load(std::memory_order_acquire)),
+                        self->negotiated_capture_rate.load(std::memory_order_relaxed),
+                        self->negotiated_capture_channels.load(std::memory_order_relaxed));
+    }
+  }
+
+  static void OnCaptureParamChanged(void* data, uint32_t id, const spa_pod* param) {
+    if (param == nullptr || id != SPA_PARAM_Format) {
+      return;
+    }
+    auto* self = static_cast<Impl*>(data);
+    spa_audio_info_raw info{};
+    if (spa_format_audio_raw_parse(param, &info) >= 0) {
+      self->negotiated_capture_rate.store(info.rate, std::memory_order_release);
+      self->negotiated_capture_channels.store(info.channels, std::memory_order_release);
+      if (info.format != SPA_AUDIO_FORMAT_S16_LE || info.rate != kDefaultSampleRateHz ||
+          info.channels != kDefaultChannels) {
+        OPENPICO_LOG_WARN(
+            "PipeWire capture negotiated unexpected format: fmt={} rate={} ch={} "
+            "(expected S16_LE 48000Hz 2ch)",
+            static_cast<uint32_t>(info.format), info.rate, info.channels);
+      }
+    }
+  }
+
+  static void OnMicStateChanged(void* data, enum pw_stream_state old_state,
+                                enum pw_stream_state state, const char* error) {
+    (void)old_state;
+    auto* self = static_cast<Impl*>(data);
+    if (state == PW_STREAM_STATE_ERROR) {
+      self->mic_stream_errors.fetch_add(1, std::memory_order_relaxed);
+      OPENPICO_LOG_WARN("PipeWire virtual mic stream error: {}",
+                        error != nullptr ? error : "unknown");
+    } else if (state == PW_STREAM_STATE_STREAMING) {
+      OPENPICO_LOG_INFO("PipeWire virtual mic stream streaming (rate={}Hz, ch={})",
+                        self->negotiated_mic_rate.load(std::memory_order_relaxed),
+                        self->negotiated_mic_channels.load(std::memory_order_relaxed));
+    }
+  }
+
+  static void OnMicParamChanged(void* data, uint32_t id, const spa_pod* param) {
+    if (param == nullptr || id != SPA_PARAM_Format) {
+      return;
+    }
+    auto* self = static_cast<Impl*>(data);
+    spa_audio_info_raw info{};
+    if (spa_format_audio_raw_parse(param, &info) >= 0) {
+      self->negotiated_mic_rate.store(info.rate, std::memory_order_release);
+      self->negotiated_mic_channels.store(info.channels, std::memory_order_release);
+      if (info.format != SPA_AUDIO_FORMAT_S16_LE || info.rate != kDefaultSampleRateHz ||
+          info.channels != kDefaultChannels) {
+        OPENPICO_LOG_WARN(
+            "PipeWire virtual mic negotiated unexpected format: fmt={} rate={} ch={} "
+            "(expected S16_LE 48000Hz 2ch)",
+            static_cast<uint32_t>(info.format), info.rate, info.channels);
+      }
+    }
+  }
+
+  // Strictly lock-free, wait-free PipeWire RT capture callback.
+  // Never invokes capture_cb or locks any mutex on the RT thread; pushes into SPSC ring and
+  // wakes the dedicated non-RT capture_dispatch_thread when a full 10 ms chunk is ready.
   static void OnCaptureProcess(void* data) {
     auto* self = static_cast<Impl*>(data);
     if (self->capture_stream == nullptr) {
@@ -339,12 +542,15 @@ struct PipeWireAudioBackend::Impl {
     spa_buffer* spa_buf = pw_buf->buffer;
     if (spa_buf != nullptr && spa_buf->n_datas > 0 && spa_buf->datas[0].data != nullptr &&
         spa_buf->datas[0].chunk != nullptr && self->capturing.load(std::memory_order_acquire)) {
+      self->capture_rt_callbacks.fetch_add(1, std::memory_order_relaxed);
       const spa_chunk* chunk = spa_buf->datas[0].chunk;
       const uint32_t maxsize = spa_buf->datas[0].maxsize;
       const bool corrupted =
           (static_cast<uint32_t>(chunk->flags) & static_cast<uint32_t>(SPA_CHUNK_FLAG_CORRUPTED)) !=
           0u;
-      if (!corrupted && chunk->size > 0 && chunk->offset < maxsize) {
+      if (corrupted) {
+        self->capture_corrupted_chunks.fetch_add(1, std::memory_order_relaxed);
+      } else if (chunk->size > 0 && chunk->offset < maxsize) {
         const size_t clamped_size =
             std::min<size_t>(chunk->size, static_cast<size_t>(maxsize - chunk->offset));
         // Align down to whole 4-byte stereo S16LE frames and copy via byte span (alignment safe).
@@ -352,13 +558,48 @@ struct PipeWireAudioBackend::Impl {
         if (frame_aligned > 0) {
           const auto* base_ptr =
               static_cast<const std::byte*>(spa_buf->datas[0].data) + chunk->offset;
-          (void)self->capture_repacketizer.PushS16Bytes(
+          const size_t pushed = self->capture_repacketizer.PushS16Bytes(
               std::span<const std::byte>(base_ptr, frame_aligned));
-          (void)self->capture_repacketizer.DrainChunks(self->capture_cb);
+          if (pushed > 0 && self->capture_repacketizer.QueuedBytes() >= kChunkBytes10Ms) {
+            self->capture_wake_seq.fetch_add(1, std::memory_order_seq_cst);
+            if (self->capture_waiter_sleeping.load(std::memory_order_seq_cst)) {
+              self->capture_wake_seq.notify_one();
+            }
+          }
         }
       }
     }
     pw_stream_queue_buffer(self->capture_stream, pw_buf);
+  }
+
+  void RunCaptureDispatchLoop() {
+    size_t last_overflow_warned = 0;
+    while (true) {
+      const size_t drained = capture_repacketizer.DrainChunks(capture_cb);
+      if (drained > 0) {
+        capture_dispatched_chunks.fetch_add(drained, std::memory_order_relaxed);
+        const size_t overflow = capture_repacketizer.OverflowSampleCount();
+        if (overflow > last_overflow_warned &&
+            (last_overflow_warned == 0 || (overflow - last_overflow_warned) >= 48000u)) {
+          OPENPICO_LOG_WARN("PipeWire capture SPSC ring overflowed (dropped_samples={})", overflow);
+          last_overflow_warned = overflow;
+        }
+      }
+      if (capture_dispatch_stop.load(std::memory_order_acquire)) {
+        break;
+      }
+      const uint64_t seq = capture_wake_seq.load(std::memory_order_acquire);
+      if (capture_repacketizer.QueuedBytes() >= kChunkBytes10Ms ||
+          capture_dispatch_stop.load(std::memory_order_acquire)) {
+        continue;
+      }
+      capture_waiter_sleeping.store(true, std::memory_order_seq_cst);
+      if (capture_wake_seq.load(std::memory_order_seq_cst) == seq &&
+          !capture_dispatch_stop.load(std::memory_order_seq_cst)) {
+        capture_wake_seq.wait(seq, std::memory_order_acquire);
+      }
+      capture_waiter_sleeping.store(false, std::memory_order_relaxed);
+    }
   }
 
   // Strictly lock-free PipeWire RT virtual microphone render callback.
@@ -377,6 +618,7 @@ struct PipeWireAudioBackend::Impl {
     spa_buffer* spa_buf = pw_buf->buffer;
     if (spa_buf != nullptr && spa_buf->n_datas > 0 && spa_buf->datas[0].data != nullptr &&
         spa_buf->datas[0].chunk != nullptr) {
+      self->mic_rt_callbacks.fetch_add(1, std::memory_order_relaxed);
       const uint32_t stride = static_cast<uint32_t>(kBytesPerFrameStereoS16);
       const uint32_t max_frames = spa_buf->datas[0].maxsize / stride;
       uint32_t n_frames = kChunkFrames10Ms;
@@ -392,7 +634,10 @@ struct PipeWireAudioBackend::Impl {
       if (n_samples > 0) {
         std::span<int16_t> out_span(out_samples, n_samples);
         if (self->rendering.load(std::memory_order_acquire) && self->render_cb) {
-          (void)self->mic_repacketizer.Pull(out_span, self->render_cb);
+          const size_t pulled = self->mic_repacketizer.Pull(out_span, self->render_cb);
+          if (pulled > 0) {
+            self->mic_pulled_chunks.fetch_add(pulled, std::memory_order_relaxed);
+          }
           if (self->mic_muted.load(std::memory_order_acquire)) {
             std::memset(out_span.data(), 0, out_span.size_bytes());
           } else {
@@ -403,6 +648,7 @@ struct PipeWireAudioBackend::Impl {
         }
       }
 
+      pw_buf->size = n_frames;
       spa_buf->datas[0].chunk->offset = 0;
       spa_buf->datas[0].chunk->stride = static_cast<int32_t>(stride);
       spa_buf->datas[0].chunk->size = n_frames * stride;
@@ -427,10 +673,16 @@ struct PipeWireAudioBackend::Impl {
 
   common::Result Initialize() {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
+    return InitializeLocked();
+  }
+
+  common::Result InitializeLocked() {
     if (initialized.load(std::memory_order_acquire)) {
       return common::Result::Ok();
     }
     EnsurePipeWireInit();
+    core_error = false;
+    core_disconnected.store(false, std::memory_order_release);
 
     loop = pw_thread_loop_new("openpico-pw-audio", nullptr);
     if (loop == nullptr) {
@@ -495,15 +747,47 @@ struct PipeWireAudioBackend::Impl {
     return common::Result::Ok();
   }
 
-  void DestroyCaptureStreamLocked() {
-    capturing.store(false, std::memory_order_release);
-    if (capture_stream != nullptr) {
-      // Disconnect first so RT processing stops before stream/listener teardown (no hook race).
-      pw_stream_disconnect(capture_stream);
-      pw_stream_destroy(capture_stream);
-      capture_stream = nullptr;
-      capture_listener = {};
+  common::Result EnsureConnectedLocked() {
+    if (initialized.load(std::memory_order_acquire) &&
+        core_disconnected.load(std::memory_order_acquire)) {
+      OPENPICO_LOG_WARN("PipeWireAudioBackend: daemon disconnected; attempting clean reconnect");
+      ShutdownLocked();
+      return InitializeLocked();
     }
+    if (!initialized.load(std::memory_order_acquire) || loop == nullptr || core == nullptr) {
+      return common::errors::engine::kAudioDeviceNotInited;
+    }
+    return common::Result::Ok();
+  }
+
+  // Must be called with lifecycle_mutex held and pw_thread_loop_lock NOT held.
+  void TeardownCaptureStreamOutsideLoopLock() {
+    if (loop != nullptr) {
+      ThreadLoopLock guard(loop);
+      capturing.store(false, std::memory_order_release);
+      if (capture_stream != nullptr) {
+        // Disconnect first so RT callbacks stop completely before joining dispatch thread.
+        pw_stream_disconnect(capture_stream);
+        pw_stream_destroy(capture_stream);
+        capture_stream = nullptr;
+        capture_listener = {};
+      }
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        active_monitor_target.clear();
+      }
+    } else {
+      capturing.store(false, std::memory_order_release);
+    }
+
+    capture_dispatch_stop.store(true, std::memory_order_seq_cst);
+    capture_wake_seq.fetch_add(1, std::memory_order_seq_cst);
+    capture_wake_seq.notify_one();
+    if (capture_dispatch_thread.joinable()) {
+      capture_dispatch_thread.join();
+    }
+    capture_dispatch_stop.store(false, std::memory_order_relaxed);
+    capture_waiter_sleeping.store(false, std::memory_order_relaxed);
     capture_cb = nullptr;
     capture_repacketizer.Reset();
   }
@@ -521,17 +805,60 @@ struct PipeWireAudioBackend::Impl {
     mic_repacketizer.Reset();
   }
 
+  // Must be called with lifecycle_mutex held and pw_thread_loop_lock NOT held.
+  void RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole role) {
+    if (!options.allow_default_switching || !initialized.load(std::memory_order_acquire) ||
+        loop == nullptr || core_disconnected.load(std::memory_order_acquire)) {
+      return;
+    }
+    const char* key = (role == AudioDeviceRole::kSpeaker) ? "default.configured.audio.sink"
+                                                          : "default.configured.audio.source";
+    const std::string& pico_name =
+        (role == AudioDeviceRole::kSpeaker) ? options.speaker_node_name : options.mic_node_name;
+    std::string restore_target;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      const std::string& cur_cfg =
+          (role == AudioDeviceRole::kSpeaker) ? configured_sink_name : configured_source_name;
+      if (cur_cfg != pico_name) {
+        return;
+      }
+      const auto snap = SnapshotNodesLocked();
+      const std::string& saved_prev = (role == AudioDeviceRole::kSpeaker)
+                                          ? saved_prev_sink_before_pico
+                                          : saved_prev_source_before_pico;
+      if (!saved_prev.empty() && saved_prev != pico_name &&
+          HasNodeWithRole(snap, saved_prev, role)) {
+        restore_target = saved_prev;
+      } else {
+        for (const auto& dev : snap) {
+          if (dev.role == role && !dev.is_virtual && dev.id != pico_name) {
+            restore_target = dev.id;
+            break;
+          }
+        }
+      }
+    }
+
+    OPENPICO_LOG_INFO(
+        "PipeWireAudioBackend: clearing dangling {}='{}' -> '{}'", key, pico_name,
+        restore_target.empty() ? "<wireplumber-auto>" : restore_target);
+    (void)SetDefaultMetadataLocked(key, restore_target);
+  }
+
   void Shutdown() {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
     ShutdownLocked();
   }
 
   void ShutdownLocked() {
+    RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kMicrophone);
+    RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kSpeaker);
+    TeardownCaptureStreamOutsideLoopLock();
     initialized.store(false, std::memory_order_release);
     if (loop != nullptr) {
       {
         ThreadLoopLock guard(loop);
-        DestroyCaptureStreamLocked();
         DestroyMicStreamLocked();
         if (default_metadata != nullptr) {
           spa_hook_remove(&metadata_listener);
@@ -564,18 +891,24 @@ struct PipeWireAudioBackend::Impl {
 
     std::lock_guard<std::mutex> lock(state_mutex);
     nodes.clear();
+    default_sink_name.clear();
+    configured_sink_name.clear();
+    default_source_name.clear();
+    configured_source_name.clear();
+    active_monitor_target.clear();
+    saved_prev_sink_before_pico.clear();
+    saved_prev_source_before_pico.clear();
   }
 
   void StopSpeakerCapture() {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
-    if (loop != nullptr) {
-      ThreadLoopLock guard(loop);
-      DestroyCaptureStreamLocked();
-    }
+    RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kSpeaker);
+    TeardownCaptureStreamOutsideLoopLock();
   }
 
   void StopVirtualMicrophone() {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
+    RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kMicrophone);
     if (loop != nullptr) {
       ThreadLoopLock guard(loop);
       DestroyMicStreamLocked();
@@ -584,130 +917,162 @@ struct PipeWireAudioBackend::Impl {
 
   common::Result StartSpeakerCapture(AudioOutputRoute route, AudioCaptureCallback cb) {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
-    if (!initialized.load(std::memory_order_acquire) || loop == nullptr || core == nullptr) {
-      return common::errors::engine::kAudioDeviceNotInited;
+    if (const common::Result conn_res = EnsureConnectedLocked(); !conn_res) {
+      return conn_res;
     }
     if (route == AudioOutputRoute::kPc) {
-      ThreadLoopLock guard(loop);
-      active_route = route;
-      DestroyCaptureStreamLocked();
+      RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kSpeaker);
+      TeardownCaptureStreamOutsideLoopLock();
+      active_route.store(route, std::memory_order_release);
       return common::Result::Ok();
     }
     if (!cb) {
       return common::errors::engine::kAudioDeviceInvalidParam;
     }
 
+    if (route == AudioOutputRoute::kBoth) {
+      RestoreDefaultIfPointingToPicoLocked(AudioDeviceRole::kSpeaker);
+    }
+
     std::string target_physical_sink;
     if (route == AudioOutputRoute::kBoth) {
       std::lock_guard<std::mutex> lock(state_mutex);
-      const std::string candidate =
-          !configured_sink_name.empty() ? configured_sink_name : default_sink_name;
-      // Guard against feedback loops: never tap our own virtual speaker sink.
-      if (!candidate.empty() && candidate != options.speaker_node_name) {
-        target_physical_sink = candidate;
-      }
+      target_physical_sink = ResolveMonitorTargetSink(
+          default_sink_name, configured_sink_name, options.speaker_node_name,
+          SnapshotNodesLocked());
     }
 
-    ThreadLoopLock guard(loop);
-    DestroyCaptureStreamLocked();
-    active_route = route;
+    TeardownCaptureStreamOutsideLoopLock();
+    active_route.store(route, std::memory_order_release);
     capture_cb = std::move(cb);
     capture_repacketizer.Reset();
+    capture_dispatch_stop.store(false, std::memory_order_release);
+    capture_waiter_sleeping.store(false, std::memory_order_release);
+    capture_dispatch_thread = std::thread([this]() { RunCaptureDispatchLoop(); });
 
-    pw_properties* props = nullptr;
-    uint32_t stream_flags = PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
-    if (route == AudioOutputRoute::kHmd) {
-      // Virtual Audio/Sink node ("PICO Virtual Speaker") at 48 kHz stereo, 480/48000 (10 ms).
-      props = pw_properties_new(
-          PW_KEY_MEDIA_TYPE, "Audio",
-          PW_KEY_MEDIA_CATEGORY, "Playback",
-          PW_KEY_MEDIA_CLASS, "Audio/Sink",
-          PW_KEY_NODE_NAME, options.speaker_node_name.c_str(),
-          PW_KEY_NODE_DESCRIPTION, options.speaker_description.c_str(),
-          PW_KEY_NODE_NICK, options.speaker_description.c_str(),
-          PW_KEY_AUDIO_RATE, "48000",
-          PW_KEY_AUDIO_CHANNELS, "2",
-          SPA_KEY_AUDIO_POSITION, "[ FL FR ]",
-          PW_KEY_NODE_LATENCY, "480/48000",
-          PW_KEY_NODE_FORCE_QUANTUM, "480",
-          PW_KEY_NODE_FORCE_RATE, "48000",
-          PW_KEY_NODE_VIRTUAL, "true",
-          PW_KEY_NODE_ALWAYS_PROCESS, "true",
-          PW_KEY_PRIORITY_SESSION, "100",
-          nullptr);
-    } else {
-      // "both" mode: tap physical sink .monitor ports while host speakers keep playing!
-      props = pw_properties_new(
-          PW_KEY_MEDIA_TYPE, "Audio",
-          PW_KEY_MEDIA_CATEGORY, "Capture",
-          PW_KEY_MEDIA_ROLE, "Music",
-          PW_KEY_NODE_NAME, "pico_speaker_monitor_capture",
-          PW_KEY_NODE_DESCRIPTION, "PICO Speaker Monitor Capture",
-          PW_KEY_STREAM_CAPTURE_SINK, "true",
-          PW_KEY_AUDIO_RATE, "48000",
-          PW_KEY_AUDIO_CHANNELS, "2",
-          PW_KEY_NODE_LATENCY, "480/48000",
-          nullptr);
-      if (props != nullptr && !target_physical_sink.empty()) {
-        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_physical_sink.c_str());
+    int connect_rc = 0;
+    {
+      ThreadLoopLock guard(loop);
+      pw_properties* props = nullptr;
+      uint32_t stream_flags = PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
+      if (route == AudioOutputRoute::kHmd) {
+        // Virtual Audio/Sink node ("PICO Virtual Speaker") at 48 kHz stereo, 480/48000 (10 ms).
+        props = pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Audio",
+            PW_KEY_MEDIA_CATEGORY, "Playback",
+            PW_KEY_MEDIA_CLASS, "Audio/Sink",
+            PW_KEY_NODE_NAME, options.speaker_node_name.c_str(),
+            PW_KEY_NODE_DESCRIPTION, options.speaker_description.c_str(),
+            PW_KEY_NODE_NICK, options.speaker_description.c_str(),
+            PW_KEY_AUDIO_RATE, "48000",
+            PW_KEY_AUDIO_CHANNELS, "2",
+            SPA_KEY_AUDIO_POSITION, "[ FL FR ]",
+            PW_KEY_NODE_LATENCY, "480/48000",
+            PW_KEY_NODE_FORCE_QUANTUM, "480",
+            PW_KEY_NODE_FORCE_RATE, "48000",
+            PW_KEY_NODE_VIRTUAL, "true",
+            PW_KEY_NODE_ALWAYS_PROCESS, "true",
+            PW_KEY_PRIORITY_SESSION, "100",
+            nullptr);
+      } else {
+        // "both" mode: tap active physical sink .monitor ports while host speakers keep playing!
+        props = pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Audio",
+            PW_KEY_MEDIA_CATEGORY, "Capture",
+            PW_KEY_MEDIA_ROLE, "Music",
+            PW_KEY_NODE_NAME, "pico_speaker_monitor_capture",
+            PW_KEY_NODE_DESCRIPTION, "PICO Speaker Monitor Capture",
+            PW_KEY_STREAM_CAPTURE_SINK, "true",
+            PW_KEY_AUDIO_RATE, "48000",
+            PW_KEY_AUDIO_CHANNELS, "2",
+            PW_KEY_NODE_LATENCY, "480/48000",
+            nullptr);
+        if (props != nullptr && !target_physical_sink.empty()) {
+          pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_physical_sink.c_str());
+        }
+        stream_flags |= PW_STREAM_FLAG_AUTOCONNECT;
       }
-      stream_flags |= PW_STREAM_FLAG_AUTOCONNECT;
-    }
 
-    if (props == nullptr) {
-      return common::errors::engine::kMemoryError;
-    }
-
-    capture_stream = pw_stream_new(core, options.speaker_description.c_str(), props);
-    if (capture_stream == nullptr) {
-      return common::errors::engine::kAudioDeviceInternalError;
-    }
-
+      if (props == nullptr) {
+        connect_rc = -ENOMEM;
+      } else {
+        capture_stream = pw_stream_new(core, options.speaker_description.c_str(), props);
+        if (capture_stream == nullptr) {
+          connect_rc = -EIO;
+        } else {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #pragma GCC diagnostic ignored "-Wconversion"
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-    static const pw_stream_events kCaptureEvents = {
-        PW_VERSION_STREAM_EVENTS,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &Impl::OnCaptureProcess,
-    };
-    pw_stream_add_listener(capture_stream, &capture_listener, &kCaptureEvents, this);
+          static const pw_stream_events kCaptureEvents = {
+              PW_VERSION_STREAM_EVENTS,
+              nullptr,
+              &Impl::OnCaptureStateChanged,
+              nullptr,
+              nullptr,
+              &Impl::OnCaptureParamChanged,
+              nullptr,
+              nullptr,
+              &Impl::OnCaptureProcess,
+          };
+          pw_stream_add_listener(capture_stream, &capture_listener, &kCaptureEvents, this);
 
-    uint8_t pod_buf[1024];
-    spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
-    spa_audio_info_raw info{};
-    info.format = SPA_AUDIO_FORMAT_S16_LE;
-    info.rate = kDefaultSampleRateHz;
-    info.channels = kDefaultChannels;
-    info.position[0] = SPA_AUDIO_CHANNEL_FL;
-    info.position[1] = SPA_AUDIO_CHANNEL_FR;
-    const spa_pod* params[1] = {
-        spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info),
-    };
-    capturing.store(true, std::memory_order_release);
-    const int rc = pw_stream_connect(capture_stream, PW_DIRECTION_INPUT, PW_ID_ANY,
-                                     static_cast<pw_stream_flags>(stream_flags), params, 1);
+          uint8_t pod_buf[1024];
+          spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+          spa_audio_info_raw info{};
+          info.format = SPA_AUDIO_FORMAT_S16_LE;
+          info.rate = kDefaultSampleRateHz;
+          info.channels = kDefaultChannels;
+          info.position[0] = SPA_AUDIO_CHANNEL_FL;
+          info.position[1] = SPA_AUDIO_CHANNEL_FR;
+          const spa_pod* params[1] = {
+              spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info),
+          };
+          {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            active_monitor_target = target_physical_sink;
+          }
+          capturing.store(true, std::memory_order_release);
+          connect_rc = pw_stream_connect(capture_stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+                                         static_cast<pw_stream_flags>(stream_flags), params, 1);
 #pragma GCC diagnostic pop
+          if (connect_rc >= 0) {
+            SyncRoundTripLocked();
+          }
+        }
+      }
+    }
 
-    if (rc < 0) {
-      DestroyCaptureStreamLocked();
-      return common::errors::engine::kAudioDeviceInternalError;
+    if (connect_rc < 0) {
+      TeardownCaptureStreamOutsideLoopLock();
+      return (connect_rc == -ENOMEM) ? common::errors::engine::kMemoryError
+                                     : common::errors::engine::kAudioDeviceInternalError;
+    }
+
+    if (route == AudioOutputRoute::kBoth) {
+      OPENPICO_LOG_INFO("PipeWireAudioBackend: started both-mode monitor capture (target='{}')",
+                        target_physical_sink.empty() ? "<default>" : target_physical_sink);
+    } else if (options.allow_default_switching) {
+      // If AudioDeviceManager requested PICO Virtual Speaker default before the node existed,
+      // re-assert metadata now that the node is live so WirePlumber activates it immediately.
+      bool reassert_default = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        reassert_default = (configured_sink_name == options.speaker_node_name &&
+                            default_sink_name != options.speaker_node_name);
+      }
+      if (reassert_default) {
+        (void)SetDefaultMetadataLocked("default.configured.audio.sink", options.speaker_node_name);
+      }
     }
     return common::Result::Ok();
   }
 
   common::Result StartVirtualMicrophone(bool set_as_default, AudioRenderCallback cb) {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
-    if (!initialized.load(std::memory_order_acquire) || loop == nullptr || core == nullptr) {
-      return common::errors::engine::kAudioDeviceNotInited;
+    if (const common::Result conn_res = EnsureConnectedLocked(); !conn_res) {
+      return conn_res;
     }
     if (!cb) {
       return common::errors::engine::kAudioDeviceInvalidParam;
@@ -751,10 +1116,10 @@ struct PipeWireAudioBackend::Impl {
       static const pw_stream_events kMicEvents = {
           PW_VERSION_STREAM_EVENTS,
           nullptr,
+          &Impl::OnMicStateChanged,
           nullptr,
           nullptr,
-          nullptr,
-          nullptr,
+          &Impl::OnMicParamChanged,
           nullptr,
           nullptr,
           &Impl::OnMicProcess,
@@ -783,16 +1148,31 @@ struct PipeWireAudioBackend::Impl {
         DestroyMicStreamLocked();
         return common::errors::engine::kAudioDeviceInternalError;
       }
+      SyncRoundTripLocked();
     }
 
     if (set_as_default) {
       return SetDefaultMetadataLocked("default.configured.audio.source", options.mic_node_name);
+    }
+    if (options.allow_default_switching) {
+      bool reassert_default = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        reassert_default = (configured_source_name == options.mic_node_name &&
+                            default_source_name != options.mic_node_name);
+      }
+      if (reassert_default) {
+        (void)SetDefaultMetadataLocked("default.configured.audio.source", options.mic_node_name);
+      }
     }
     return common::Result::Ok();
   }
 
   common::Result SetDefaultMetadata(const char* key, std::string_view node_name) {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex);
+    if (const common::Result conn_res = EnsureConnectedLocked(); !conn_res) {
+      return conn_res;
+    }
     return SetDefaultMetadataLocked(key, node_name);
   }
 
@@ -803,6 +1183,34 @@ struct PipeWireAudioBackend::Impl {
     if (!initialized.load(std::memory_order_acquire) || loop == nullptr) {
       return common::errors::engine::kAudioDeviceNotInited;
     }
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      const std::string_view key_sv(key);
+      if (key_sv == "default.configured.audio.sink") {
+        if (node_name == options.speaker_node_name) {
+          if (saved_prev_sink_before_pico.empty()) {
+            const std::string cur = EffectiveDefaultSpeakerLocked();
+            if (!cur.empty() && cur != options.speaker_node_name) {
+              saved_prev_sink_before_pico = cur;
+            }
+          }
+        } else {
+          saved_prev_sink_before_pico.clear();
+        }
+      } else if (key_sv == "default.configured.audio.source") {
+        if (node_name == options.mic_node_name) {
+          if (saved_prev_source_before_pico.empty()) {
+            const std::string cur = EffectiveDefaultMicrophoneLocked();
+            if (!cur.empty() && cur != options.mic_node_name) {
+              saved_prev_source_before_pico = cur;
+            }
+          }
+        } else {
+          saved_prev_source_before_pico.clear();
+        }
+      }
+    }
+
     ThreadLoopLock guard(loop);
     if (default_metadata == nullptr) {
       return common::errors::engine::kPlatformAudioDeviceNotExisted;
@@ -817,6 +1225,23 @@ struct PipeWireAudioBackend::Impl {
     }
     SyncRoundTripLocked();
     return common::Result::Ok();
+  }
+
+  PipeWireAudioStats StatsSnapshot() const noexcept {
+    PipeWireAudioStats st{};
+    st.capture_rt_callbacks = capture_rt_callbacks.load(std::memory_order_relaxed);
+    st.capture_dispatched_chunks = capture_dispatched_chunks.load(std::memory_order_relaxed);
+    st.capture_overflow_samples = capture_repacketizer.OverflowSampleCount();
+    st.capture_corrupted_chunks = capture_corrupted_chunks.load(std::memory_order_relaxed);
+    st.capture_stream_errors = capture_stream_errors.load(std::memory_order_relaxed);
+    st.mic_rt_callbacks = mic_rt_callbacks.load(std::memory_order_relaxed);
+    st.mic_pulled_chunks = mic_pulled_chunks.load(std::memory_order_relaxed);
+    st.mic_stream_errors = mic_stream_errors.load(std::memory_order_relaxed);
+    st.negotiated_capture_rate = negotiated_capture_rate.load(std::memory_order_relaxed);
+    st.negotiated_capture_channels = negotiated_capture_channels.load(std::memory_order_relaxed);
+    st.negotiated_mic_rate = negotiated_mic_rate.load(std::memory_order_relaxed);
+    st.negotiated_mic_channels = negotiated_mic_channels.load(std::memory_order_relaxed);
+    return st;
   }
 };
 
@@ -836,6 +1261,11 @@ struct PipeWireAudioBackend::Impl {
   std::string configured_sink_name;
   std::string default_source_name;
   std::string configured_source_name;
+
+  std::vector<AudioDeviceInfo> SnapshotNodesLocked() const { return {}; }
+  std::string EffectiveDefaultSpeakerLocked() const { return {}; }
+  std::string EffectiveDefaultMicrophoneLocked() const { return {}; }
+  PipeWireAudioStats StatsSnapshot() const noexcept { return {}; }
 
   common::Result Initialize() { return common::errors::engine::kNotSupported; }
   void Shutdown() {}
@@ -910,7 +1340,7 @@ void PipeWireAudioBackend::SetMicMute(bool muted) {
 }
 
 void PipeWireAudioBackend::SetMicVolume(float volume_0_to_1) {
-  if (std::isnan(volume_0_to_1)) {
+  if (!std::isfinite(volume_0_to_1)) {
     return;
   }
   impl_->mic_volume.store(std::clamp(volume_0_to_1, 0.0F, 1.0F), std::memory_order_release);
@@ -918,8 +1348,7 @@ void PipeWireAudioBackend::SetMicVolume(float volume_0_to_1) {
 
 std::vector<AudioDeviceInfo> PipeWireAudioBackend::GetSpeakers() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  const std::string def_id = !impl_->configured_sink_name.empty() ? impl_->configured_sink_name
-                                                                  : impl_->default_sink_name;
+  const std::string def_id = impl_->EffectiveDefaultSpeakerLocked();
   std::vector<AudioDeviceInfo> out;
   for (const auto& [id, dev] : impl_->nodes) {
     (void)id;
@@ -934,8 +1363,7 @@ std::vector<AudioDeviceInfo> PipeWireAudioBackend::GetSpeakers() const {
 
 std::vector<AudioDeviceInfo> PipeWireAudioBackend::GetMicrophones() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  const std::string def_id = !impl_->configured_source_name.empty() ? impl_->configured_source_name
-                                                                    : impl_->default_source_name;
+  const std::string def_id = impl_->EffectiveDefaultMicrophoneLocked();
   std::vector<AudioDeviceInfo> out;
   for (const auto& [id, dev] : impl_->nodes) {
     (void)id;
@@ -950,14 +1378,12 @@ std::vector<AudioDeviceInfo> PipeWireAudioBackend::GetMicrophones() const {
 
 std::string PipeWireAudioBackend::GetDefaultSpeakerId() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  return !impl_->configured_sink_name.empty() ? impl_->configured_sink_name
-                                              : impl_->default_sink_name;
+  return impl_->EffectiveDefaultSpeakerLocked();
 }
 
 std::string PipeWireAudioBackend::GetDefaultMicrophoneId() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  return !impl_->configured_source_name.empty() ? impl_->configured_source_name
-                                                : impl_->default_source_name;
+  return impl_->EffectiveDefaultMicrophoneLocked();
 }
 
 common::Result PipeWireAudioBackend::SetDefaultSpeaker(std::string_view device_id) {
@@ -966,6 +1392,10 @@ common::Result PipeWireAudioBackend::SetDefaultSpeaker(std::string_view device_i
 
 common::Result PipeWireAudioBackend::SetDefaultMicrophone(std::string_view device_id) {
   return impl_->SetDefaultMetadata("default.configured.audio.source", device_id);
+}
+
+PipeWireAudioStats PipeWireAudioBackend::StatsSnapshot() const noexcept {
+  return impl_ ? impl_->StatsSnapshot() : PipeWireAudioStats{};
 }
 
 }  // namespace openpico::media::audio

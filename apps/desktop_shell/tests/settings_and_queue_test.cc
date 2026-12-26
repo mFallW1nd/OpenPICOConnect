@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "openpico/shell/asset_resolver.h"
+#include "openpico/shell/cli_args.h"
 #include "openpico/shell/ipc_channels.h"
 #include "openpico/shell/preload_script.h"
 #include "openpico/shell/service_supervisor.h"
@@ -416,6 +417,93 @@ TEST(ServiceSupervisorTest, WritesValidTarGzArchive) {
   EXPECT_EQ(header[0], 0x1FU);
   EXPECT_EQ(header[1], 0x8BU);
 #endif
+}
+
+TEST(CliArgsTest, AcceptsDeepLinkUrisAndEmptyPercentUAndRejectsUnknownFlags) {
+  {
+    const char* argv[] = {"openpico-connect", "picoconnectpcswan://open?from=desktop"};
+    ShellCliParseResult res{};
+    ASSERT_TRUE(ParseShellCliArgs(2, argv, &res));
+    EXPECT_EQ(res.exit_code, 0);
+    EXPECT_EQ(res.options.launch_uri, "picoconnectpcswan://open?from=desktop");
+  }
+  {
+    const char* argv[] = {"openpico-connect", "--open-as-hidden", "",
+                          "PICO-CONNECT-SW://connect?ip=192.168.1.50"};
+    ShellCliParseResult res{};
+    ASSERT_TRUE(ParseShellCliArgs(4, argv, &res));
+    EXPECT_TRUE(res.options.open_as_hidden);
+    EXPECT_EQ(res.options.launch_uri, "PICO-CONNECT-SW://connect?ip=192.168.1.50");
+  }
+  {
+    const char* argv[] = {"openpico-connect", "--pipe-path", "/tmp/p.sock",
+                          "--frame-socket-path", "/tmp/f.sock", "--smoke-test"};
+    ShellCliParseResult res{};
+    ASSERT_TRUE(ParseShellCliArgs(6, argv, &res));
+    EXPECT_TRUE(res.smoke_test);
+    EXPECT_EQ(res.options.pipe_path, "/tmp/p.sock");
+    EXPECT_EQ(res.options.frame_socket_path, "/tmp/f.sock");
+  }
+  {
+    const char* argv[] = {"openpico-connect", "--unknown-option"};
+    ShellCliParseResult res{};
+    EXPECT_FALSE(ParseShellCliArgs(2, argv, &res));
+    EXPECT_EQ(res.exit_code, 2);
+  }
+  {
+    const char* argv[] = {"openpico-connect", "--ui-dir"};
+    ShellCliParseResult res{};
+    EXPECT_FALSE(ParseShellCliArgs(2, argv, &res));
+    EXPECT_EQ(res.exit_code, 2);
+  }
+  {
+    const char* argv[] = {"openpico-connect", "https://not-a-pico-scheme.example"};
+    ShellCliParseResult res{};
+    EXPECT_FALSE(ParseShellCliArgs(2, argv, &res));
+    EXPECT_EQ(res.exit_code, 2);
+  }
+}
+
+TEST(ServiceSupervisorTest, FiltersVirtualAndFakeIpsAndEvaluatesEncodersHonestly) {
+  const std::vector<base::LocalInterfaceInfo> ifaces = {
+      {"Meta", "198.18.0.1", "", false, true},
+      {"eth_ll", "169.254.12.34", "", false, false},
+      {"wlan0", "192.168.1.55", "192.168.1.255", true, false},
+      {"enp3s0", "192.168.1.10", "192.168.1.255", false, true},
+  };
+  const LocalNetworkSnapshot net = LinuxServiceSupervisor::SelectBestLocalNetwork(ifaces);
+  EXPECT_EQ(net.interface_or_ssid, "enp3s0");
+  EXPECT_TRUE(net.wired);
+  ASSERT_EQ(net.ipv4_addresses.size(), 2U);
+  EXPECT_EQ(net.ipv4_addresses[0], "192.168.1.10");
+  EXPECT_EQ(net.ipv4_addresses[1], "192.168.1.55");
+
+  // RTX 3060 NVIDIA-only host: vaapi must stay false even when /dev/dri/renderD128 exists.
+  const capture::CodecSupportReport rtx_rep{
+      true, true, false, "nvenc=yes vaapi=no avc=1 hevc=1 av1=0"};
+  const auto rtx_enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+      rtx_rep, "NVIDIA GeForce RTX 3060", /*render_node_exists=*/true);
+  EXPECT_TRUE(rtx_enc.nvenc);
+  EXPECT_FALSE(rtx_enc.vaapi);
+  EXPECT_TRUE(rtx_enc.hevc10);
+  EXPECT_FALSE(rtx_enc.av1);
+
+  // Legacy Maxwell GTX 970: 8-bit HEVC only, NOT HEVC Main10.
+  const auto maxwell_enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+      rtx_rep, "NVIDIA GeForce GTX 970", /*render_node_exists=*/true);
+  EXPECT_TRUE(maxwell_enc.nvenc);
+  EXPECT_FALSE(maxwell_enc.vaapi);
+  EXPECT_FALSE(maxwell_enc.hevc10);
+
+  // AMD RDNA3 VA-API host: vaapi=true, nvenc=false, hevc10=true, av1=true.
+  const capture::CodecSupportReport amd_rep{
+      true, true, true, "nvenc=no vaapi=yes avc=1 hevc=1 av1=1"};
+  const auto amd_enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
+      amd_rep, "AMD Radeon RX 7900 XTX", /*render_node_exists=*/true);
+  EXPECT_FALSE(amd_enc.nvenc);
+  EXPECT_TRUE(amd_enc.vaapi);
+  EXPECT_TRUE(amd_enc.hevc10);
+  EXPECT_TRUE(amd_enc.av1);
 }
 
 }  // namespace

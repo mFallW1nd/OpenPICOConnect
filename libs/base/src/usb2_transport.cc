@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
+#include <set>
 #include <utility>
 
 #include "openpico/base/log.h"
@@ -112,6 +114,35 @@ struct LibusbTransfer {
   unsigned char* buffer;
   int num_iso_packets;
 };
+
+// Compile-time ABI layout guards for hand-written libusb-1.0 structs.
+static_assert(sizeof(LibusbDeviceDescriptor) == 18U, "libusb_device_descriptor ABI mismatch");
+static_assert(offsetof(LibusbDeviceDescriptor, idVendor) == 8U);
+static_assert(offsetof(LibusbDeviceDescriptor, idProduct) == 10U);
+static_assert(offsetof(LibusbDeviceDescriptor, iProduct) == 15U);
+static_assert(offsetof(LibusbTransfer, dev_handle) == 0U);
+static_assert(offsetof(LibusbTransfer, timeout) == offsetof(LibusbTransfer, type) + 2U);
+static_assert(offsetof(LibusbTransfer, status) == offsetof(LibusbTransfer, timeout) + 4U);
+static_assert(offsetof(LibusbTransfer, length) == offsetof(LibusbTransfer, status) + 4U);
+static_assert(offsetof(LibusbTransfer, actual_length) == offsetof(LibusbTransfer, length) + 4U);
+
+constexpr size_t kMinUsbBulkInBufferBytes = 16U * 1024U;
+constexpr int kLibusbErrorNotSupported = -12;
+
+size_t ComputeUsbBulkInBufferSize(uint16_t max_packet_size) noexcept {
+  const size_t pkt = static_cast<size_t>(std::max<uint16_t>(max_packet_size, 64U));
+  const size_t min_aligned = ((kMinUsbBulkInBufferBytes + pkt - 1U) / pkt) * pkt;
+  return std::max(min_aligned, pkt * 4U);
+}
+
+bool ShouldLogRateLimited(uint64_t count) noexcept {
+  return count <= 5U || (count % 64U) == 0U;
+}
+
+uint64_t MakeScanErrorKey(uint16_t vid, uint16_t pid, uint16_t port_key) noexcept {
+  return (static_cast<uint64_t>(vid) << 32U) | (static_cast<uint64_t>(pid) << 16U) |
+         static_cast<uint64_t>(port_key);
+}
 
 struct BulkInCallbackCtx {
   std::shared_ptr<TransportSessionUsb2> session;
@@ -376,7 +407,7 @@ TransportSessionUsb2::TransportSessionUsb2(std::shared_ptr<const LibusbApi> api,
       config_(config),
       on_removed_(std::move(on_removed)),
       parser_(config.framing, kDefaultReceiverInitialCapacity),
-      bulk_in_buf_(static_cast<size_t>(std::max<uint16_t>(device_->max_packet_size, 64U)) * 4U) {}
+      bulk_in_buf_(ComputeUsbBulkInBufferSize(device_->max_packet_size)) {}
 
 TransportSessionUsb2::~TransportSessionUsb2() {
   closing_.store(true, std::memory_order_release);
@@ -471,9 +502,11 @@ bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> p
     xfer->buffer = reinterpret_cast<unsigned char*>(ctx->wire_bytes.data());
     xfer->user_data = ctx.release();
 
+    active_bulk_out_transfers_.insert(xfer);
     inflight_transfers_.fetch_add(1, std::memory_order_acq_rel);
     const int rc = api_->submit_transfer(xfer);
     if (rc != 0) {
+      active_bulk_out_transfers_.erase(xfer);
       inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
       std::unique_ptr<BulkOutCallbackCtx> reclaim(
           static_cast<BulkOutCallbackCtx*>(xfer->user_data));
@@ -481,6 +514,12 @@ bool TransportSessionUsb2::SendData(uint8_t channel_id, std::vector<std::byte> p
       reclaim.reset();
       api_->free_transfer(xfer);
       const int32_t fault = MapLibusbErrorToFault(rc);
+      const uint64_t err_n = bulk_out_error_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+      if (ShouldLogRateLimited(err_n)) {
+        OPENPICO_LOG_WARN(
+            "USB2 bulk OUT submit failed (port=0x{:04x}, ch={}, rc={}, fault=0x{:x}, count={})",
+            device_->port_key, static_cast<unsigned>(channel_id), rc, fault, err_n);
+      }
       if (fault == kUsbFaultNoDevice) {
         no_device_ = true;
         fatal_fault = fault;
@@ -636,10 +675,16 @@ finalize_close:
 }
 
 void TransportSessionUsb2::HandleBulkOutComplete(int status, void* transfer_ptr) {
-  if (transfer_ptr != nullptr && api_ != nullptr) {
-    api_->free_transfer(static_cast<LibusbTransfer*>(transfer_ptr));
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (transfer_ptr != nullptr) {
+      active_bulk_out_transfers_.erase(transfer_ptr);
+      if (api_ != nullptr) {
+        api_->free_transfer(static_cast<LibusbTransfer*>(transfer_ptr));
+      }
+    }
+    inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
   }
-  inflight_transfers_.fetch_sub(1, std::memory_order_acq_rel);
   if (closing_.load(std::memory_order_acquire)) {
     FinalizeCloseIfIdle();
     return;
@@ -649,6 +694,12 @@ void TransportSessionUsb2::HandleBulkOutComplete(int status, void* transfer_ptr)
   }
 
   const int32_t fault = MapLibusbTransferStatusToFault(status, /*is_recv=*/false);
+  const uint64_t err_n = bulk_out_error_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+  if (ShouldLogRateLimited(err_n)) {
+    OPENPICO_LOG_WARN(
+        "USB2 bulk OUT transfer failed (port=0x{:04x}, status={}, fault=0x{:x}, count={})",
+        PortKey(), status, fault, err_n);
+  }
   {
     std::lock_guard<std::mutex> lock(io_mutex_);
     if (status == kLibusbTransferStall) {
@@ -671,8 +722,15 @@ void TransportSessionUsb2::BeginClose(int32_t fault_code, std::string_view reaso
       pending_close_reason_ = std::string(reason);
     }
     running_.store(false, std::memory_order_release);
-    if (api_ != nullptr && bulk_in_transfer_ != nullptr && bulk_in_inflight_) {
-      (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
+    if (api_ != nullptr) {
+      if (bulk_in_transfer_ != nullptr && bulk_in_inflight_) {
+        (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(bulk_in_transfer_));
+      }
+      for (void* out_xfer : active_bulk_out_transfers_) {
+        if (out_xfer != nullptr) {
+          (void)api_->cancel_transfer(static_cast<LibusbTransfer*>(out_xfer));
+        }
+      }
     }
   }
   // Defer clear_halt/release_interface/close until inflight_transfers_ == 0 (WP-2 §4.5).
@@ -800,8 +858,8 @@ void TransportServerUsb2::Stop() {
     sess->Close();
   }
 
-  // Keep event_thread_ pumping libusb events briefly so cancelled transfers complete cleanly.
-  const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  // Keep event_thread_ pumping libusb events so cancelled IN + OUT URBs complete cleanly.
+  const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
   while (std::chrono::steady_clock::now() < drain_deadline) {
     bool any_inflight = false;
     for (const auto& sess : sessions) {
@@ -867,6 +925,18 @@ void TransportServerUsb2::ScanDevices() {
     return;
   }
 
+  std::set<uint64_t> seen_error_keys;
+  auto log_scan_err = [this, &seen_error_keys](uint16_t vid, uint16_t pid, uint16_t port_key,
+                                               int err_code, auto&& log_fn) {
+    const uint64_t key = MakeScanErrorKey(vid, pid, port_key);
+    seen_error_keys.insert(key);
+    auto it = logged_scan_errors_.find(key);
+    if (it == logged_scan_errors_.end() || it->second != err_code) {
+      logged_scan_errors_[key] = err_code;
+      log_fn();
+    }
+  };
+
   for (ssize_t i = 0; i < count; ++i) {
     LibusbDevice* dev = list[i];
     if (dev == nullptr) {
@@ -894,7 +964,14 @@ void TransportServerUsb2::ScanDevices() {
     }
 
     LibusbDeviceHandle* handle = nullptr;
-    if (api->open(dev, &handle) != 0 || handle == nullptr) {
+    const int open_rc = api->open(dev, &handle);
+    if (open_rc != 0 || handle == nullptr) {
+      log_scan_err(desc.idVendor, desc.idProduct, port_key, open_rc, [&]() {
+        OPENPICO_LOG_WARN(
+            "USB2 libusb_open failed for {:04x}:{:04x} (port=0x{:04x}, rc={}) — "
+            "check /etc/udev/rules.d/99-pico-vr.rules permissions",
+            desc.idVendor, desc.idProduct, port_key, open_rc);
+      });
       continue;
     }
 
@@ -909,13 +986,32 @@ void TransportServerUsb2::ScanDevices() {
                                    static_cast<size_t>(prod_len))
                      : std::string{};
     if (!MatchesPicoProductString(prod_str)) {
+      log_scan_err(desc.idVendor, desc.idProduct, port_key, -1001, [&]() {
+        OPENPICO_LOG_WARN(
+            "USB2 skipped {:04x}:{:04x} (port=0x{:04x}): iProduct='{}' lacks 'swan'/'space'",
+            desc.idVendor, desc.idProduct, port_key, prod_str);
+      });
       api->close(handle);
       continue;
     }
 
     // Critical Linux fix (PIT-USB-01): auto-detach kernel driver before claiming interface.
-    (void)api->set_auto_detach_kernel_driver(handle, 1);
-    if (api->claim_interface(handle, static_cast<int>(iface_num)) != 0) {
+    const int detach_rc = api->set_auto_detach_kernel_driver(handle, 1);
+    if (detach_rc != 0 && detach_rc != kLibusbErrorNotSupported) {
+      log_scan_err(desc.idVendor, desc.idProduct, port_key, detach_rc - 2000, [&]() {
+        OPENPICO_LOG_WARN(
+            "USB2 set_auto_detach_kernel_driver failed for {:04x}:{:04x} (port=0x{:04x}, rc={})",
+            desc.idVendor, desc.idProduct, port_key, detach_rc);
+      });
+    }
+    const int claim_rc = api->claim_interface(handle, static_cast<int>(iface_num));
+    if (claim_rc != 0) {
+      log_scan_err(desc.idVendor, desc.idProduct, port_key, claim_rc - 1000, [&]() {
+        OPENPICO_LOG_WARN(
+            "USB2 libusb_claim_interface(iface={}) failed for {:04x}:{:04x} "
+            "(port=0x{:04x}, rc={}) — interface may be held by ADB/MTP",
+            static_cast<unsigned>(iface_num), desc.idVendor, desc.idProduct, port_key, claim_rc);
+      });
       api->close(handle);
       continue;
     }
@@ -952,10 +1048,19 @@ void TransportServerUsb2::ScanDevices() {
     }
 
     if (ep_in == 0U || ep_out == 0U) {
+      log_scan_err(desc.idVendor, desc.idProduct, port_key, -1002, [&]() {
+        OPENPICO_LOG_WARN(
+            "USB2 missing bulk endpoints on {:04x}:{:04x} iface={} "
+            "(ep_in=0x{:02x}, ep_out=0x{:02x})",
+            desc.idVendor, desc.idProduct, static_cast<unsigned>(iface_num),
+            static_cast<unsigned>(ep_in), static_cast<unsigned>(ep_out));
+      });
       (void)api->release_interface(handle, static_cast<int>(iface_num));
       api->close(handle);
       continue;
     }
+
+    logged_scan_errors_.erase(MakeScanErrorKey(desc.idVendor, desc.idProduct, port_key));
 
     auto state = std::make_shared<TransportSessionUsb2::DeviceState>();
     state->handle = handle;
@@ -997,6 +1102,14 @@ void TransportServerUsb2::ScanDevices() {
       obs->OnSessionAccepted(std::move(session));
     } else {
       session->Close();
+    }
+  }
+
+  for (auto it = logged_scan_errors_.begin(); it != logged_scan_errors_.end();) {
+    if (!seen_error_keys.contains(it->first)) {
+      it = logged_scan_errors_.erase(it);
+    } else {
+      ++it;
     }
   }
 

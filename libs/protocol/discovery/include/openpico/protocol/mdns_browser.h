@@ -21,12 +21,20 @@ inline constexpr std::string_view kMdnsServiceType = "_picoxrss2._tcp";
 // Matches DnssdServiceMac::ResolveCallback (0x100184b58).
 [[nodiscard]] std::string ExtractMdnsServiceId(std::string_view instance_or_fullname);
 
-// Validates resolved mDNS record (browse-only, IPv4-only, TXT ignored, drops self).
+// Validates resolved mDNS record (IPv4-only, TXT ignored, drops self).
 [[nodiscard]] bool ShouldAcceptMdnsPeer(std::string_view remote_id, std::string_view local_id,
                                         std::string_view ipv4, uint16_t port) noexcept;
 
-// Browse-only Linux Avahi D-Bus mDNS backend (org.freedesktop.Avahi via GIO when available).
-// Gracefully degrades to no-op if Avahi or system D-Bus is unavailable in the environment.
+// True when Avahi EntryGroup publication should advertise local_service_id on local_tcp_port.
+[[nodiscard]] bool ShouldPublishMdnsService(std::string_view local_service_id,
+                                            uint16_t local_tcp_port) noexcept;
+
+// Formats the DNS-SD TXT entry ("id=<local_service_id>") advertised via Avahi EntryGroup.
+[[nodiscard]] std::string FormatMdnsTxtIdRecord(std::string_view local_service_id);
+
+// Linux Avahi D-Bus mDNS backend (org.freedesktop.Avahi via GIO when available): browses
+// _picoxrss2._tcp for peers and publishes this host's _picoxrss2._tcp EntryGroup on
+// local_tcp_port when non-zero. Gracefully degrades with WARN logs if Avahi/D-Bus is absent.
 class AvahiMdnsBrowser : public IDiscoveryBackend {
  public:
   explicit AvahiMdnsBrowser(std::string service_type = std::string(kMdnsServiceType));
@@ -46,6 +54,11 @@ class AvahiMdnsBrowser : public IDiscoveryBackend {
     return avahi_connected_.load(std::memory_order_acquire);
   }
 
+  // True when actively publishing this host's service via org.freedesktop.Avahi.EntryGroup.
+  [[nodiscard]] bool IsAvahiPublished() const noexcept {
+    return avahi_published_.load(std::memory_order_acquire);
+  }
+
   // Exposed for deterministic testing of Avahi resolve/remove handling without a live daemon.
   void HandleResolvedPeer(std::string_view instance_or_fullname, std::string_view ipv4,
                           uint16_t port, int64_t now_ms);
@@ -57,12 +70,14 @@ class AvahiMdnsBrowser : public IDiscoveryBackend {
   std::string service_type_;
   mutable std::mutex mutex_;
   std::string local_service_id_;
+  uint16_t local_tcp_port_ = 0U;
   PeerCallback peer_callback_;
   std::map<std::string, DiscoveredPeer> peers_;
 
   std::unique_ptr<Impl> impl_;
   std::atomic<bool> running_{false};
   std::atomic<bool> avahi_connected_{false};
+  std::atomic<bool> avahi_published_{false};
 };
 
 // Injectable mock discovery backend for deterministic unit & loopback CI tests.

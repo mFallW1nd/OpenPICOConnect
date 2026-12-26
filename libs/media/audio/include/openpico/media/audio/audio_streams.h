@@ -53,18 +53,29 @@ class AudioSendStream {
   [[nodiscard]] uint64_t SentByteCount() const noexcept {
     return sent_bytes_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t FailedSendCount() const noexcept {
+    return failed_sends_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t SampleRateMismatchCount() const noexcept {
+    return rate_mismatches_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] AudioStatistic StatsSnapshot() const;
 
  private:
   mutable std::mutex mutex_;
   common::AudioStream local_param_{};
   common::AudioStream remote_param_{};
-  bool configured_ = false;
-  MediaSendCallback send_callback_;
+  // Lock-free hot-path mirrors so OnCapturedAudio never contends on mutex_.
+  std::atomic<bool> configured_{false};
+  std::atomic<uint32_t> expected_sample_rate_{0};
+  std::atomic<uint8_t> channel_id_{0};
+  std::atomic<std::shared_ptr<const MediaSendCallback>> send_callback_;
   AudioStatistic stats_;
   std::atomic<bool> bypass_{false};
   std::atomic<uint64_t> sent_packets_{0};
   std::atomic<uint64_t> sent_bytes_{0};
+  std::atomic<uint64_t> failed_sends_{0};
+  std::atomic<uint64_t> rate_mismatches_{0};
 };
 
 // HMD mic -> Host virtual microphone audio stream (WP-6 §4.2: AudioReceiveStream + ReceiverDynamic).
@@ -108,13 +119,17 @@ class AudioReceiveStream {
   [[nodiscard]] uint64_t ReceivedByteCount() const noexcept {
     return received_bytes_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t ChannelMismatchCount() const noexcept {
+    return channel_mismatches_.load(std::memory_order_relaxed);
+  }
 
  private:
   mutable std::mutex mutex_;
   common::AudioStream local_param_{};
   common::AudioStream remote_param_{};
-  bool configured_ = false;
-  // Lock-free atomic shared_ptr so RT PullRenderedSamples never contends on mutex_.
+  // Lock-free hot-path mirrors so OnReceiveMediaData and PullRenderedSamples never lock mutex_.
+  std::atomic<bool> configured_{false};
+  std::atomic<uint32_t> expected_channel_{0};
   std::atomic<std::shared_ptr<AudioSink>> sink_;
 
   std::atomic<bool> bypass_{false};
@@ -122,6 +137,7 @@ class AudioReceiveStream {
   std::atomic<float> mic_volume_{1.0F};
   std::atomic<uint64_t> received_packets_{0};
   std::atomic<uint64_t> received_bytes_{0};
+  std::atomic<uint64_t> channel_mismatches_{0};
 };
 
 }  // namespace openpico::media::audio

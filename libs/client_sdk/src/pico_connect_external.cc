@@ -602,6 +602,7 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
   if (type == "MotionEvent") {
     ps_rpc::pico_connect::MotionEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     MotionEventData data{
@@ -620,13 +621,18 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
       if (state->destroyed) return true;
       cb = state->callbacks.on_motion_event;
     }
-    if (cb) cb(data);
+    if (cb) {
+      cb(data);
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
     return true;
   }
 
   if (type == "XRShellInputButtonEvent") {
     ps_rpc::pico_connect::XRShellInputButtonEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     XrShellInputButtonData data{
@@ -641,13 +647,18 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
       if (state->destroyed) return true;
       cb = state->callbacks.on_xr_shell_input_button;
     }
-    if (cb) cb(data);
+    if (cb) {
+      cb(data);
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
     return true;
   }
 
   if (type == "InputDeviceEvent") {
     ps_rpc::pico_connect::InputDeviceEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     const common::InputDeviceEvent model = common::cvt::FromProto(proto);
@@ -657,13 +668,18 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
       if (state->destroyed) return true;
       cb = state->callbacks.on_input_device_event;
     }
-    if (cb) cb(model);
+    if (cb) {
+      cb(model);
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
     return true;
   }
 
   if (type == "ControllerButtonEvent") {
     ps_rpc::ControllerButtonEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     const common::ControllerButton model = common::cvt::FromProto(proto);
@@ -673,13 +689,18 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
       if (state->destroyed) return true;
       cb = state->callbacks.on_controller_button_event;
     }
-    if (cb) cb(model);
+    if (cb) {
+      cb(model);
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
     return true;
   }
 
   if (type == "PCHEnableEvent") {
     ps_rpc::pico_connect::PCHEnableEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     std::function<void(bool)> cb;
@@ -695,6 +716,7 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
   if (type == "PCHActiveEvent") {
     ps_rpc::pico_connect::PCHActiveEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     const PchActiveData data{
@@ -714,6 +736,7 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
   if (type == "ClipboardUpdateEvent") {
     ps_rpc::pico_connect::ClipboardUpdateEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     ClipboardData data;
@@ -737,6 +760,7 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
   if (type == "UsbFaultEvent") {
     ps_rpc::pico_connect::UsbFaultEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     std::function<void(std::string_view)> cb;
@@ -752,6 +776,7 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
   if (type == "ToggleVirtualKeyboardEvent") {
     ps_rpc::pico_connect::ToggleVirtualKeyboardEvent proto;
     if (!proto.ParseFromString(event.contents())) {
+      OPENPICO_LOG_WARN("PICOConnectExternal: failed to parse fast-path event '{}'", type);
       return true;
     }
     std::function<void(int32_t)> cb;
@@ -760,7 +785,11 @@ bool PICOConnectExternal::TryDispatchFastPath(const std::shared_ptr<SharedState>
       if (state->destroyed) return true;
       cb = state->callbacks.on_toggle_virtual_keyboard;
     }
-    if (cb) cb(proto.state());
+    if (cb) {
+      cb(proto.state());
+    } else {
+      OPENPICO_LOG_WARN("PICOConnectExternal: dropped '{}' (no callback registered)", type);
+    }
     return true;
   }
 
@@ -904,6 +933,8 @@ void PICOConnectExternal::HandleIncomingEvent(const std::shared_ptr<SharedState>
 
   auto json_res = ProtoToJson(*msg);
   if (!json_res) {
+    OPENPICO_LOG_WARN("PICOConnectExternal: ProtoToJson failed for inbound event '{}'",
+                      event.event_type());
     return;
   }
 

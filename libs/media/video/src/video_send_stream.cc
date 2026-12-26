@@ -75,6 +75,11 @@ common::Result VideoSendStream::Initialize(const VideoSendStreamConfig& config,
   dropped_skip_encode_ = 0U;
   dropped_idr_gate_ = 0U;
   keyframe_requests_received_ = 0U;
+  encode_errors_ = 0U;
+  send_failures_ = 0U;
+  last_encode_ms_ = 0.0;
+  ema_encode_ms_ = 0.0;
+  max_encode_ms_ = 0.0;
   stats_.Reset();
   return common::Result::Ok();
 }
@@ -157,9 +162,23 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
 
   auto encoded = encoder_->Encode(effective_surface, force_idr);
   if (!encoded.has_value()) {
+    ++encode_errors_;
     return encoded.error();
   }
   ++frames_encoded_;
+
+  const int64_t encode_ms =
+      std::max<int64_t>(0, encoded->encode_finish_ms - encoded->encode_start_ms);
+  const double encode_ms_precise = (encoded->encode_duration_us > 0)
+                                       ? (static_cast<double>(encoded->encode_duration_us) / 1000.0)
+                                       : static_cast<double>(encode_ms);
+  last_encode_ms_ = encode_ms_precise;
+  ema_encode_ms_ = (frames_encoded_ == 1U)
+                       ? encode_ms_precise
+                       : (ema_encode_ms_ * 0.875 + encode_ms_precise * 0.125);
+  if (encode_ms_precise > max_encode_ms_) {
+    max_encode_ms_ = encode_ms_precise;
+  }
 
   const auto codec = config_.encoder_params.codec;
   const bool is_closed_rap = IsClosedRandomAccessPoint(codec, encoded->bitstream);
@@ -175,23 +194,17 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
     release_gate_on_send_ok = true;
   }
 
-  common::VideoFrame wire_frame{};
-  wire_frame.frame_index = frame_idx;
-  wire_frame.timestamp_ms = ts_ms;
-  wire_frame.extensions = extensions;
-  wire_frame.data = std::move(encoded->bitstream);
-
-  auto codec_info = std::make_unique<common::VideoFrameExtensionCodecInfo>();
-  codec_info->codec_type = codec;
-  codec_info->frame_type =
+  common::VideoFrameExtensionCodecInfo codec_info{};
+  codec_info.codec_type = codec;
+  codec_info.frame_type =
       is_keyframe ? common::VideoFrameType::kKeyFrame : common::VideoFrameType::kDelta;
-  codec_info->start_timestamp_ms = encoded->encode_start_ms;
-  codec_info->finish_timestamp_ms = encoded->encode_finish_ms;
-  codec_info->video_full_range_flag = encoded->full_range_flag;
-  codec_info->bit_depth = config_.encoder_params.bit_depth;
-  wire_frame.extensions.Set(std::move(codec_info));
+  codec_info.start_timestamp_ms = encoded->encode_start_ms;
+  codec_info.finish_timestamp_ms = encoded->encode_finish_ms;
+  codec_info.video_full_range_flag = encoded->full_range_flag;
+  codec_info.bit_depth = config_.encoder_params.bit_depth;
 
-  std::vector<std::byte> wire_packet = SerializeVideoPacket(config_.package_type, wire_frame);
+  std::vector<std::byte> wire_packet = SerializeVideoPacket(
+      config_.package_type, frame_idx, encoded->bitstream, extensions, &codec_info);
   if (wire_packet.empty()) {
     return common::errors::engine::kMemoryError.ToResult();
   }
@@ -204,15 +217,13 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
 
   int64_t pre_encode_ms = 0;
   int64_t gpu_render_ms = 0;
-  if (const auto* ts = wire_frame.extensions.Find<common::VideoFrameExtensionTimeStatics>()) {
+  if (const auto* ts = extensions.Find<common::VideoFrameExtensionTimeStatics>()) {
     if (ts->capture_start_timestamp_ns > 0) {
       pre_encode_ms = std::max<int64_t>(
           0, encoded->encode_start_ms - (ts->capture_start_timestamp_ns / 1000000LL));
     }
     gpu_render_ms = std::max<int64_t>(0, ts->gpu_render_time_ns / 1000000LL);
   }
-  const int64_t encode_ms =
-      std::max<int64_t>(0, encoded->encode_finish_ms - encoded->encode_start_ms);
 
   const size_t packet_bytes = wire_packet.size();
   const uint64_t gate_epoch = idr_gate_epoch_;
@@ -223,6 +234,7 @@ common::Result VideoSendStream::SubmitFrame(const RawVideoSurface& surface,
   lock.lock();
 
   if (!sent) {
+    ++send_failures_;
     // Any transport send failure (including a failed IDR send!) must re-arm ABR IDR gate.
     if (initialized_) {
       idr_gate_state_ = IdrGateState::kAwaitingIdr;
@@ -308,9 +320,14 @@ VideoSendStreamCounters VideoSendStream::Counters() const {
   c.dropped_skip_encode = dropped_skip_encode_;
   c.dropped_idr_gate = dropped_idr_gate_;
   c.keyframe_requests_received = keyframe_requests_received_;
+  c.encode_errors = encode_errors_;
+  c.send_failures = send_failures_;
   c.idr_gate_state = idr_gate_state_;
   c.skip_encode = skip_encode_;
   c.current_target_kbps = current_target_kbps_;
+  c.last_encode_ms = last_encode_ms_;
+  c.ema_encode_ms = ema_encode_ms_;
+  c.max_encode_ms = max_encode_ms_;
   return c;
 }
 

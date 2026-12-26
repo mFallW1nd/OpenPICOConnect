@@ -24,6 +24,8 @@ struct DoctorEncoderEntry {
   std::string gpu_name;
   std::string driver_name;
   std::string backend;
+  bool implemented = false;
+  std::string status;  // "active" | "scaffold (not enabled)" | "stub (test only)"
   bool h264 = false;
   bool hevc_8bit = false;
   bool hevc_10bit = false;
@@ -74,11 +76,26 @@ struct DoctorReport {
   uint32_t udev_rules_matched_count = 0U;
 
   std::vector<DoctorNetworkInterface> network_interfaces;
+  bool vpn_broadcast_hijacked = false;
+  std::string broadcast_route_interface;
+  std::string broadcast_route_source_ip;
+  std::vector<std::string> directed_broadcast_addresses;
+
+  std::string frame_socket_path;
+  bool frame_socket_ready = false;
 
   std::string daemon_endpoint;
   bool daemon_online = false;
+  bool daemon_primary_client_busy = false;
   std::string daemon_service_id;
   std::string daemon_service_version;
+  uint32_t daemon_connected_peers = 0U;
+
+  bool deep_encode_ran = false;
+  bool deep_encode_ok = false;
+  bool deep_decode_verified = false;
+  std::string deep_encode_backend;
+  double deep_encode_ms = 0.0;
 
   std::vector<DoctorCheck> checks;
   uint32_t ok_count = 0U;

@@ -71,6 +71,7 @@ struct CliOptions {
 
   // doctor options.
   bool skip_hw_probe = false;
+  bool deep = false;
 
   // status options.
   bool require_online = false;
@@ -117,7 +118,9 @@ struct CliIo {
 };
 
 struct CliRuntimeConfig {
-  std::string udev_rules_override;  // Optional override path for tests
+  std::string udev_rules_override;    // Optional override path for tests
+  std::string control_shim_override;  // Optional ControlShimServer socket override for tests
+  std::string frame_socket_override;  // Optional frames.sock override for tests
 };
 
 }  // namespace openpico::cli
