@@ -889,10 +889,10 @@ TEST(SwitchManagerTest, BareChannelAllocationAndAllSixClientRoles) {
   srv_ctrl_rpc->Start();
   hmd_ctrl_rpc->Start();
 
-  SwitchConnectionManager srv_pc(std::string(switch_types::kPicoConnect));
-  SwitchConnectionManager hmd_pc(std::string(switch_types::kPicoConnect));
-  SwitchConnectionManager srv_pdc(std::string(switch_types::kPdc));
-  SwitchConnectionManager hmd_pdc(std::string(switch_types::kPdc));
+  SwitchConnectionManager srv_pc{std::string(switch_types::kPicoConnect)};
+  SwitchConnectionManager hmd_pc{std::string(switch_types::kPicoConnect)};
+  SwitchConnectionManager srv_pdc{std::string(switch_types::kPdc)};
+  SwitchConnectionManager hmd_pdc{std::string(switch_types::kPdc)};
 
   const std::string kPeer = "hmd_peer_1";
   ASSERT_TRUE(srv_pc.AddPeerConnection(kPeer, srv_ctrl_rpc, srv_mux).ok());
@@ -1285,8 +1285,8 @@ TEST(SwitchManagerTest, DynamicCommandEventRoutingAllSixCommands) {
   srv_ctrl->Start();
   hmd_ctrl->Start();
 
-  SwitchConnectionManager srv_sw(std::string(switch_types::kPicoConnect));
-  SwitchConnectionManager hmd_sw(std::string(switch_types::kPicoConnect));
+  SwitchConnectionManager srv_sw{std::string(switch_types::kPicoConnect)};
+  SwitchConnectionManager hmd_sw{std::string(switch_types::kPicoConnect)};
   const std::string kPeer = "hmd_dyn";
   ASSERT_TRUE(srv_sw.AddPeerConnection(kPeer, srv_ctrl, srv_mux).ok());
   ASSERT_TRUE(hmd_sw.AddPeerConnection(kPeer, hmd_ctrl, hmd_mux).ok());
@@ -1644,7 +1644,7 @@ TEST(SwitchManagerTest, StaleFailedAllocatePreservesReallocatedSlotAndAllowsReen
   ctrl_rpc->OnReceiveChannelPayload(0U, EncodeRpcRawFrame(BytesFromString("accepted")));
   EXPECT_EQ(raw_hits, 1);
 
-  SwitchConnectionManager sw(std::string(switch_types::kPicoConnect));
+  SwitchConnectionManager sw{std::string(switch_types::kPicoConnect)};
 
   // 1. Re-entrant callbacks on early failure paths MUST NOT deadlock.
   bool early_missing_called = false;
@@ -1700,7 +1700,7 @@ TEST(SwitchManagerTest, StaleFailedAllocatePreservesReallocatedSlotAndAllowsReen
   common::Result post_destroy_res = common::Result::Ok();
   uint32_t alloc2_req_id = 0U;
   {
-    SwitchConnectionManager temp_sw(std::string(switch_types::kPicoConnect));
+    SwitchConnectionManager temp_sw{std::string(switch_types::kPicoConnect)};
     ASSERT_TRUE(temp_sw.AddPeerConnection("peer2", ctrl_rpc, mux).ok());
     const size_t before_count = sent_req_ids.size();
     temp_sw.AllocateLocalChannel("peer2", [&](const std::string&, const common::Result& res) {
@@ -1741,7 +1741,7 @@ TEST(SwitchParityTest, AllocateResponseEmptyEventTypeOrderingAndDuplicatePrimary
   ctrl_rpc->Start();
   auto mux = std::make_shared<ChannelMultiplexer>();
 
-  SwitchConnectionManager sw(std::string(switch_types::kPicoConnect));
+  SwitchConnectionManager sw{std::string(switch_types::kPicoConnect)};
   ASSERT_TRUE(sw.AddPeerConnection("peer_hmd", ctrl_rpc, mux).ok());
 
   // Complete PC -> HMD local channel allocation first.

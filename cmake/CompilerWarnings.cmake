@@ -60,12 +60,12 @@ elseif(OPENPICO_ENABLE_TSAN)
   endif()
 endif()
 
-# GCC 15 -O2/-O3 triggers false-positive -Wnull-dereference inside third-party/libstdc++ headers:
+# GCC 14/15 -O2/-O3 triggers false-positive -Wnull-dereference inside third-party/libstdc++ headers:
 #   - Boost 1.90 Asio (boost/asio/io_context.hpp:872, detail/impl/scheduler.ipp:339)
 #   - nlohmann::json (nlohmann/json.hpp:1400,1475 basic_json::is_string/get_ptr)
-#   - libstdc++ std::vector copy-ctor in packetizer_and_bitstream_test.cc:347
+#   - libstdc++ <streambuf> std::istreambuf_iterator & std::vector copy-ctor in GCC 14 -O3
 # Scope omission strictly to those targets on non-Debug GCC so all other libraries (common,
-# capture, media_audio, media_video, cli/connect/server executables) keep strict -Wnull-dereference.
+# media_audio, media_video, cli/connect/server executables) keep strict -Wnull-dereference.
 function(openpico_apply_null_deref_warning target_name omit_on_gcc_opt)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     if(omit_on_gcc_opt)
@@ -97,8 +97,11 @@ function(openpico_configure_target target_name)
     proto_smoke_test
     openpico_media_video_test
     openpico_capture_objs
+    openpico_capture_core_test
     openpico_desktop_orchestrator
+    openpico_desktop_shell_test
     openpico_cli_lib
+    openpico_cli_test
   )
   if(target_name IN_LIST _gcc_opt_null_deref_exempt_targets)
     openpico_apply_null_deref_warning(${target_name} TRUE)
