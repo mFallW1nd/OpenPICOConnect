@@ -109,7 +109,7 @@
 - [ ] Bounds checking and endianness conversion verified on all wire/IPC/SHM parsing paths.
 - [ ] Resource cleanup verified on error and disconnect paths (sockets, USB handles, PipeWire nodes, GPU surfaces, virtual displays).
 - [ ] Any newly discovered platform quirk or protocol edge case logged in [PITFALLS_AND_GOTCHAS.md](PITFALLS_AND_GOTCHAS.md).
-- [ ] Passes all **5 Permanent Structural Quality Gates** (§10: Zero Silent Stubs, Binary-Oracle/Real-Decoder Verification, Single-Source `libs/common` Contracts, Mandatory Pipeline Observability, Real Cross-Process + OS-Reality Testing).
+- [ ] Passes all **6 Permanent Structural Quality Gates** (§10: Zero Silent Stubs, Binary-Oracle/Real-Decoder Verification, Single-Source `libs/common` Contracts, Mandatory Pipeline Observability, Real Cross-Process + OS-Reality Testing, Visual Screenshot & Anti-Slop UI Gate).
 
 ---
 
@@ -139,14 +139,14 @@ OpenPICOConnect is licensed under **`Apache-2.0`** (permissive, zero copyleft co
    - **Never** statically link GPL (`libx264`, `libx265`) or LGPL (`libusb.a`, `libavcodec.a`) libraries into OpenPICOConnect binaries.
    - **`libusb-1.0` (`LGPL-2.1-or-later`) Rule:** Link **dynamically** only (`dlopen("libusb-1.0.so.0")` or shared system `.so`, preserving LGPL-2.1 §6 relinkability), OR use pure-permissive Linux `usbfs` (`/usr/include/linux/usbdevice_fs.h`) / Rust `nusb` (`MIT OR Apache-2.0`).
    - **Video Software Fallback Rule:** Prefer hardware NVENC (`nv-codec-headers` MIT + `dlopen`), VA-API (`MIT`), and Vulkan Video (`Apache-2.0`). For headless CI software encode, use permissive **`OpenH264` (`BSD-2-Clause`)** or **`SVT-AV1` (`BSD-3-Clause-Clear`)** rather than static GPL `libx264`/`libx265`.
-3. **Frontend / npm Hygiene:** Enforce 0 GPL/AGPL/LGPL packages in `ui/package.json` (allowlist includes MIT `react`, `@douyinfe/semi-ui`, `lottie-web`, `react-i18next`); keep `typescript`, `vite`, and linters strictly in `devDependencies` (avoiding upstream's ~69 MB production bloat).
+3. **Frontend / npm Hygiene:** Enforce 0 GPL/AGPL/LGPL packages in `ui/package.json`; keep runtime dependencies lean (pure MIT `react` + `react-dom` + `react-i18next` + zero-dependency clean-room UI primitives — `@douyinfe/semi-ui` was removed in `#283`, dropping 153 packages and reducing CSS by `-94%` to `34.86 KiB`); keep `typescript`, `vite`, and linters strictly in `devDependencies`.
 4. **Automated Gate:** `scripts/lint.sh` and CI verify license headers/SPDX identifiers and reject unapproved copyleft dependencies.
 
 ---
 
-## 10. Permanent Structural Quality Gates (RSI-1 Mandate)
+## 10. Permanent Structural Quality Gates (RSI-1 + Visual Parity Mandate)
 
-Derived from the `v0.1.0 -> v0.1.1` real physical PICO headset postmortem ([RSI_LOG.md](RSI_LOG.md)), the following **5 non-negotiable engineering gates** govern every PR, refactor, and future upstream DMG upgrade (`v20.7.x+`):
+Derived from the `v0.1.0 -> v0.1.1` real physical PICO headset postmortem and UI visual overhaul ([RSI_LOG.md](RSI_LOG.md)), the following **6 non-negotiable engineering gates** govern every PR, refactor, and future upstream DMG upgrade (`v20.7.x+`):
 
 1. **QG-1 — Zero Silent Production Stubs:**
    - Production backends and protocol handlers MUST NEVER silently `return;`, `return false;`, or emit fake black/gray video frames for unimplemented paths.
@@ -160,3 +160,5 @@ Derived from the `v0.1.0 -> v0.1.1` real physical PICO headset postmortem ([RSI_
    - Every streaming lifecycle milestone (`Start/Change/StopDisplayStreaming`, active encoder backend/device/codec/render-vs-aligned dims/fps, loud `WARN` on `SoftwareFallbackEncoder` fallback, first N `DesktopFrameIpc` frames & `Video TX` packets, rate-limited drop/error counters, and real encode latency ms) MUST be logged at `INFO`/`WARN` (never buried at `DEBUG`) and exposed to UI stats / CLI diagnostics.
 5. **QG-5 — Real Cross-Process & OS-Reality Testing:**
    - Beyond in-process unit tests, the CI gate MUST exercise real multi-process boundaries (`openpico-server` <-> `openpico-connect` / `openpico-cli` over real `/tmp/pico_connect_pipe` + `frames.sock` `memfd`/`SCM_RIGHTS`) and verify real Linux host realities (active TUN/VPN directed subnet broadcasts, Wayland `ScreenCast` portal tokens, PipeWire arbitrary quanta, `openpico-cli doctor` live encode-decode & route checks) via a single-command `scripts/ci.sh`.
+6. **QG-6 — Visual Screenshot & Anti-Slop UI Gate:**
+   - Any change to `ui/**` or `apps/desktop_shell` window chrome MUST capture and visually inspect **`990×600@2x` Headless Chrome screenshots** across all affected views (Connect, Connected light/dark, Settings & popovers, Support, Diagnostics, modals), verifying: (a) zero double titlebars (`hasCustomTitlebar` negotiation + native `gtk_window_begin_move_drag`), (b) zero raw browser `<select>` or `<input type="range">` controls (use the 4 clean-room primitives `PicoSwitch`, `PicoDropdown`, `PicoSlider`, `PicoModal`), (c) authentic borderless pearl tonal elevation (no SaaS `1px` card borders, static card drop shadows, badge spam, or cartoon clip-art), and (d) concise consumer-grade CN/EN microcopy with zero unexpected scrollbars.

@@ -28,6 +28,7 @@ describe('Offscreen VR Overlay (880x600 Dark VR Theme)', () => {
 
     const resetBtn = screen.getByTestId('overlay-reset-pose-btn');
     expect(resetBtn).toBeDisabled();
+    expect(document.querySelectorAll('input[type="range"]')).toHaveLength(0);
 
     // Apply Beat Saber / Rhythm preset (nr)
     fireEvent.click(screen.getByTestId('pose-preset-nr'));

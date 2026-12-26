@@ -1,86 +1,127 @@
-/* OpenPICOConnect Visual Design Tokens
- * Aligned with WP-9 §5 (990x600 Light Frosted Desktop + 880x600 Dark VR Overlay)
- * plus optional Linux Dark Mode toggle (`[data-theme='dark']`) and WebKitGTK-safe blur radii.
+/* OpenPICOConnect Clean-Room Visual Design Tokens
+ * Exact neutral pearl light vibrancy ladder + #101319 dark theme (ORIGINAL_UI_DESIGN_SPEC §3.1)
+ * Zero card borders, zero static card drop shadows, crisp monochrome ink hierarchy.
  */
 
 :root {
   --font-sans:
-    'Inter', 'Noto Sans CJK SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui,
+    'Inter', 'Noto Sans CJK SC', 'Source Han Sans SC', 'PingFang SC', 'Segoe UI', system-ui,
     -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Fira Code', Menlo, Monaco, monospace;
+  --font-mono: 'JetBrains Mono', 'Noto Sans Mono', ui-monospace, monospace;
 
-  /* Light Frosted-Clean Theme (Default — PICO Connect v20.6.7 parity) */
-  --app-bg-gradient: linear-gradient(135deg, #eef2f8 0%, #f5f7fb 48%, #e9eff8 100%);
-  --sidebar-bg: rgba(255, 255, 255, 0.78);
-  --main-bg: rgba(255, 255, 255, 0.84);
-  --card-bg: rgba(255, 255, 255, 0.72);
-  --card-hover-bg: rgba(255, 255, 255, 0.94);
-  --elevated-card-bg: rgba(255, 255, 255, 0.86);
-  --subtle-surface: rgba(0, 0, 0, 0.04);
-  --subtle-surface-hover: rgba(0, 0, 0, 0.07);
-  --border-subtle: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.14);
+  /* Light Theme — Neutral Frosted Pearl (Original PICO Connect v20.6.7 Aesthetic) */
+  --canvas-base: #eceef1;
+  --sidebar-bg: #e7e9ed;
+  --main-bg: #f1f2f5;
+  --surface-row: rgba(255, 255, 255, 0.62);
+  --surface-row-hover: rgba(255, 255, 255, 0.84);
+  --surface-panel: rgba(255, 255, 255, 0.72);
+  --surface-popover: rgba(255, 255, 255, 0.94);
+  --surface-track: rgba(0, 0, 0, 0.04);
+  --surface-track-hover: rgba(0, 0, 0, 0.08);
+  --surface-track-active: rgba(0, 0, 0, 0.12);
+  --surface-nav-active: rgba(0, 0, 0, 0.05);
+  --surface-nav-hover: rgba(255, 255, 255, 0.45);
+  --surface-tab-active: rgba(255, 255, 255, 0.88);
+  --surface-ghost-danger: rgba(0, 0, 0, 0.03);
+  --surface-ghost-danger-hover: rgba(0, 0, 0, 0.07);
+  --switch-off-bg: rgba(0, 0, 0, 0.08);
+  --switch-off-hover: rgba(0, 0, 0, 0.12);
+  --modal-backdrop: rgba(0, 0, 0, 0.24);
+  --ambient-preview-bg: #e5e7eb;
 
-  --text-primary: #14161a;
-  --text-secondary: rgba(20, 22, 26, 0.68);
-  --text-muted: rgba(20, 22, 26, 0.44);
+  /* Hairlines — ONLY for internal table dividers & expanded sub-row inset lines */
+  --divider-inset: rgba(0, 0, 0, 0.07);
+  --divider-table: rgba(0, 0, 0, 0.09);
+  --window-edge: rgba(0, 0, 0, 0.08);
 
+  /* Monochrome Ink Scale */
+  --ink-primary: #000000;
+  --ink-heading: rgba(0, 0, 0, 0.85);
+  --ink-body: rgba(0, 0, 0, 0.7);
+  --ink-secondary: rgba(0, 0, 0, 0.56);
+  --ink-muted: rgba(0, 0, 0, 0.4);
+  --ink-faint: rgba(109, 109, 109, 0.55);
+
+  /* Monochrome Primary CTA (#282828 Matte Charcoal) */
   --cta-bg: #282828;
   --cta-bg-hover: #141414;
   --cta-text: #ffffff;
 
-  --accent-blue: #3d8bff;
+  /* Strict Semantic Accents */
+  --accent-switch: #3d8bff;
   --accent-link: #3377ff;
-  --status-success: #08cb6d;
-  --status-success-bg: #edfff8;
-  --status-success-text: #087a50;
-  --status-warn: #ff9000;
-  --status-warn-bg: #fff8eb;
-  --status-warn-text: #a15c00;
+  --accent-check: #529dff;
+  --status-ok: #08cb6d;
+  --status-ok-bright: #00ef8c;
+  --status-warn: #ffb700;
   --status-danger: #ff4d4d;
-  --status-danger-low: #ff5752;
-  --status-danger-bg: #fff1f0;
-  --status-danger-text: #b42318;
+  --status-danger-battery: #ff5752;
+  --toast-ok-bg: #edfff8;
+  --toast-ok-text: #087a50;
+  --toast-ok-border: rgba(0, 169, 113, 0.28);
+  --toast-err-bg: #fff1f0;
+  --toast-err-text: #b42318;
+  --toast-err-border: rgba(217, 45, 32, 0.28);
 
-  --blur-surface: blur(18px);
-  --shadow-soft: 0 8px 28px rgba(15, 23, 42, 0.07);
-  --shadow-card: 0 2px 10px rgba(15, 23, 42, 0.04);
+  /* Exact Original Radii */
+  --radius-stack: 8px;
+  --radius-card: 12px;
+  --radius-modal: 16px;
+  --radius-nav: 24px;
+  --radius-track: 26px;
+  --radius-pill: 102px;
 
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-pill: 100px;
+  /* Shadows — ONLY for floating overlays (Modals, Dropdowns, Toasts) */
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.18);
+  --shadow-toast: 0 8px 24px rgba(0, 0, 0, 0.14);
+  --blur-overlay: blur(24px);
 }
 
+/* Optional Dark Theme — Aligned with Original pages/offscreen (#101319) */
 [data-theme='dark'] {
-  --app-bg-gradient: linear-gradient(135deg, #0d1016 0%, #131722 50%, #0f131b 100%);
-  --sidebar-bg: rgba(16, 19, 25, 0.92);
-  --main-bg: rgba(24, 27, 34, 0.92);
-  --card-bg: rgba(255, 255, 255, 0.05);
-  --card-hover-bg: rgba(255, 255, 255, 0.09);
-  --elevated-card-bg: rgba(255, 255, 255, 0.07);
-  --subtle-surface: rgba(255, 255, 255, 0.07);
-  --subtle-surface-hover: rgba(255, 255, 255, 0.12);
-  --border-subtle: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --canvas-base: #101319;
+  --sidebar-bg: #14171f;
+  --main-bg: #181c25;
+  --surface-row: rgba(255, 255, 255, 0.05);
+  --surface-row-hover: rgba(255, 255, 255, 0.09);
+  --surface-panel: rgba(255, 255, 255, 0.06);
+  --surface-popover: rgba(34, 38, 48, 0.96);
+  --surface-track: rgba(255, 255, 255, 0.07);
+  --surface-track-hover: rgba(255, 255, 255, 0.12);
+  --surface-track-active: rgba(255, 255, 255, 0.18);
+  --surface-nav-active: rgba(255, 255, 255, 0.09);
+  --surface-nav-hover: rgba(255, 255, 255, 0.05);
+  --surface-tab-active: rgba(255, 255, 255, 0.14);
+  --surface-ghost-danger: rgba(255, 255, 255, 0.05);
+  --surface-ghost-danger-hover: rgba(255, 77, 77, 0.16);
+  --switch-off-bg: rgba(255, 255, 255, 0.16);
+  --switch-off-hover: rgba(255, 255, 255, 0.24);
+  --modal-backdrop: rgba(0, 0, 0, 0.54);
+  --ambient-preview-bg: #0c0e13;
 
-  --text-primary: rgba(255, 255, 255, 0.94);
-  --text-secondary: rgba(255, 255, 255, 0.68);
-  --text-muted: rgba(255, 255, 255, 0.45);
+  --divider-inset: rgba(255, 255, 255, 0.07);
+  --divider-table: rgba(255, 255, 255, 0.1);
+  --window-edge: rgba(255, 255, 255, 0.08);
 
-  --cta-bg: #3d8bff;
-  --cta-bg-hover: #2c79ec;
-  --cta-text: #ffffff;
+  --ink-primary: rgba(255, 255, 255, 0.94);
+  --ink-heading: rgba(255, 255, 255, 0.9);
+  --ink-body: rgba(255, 255, 255, 0.68);
+  --ink-secondary: rgba(255, 255, 255, 0.54);
+  --ink-muted: rgba(255, 255, 255, 0.38);
+  --ink-faint: rgba(255, 255, 255, 0.34);
 
-  --status-success-bg: rgba(8, 203, 109, 0.14);
-  --status-success-text: #3ee895;
-  --status-warn-bg: rgba(255, 144, 0, 0.15);
-  --status-warn-text: #ffbe55;
-  --status-danger-bg: rgba(255, 77, 77, 0.16);
-  --status-danger-text: #ff7b7b;
+  --cta-bg: #f0f2f5;
+  --cta-bg-hover: #ffffff;
+  --cta-text: #101319;
 
-  --shadow-soft: 0 10px 32px rgba(0, 0, 0, 0.42);
-  --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --toast-ok-bg: rgba(8, 203, 109, 0.16);
+  --toast-ok-text: #46e59a;
+  --toast-ok-border: rgba(8, 203, 109, 0.28);
+  --toast-err-bg: rgba(255, 77, 77, 0.18);
+  --toast-err-text: #ff8585;
+  --toast-err-border: rgba(255, 77, 77, 0.3);
 }
 
 * {
@@ -96,5 +137,16 @@ body,
   height: 100%;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
-  color: var(--text-primary);
+  color: var(--ink-primary);
+  user-select: none;
+}
+
+input,
+textarea {
+  font-family: var(--font-sans);
+  user-select: text;
+}
+
+button {
+  font-family: var(--font-sans);
 }

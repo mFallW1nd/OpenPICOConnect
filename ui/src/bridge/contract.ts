@@ -797,6 +797,8 @@ export interface LinuxDiagnosticsReport {
 }
 
 export interface OpenPicoLinuxExtensions {
+  hasCustomTitlebar?: boolean;
+  startWindowDrag?(): void;
   getDiscoveredDevices(): Promise<DiscoveredDevice[]>;
   connectDevice(deviceId: string): Promise<void>;
   connectManualIp(ipAddress: string): Promise<void>;
@@ -815,10 +817,23 @@ export interface OpenPicoLinuxExtensions {
   onDisplaysUpdated?(cb: (displays: VirtualDisplayInfo[]) => void): () => void;
 }
 
+export interface NativeShellChromeBridge {
+  hasCustomTitlebar?: boolean;
+  startWindowDrag?(): void;
+}
+
 declare global {
   interface Window {
     apis?: WindowApis;
     openpicoLinux?: OpenPicoLinuxExtensions;
+    __OPENPICO_LINUX__?: NativeShellChromeBridge;
+    webkit?: {
+      messageHandlers?: {
+        openpicoIpc?: {
+          postMessage(payload: unknown): void;
+        };
+      };
+    };
     __openpicoResolve?: (id: number, ok: boolean, jsonPayload: string) => void;
     __openpicoEmit?: (channel: string, jsonArgs: string) => void;
   }

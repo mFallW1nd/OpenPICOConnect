@@ -48,6 +48,48 @@ export function isMockBridge(): boolean {
 }
 
 /**
+ * Returns true ONLY when the native GTK3 shell explicitly declares frameless custom chrome
+ * (or when `?chrome=custom` is passed in standalone browser mock preview).
+ * Guarantees double titlebars are structurally impossible!
+ */
+export function hasCustomTitlebar(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  if (typeof window.__OPENPICO_LINUX__?.hasCustomTitlebar === 'boolean') {
+    return window.__OPENPICO_LINUX__.hasCustomTitlebar;
+  }
+  if (typeof window.openpicoLinux?.hasCustomTitlebar === 'boolean') {
+    return window.openpicoLinux.hasCustomTitlebar;
+  }
+  if (isMockBridge()) {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('chrome') === 'custom';
+  }
+  return false;
+}
+
+/** Initiates native GTK3 window drag from the transparent `.app-topbar` drag strip. */
+export function startWindowDrag(): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  if (typeof window.__OPENPICO_LINUX__?.startWindowDrag === 'function') {
+    window.__OPENPICO_LINUX__.startWindowDrag();
+    return;
+  }
+  if (typeof window.openpicoLinux?.startWindowDrag === 'function') {
+    window.openpicoLinux.startWindowDrag();
+    return;
+  }
+  window.webkit?.messageHandlers?.openpicoIpc?.postMessage({
+    kind: 'send',
+    channel: 'window-start-drag',
+    args: [],
+  });
+}
+
+/**
  * Subscribes to a typed `ipcRendererOn` channel and returns an unsubscribe cleanup function.
  */
 export function subscribeIpc<C extends IpcListenerChannel>(

@@ -2,7 +2,7 @@
 
 **Open-source, clean-room Linux implementation of the PICO Connect host stack**, delivering byte-accurate wire interoperability with unmodified PICO VR headsets against the **`PICO Connect v20.6.7.8`** (macOS universal CN) protocol baseline.
 
-> **Project Status:** **Phases 1–4 + RSI-1 Structural Hardening 100% COMPLETE** (`14/14` modules, **`281` automated tests** [`262` C++ GTests across `Debug`/`Release`/`ASan+UBSan`/`TSan` + `19` Vitest UI tests], `0 P0 / 0 P1` Core findings, `scripts/lint.sh` PASS) · **Live Real PICO 4 Ultra Interop Verified:** Wi-Fi Discovery + **4K@130fps NVENC (`7.69 ms` p50)** + PipeWire Bidirectional Audio + GNOME 49 Wayland Smart Type
+> **Project Status:** **Phases 1–4 + RSI-1 Hardening + Authentic UI Visual Overhaul 100% COMPLETE** (`14/14` modules, **`283` automated tests** [`263` C++ GTests across `Debug`/`Release`/`ASan+UBSan`/`TSan` + `20` Vitest UI tests], **`0 P0 / 0 P1`** Core + App, 11 `990×600@2x` UI screenshots verified, `scripts/lint.sh` PASS) · **Live Real PICO 4 Ultra Interop Verified:** Wi-Fi Discovery + **4K@130fps NVENC (`7.69 ms` p50)** + PipeWire Bidirectional Audio + GNOME 49 Wayland Smart Type
 > See live tracker: [docs/PROGRESS.md](docs/PROGRESS.md) · RSI Postmortem & KPIs: [docs/RSI_LOG.md](docs/RSI_LOG.md)
 
 ---
@@ -14,7 +14,7 @@ PICO Connect officially ships host software for Windows and macOS, leaving Linux
 **OpenPICOConnect** delivers:
 1. **Protocol-Faithful Interoperability:** Wire-compatible discovery (`_picoxrss2._tcp` Avahi/mDNS + UDP `61537` broadcast + `ManualServer`), transport (`TCP3` with `PRC1` transparent reconnect, `UDP2`, `USB2` direct bulk via dynamic `libusb-1.0` across all `30` PICO VID/PIDs), `ps_rpc` Protobuf control plane (`26` `.proto` schemas, `0` diffs), `PICODynamicExtensionPacket` (7 TLVs) + 52-key ABR, and `48 kHz / 2ch / S16LE` raw PCM (`1,920 B` / 10 ms) audio compatible with unmodified PICO headset clients.
 2. **Native Modern Linux Stack:** Wayland-first screen capture (`xdg-desktop-portal` ScreenCast + PipeWire DMA-BUF `20002`, X11 `XShm`/`XDamage` fallback), multi-vendor hardware encoding (NVENC via runtime `dlopen`, VA-API via `libva-drm`, Vulkan Video probe, permissive SW fallback), zero-kernel-module PipeWire virtual audio (`PICO Virtual Speaker` & `PICO Virtual Microphone` with full `"hmd"`/`"pc"`/`"both"` parity + 3-layer crash restore), and `libei`/`/dev/uinput`/`XTest` input injection.
-3. **Lightweight & Telemetry-Free:** Replaces macOS's `>525 MB` Electron/Lynx/RenderKit wrapper with a native C++23 GTK3 + WebKitGTK-4.1 + AppIndicator3 shell (`openpico-connect`, `~9.1 MB`) + MIT React 18 / `@douyinfe/semi-ui` UI (`976 KB` dist) and `openpico-server` daemon (`~8.5 MB`) — zero cloud SSO, telemetry (`TeaSDK`), crash uploaders (`Parfait`), or anti-abuse (`libMetaSecML`).
+3. **Lightweight, Authentic & Telemetry-Free:** Replaces macOS's `>525 MB` Electron/Lynx/RenderKit wrapper with a frameless `990×600` native C++23 GTK3 + WebKitGTK-4.1 + AppIndicator3 shell (`openpico-connect`, `~9.1 MB`) + pure React 18 & 4 zero-dependency clean-room UI primitives (`34.86 KiB` CSS / `7.31 KiB` gzip, `-94%` vs Semi-UI) and `openpico-server` daemon (`~8.5 MB`) — zero cloud SSO, telemetry (`TeaSDK`), crash uploaders (`Parfait`), or anti-abuse (`libMetaSecML`).
 4. **Repeatable Upgradeability:** Full binary extraction, `zword`-driven reverse-engineering, and Protobuf descriptor diffing workflow to track upstream PICO Connect releases (`v20.7.x+`) in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
@@ -82,7 +82,7 @@ cmake --build build/pkg
 ./scripts/ci.sh --quick
 ./scripts/ci.sh --full
 
-# Or run individual gates directly (262 C++ GTests incl. 2-process ffmpeg E2E + 19 UI Vitest):
+# Or run individual gates directly (263 C++ GTests incl. 2-process ffmpeg E2E + 20 UI Vitest):
 for preset in debug release asan-ubsan tsan; do
   cmake --preset "$preset"
   cmake --build --preset "$preset"
@@ -127,7 +127,7 @@ flowchart TB
     end
 
     subgraph APPS["Desktop UI Shell & CLI"]
-        GUI["openpico-connect (GTK3 + WebKitGTK-4.1 + AppIndicator3) + React 18 / Semi-UI"]
+        GUI["openpico-connect (Frameless 990x600 GTK3 + WebKitGTK-4.1) + Pure React 18 UI"]
         CLI["openpico-cli (doctor, status, config, logs export)"]
     end
 
@@ -157,9 +157,9 @@ flowchart TB
 |---|---|
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 5-phase engineering roadmap, dependency DAG, exit gates, risk register, and **Reusable Upgrade Playbook** for newer DMGs (`v20.7.x+`) |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Live phase, work-package & 14-module tracker, macOS -> Linux parity matrix, and verified test/gate ledger |
-| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | Google-grade coding standards, sanitizers (ASan/UBSan/TSan), OSS license gate (§9), and 5 Permanent Structural Quality Gates (§10) |
+| [docs/CODING_STANDARDS_AND_LINT.md](docs/CODING_STANDARDS_AND_LINT.md) | Google-grade coding standards, sanitizers (ASan/UBSan/TSan), OSS license gate (§9), and 6 Permanent Structural Quality Gates (§10, incl. QG-6 Visual Gate) |
 | [docs/PITFALLS_AND_GOTCHAS.md](docs/PITFALLS_AND_GOTCHAS.md) | Living troubleshooting catalog (`PIT-RE-*`, `PIT-BUILD-01..10`, `PIT-GPU/WAYLAND/AUDIO/USB-*`, `PIT-WIRE-01..11`, `PIT-IMPL-01..19`) |
-| [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem (`v0.1.0` -> `v0.1.1`), 5 permanent quality gates, and Recursive Self-Improvement (RSI) KPI ledger |
+| [docs/RSI_LOG.md](docs/RSI_LOG.md) | Blameless real-hardware postmortem (`v0.1.0` -> `v0.1.1`), 6 permanent quality gates (`QG-1`..`QG-6`), and Recursive Self-Improvement (RSI) KPI ledger |
 
 ### Architecture Design & ADRs
 | Document | Scope |

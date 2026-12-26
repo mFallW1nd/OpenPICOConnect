@@ -1430,6 +1430,13 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     return;
   }
 
+  if (channel == "window-start-drag") {
+    if (ui_sink_) {
+      ui_sink_->OnWindowCommand(ShellWindowCommand::kStartWindowDrag);
+    }
+    return;
+  }
+
   if (channel == "save-rate-info" || channel == "on-page-scroll" ||
       channel == "show-discovery-mode-modal") {
     return;

@@ -1,10 +1,19 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   APP_LISTENER_CHANNELS,
   getApis,
   getLinuxExtensions,
+  hasCustomTitlebar,
   isMockBridge,
+  startWindowDrag,
   type AccountInfo,
   type DesktopStreamingHmdEvent,
   type DesktopStreamingStats,
@@ -31,6 +40,9 @@ import {
   DiagnosticsNavIcon,
   SettingsNavIcon,
   SupportNavIcon,
+  UserAvatarIcon,
+  WindowCloseIcon,
+  WindowMinimizeIcon,
 } from '../components/Icons';
 import {
   applySettingsMutation,
@@ -46,12 +58,6 @@ import { DiagnosticsView } from './views/DiagnosticsView';
 import { SettingsView } from './views/SettingsView';
 import { SupportView } from './views/SupportView';
 
-const EMPTY_BATTERY: BatteryState = {
-  headset: null,
-  leftController: null,
-  rightController: null,
-};
-
 type SidebarNavId = 'device' | 'settings' | 'diagnostics' | 'support';
 
 interface ToastState {
@@ -59,19 +65,76 @@ interface ToastState {
   text: string;
 }
 
+interface MockPreviewParams {
+  preview: string | null;
+  theme: 'light' | 'dark' | null;
+  lang: LocaleCode | null;
+}
+
+const EMPTY_BATTERY: BatteryState = {
+  headset: null,
+  leftController: null,
+  rightController: null,
+};
+
+function readMockPreviewParams(mockMode: boolean): MockPreviewParams {
+  if (!mockMode || typeof window === 'undefined') {
+    return { preview: null, theme: null, lang: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const preview = params.get('preview');
+  const rawTheme = params.get('theme');
+  const rawLang = params.get('lang');
+  return {
+    preview,
+    theme: rawTheme === 'dark' ? 'dark' : rawTheme === 'light' ? 'light' : null,
+    lang:
+      rawLang === 'en' || rawLang === 'en-US'
+        ? 'en-US'
+        : rawLang === 'zh' || rawLang === 'zh-Hans-CN'
+          ? 'zh-Hans-CN'
+          : null,
+  };
+}
+
 export function App(): ReactElement {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const apis = getApis();
   const linuxExt = getLinuxExtensions();
   const platform = apis.platform();
   const mockMode = isMockBridge();
+  const customTitlebar = hasCustomTitlebar();
+  const previewParams = readMockPreviewParams(mockMode);
 
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  const [navTab, setNavTab] = useState<SidebarNavId>('device');
+  const [theme, setTheme] = useState<'light' | 'dark'>(previewParams.theme ?? 'light');
+  const [navTab, setNavTab] = useState<SidebarNavId>(() => {
+    if (
+      previewParams.preview === 'settings-game' ||
+      previewParams.preview === 'settings-dropdown' ||
+      previewParams.preview === 'settings-audio' ||
+      previewParams.preview === 'settings-general' ||
+      previewParams.preview === 'vst-modal'
+    ) {
+      return 'settings';
+    }
+    if (previewParams.preview === 'support') {
+      return 'support';
+    }
+    if (previewParams.preview === 'diagnostics') {
+      return 'diagnostics';
+    }
+    return 'device';
+  });
   const [deviceFrame, setDeviceFrame] = useState<DeviceFrameState>('connecting');
-  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(
-    platform === 'darwin' ? 'desktop' : 'game',
-  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(() => {
+    if (previewParams.preview === 'settings-audio') {
+      return 'audio';
+    }
+    if (previewParams.preview === 'settings-general') {
+      return 'general';
+    }
+    return platform === 'darwin' ? 'desktop' : 'game';
+  });
 
   // Core application state hydrated by IPC
   const [appVersion, setAppVersion] = useState('20.6.7');
@@ -160,7 +223,6 @@ export function App(): ReactElement {
     }, durationMs);
   }, []);
 
-  // Apply light/dark data-theme attribute
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
@@ -171,6 +233,7 @@ export function App(): ReactElement {
     const bridge = getApis();
     const ext = getLinuxExtensions();
     const timers = debounceTimersRef.current;
+    const preview = readMockPreviewParams(isMockBridge());
 
     bridge.ipcRendererOn('set-close-type-modal-state', (eligible) => {
       setShowCloseToTrayEligible(eligible);
@@ -333,7 +396,6 @@ export function App(): ReactElement {
       setSettings(incoming);
       setGuestMode(isGuest);
     });
-    // WP-9 Bug #4 fix: accept BOTH "frequency" and upstream typo "freqency"
     bridge.ipcRendererOn('feedback-result', (res) => {
       if (res.label === 'frequency' || res.label === 'freqency') {
         showToast(
@@ -357,7 +419,6 @@ export function App(): ReactElement {
       }
     });
     bridge.ipcRendererOn('show-login-frame', () => {
-      // Offline-first Linux: remain on device view in guest mode
       setNavTab('device');
     });
     bridge.ipcRendererOn('account-login-complete', () => {
@@ -390,7 +451,6 @@ export function App(): ReactElement {
       }
     });
 
-    // Boot sequence matching WP-9 §2.5
     void (async () => {
       try {
         const [
@@ -423,7 +483,8 @@ export function App(): ReactElement {
         if (!mountState.active) {
           return;
         }
-        await applyAppLanguage(lang);
+        const effectiveLang = preview.lang ?? lang;
+        await applyAppLanguage(effectiveLang);
         setAppVersion(ver);
         setDpvrVisible(dpvrFlag);
         setWiredNetworkFlag(wiredFlag);
@@ -448,7 +509,7 @@ export function App(): ReactElement {
             ext.getLinuxDiagnostics(),
           ]);
           if (mountState.active) {
-            setDiscoveredDevices(devices);
+            setDiscoveredDevices(preview.preview === 'connect-idle' ? [] : devices);
             setVirtualDisplays(displays);
             setLinuxReport(report);
           }
@@ -463,6 +524,18 @@ export function App(): ReactElement {
       bridge.notifyRendererReady();
       bridge.checkAccountInfo(false, 'initing sidebar components');
       bridge.startConnecting(typeof navigator !== 'undefined' ? navigator.onLine : true);
+
+      // Standalone mock preview auto-scenario (zero effect in native shell)
+      if (preview.preview === 'connected' && ext) {
+        await ext.connectDevice('pico-4-ultra-usb');
+      } else if (preview.preview === 'vst-modal') {
+        setSettings((prev) =>
+          applySettingsMutation(prev, 'lab', ['vstChromaKey'], {
+            ...prev.lab.vstChromaKey,
+            enabled: true,
+          }),
+        );
+      }
     })();
 
     return () => {
@@ -481,6 +554,17 @@ export function App(): ReactElement {
       }
     };
   }, [showToast]);
+
+  const handleTopbarPointerDown = (event: ReactPointerEvent<HTMLElement>): void => {
+    if (event.button > 0) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, a, input, [role="button"], [role="combobox"]')) {
+      return;
+    }
+    startWindowDrag();
+  };
 
   const handleNavSelect = (next: SidebarNavId): void => {
     setNavTab(next);
@@ -610,11 +694,6 @@ export function App(): ReactElement {
     }
   };
 
-  const handleQuickLangToggle = (): void => {
-    const nextLocale: LocaleCode = i18n.language.startsWith('zh') ? 'en-US' : 'zh-Hans-CN';
-    handleMutateSetting('general', ['language'], nextLocale, 'immediate');
-  };
-
   const connectionPhase: ConnectionPhase =
     deviceFrame === 'connected'
       ? 'connected'
@@ -630,10 +709,10 @@ export function App(): ReactElement {
 
   return (
     <div className="app-viewport">
-      <div className="app-shell">
-        {/* TopBar drag region + non-macOS Min/Close buttons */}
-        <header className="app-topbar">
-          {platform !== 'darwin' ? (
+      <div className={`app-shell${customTitlebar ? ' frameless-edge' : ''}`}>
+        {/* TopBar Drag Strip — Custom SVG Minimize/Close buttons ONLY when hasCustomTitlebar === true */}
+        {customTitlebar ? (
+          <header className="app-topbar" onPointerDown={handleTopbarPointerDown}>
             <div className="app-topbar-actions">
               <button
                 type="button"
@@ -641,7 +720,7 @@ export function App(): ReactElement {
                 aria-label="Minimize"
                 onClick={() => apis.appMinimize()}
               >
-                —
+                <WindowMinimizeIcon size={12} />
               </button>
               <button
                 type="button"
@@ -649,24 +728,22 @@ export function App(): ReactElement {
                 aria-label="Close"
                 onClick={() => apis.closeAppCheck()}
               >
-                ×
+                <WindowCloseIcon size={12} />
               </button>
             </div>
-          ) : null}
-        </header>
+          </header>
+        ) : null}
 
-        {/* Left Sidebar (272px) */}
+        {/* Calm Borderless Left Sidebar (272 × 600 px) */}
         <aside className="app-sidebar">
           <div className="sidebar-brand">
-            <BrandLogoIcon size={34} />
-            <div className="sidebar-brand-text">
+            <BrandLogoIcon size={28} />
+            <div className="sidebar-brand-copy">
               <span className="sidebar-brand-title">{t('brand.title')}</span>
-              <div className="sidebar-badges">
-                <span className="pill-badge success">{t('brand.linuxNative')}</span>
-                <span className="pill-badge blue">
-                  {mockMode ? t('brand.mockPreview') : t('brand.offlineGuest')}
-                </span>
-              </div>
+              <span className="sidebar-brand-ver">
+                {t('brand.versionPrefix')}
+                {appVersion}
+              </span>
             </div>
           </div>
 
@@ -676,7 +753,9 @@ export function App(): ReactElement {
               className={`sidebar-nav-item${navTab === 'device' ? ' active' : ''}`}
               onClick={() => handleNavSelect('device')}
             >
-              <DeviceNavIcon />
+              <span className="sidebar-nav-icon">
+                <DeviceNavIcon size={16} />
+              </span>
               <span>{t('nav.devices')}</span>
             </button>
             <button
@@ -684,7 +763,9 @@ export function App(): ReactElement {
               className={`sidebar-nav-item${navTab === 'settings' ? ' active' : ''}`}
               onClick={() => handleNavSelect('settings')}
             >
-              <SettingsNavIcon />
+              <span className="sidebar-nav-icon">
+                <SettingsNavIcon size={16} />
+              </span>
               <span>{t('nav.settings')}</span>
               {hasUpdate ? <span className="nav-update-dot" /> : null}
             </button>
@@ -693,7 +774,9 @@ export function App(): ReactElement {
               className={`sidebar-nav-item${navTab === 'diagnostics' ? ' active' : ''}`}
               onClick={() => handleNavSelect('diagnostics')}
             >
-              <DiagnosticsNavIcon />
+              <span className="sidebar-nav-icon">
+                <DiagnosticsNavIcon size={16} />
+              </span>
               <span>{t('nav.diagnostics')}</span>
             </button>
             <button
@@ -701,49 +784,24 @@ export function App(): ReactElement {
               className={`sidebar-nav-item${navTab === 'support' ? ' active' : ''}`}
               onClick={() => handleNavSelect('support')}
             >
-              <SupportNavIcon />
+              <span className="sidebar-nav-icon">
+                <SupportNavIcon size={16} />
+              </span>
               <span>{t('nav.support')}</span>
             </button>
           </nav>
 
-          <div className="sidebar-footer">
-            <div className="sidebar-quick-controls">
-              <button
-                type="button"
-                className="sidebar-mini-btn"
-                onClick={handleQuickLangToggle}
-                aria-label={t('nav.toggleLanguage')}
-              >
-                {i18n.language.startsWith('zh') ? 'EN / 中' : '中 / EN'}
-              </button>
-              <button
-                type="button"
-                className="sidebar-mini-btn"
-                onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-              >
-                {theme === 'light' ? t('nav.themeDark') : t('nav.themeLight')}
-              </button>
-            </div>
-
-            <div className="sidebar-account-card" title={t('nav.guestHint')}>
-              <div className="sidebar-avatar">
-                {accountInfo?.name ? accountInfo.name.slice(0, 1).toUpperCase() : 'G'}
-              </div>
-              <div className="sidebar-account-meta">
-                <span className="sidebar-account-name">
-                  {accountInfo?.name ??
-                    (guestMode ? t('nav.guestAccount') : t('brand.offlineGuest'))}
-                </span>
-                <span className="sidebar-account-ver">
-                  {t('brand.versionPrefix')}
-                  {appVersion} · {t('brand.offlineGuest')}
-                </span>
-              </div>
-            </div>
+          <div className="sidebar-account-row">
+            <span className="sidebar-account-avatar">
+              <UserAvatarIcon size={14} />
+            </span>
+            <span className="sidebar-account-label">
+              {accountInfo?.name ?? (guestMode ? t('nav.guestAccount') : t('nav.guestAccount'))}
+            </span>
           </div>
         </aside>
 
-        {/* Right Main Content Pane (718px) */}
+        {/* Right Main Content Pane (718 × 600 px) */}
         <main className="app-main">
           {navTab === 'device' && deviceFrame === 'connected' ? (
             <ConnectedView
@@ -759,7 +817,6 @@ export function App(): ReactElement {
               localGpuModel={localGpuModel}
               localCpuModel={localCpuModel}
               virtualDisplays={virtualDisplays}
-              privacyMode={settings.desktop.privacyMode}
               onDisconnect={() => apis.stopConnecting()}
               onTogglePerfPanel={(enabled) => {
                 setPerfPanelEnabled(enabled);
@@ -774,10 +831,6 @@ export function App(): ReactElement {
               onArrangeDisplays={() => {
                 void linuxExt?.arrangeDisplaysHorizontally();
               }}
-              onTogglePrivacyMode={(enabled) => {
-                handleMutateSetting('desktop', ['privacyMode'], enabled, 'immediate');
-                void linuxExt?.setPrivacyScreen(enabled);
-              }}
             />
           ) : null}
 
@@ -790,8 +843,6 @@ export function App(): ReactElement {
               ipAddresses={ipAddresses}
               dpConnected={dpConnected}
               discoveredDevices={discoveredDevices}
-              autoConnect={settings.general.autoConnect}
-              discoveryMode={discoveryMode}
               onConnectDevice={(id) => {
                 setConnectingDeviceId(id);
                 void Promise.resolve(linuxExt?.connectDevice(id)).finally(() => {
@@ -804,16 +855,6 @@ export function App(): ReactElement {
                 void Promise.resolve(linuxExt?.connectManualIp(ip)).finally(() => {
                   setConnectingDeviceId((prev) => (prev === token ? null : prev));
                 });
-              }}
-              onToggleAutoConnect={(enabled) =>
-                handleMutateSetting('general', ['autoConnect'], enabled, 'immediate')
-              }
-              onChangeDiscoveryMode={(mode) => {
-                setDiscoveryMode(mode);
-                apis.saveDiscoveryMode(mode);
-              }}
-              onRestartService={() => {
-                void linuxExt?.restartDaemon();
               }}
               onRecheckService={() => apis.startSoftwareDetect()}
               onReinstallService={() => apis.reinstallService()}
@@ -828,6 +869,8 @@ export function App(): ReactElement {
               platform={platform}
               settings={settings}
               activeTab={settingsTab}
+              theme={theme}
+              discoveryMode={discoveryMode}
               appVersion={appVersion}
               hasUpdate={hasUpdate}
               av1Supported={av1Supported}
@@ -837,6 +880,10 @@ export function App(): ReactElement {
               dpvrControlsEnabled={dpvrControlsEnabled}
               steamvrRunning={steamvrRunning}
               steamvrConfig={steamvrConfig}
+              previewOpenDropdown={
+                previewParams.preview === 'settings-dropdown' ? 'resolution' : undefined
+              }
+              previewOpenVstModal={previewParams.preview === 'vst-modal'}
               onTabChange={(nextTab) => {
                 apis.trackLeaveSettingsTabEvent(settingsTab);
                 setSettingsTab(nextTab);
@@ -844,6 +891,11 @@ export function App(): ReactElement {
                 if (nextTab === 'game') {
                   apis.getSettingsState();
                 }
+              }}
+              onThemeChange={setTheme}
+              onDiscoveryModeChange={(mode) => {
+                setDiscoveryMode(mode);
+                apis.saveDiscoveryMode(mode);
               }}
               onMutateSetting={handleMutateSetting}
               onResetScope={handleResetScope}
@@ -873,14 +925,15 @@ export function App(): ReactElement {
             <DiagnosticsView
               detectResults={detectResults}
               linuxReport={linuxReport}
+              serviceState={serviceState}
               onRecheckAll={() => {
                 apis.startHardwareDetect();
                 apis.startSteamvrDetect();
                 void linuxExt?.getLinuxDiagnostics().then(setLinuxReport);
               }}
               onSelectSteamvrPath={(path) => apis.selectSteamvrPath(path)}
-              onExportLogs={() => {
-                void handleExportLogs();
+              onRestartService={() => {
+                void linuxExt?.restartDaemon();
               }}
             />
           ) : null}
@@ -908,7 +961,6 @@ export function App(): ReactElement {
           ) : null}
         </main>
 
-        {/* Global Modals (30s Wireless Confirm, Close-to-Tray, Streaming Quit, Version Mismatch, Upgrade) */}
         <GlobalModals
           platform={platform}
           appVersion={appVersion}

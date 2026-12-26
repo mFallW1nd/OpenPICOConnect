@@ -1,4 +1,6 @@
-/* Offscreen VR Overlay (WP-9 §4.8 & §5.2B — exact 880x600 Dark VR Theme) */
+/* Offscreen VR Overlay (WP-9 §4.8 & §5.2B — Exact 880×600 Dark VR Theme)
+ * Zero external UI library CSS, zero raw browser range controls.
+ */
 
 body.overlay-body {
   background: #0b0d12;
@@ -18,8 +20,6 @@ body.overlay-body {
   border-radius: 10px;
   overflow: hidden;
   background: #1a1c22;
-  border: 1px solid hsla(0, 0%, 100%, 0.08);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.6);
 }
 
 .overlay-sidebar {
@@ -118,12 +118,39 @@ body.overlay-body {
 }
 
 .overlay-body-scroll::-webkit-scrollbar {
-  width: 6px;
+  width: 4px;
 }
 
 .overlay-body-scroll::-webkit-scrollbar-thumb {
   background: hsla(0, 0%, 100%, 0.18);
-  border-radius: 999px;
+  border-radius: 2px;
+}
+
+/* PicoSwitch & PicoSlider Dark VR Overlay Overrides */
+.overlay-shell .pico-switch {
+  background: hsla(0, 0%, 100%, 0.16);
+}
+
+.overlay-shell .pico-switch.checked {
+  background: #3d8bff;
+}
+
+.overlay-shell .pico-slider-wrap {
+  margin-top: 0;
+}
+
+.overlay-shell .pico-slider-rail {
+  height: 6px;
+  background: hsla(0, 0%, 100%, 0.12);
+}
+
+.overlay-shell .pico-slider-fill {
+  background: #00ff94;
+}
+
+.overlay-shell .pico-slider-thumb {
+  width: 16px;
+  height: 16px;
 }
 
 /* Controller 6-DoF Sliders */
@@ -138,16 +165,19 @@ body.overlay-body {
   height: 30px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid hsla(0, 0%, 100%, 0.12);
-  background: hsla(0, 0%, 100%, 0.04);
+  border: none;
+  background: hsla(0, 0%, 100%, 0.06);
   color: hsla(0, 0%, 100%, 0.8);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
 }
 
 .preset-chip-btn:hover {
-  background: hsla(0, 0%, 100%, 0.14);
+  background: hsla(0, 0%, 100%, 0.16);
   color: #ffffff;
 }
 
@@ -161,17 +191,16 @@ body.overlay-body {
 .pose-slider-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding: 12px 14px;
   border-radius: 12px;
-  background: hsla(0, 0%, 100%, 0.02);
-  border: 1px solid hsla(0, 0%, 100%, 0.06);
+  background: hsla(0, 0%, 100%, 0.03);
   margin-bottom: 14px;
 }
 
 .pose-axis-row {
   display: grid;
-  grid-template-columns: 128px 36px 1fr 36px 64px;
+  grid-template-columns: 120px 34px 1fr 34px 66px;
   align-items: center;
   gap: 8px;
 }
@@ -183,7 +212,7 @@ body.overlay-body {
 }
 
 .pose-step-btn {
-  width: 36px;
+  width: 34px;
   height: 30px;
   border-radius: 8px;
   border: none;
@@ -198,18 +227,13 @@ body.overlay-body {
   background: hsla(0, 0%, 100%, 0.16);
 }
 
-.pose-range {
-  width: 100%;
-  accent-color: #00ff94;
-  cursor: pointer;
-}
-
 .pose-value-badge {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
   text-align: right;
   color: hsla(0, 0%, 100%, 0.92);
+  font-variant-numeric: tabular-nums;
 }
 
 .overlay-reset-btn {
@@ -234,7 +258,7 @@ body.overlay-body {
   cursor: not-allowed;
 }
 
-/* Swift 14-Bone / 8-Toggle Silhouette Stage (640x524) */
+/* Swift 14-Bone / 8-Toggle Silhouette Stage (640×524) */
 .bones-stage {
   position: relative;
   width: 640px;
@@ -258,20 +282,16 @@ body.overlay-body {
   padding: 12px 14px;
   border-radius: 12px;
   background: hsla(0, 0%, 100%, 0.08);
-  border: 1px solid hsla(0, 0%, 100%, 0.09);
   backdrop-filter: blur(4px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  transition:
-    background 0.15s ease,
-    border-color 0.15s ease;
+  transition: background 0.15s ease;
 }
 
 .bone-toggle-card:hover,
 .bone-toggle-card.hovered {
   background: hsla(0, 0%, 100%, 0.16);
-  border-color: #00ffc2;
 }
 
 .bone-toggle-title {

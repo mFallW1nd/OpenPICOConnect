@@ -399,6 +399,38 @@ TEST(PreloadScriptTest, ExposesExact111WindowApisAnd12LinuxExtensions) {
   }
 }
 
+TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
+  EXPECT_EQ(kMainWindowWidth, 990);
+  EXPECT_EQ(kMainWindowHeight, 600);
+  EXPECT_EQ(kOffscreenWindowWidth, 880);
+  EXPECT_EQ(kOffscreenWindowHeight, 600);
+
+  EXPECT_TRUE(ShouldUseCustomTitlebar(true, nullptr));
+  EXPECT_TRUE(ShouldUseCustomTitlebar(true, ""));
+  EXPECT_TRUE(ShouldUseCustomTitlebar(true, "0"));
+  EXPECT_FALSE(ShouldUseCustomTitlebar(true, "1"));
+  EXPECT_FALSE(ShouldUseCustomTitlebar(false, nullptr));
+  EXPECT_FALSE(ShouldUseCustomTitlebar(false, "0"));
+  EXPECT_FALSE(ShouldUseCustomTitlebar(false, "1"));
+
+  PreloadConfig frameless_cfg{};
+  frameless_cfg.has_custom_titlebar = true;
+  const std::string js_custom = BuildPreloadScript(frameless_cfg);
+  EXPECT_NE(js_custom.find("const HAS_CUSTOM_TITLEBAR = true;"), std::string::npos);
+  EXPECT_NE(js_custom.find("Object.defineProperty(window, '__OPENPICO_LINUX__'"),
+            std::string::npos);
+  EXPECT_NE(js_custom.find("hasCustomTitlebar: HAS_CUSTOM_TITLEBAR"), std::string::npos);
+  EXPECT_NE(js_custom.find("startWindowDrag: () => { sendNative('window-start-drag', []); }"),
+            std::string::npos);
+  EXPECT_NE(js_custom.find("ipcRendererSend: (channel, ...args) => { sendNative(channel, args); }"),
+            std::string::npos);
+
+  PreloadConfig native_cfg{};
+  native_cfg.has_custom_titlebar = false;
+  const std::string js_native = BuildPreloadScript(native_cfg);
+  EXPECT_NE(js_native.find("const HAS_CUSTOM_TITLEBAR = false;"), std::string::npos);
+}
+
 TEST(ServiceSupervisorTest, WritesValidTarGzArchive) {
   ScopedTempDir tmp;
   const auto archive_path = tmp.Path() / "export.tar.gz";

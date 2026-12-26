@@ -1,11 +1,15 @@
-import { Switch } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
+  AudioOutputMode,
   CodecDropdownId,
   ColorMode,
+  DiscoveryMode,
+  DpvrClarityMode,
   FaceTrackingDropdownId,
+  LocaleCode,
   PlatformType,
+  RefreshRateHz,
   ResolutionPresetId,
   SettingMutationValue,
   Settings,
@@ -15,6 +19,14 @@ import type {
   VstChromaKeyConfig,
   XrRuntimeType,
 } from '../../bridge/contract';
+import { ChevronRightIcon, ResetIcon } from '../../components/Icons';
+import {
+  PicoDropdown,
+  PicoModal,
+  PicoSlider,
+  PicoSwitch,
+  type PicoDropdownOption,
+} from '../../components/ui';
 import {
   codecDropdownToStored,
   colorsClose,
@@ -44,6 +56,8 @@ export interface SettingsViewProps {
   platform: PlatformType;
   settings: Settings;
   activeTab: SettingsTabId;
+  theme: 'light' | 'dark';
+  discoveryMode: DiscoveryMode;
   appVersion: string;
   hasUpdate: boolean;
   av1Supported: boolean;
@@ -53,7 +67,11 @@ export interface SettingsViewProps {
   dpvrControlsEnabled: boolean;
   steamvrRunning: boolean;
   steamvrConfig: SteamVrStreamingConfigSnapshot | null;
+  previewOpenDropdown?: 'resolution' | 'codec' | undefined;
+  previewOpenVstModal?: boolean | undefined;
   onTabChange: (tab: SettingsTabId) => void;
+  onThemeChange: (theme: 'light' | 'dark') => void;
+  onDiscoveryModeChange: (mode: DiscoveryMode) => void;
   onMutateSetting: (
     section: SettingsSection,
     keyPath: readonly string[],
@@ -66,11 +84,16 @@ export interface SettingsViewProps {
   onUpdateXrRuntime: (runtime: XrRuntimeType) => Promise<boolean>;
 }
 
+/**
+ * Full 5-Tab Settings View (ORIGINAL_UI_DESIGN_SPEC §4.4):
+ * - Centered 48px borderless segmented pill track
+ * - 622px grouped 2px-gap frosted stacks + aggregated parent/sub-row cards (1px inset divider)
+ * - ZERO raw <select> or <input type="range"> anywhere in DOM!
+ */
 export function SettingsView(props: SettingsViewProps): ReactElement {
   const { t } = useTranslation();
   const { settings } = props;
 
-  // Modals
   const [pendingResModal, setPendingResModal] = useState<ResolutionPresetId | null>(null);
   const [bitrateHintVisible, setBitrateHintVisible] = useState(false);
   const [ultraBitrateVisible, setUltraBitrateVisible] = useState(false);
@@ -78,9 +101,8 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
   const [resetModalScope, setResetModalScope] = useState<'game' | 'audio' | null>(null);
   const [devConfirmVisible, setDevConfirmVisible] = useState(false);
   const [xrFailVisible, setXrFailVisible] = useState(false);
-  const [vstPickerOpen, setVstPickerOpen] = useState(false);
+  const [vstPickerOpen, setVstPickerOpen] = useState(Boolean(props.previewOpenVstModal));
 
-  // One-time per-session bitrate guard tracking (WP-9 §3.3)
   const shownHintRef = useRef(false);
   const shownWarningRef = useRef(false);
   const bitrateGuardTimerRef = useRef<number | null>(null);
@@ -98,22 +120,20 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
       setUltraCountdown(ULTRA_BITRATE_COUNTDOWN_SECONDS);
       return;
     }
-    setUltraCountdown(ULTRA_BITRATE_COUNTDOWN_SECONDS);
+    let remaining = ULTRA_BITRATE_COUNTDOWN_SECONDS;
+    setUltraCountdown(remaining);
     const interval = window.setInterval(() => {
-      setUltraCountdown((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
+      remaining -= 1;
+      setUltraCountdown(Math.max(0, remaining));
+      if (remaining <= 0) {
+        window.clearInterval(interval);
+      }
     }, 1000);
     return () => {
       window.clearInterval(interval);
     };
   }, [ultraBitrateVisible]);
 
-  // All 5 tabs enabled on Linux & Win32; macOS shows 3 (WP-9 §1.3)
   const visibleTabs: readonly SettingsTabId[] =
     props.platform === 'darwin'
       ? (['desktop', 'audio', 'general'] as const)
@@ -138,7 +158,117 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
       ? 3
       : settings.lab.faceTrackingMode;
 
-  const audioOutputs = getAudioOutputOptions(props.platform);
+  const resolutionOptions: readonly PicoDropdownOption<ResolutionPresetId>[] =
+    RESOLUTION_PRESETS.map((preset) => ({
+      value: preset.id,
+      label: t(`settings.presets.${preset.id}`),
+      subtitle: `${preset.recommendedGpu} · ${preset.perEyeWidth}px`,
+    }));
+
+  const codecOptions: readonly PicoDropdownOption<CodecDropdownId>[] = [
+    {
+      value: 'avc',
+      label: t('settings.codecOptions.avc'),
+      subtitle: t('settings.codecSubtitles.avc'),
+    },
+    {
+      value: 'hevc',
+      label: t('settings.codecOptions.hevc'),
+      subtitle: t('settings.codecSubtitles.hevc'),
+    },
+    {
+      value: 'hevc10',
+      label: t('settings.codecOptions.hevc10'),
+      subtitle: props.hevc10Supported
+        ? t('settings.codecSubtitles.hevc10')
+        : t('settings.codecUnsupported'),
+      disabled: !props.hevc10Supported,
+    },
+    {
+      value: 'av1',
+      label: t('settings.codecOptions.av1'),
+      subtitle: props.av1Supported
+        ? t('settings.codecSubtitles.av1')
+        : t('settings.codecUnsupported'),
+      disabled: !props.av1Supported,
+    },
+  ];
+
+  const refreshRateOptions: readonly PicoDropdownOption<RefreshRateHz>[] = REFRESH_RATE_OPTIONS.map(
+    (hz) => ({
+      value: hz,
+      label: `${hz} Hz`,
+    }),
+  );
+
+  const colorModeOptions: readonly PicoDropdownOption<ColorMode>[] = [
+    { value: 'none', label: t('settings.colorModes.none') },
+    { value: 'default', label: t('settings.colorModes.default') },
+    { value: 'rec2020', label: t('settings.colorModes.rec2020') },
+    { value: 'hsv1_4', label: t('settings.colorModes.hsv1_4') },
+  ];
+
+  const faceTrackingOptions: readonly PicoDropdownOption<FaceTrackingDropdownId>[] = [
+    { value: 0, label: t('settings.faceTrackingModes.0') },
+    { value: 1, label: t('settings.faceTrackingModes.1') },
+    { value: 4, label: t('settings.faceTrackingModes.4') },
+    { value: 3, label: t('settings.faceTrackingModes.3') },
+  ];
+
+  const audioOutputOptions: readonly PicoDropdownOption<AudioOutputMode>[] = getAudioOutputOptions(
+    props.platform,
+  ).map((mode) => ({
+    value: mode,
+    label: t(`settings.audioOutputs.${mode}`),
+  }));
+
+  const discoveryModeOptions: readonly PicoDropdownOption<DiscoveryMode>[] = [
+    { value: 'public', label: t('settings.discoveryPublic') },
+    { value: 'private', label: t('settings.discoveryPrivate') },
+  ];
+
+  const localeOptions: readonly PicoDropdownOption<LocaleCode>[] = SUPPORTED_LOCALES.map((loc) => ({
+    value: loc.code,
+    label: loc.label,
+  }));
+
+  const themeOptions: readonly PicoDropdownOption<'light' | 'dark'>[] = [
+    { value: 'light', label: t('settings.themeLight') },
+    { value: 'dark', label: t('settings.themeDark') },
+  ];
+
+  const xrRuntimeOptions: readonly PicoDropdownOption<XrRuntimeType>[] = [
+    { value: 'steamxr', label: t('settings.xrSteam') },
+    { value: 'openxr', label: t('settings.xrPico') },
+  ];
+
+  const dpvrClarityOptions: readonly PicoDropdownOption<DpvrClarityMode>[] = [
+    { value: 1, label: t('settings.dpvrClarity1'), subtitle: '2800 × 2588' },
+    { value: 2, label: t('settings.dpvrClarity2'), subtitle: '4200 × 3882' },
+    { value: 3, label: t('settings.dpvrClarity3'), subtitle: '5600 × 5176' },
+  ];
+
+  const bitrateMarks = extendedAvc
+    ? [
+        { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
+        {
+          value: currentPreset.recommendedBitrateMbps,
+          label: t('settings.recommendedMark', { val: `${currentPreset.recommendedBitrateMbps}` }),
+        },
+        {
+          value: HIGH_BITRATE_WARNING_THRESHOLD_MBPS,
+          label: `${HIGH_BITRATE_WARNING_THRESHOLD_MBPS}`,
+        },
+        { value: maxBitrate, label: `${maxBitrate}` },
+      ]
+    : [
+        { value: MIN_BITRATE_MBPS, label: `${MIN_BITRATE_MBPS}` },
+        {
+          value: currentPreset.recommendedBitrateMbps,
+          label: t('settings.recommendedMark', { val: `${currentPreset.recommendedBitrateMbps}` }),
+        },
+        { value: maxBitrate, label: `${maxBitrate}` },
+      ];
 
   const handleResolutionSelect = (nextId: ResolutionPresetId): void => {
     const preset = getResolutionPreset(nextId);
@@ -217,7 +347,7 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
 
   return (
     <div className="settings-shell">
-      {/* Segmented Top Pill Bar */}
+      {/* Top Borderless Segmented Pill Track */}
       <div className="settings-tabs-header">
         <div className="settings-pill-track" role="tablist">
           {visibleTabs.map((tab) => (
@@ -236,256 +366,194 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
         </div>
       </div>
 
-      {/* Active Tab Content */}
-      <div className="settings-scroll-body">
+      {/* Scrollable 622px Grouped Borderless Stacks */}
+      <div className="settings-scroll-body thin-scroll">
         {/* ================= DESKTOP TAB ================= */}
         {props.activeTab === 'desktop' ? (
-          <div className="settings-group">
-            <div className="setting-row setting-row-column">
-              <div className="setting-slider-head">
+          <>
+            <div className="settings-group">
+              <div className="setting-row setting-row-column">
                 <div className="setting-info">
-                  <label htmlFor="desktop-sharpen-range" className="setting-label">
-                    {t('settings.desktopSharpen')}
-                  </label>
+                  <span className="setting-label">{t('settings.desktopSharpen')}</span>
                   <span className="setting-desc">{t('settings.desktopSharpenDesc')}</span>
                 </div>
-                <span className="setting-value-pill">{settings.desktop.sharpenRate}%</span>
+                <PicoSlider
+                  aria-label={t('settings.desktopSharpen')}
+                  min={0}
+                  max={100}
+                  step={1}
+                  unit="%"
+                  value={settings.desktop.sharpenRate}
+                  onChange={(val) =>
+                    props.onMutateSetting('desktop', ['sharpenRate'], val, 'debounce')
+                  }
+                />
               </div>
-              <input
-                id="desktop-sharpen-range"
-                type="range"
-                min={0}
-                max={100}
-                step={1}
-                value={settings.desktop.sharpenRate}
-                className="native-range"
-                onChange={(e) =>
-                  props.onMutateSetting(
-                    'desktop',
-                    ['sharpenRate'],
-                    Number(e.target.value),
-                    'debounce',
-                  )
-                }
-              />
-            </div>
 
-            <div className="setting-row setting-row-column">
-              <div className="setting-slider-head">
+              <div className="setting-row setting-row-column">
                 <div className="setting-info">
-                  <label htmlFor="desktop-mipmap-range" className="setting-label">
-                    {t('settings.mipmapBias')}
-                  </label>
+                  <span className="setting-label">{t('settings.mipmapBias')}</span>
                   <span className="setting-desc">{t('settings.mipmapBiasDesc')}</span>
                 </div>
-                <span className="setting-value-pill">{settings.desktop.mipmapBias.toFixed(2)}</span>
-              </div>
-              <input
-                id="desktop-mipmap-range"
-                type="range"
-                min={-1}
-                max={0.5}
-                step={0.01}
-                value={settings.desktop.mipmapBias}
-                className="native-range"
-                onChange={(e) =>
-                  props.onMutateSetting(
-                    'desktop',
-                    ['mipmapBias'],
-                    Number(e.target.value),
-                    'debounce',
-                  )
-                }
-              />
-              <div className="slider-marks-row">
-                <span>-1.00</span>
-                <span>{t('settings.recommendedMark', { val: '-0.25' })}</span>
-                <span>0.50</span>
+                <PicoSlider
+                  aria-label={t('settings.mipmapBias')}
+                  min={-1}
+                  max={0.5}
+                  step={0.01}
+                  decimals={2}
+                  value={settings.desktop.mipmapBias}
+                  marks={[
+                    { value: -1, label: '-1.00' },
+                    { value: -0.25, label: t('settings.recommendedMark', { val: '-0.25' }) },
+                    { value: 0.5, label: '0.50' },
+                  ]}
+                  onChange={(val) =>
+                    props.onMutateSetting('desktop', ['mipmapBias'], val, 'debounce')
+                  }
+                />
               </div>
             </div>
 
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.clipboardSync')}</span>
-                <span className="setting-desc">{t('settings.clipboardSyncDesc')}</span>
+            <div className="settings-group">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.clipboardSync')}</span>
+                  <span className="setting-desc">{t('settings.clipboardSyncDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.desktop.clipboard}
+                  aria-label={t('settings.clipboardSync')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('desktop', ['clipboard'], checked, 'debounce')
+                  }
+                />
               </div>
-              <Switch
-                checked={settings.desktop.clipboard}
-                aria-label={t('settings.clipboardSync')}
-                onChange={(checked) =>
-                  props.onMutateSetting('desktop', ['clipboard'], checked, 'debounce')
-                }
-              />
-            </div>
 
-            {/* Screen Privacy Mode enabled on Linux! */}
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('connected.privacyMode')}</span>
-                <span className="setting-desc">{t('connected.privacyModeDesc')}</span>
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.privacyMode')}</span>
+                  <span className="setting-desc">{t('settings.privacyModeDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.desktop.privacyMode}
+                  aria-label={t('settings.privacyMode')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('desktop', ['privacyMode'], checked, 'debounce')
+                  }
+                />
               </div>
-              <Switch
-                checked={settings.desktop.privacyMode}
-                aria-label={t('connected.privacyMode')}
-                onChange={(checked) =>
-                  props.onMutateSetting('desktop', ['privacyMode'], checked, 'debounce')
-                }
-              />
             </div>
-          </div>
+          </>
         ) : null}
 
         {/* ================= GAME TAB ================= */}
         {props.activeTab === 'game' ? (
           <>
             {showRestartBanner ? (
-              <div className="service-banner offline" style={{ marginBottom: 14 }}>
+              <div className="settings-notice-row">
                 <span>{t('settings.restartSteamvrNotice')}</span>
-                <button
-                  type="button"
-                  className="primary-pill-btn"
-                  style={{ height: 30, fontSize: 12 }}
-                  onClick={props.onRestartSteamVR}
-                >
+                <button type="button" className="btn-primary sm" onClick={props.onRestartSteamVR}>
                   {t('settings.restartSteamvrBtn')}
                 </button>
               </div>
             ) : null}
 
             {dpvrLocked ? (
-              <div className="service-banner offline" style={{ marginBottom: 14 }}>
+              <div className="settings-notice-row">
                 <span>{t('settings.dpvrLockNotice')}</span>
               </div>
             ) : null}
 
+            {/* Group 1: Stream Quality */}
             <div className={`settings-group${dpvrLocked ? ' locked' : ''}`}>
-              {/* Resolution Preset (All 8 tiers: smooth 1728 .. legendplus 5184) */}
               <div className="setting-row">
                 <div className="setting-info">
-                  <label htmlFor="game-resolution-select" className="setting-label">
-                    {t('settings.resolution')}
-                  </label>
+                  <span className="setting-label">{t('settings.resolution')}</span>
                   <span className="setting-desc">
-                    {t('settings.perEyePx', { px: currentPreset.perEyeWidth })} ·{' '}
                     {t('settings.recommendedGpu', { gpu: currentPreset.recommendedGpu })}
                   </span>
                 </div>
-                <select
-                  id="game-resolution-select"
-                  className="native-select"
-                  disabled={dpvrLocked}
+                <PicoDropdown
+                  aria-label={t('settings.resolution')}
                   value={settings.game.resolution}
-                  onChange={(e) => handleResolutionSelect(e.target.value as ResolutionPresetId)}
-                >
-                  {RESOLUTION_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {t(`settings.presets.${preset.id}`)} ({preset.perEyeWidth}px)
-                    </option>
-                  ))}
-                </select>
+                  options={resolutionOptions}
+                  disabled={dpvrLocked}
+                  defaultOpen={props.previewOpenDropdown === 'resolution'}
+                  onChange={handleResolutionSelect}
+                />
               </div>
 
-              {/* Codec Selector (AVC / HEVC / HEVC 10-bit / AV1) */}
               <div className="setting-row">
                 <div className="setting-info">
-                  <label htmlFor="game-codec-select" className="setting-label">
-                    {t('settings.codec')}
-                  </label>
+                  <span className="setting-label">{t('settings.codec')}</span>
                   <span className="setting-desc">{t('settings.codecDesc')}</span>
                 </div>
-                <select
-                  id="game-codec-select"
-                  className="native-select"
-                  disabled={dpvrLocked}
+                <PicoDropdown
+                  aria-label={t('settings.codec')}
                   value={currentCodecId}
-                  onChange={(e) => handleCodecSelect(e.target.value as CodecDropdownId)}
-                >
-                  <option value="avc">{t('settings.codecOptions.avc')}</option>
-                  <option value="hevc">{t('settings.codecOptions.hevc')}</option>
-                  <option value="hevc10" disabled={!props.hevc10Supported}>
-                    {t('settings.codecOptions.hevc10')}
-                    {!props.hevc10Supported ? ` (${t('settings.codecUnsupported')})` : ''}
-                  </option>
-                  <option value="av1" disabled={!props.av1Supported}>
-                    {t('settings.codecOptions.av1')}
-                    {!props.av1Supported ? ` (${t('settings.codecUnsupported')})` : ''}
-                  </option>
-                </select>
+                  options={codecOptions}
+                  disabled={dpvrLocked}
+                  defaultOpen={props.previewOpenDropdown === 'codec'}
+                  onChange={handleCodecSelect}
+                />
               </div>
 
-              {/* Bitrate Slider (20-1000 Mbps AVC HD+ / 20-600 Mbps others) */}
-              <div className="setting-row setting-row-column">
-                <div className="setting-slider-head">
+              <div className="setting-aggregate">
+                <div className="setting-aggregate-row column">
                   <div className="setting-info">
-                    <label htmlFor="game-bitrate-range" className="setting-label">
-                      {t('settings.bitrate')}
-                    </label>
+                    <span className="setting-label">{t('settings.bitrate')}</span>
                     <span className="setting-desc">{t('settings.bitrateDesc')}</span>
                   </div>
-                  <span className="setting-value-pill" data-testid="bitrate-value">
-                    {currentBitrate} Mbps
-                  </span>
+                  <PicoSlider
+                    aria-label={t('settings.bitrate')}
+                    valueTestId="bitrate-value"
+                    min={MIN_BITRATE_MBPS}
+                    max={maxBitrate}
+                    step={1}
+                    unit="Mbps"
+                    disabled={dpvrLocked}
+                    value={currentBitrate}
+                    marks={bitrateMarks}
+                    onChange={handleBitrateChange}
+                  />
                 </div>
-                <input
-                  id="game-bitrate-range"
-                  type="range"
-                  min={MIN_BITRATE_MBPS}
-                  max={maxBitrate}
-                  step={1}
-                  disabled={dpvrLocked}
-                  value={currentBitrate}
-                  className="native-range"
-                  onChange={(e) => handleBitrateChange(Number(e.target.value))}
-                />
-                <div className="slider-marks-row">
-                  <span>{MIN_BITRATE_MBPS} Mbps</span>
-                  <span>
-                    {t('settings.recommendedMark', {
-                      val: `${currentPreset.recommendedBitrateMbps} Mbps`,
-                    })}
-                  </span>
-                  {extendedAvc ? <span>{HIGH_BITRATE_WARNING_THRESHOLD_MBPS} Mbps</span> : null}
-                  <span>{maxBitrate} Mbps</span>
+                <div className="setting-inset-divider" />
+                <div className="setting-aggregate-row">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.autoBitrate')}</span>
+                    <span className="setting-desc">{t('settings.autoBitrateDesc')}</span>
+                  </div>
+                  <PicoSwitch
+                    checked={settings.game.autoBitrate}
+                    disabled={dpvrLocked}
+                    aria-label={t('settings.autoBitrate')}
+                    onChange={(checked) =>
+                      props.onMutateSetting('game', ['autoBitrate'], checked, 'immediate')
+                    }
+                  />
                 </div>
               </div>
 
-              {/* Refresh Rate (72 / 90 / 120 Hz) */}
               <div className="setting-row">
                 <div className="setting-info">
-                  <label htmlFor="game-refresh-select" className="setting-label">
-                    {t('settings.refreshRate')}
-                  </label>
+                  <span className="setting-label">{t('settings.refreshRate')}</span>
                   <span className="setting-desc">{t('settings.refreshRateDesc')}</span>
                 </div>
-                <select
-                  id="game-refresh-select"
-                  className="native-select"
-                  disabled={dpvrLocked}
+                <PicoDropdown
+                  aria-label={t('settings.refreshRate')}
                   value={settings.game.refreshRate}
-                  onChange={(e) =>
-                    props.onMutateSetting(
-                      'game',
-                      ['refreshRate'],
-                      Number(e.target.value),
-                      'immediate',
-                    )
-                  }
-                >
-                  {REFRESH_RATE_OPTIONS.map((hz) => (
-                    <option key={hz} value={hz}>
-                      {hz} Hz
-                    </option>
-                  ))}
-                </select>
+                  options={refreshRateOptions}
+                  disabled={dpvrLocked}
+                  onChange={(hz) => props.onMutateSetting('game', ['refreshRate'], hz, 'immediate')}
+                />
               </div>
 
-              {/* Frame Interpolation (ASW / SSW) */}
               <div className="setting-row">
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.asw')}</span>
                   <span className="setting-desc">{t('settings.aswDesc')}</span>
                 </div>
-                <Switch
+                <PicoSwitch
                   checked={settings.game.asw}
                   disabled={dpvrLocked}
                   aria-label={t('settings.asw')}
@@ -494,36 +562,30 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                   }
                 />
               </div>
+            </div>
 
-              {/* Color Enhancement */}
+            {/* Group 2: Visual Enhancement */}
+            <div className={`settings-group${dpvrLocked ? ' locked' : ''}`}>
               <div className="setting-row">
                 <div className="setting-info">
-                  <label htmlFor="game-color-select" className="setting-label">
-                    {t('settings.colorMode')}
-                  </label>
+                  <span className="setting-label">{t('settings.colorMode')}</span>
                   <span className="setting-desc">{t('settings.colorModeDesc')}</span>
                 </div>
-                <select
-                  id="game-color-select"
-                  className="native-select"
-                  disabled={dpvrLocked}
+                <PicoDropdown
+                  aria-label={t('settings.colorMode')}
                   value={settings.game.colorMode}
-                  onChange={(e) => handleColorModeChange(e.target.value as ColorMode)}
-                >
-                  <option value="none">{t('settings.colorModes.none')}</option>
-                  <option value="default">{t('settings.colorModes.default')}</option>
-                  <option value="rec2020">{t('settings.colorModes.rec2020')}</option>
-                  <option value="hsv1_4">{t('settings.colorModes.hsv1_4')}</option>
-                </select>
+                  options={colorModeOptions}
+                  disabled={dpvrLocked}
+                  onChange={handleColorModeChange}
+                />
               </div>
 
-              {/* Frame Buffer */}
               <div className="setting-row">
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.frameBuffer')}</span>
                   <span className="setting-desc">{t('settings.frameBufferDesc')}</span>
                 </div>
-                <Switch
+                <PicoSwitch
                   checked={settings.game.frameBuffer}
                   disabled={dpvrLocked}
                   aria-label={t('settings.frameBuffer')}
@@ -533,44 +595,31 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                 />
               </div>
 
-              {/* Image Sharpening */}
               <div className="setting-row setting-row-column">
-                <div className="setting-slider-head">
-                  <div className="setting-info">
-                    <label htmlFor="game-sharpen-range" className="setting-label">
-                      {t('settings.sharpenRate')}
-                    </label>
-                    <span className="setting-desc">{t('settings.sharpenRateDesc')}</span>
-                  </div>
-                  <span className="setting-value-pill">{settings.game.sharpenRate}%</span>
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.sharpenRate')}</span>
+                  <span className="setting-desc">{t('settings.sharpenRateDesc')}</span>
                 </div>
-                <input
-                  id="game-sharpen-range"
-                  type="range"
+                <PicoSlider
+                  aria-label={t('settings.sharpenRate')}
                   min={0}
                   max={100}
                   step={1}
+                  unit="%"
                   disabled={dpvrLocked}
                   value={settings.game.sharpenRate}
-                  className="native-range"
-                  onChange={(e) =>
-                    props.onMutateSetting(
-                      'game',
-                      ['sharpenRate'],
-                      Number(e.target.value),
-                      'debounce',
-                    )
+                  onChange={(val) =>
+                    props.onMutateSetting('game', ['sharpenRate'], val, 'debounce')
                   }
                 />
               </div>
 
-              {/* Super Resolution */}
               <div className="setting-row">
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.superResolution')}</span>
                   <span className="setting-desc">{t('settings.superResolutionDesc')}</span>
                 </div>
-                <Switch
+                <PicoSwitch
                   checked={settings.game.superResolution}
                   disabled={dpvrLocked}
                   aria-label={t('settings.superResolution')}
@@ -580,59 +629,45 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                 />
               </div>
 
-              {/* Gamma */}
               <div className="setting-row setting-row-column">
-                <div className="setting-slider-head">
-                  <div className="setting-info">
-                    <label htmlFor="game-gamma-range" className="setting-label">
-                      {t('settings.gamma')}
-                    </label>
-                    <span className="setting-desc">{t('settings.gammaDesc')}</span>
-                  </div>
-                  <span className="setting-value-pill">{settings.game.gamma.toFixed(2)}</span>
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.gamma')}</span>
+                  <span className="setting-desc">{t('settings.gammaDesc')}</span>
                 </div>
-                <input
-                  id="game-gamma-range"
-                  type="range"
+                <PicoSlider
+                  aria-label={t('settings.gamma')}
                   min={0.5}
                   max={1.5}
                   step={0.01}
+                  decimals={2}
                   disabled={dpvrLocked}
                   value={settings.game.gamma}
-                  className="native-range"
-                  onChange={(e) =>
-                    props.onMutateSetting('game', ['gamma'], Number(e.target.value), 'debounce')
-                  }
+                  onChange={(val) => props.onMutateSetting('game', ['gamma'], val, 'debounce')}
                 />
               </div>
+            </div>
 
-              {/* VST Chroma Key Passthrough (WP-9 §3.8) */}
-              <div className="setting-row setting-row-column">
-                <div
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-                >
+            {/* Group 3: Mixed Reality (VST Aggregated) & Tracking */}
+            <div className={`settings-group${dpvrLocked ? ' locked' : ''}`}>
+              <div className="setting-aggregate">
+                <div className="setting-aggregate-row">
                   <div className="setting-info">
                     <span className="setting-label">{t('settings.vstTitle')}</span>
                     <span className="setting-desc">{t('settings.vstDesc')}</span>
                   </div>
-                  <Switch
+                  <PicoSwitch
                     checked={settings.lab.vstChromaKey.enabled}
                     disabled={dpvrLocked}
                     aria-label={t('settings.vstTitle')}
                     onChange={(checked) => handleVstPatch({ enabled: checked })}
                   />
                 </div>
+
                 {settings.lab.vstChromaKey.enabled ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 6 }}>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                      }}
-                    >
-                      <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  <>
+                    <div className="setting-inset-divider" />
+                    <div className="setting-aggregate-row">
+                      <span className="setting-label" style={{ fontSize: 14.5 }}>
                         {t('settings.vstKeyColor')}
                       </span>
                       <div className="vst-swatch-row">
@@ -652,8 +687,7 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                         ))}
                         <button
                           type="button"
-                          className="secondary-pill-btn"
-                          style={{ height: 28, fontSize: 12, padding: '0 10px' }}
+                          className="btn-secondary sm"
                           onClick={() => setVstPickerOpen(true)}
                         >
                           {t('settings.vstCustomColor')}
@@ -661,60 +695,49 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                       </div>
                     </div>
 
-                    <label
-                      style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}
-                    >
-                      <span>
-                        {t('settings.vstTolerance')}:{' '}
-                        {vstSimilarityToTolerance(settings.lab.vstChromaKey.similarity)}
+                    <div className="setting-inset-divider" />
+                    <div className="setting-aggregate-row column">
+                      <span className="setting-label" style={{ fontSize: 14.5 }}>
+                        {t('settings.vstTolerance')}
                       </span>
-                      <input
-                        type="range"
+                      <PicoSlider
+                        aria-label={t('settings.vstTolerance')}
                         min={0}
                         max={100}
                         step={1}
-                        className="native-range"
                         value={vstSimilarityToTolerance(settings.lab.vstChromaKey.similarity)}
-                        onChange={(e) =>
-                          handleVstPatch({
-                            similarity: vstToleranceToSimilarity(Number(e.target.value)),
-                          })
+                        onChange={(val) =>
+                          handleVstPatch({ similarity: vstToleranceToSimilarity(val) })
                         }
                       />
-                    </label>
+                    </div>
 
-                    <label
-                      style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}
-                    >
-                      <span>
-                        {t('settings.vstSmoothness')}:{' '}
-                        {vstSmoothnessToSmooth(settings.lab.vstChromaKey.smoothness)}
+                    <div className="setting-inset-divider" />
+                    <div className="setting-aggregate-row column">
+                      <span className="setting-label" style={{ fontSize: 14.5 }}>
+                        {t('settings.vstSmoothness')}
                       </span>
-                      <input
-                        type="range"
+                      <PicoSlider
+                        aria-label={t('settings.vstSmoothness')}
                         min={0}
                         max={100}
                         step={1}
-                        className="native-range"
                         value={vstSmoothnessToSmooth(settings.lab.vstChromaKey.smoothness)}
-                        onChange={(e) =>
-                          handleVstPatch(vstSmoothToSmoothness(Number(e.target.value)))
-                        }
+                        onChange={(val) => handleVstPatch(vstSmoothToSmoothness(val))}
                       />
-                    </label>
-                  </div>
+                    </div>
+                  </>
                 ) : null}
               </div>
             </div>
 
-            {/* Non-DPVR-locked Game Tracking & Controller Group */}
             <div className="settings-group">
               <div className="setting-row">
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.handTracking')}</span>
                   <span className="setting-desc">{t('settings.handTrackingDesc')}</span>
                 </div>
-                <Switch
+                <PicoSwitch
                   checked={settings.game.handTracking}
                   aria-label={t('settings.handTracking')}
                   onChange={(checked) =>
@@ -725,66 +748,47 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
 
               <div className={`setting-row${!props.ftEnabled ? ' setting-row-disabled' : ''}`}>
                 <div className="setting-info">
-                  <label htmlFor="game-ft-select" className="setting-label">
-                    {t('settings.faceTracking')}
-                  </label>
+                  <span className="setting-label">{t('settings.faceTracking')}</span>
                   <span className="setting-desc">{t('settings.faceTrackingDesc')}</span>
                 </div>
-                <select
-                  id="game-ft-select"
-                  className="native-select"
-                  disabled={!props.ftEnabled}
+                <PicoDropdown
+                  aria-label={t('settings.faceTracking')}
                   value={faceTrackingValue}
-                  onChange={(e) =>
-                    handleFaceTrackingSelect(Number(e.target.value) as FaceTrackingDropdownId)
-                  }
-                >
-                  <option value={0}>{t('settings.faceTrackingModes.0')}</option>
-                  <option value={1}>{t('settings.faceTrackingModes.1')}</option>
-                  <option value={4}>{t('settings.faceTrackingModes.4')}</option>
-                  <option value={3}>{t('settings.faceTrackingModes.3')}</option>
-                </select>
+                  options={faceTrackingOptions}
+                  disabled={!props.ftEnabled}
+                  onChange={handleFaceTrackingSelect}
+                />
               </div>
 
               <div className="setting-row setting-row-column">
-                <div className="setting-slider-head">
-                  <div className="setting-info">
-                    <label htmlFor="lab-ctrl-sens-range" className="setting-label">
-                      {t('settings.controllerSensitivity')}
-                    </label>
-                    <span className="setting-desc">{t('settings.controllerSensitivityDesc')}</span>
-                  </div>
-                  <span className="setting-value-pill">{settings.lab.controllerSensitivity}%</span>
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.controllerSensitivity')}</span>
+                  <span className="setting-desc">{t('settings.controllerSensitivityDesc')}</span>
                 </div>
-                <input
-                  id="lab-ctrl-sens-range"
-                  type="range"
+                <PicoSlider
+                  aria-label={t('settings.controllerSensitivity')}
                   min={0}
                   max={100}
                   step={1}
+                  unit="%"
                   value={settings.lab.controllerSensitivity}
-                  className="native-range"
-                  onChange={(e) =>
-                    props.onMutateSetting(
-                      'lab',
-                      ['controllerSensitivity'],
-                      Number(e.target.value),
-                      'debounce',
-                    )
+                  onChange={(val) =>
+                    props.onMutateSetting('lab', ['controllerSensitivity'], val, 'debounce')
                   }
                 />
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div className="settings-reset-wrap">
               <button
                 type="button"
-                className="secondary-pill-btn"
+                className="btn-reset-pill"
                 data-testid="reset-game-btn"
                 disabled={!gameDirty}
                 onClick={() => setResetModalScope('game')}
               >
-                {t('settings.resetDefaults')}
+                <ResetIcon size={18} />
+                <span>{t('settings.resetDefaults')}</span>
               </button>
             </div>
           </>
@@ -793,16 +797,15 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
         {/* ================= AUDIO TAB ================= */}
         {props.activeTab === 'audio' ? (
           <>
+            {/* Group 1: Aggregated Headset Microphone Card */}
             <div className="settings-group">
-              <div className="setting-row setting-row-column">
-                <div
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-                >
+              <div className="setting-aggregate">
+                <div className="setting-aggregate-row">
                   <div className="setting-info">
                     <span className="setting-label">{t('settings.micEnable')}</span>
                     <span className="setting-desc">{t('settings.micEnableDesc')}</span>
                   </div>
-                  <Switch
+                  <PicoSwitch
                     checked={settings.audio.mic}
                     aria-label={t('settings.micEnable')}
                     onChange={(checked) =>
@@ -810,55 +813,75 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                     }
                   />
                 </div>
-                <div className={!settings.audio.mic ? 'setting-row-disabled' : undefined}>
-                  <div className="setting-slider-head" style={{ marginBottom: 4 }}>
-                    <label htmlFor="audio-vol-range" className="setting-desc">
-                      {t('settings.micVolume')}
-                    </label>
-                    <span className="setting-value-pill">{settings.audio.volume}%</span>
+
+                <div className="setting-inset-divider" />
+                <div className="setting-aggregate-row">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.changeDefaultMic')}</span>
+                    <span className="setting-desc">{t('settings.changeDefaultMicDesc')}</span>
                   </div>
-                  <input
-                    id="audio-vol-range"
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    disabled={!settings.audio.mic}
-                    value={settings.audio.volume}
-                    className="native-range"
-                    onChange={(e) =>
-                      props.onMutateSetting('audio', ['volume'], Number(e.target.value), 'debounce')
+                  <PicoSwitch
+                    checked={settings.audio.changeDefaultMic}
+                    aria-label={t('settings.changeDefaultMic')}
+                    onChange={(checked) =>
+                      props.onMutateSetting('audio', ['changeDefaultMic'], checked, 'debounce')
                     }
                   />
                 </div>
-              </div>
 
-              <div className={`setting-row${!settings.audio.mic ? ' setting-row-disabled' : ''}`}>
-                <div className="setting-info">
-                  <span className="setting-label">{t('settings.micDenoise')}</span>
-                  <span className="setting-desc">{t('settings.micDenoiseDesc')}</span>
+                <div className="setting-inset-divider" />
+                <div
+                  className={`setting-aggregate-row${
+                    !settings.audio.mic ? ' setting-row-disabled' : ''
+                  }`}
+                >
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.micDenoise')}</span>
+                    <span className="setting-desc">{t('settings.micDenoiseDesc')}</span>
+                  </div>
+                  <PicoSwitch
+                    checked={settings.audio.micDenoise}
+                    disabled={!settings.audio.mic}
+                    aria-label={t('settings.micDenoise')}
+                    onChange={(checked) =>
+                      props.onMutateSetting('audio', ['micDenoise'], checked, 'debounce')
+                    }
+                  />
                 </div>
-                <Switch
-                  checked={settings.audio.micDenoise}
-                  disabled={!settings.audio.mic}
-                  aria-label={t('settings.micDenoise')}
-                  onChange={(checked) =>
-                    props.onMutateSetting('audio', ['micDenoise'], checked, 'debounce')
-                  }
-                />
-              </div>
 
+                <div className="setting-inset-divider" />
+                <div
+                  className={`setting-aggregate-row column${
+                    !settings.audio.mic ? ' setting-row-disabled' : ''
+                  }`}
+                >
+                  <span className="setting-label">{t('settings.micVolume')}</span>
+                  <PicoSlider
+                    aria-label={t('settings.micVolume')}
+                    min={0}
+                    max={100}
+                    step={1}
+                    unit="%"
+                    disabled={!settings.audio.mic}
+                    value={settings.audio.volume}
+                    onChange={(val) => props.onMutateSetting('audio', ['volume'], val, 'debounce')}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Group 2: Audio Output & Latency */}
+            <div className="settings-group">
               <div className="setting-row">
                 <div className="setting-info">
-                  <span className="setting-label">{t('settings.changeDefaultMic')}</span>
-                  <span className="setting-desc">{t('settings.changeDefaultMicDesc')}</span>
+                  <span className="setting-label">{t('settings.audioOutput')}</span>
+                  <span className="setting-desc">{t('settings.audioOutputDesc')}</span>
                 </div>
-                <Switch
-                  checked={settings.audio.changeDefaultMic}
-                  aria-label={t('settings.changeDefaultMic')}
-                  onChange={(checked) =>
-                    props.onMutateSetting('audio', ['changeDefaultMic'], checked, 'debounce')
-                  }
+                <PicoDropdown
+                  aria-label={t('settings.audioOutput')}
+                  value={settings.audio.output}
+                  options={audioOutputOptions}
+                  onChange={(mode) => props.onMutateSetting('audio', ['output'], mode, 'debounce')}
                 />
               </div>
 
@@ -867,7 +890,7 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                   <span className="setting-label">{t('settings.spatialAudio')}</span>
                   <span className="setting-desc">{t('settings.spatialAudioDesc')}</span>
                 </div>
-                <Switch
+                <PicoSwitch
                   checked={settings.audio.desktopSpatialAudioEnabled}
                   aria-label={t('settings.spatialAudio')}
                   onChange={(checked) =>
@@ -881,39 +904,33 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                 />
               </div>
 
-              <div className="setting-row">
+              <div className="setting-row setting-row-column">
                 <div className="setting-info">
-                  <label htmlFor="audio-output-select" className="setting-label">
-                    {t('settings.audioOutput')}
-                  </label>
-                  <span className="setting-desc">{t('settings.audioOutputDesc')}</span>
+                  <span className="setting-label">{t('settings.audioLatency')}</span>
+                  <span className="setting-desc">{t('settings.audioLatencyDesc')}</span>
                 </div>
-                <select
-                  id="audio-output-select"
-                  className="native-select"
-                  value={settings.audio.output}
-                  onChange={(e) =>
-                    props.onMutateSetting('audio', ['output'], e.target.value, 'debounce')
-                  }
-                >
-                  {audioOutputs.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {t(`settings.audioOutputs.${mode}`)}
-                    </option>
-                  ))}
-                </select>
+                <PicoSlider
+                  aria-label={t('settings.audioLatency')}
+                  min={10}
+                  max={100}
+                  step={5}
+                  unit="ms"
+                  value={settings.audio.latency}
+                  onChange={(val) => props.onMutateSetting('audio', ['latency'], val, 'debounce')}
+                />
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div className="settings-reset-wrap">
               <button
                 type="button"
-                className="secondary-pill-btn"
+                className="btn-reset-pill"
                 data-testid="reset-audio-btn"
                 disabled={!audioDirty}
                 onClick={() => setResetModalScope('audio')}
               >
-                {t('settings.resetDefaults')}
+                <ResetIcon size={18} />
+                <span>{t('settings.resetAudioDefaults')}</span>
               </button>
             </div>
           </>
@@ -921,488 +938,479 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
 
         {/* ================= GENERAL TAB ================= */}
         {props.activeTab === 'general' ? (
-          <div className="settings-group">
-            {/* Auto Bitrate (ABR) — rendered first in General tab per WP-9 §3.7 */}
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.autoBitrate')}</span>
-                <span className="setting-desc">{t('settings.autoBitrateDesc')}</span>
+          <>
+            {/* Group 1: Connection */}
+            <div className="settings-group">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.autoConnect')}</span>
+                  <span className="setting-desc">{t('settings.autoConnectDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.general.autoConnect}
+                  aria-label={t('settings.autoConnect')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('general', ['autoConnect'], checked, 'immediate')
+                  }
+                />
               </div>
-              <Switch
-                checked={settings.game.autoBitrate}
-                aria-label={t('settings.autoBitrate')}
-                onChange={(checked) =>
-                  props.onMutateSetting('game', ['autoBitrate'], checked, 'immediate')
-                }
-              />
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.confirmWirelessConnect')}</span>
+                  <span className="setting-desc">{t('settings.confirmWirelessConnectDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.general.confirmWirelessConnect}
+                  aria-label={t('settings.confirmWirelessConnect')}
+                  onChange={(checked) =>
+                    props.onMutateSetting(
+                      'general',
+                      ['confirmWirelessConnect'],
+                      checked,
+                      'immediate',
+                    )
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.discoveryMode')}</span>
+                  <span className="setting-desc">{t('settings.discoveryModeDesc')}</span>
+                </div>
+                <PicoDropdown
+                  aria-label={t('settings.discoveryMode')}
+                  value={props.discoveryMode}
+                  options={discoveryModeOptions}
+                  onChange={props.onDiscoveryModeChange}
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.autoKmReverseControl')}</span>
+                  <span className="setting-desc">{t('settings.autoKmReverseControlDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.general.autoKmReverseControl}
+                  aria-label={t('settings.autoKmReverseControl')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('general', ['autoKmReverseControl'], checked, 'immediate')
+                  }
+                />
+              </div>
             </div>
 
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.confirmWirelessConnect')}</span>
-                <span className="setting-desc">{t('settings.confirmWirelessConnectDesc')}</span>
+            {/* Group 2: App & System (Language & Appearance live cleanly here!) */}
+            <div className="settings-group">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.loginItem')}</span>
+                  <span className="setting-desc">{t('settings.loginItemDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.general.loginItem}
+                  aria-label={t('settings.loginItem')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('general', ['loginItem'], checked, 'immediate')
+                  }
+                />
               </div>
-              <Switch
-                checked={settings.general.confirmWirelessConnect}
-                aria-label={t('settings.confirmWirelessConnect')}
-                onChange={(checked) =>
-                  props.onMutateSetting('general', ['confirmWirelessConnect'], checked, 'immediate')
-                }
-              />
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.closeToTray')}</span>
+                  <span className="setting-desc">{t('settings.closeToTrayDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.general.closeToTray}
+                  aria-label={t('settings.closeToTray')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('general', ['closeToTray'], checked, 'immediate')
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.language')}</span>
+                  <span className="setting-desc">{t('settings.languageDesc')}</span>
+                </div>
+                <PicoDropdown
+                  aria-label={t('settings.language')}
+                  value={settings.general.language}
+                  options={localeOptions}
+                  onChange={(loc) =>
+                    props.onMutateSetting('general', ['language'], loc, 'immediate')
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.appearance')}</span>
+                  <span className="setting-desc">{t('settings.appearanceDesc')}</span>
+                </div>
+                <PicoDropdown
+                  aria-label={t('settings.appearance')}
+                  value={props.theme}
+                  options={themeOptions}
+                  onChange={props.onThemeChange}
+                />
+              </div>
             </div>
 
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.autoKmReverseControl')}</span>
-                <span className="setting-desc">{t('settings.autoKmReverseControlDesc')}</span>
-              </div>
-              <Switch
-                checked={settings.general.autoKmReverseControl}
-                aria-label={t('settings.autoKmReverseControl')}
-                onChange={(checked) =>
-                  props.onMutateSetting('general', ['autoKmReverseControl'], checked, 'immediate')
-                }
-              />
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.loginItem')}</span>
-                <span className="setting-desc">{t('settings.loginItemDesc')}</span>
-              </div>
-              <Switch
-                checked={settings.general.loginItem}
-                aria-label={t('settings.loginItem')}
-                onChange={(checked) =>
-                  props.onMutateSetting('general', ['loginItem'], checked, 'immediate')
-                }
-              />
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-info">
-                <span className="setting-label">{t('settings.closeToTray')}</span>
-                <span className="setting-desc">{t('settings.closeToTrayDesc')}</span>
-              </div>
-              <Switch
-                checked={settings.general.closeToTray}
-                aria-label={t('settings.closeToTray')}
-                onChange={(checked) =>
-                  props.onMutateSetting('general', ['closeToTray'], checked, 'immediate')
-                }
-              />
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-info">
-                <label htmlFor="general-lang-select" className="setting-label">
-                  {t('settings.language')}
-                </label>
-                <span className="setting-desc">{t('settings.languageDesc')}</span>
-              </div>
-              <select
-                id="general-lang-select"
-                className="native-select"
-                value={settings.general.language}
-                onChange={(e) =>
-                  props.onMutateSetting('general', ['language'], e.target.value, 'immediate')
-                }
-              >
-                {SUPPORTED_LOCALES.map((loc) => (
-                  <option key={loc.code} value={loc.code}>
-                    {loc.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-info">
+            {/* Group 3: Software Version Row */}
+            <div className="settings-group">
+              <button type="button" className="setting-row clickable" onClick={props.onCheckUpdate}>
                 <span className="setting-label">{t('settings.softwareVersion')}</span>
-                <span className="setting-desc">
-                  {t('brand.versionPrefix')}
-                  {props.appVersion}
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 14,
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  <span>
+                    {t('brand.versionPrefix')}
+                    {props.appVersion}
+                  </span>
+                  {props.hasUpdate ? <span className="nav-update-dot" /> : null}
+                  <ChevronRightIcon size={18} />
                 </span>
-              </div>
-              <button type="button" className="secondary-pill-btn" onClick={props.onCheckUpdate}>
-                {t('settings.checkUpdates')}
-                {props.hasUpdate ? <span className="nav-update-dot" /> : null}
               </button>
             </div>
-          </div>
+          </>
         ) : null}
 
         {/* ================= LAB TAB ================= */}
         {props.activeTab === 'lab' ? (
           <>
-            {props.dpvrVisible ? (
-              <div className={`settings-group${!props.dpvrControlsEnabled ? ' locked' : ''}`}>
-                <div className="setting-row">
+            {/* Group 1: Runtime & Experimental Transport */}
+            <div className="settings-group">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.xrRuntime')}</span>
+                  <span className="setting-desc">{t('settings.xrRuntimeDesc')}</span>
+                </div>
+                <PicoDropdown
+                  aria-label={t('settings.xrRuntime')}
+                  value={settings.lab.runtime}
+                  options={xrRuntimeOptions}
+                  onChange={(runtime) => {
+                    void handleRuntimeSelect(runtime);
+                  }}
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.quicProtocol')}</span>
+                  <span className="setting-desc">{t('settings.quicProtocolDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.lab.quic}
+                  aria-label={t('settings.quicProtocol')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('lab', ['quic'], checked, 'immediate')
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <span className="setting-label">{t('settings.bodyTracking')}</span>
+                  <span className="setting-desc">{t('settings.bodyTrackingDesc')}</span>
+                </div>
+                <PicoSwitch
+                  checked={settings.lab.bodyTracking}
+                  aria-label={t('settings.bodyTracking')}
+                  onChange={(checked) =>
+                    props.onMutateSetting('lab', ['bodyTracking'], checked, 'immediate')
+                  }
+                />
+              </div>
+            </div>
+
+            {/* Group 2: Developer Mode Aggregated Card */}
+            <div className="settings-group">
+              <div className="setting-aggregate">
+                <div className="setting-aggregate-row">
                   <div className="setting-info">
-                    <span className="setting-label">{t('settings.dpvrMode')}</span>
-                    <span className="setting-desc">{t('settings.dpvrModeDesc')}</span>
+                    <span className="setting-label">{t('settings.developerMode')}</span>
+                    <span className="setting-desc">{t('settings.developerModeDesc')}</span>
                   </div>
-                  <Switch
-                    checked={settings.lab.dpvrMode}
-                    disabled={!props.dpvrControlsEnabled}
-                    aria-label={t('settings.dpvrMode')}
-                    onChange={(checked) =>
-                      props.onMutateSetting('lab', ['dpvrMode'], checked, 'immediate')
-                    }
+                  <PicoSwitch
+                    checked={settings.lab.developerMode}
+                    aria-label={t('settings.developerMode')}
+                    onChange={handleDeveloperToggle}
                   />
                 </div>
 
-                {settings.lab.dpvrMode ? (
+                {settings.lab.developerMode ? (
                   <>
-                    <div className="setting-row">
+                    <div className="setting-inset-divider" />
+                    <div className="setting-aggregate-row">
                       <div className="setting-info">
-                        <label htmlFor="lab-dpvr-clarity" className="setting-label">
-                          {t('settings.dpvrClarity')}
-                        </label>
+                        <span className="setting-label">{t('settings.alphaChannel')}</span>
+                        <span className="setting-desc">{t('settings.alphaChannelDesc')}</span>
                       </div>
-                      <select
-                        id="lab-dpvr-clarity"
-                        className="native-select"
-                        disabled={!props.dpvrControlsEnabled}
-                        value={settings.lab.dpvrClarityMode}
-                        onChange={(e) =>
-                          props.onMutateSetting(
-                            'lab',
-                            ['dpvrClarityMode'],
-                            Number(e.target.value),
-                            'immediate',
-                          )
+                      <PicoSwitch
+                        checked={settings.lab.alpha}
+                        aria-label={t('settings.alphaChannel')}
+                        onChange={(checked) =>
+                          props.onMutateSetting('lab', ['alpha'], checked, 'immediate')
                         }
-                      >
-                        <option value={1}>{t('settings.dpvrClarity1')}</option>
-                        <option value={2}>{t('settings.dpvrClarity2')}</option>
-                        <option value={3}>{t('settings.dpvrClarity3')}</option>
-                      </select>
+                      />
                     </div>
-
-                    <div className="setting-row">
+                    <div className="setting-inset-divider" />
+                    <div className="setting-aggregate-row">
                       <div className="setting-info">
-                        <label htmlFor="lab-dpvr-color" className="setting-label">
-                          {t('settings.dpvrColorMode')}
-                        </label>
+                        <span className="setting-label">{t('settings.depthChannel')}</span>
+                        <span className="setting-desc">{t('settings.depthChannelDesc')}</span>
                       </div>
-                      <select
-                        id="lab-dpvr-color"
-                        className="native-select"
-                        disabled={!props.dpvrControlsEnabled}
-                        value={settings.lab.dpvrColorMode}
-                        onChange={(e) =>
-                          props.onMutateSetting(
-                            'lab',
-                            ['dpvrColorMode'],
-                            e.target.value,
-                            'immediate',
-                          )
-                        }
-                      >
-                        <option value="none">{t('settings.colorModes.none')}</option>
-                        <option value="default">{t('settings.colorModes.default')}</option>
-                        <option value="rec2020">{t('settings.colorModes.rec2020')}</option>
-                        <option value="hsv1_4">{t('settings.colorModes.hsv1_4')}</option>
-                      </select>
-                    </div>
-
-                    <div className="setting-row setting-row-column">
-                      <div className="setting-slider-head">
-                        <label htmlFor="lab-dpvr-gamma" className="setting-label">
-                          {t('settings.dpvrGamma')}
-                        </label>
-                        <span className="setting-value-pill">
-                          {settings.lab.dpvrGamma.toFixed(2)}
-                        </span>
-                      </div>
-                      <input
-                        id="lab-dpvr-gamma"
-                        type="range"
-                        min={0.5}
-                        max={1.5}
-                        step={0.01}
-                        disabled={!props.dpvrControlsEnabled}
-                        value={settings.lab.dpvrGamma}
-                        className="native-range"
-                        onChange={(e) =>
-                          props.onMutateSetting(
-                            'lab',
-                            ['dpvrGamma'],
-                            Number(e.target.value),
-                            'debounce',
-                          )
+                      <PicoSwitch
+                        checked={settings.lab.depth}
+                        aria-label={t('settings.depthChannel')}
+                        onChange={(checked) =>
+                          props.onMutateSetting('lab', ['depth'], checked, 'immediate')
                         }
                       />
                     </div>
                   </>
                 ) : null}
               </div>
-            ) : null}
-
-            <div className="settings-group">
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label htmlFor="lab-runtime-select" className="setting-label">
-                    {t('settings.xrRuntime')}
-                  </label>
-                  <span className="setting-desc">{t('settings.xrRuntimeDesc')}</span>
-                </div>
-                <select
-                  id="lab-runtime-select"
-                  className="native-select"
-                  value={settings.lab.runtime}
-                  onChange={(e) => {
-                    void handleRuntimeSelect(e.target.value as XrRuntimeType);
-                  }}
-                >
-                  <option value="steamxr">{t('settings.xrSteam')}</option>
-                  <option value="openxr">{t('settings.xrPico')}</option>
-                </select>
-              </div>
-
-              <div className="setting-row">
-                <div className="setting-info">
-                  <span className="setting-label">{t('settings.developerMode')}</span>
-                  <span className="setting-desc">{t('settings.developerModeDesc')}</span>
-                </div>
-                <Switch
-                  checked={settings.lab.developerMode}
-                  aria-label={t('settings.developerMode')}
-                  onChange={handleDeveloperToggle}
-                />
-              </div>
-
-              {settings.lab.developerMode ? (
-                <>
-                  <div className="setting-row">
-                    <div className="setting-info">
-                      <span className="setting-label">{t('settings.alphaChannel')}</span>
-                      <span className="setting-desc">{t('settings.alphaChannelDesc')}</span>
-                    </div>
-                    <Switch
-                      checked={settings.lab.alpha}
-                      aria-label={t('settings.alphaChannel')}
-                      onChange={(checked) =>
-                        props.onMutateSetting('lab', ['alpha'], checked, 'immediate')
-                      }
-                    />
-                  </div>
-                  <div className="setting-row">
-                    <div className="setting-info">
-                      <span className="setting-label">{t('settings.depthChannel')}</span>
-                      <span className="setting-desc">{t('settings.depthChannelDesc')}</span>
-                    </div>
-                    <Switch
-                      checked={settings.lab.depth}
-                      aria-label={t('settings.depthChannel')}
-                      onChange={(checked) =>
-                        props.onMutateSetting('lab', ['depth'], checked, 'immediate')
-                      }
-                    />
-                  </div>
-                </>
-              ) : null}
             </div>
+
+            {/* Group 3: Conditional DP-PCVR Mode */}
+            {props.dpvrVisible ? (
+              <div className={`settings-group${!props.dpvrControlsEnabled ? ' locked' : ''}`}>
+                <div className="setting-aggregate">
+                  <div className="setting-aggregate-row">
+                    <div className="setting-info">
+                      <span className="setting-label">{t('settings.dpvrMode')}</span>
+                      <span className="setting-desc">{t('settings.dpvrModeDesc')}</span>
+                    </div>
+                    <PicoSwitch
+                      checked={settings.lab.dpvrMode}
+                      disabled={!props.dpvrControlsEnabled}
+                      aria-label={t('settings.dpvrMode')}
+                      onChange={(checked) =>
+                        props.onMutateSetting('lab', ['dpvrMode'], checked, 'immediate')
+                      }
+                    />
+                  </div>
+
+                  {settings.lab.dpvrMode ? (
+                    <>
+                      <div className="setting-inset-divider" />
+                      <div className="setting-aggregate-row">
+                        <span className="setting-label">{t('settings.dpvrClarity')}</span>
+                        <PicoDropdown
+                          aria-label={t('settings.dpvrClarity')}
+                          value={settings.lab.dpvrClarityMode}
+                          options={dpvrClarityOptions}
+                          disabled={!props.dpvrControlsEnabled}
+                          onChange={(clarity) =>
+                            props.onMutateSetting('lab', ['dpvrClarityMode'], clarity, 'immediate')
+                          }
+                        />
+                      </div>
+
+                      <div className="setting-inset-divider" />
+                      <div className="setting-aggregate-row">
+                        <span className="setting-label">{t('settings.dpvrColorMode')}</span>
+                        <PicoDropdown
+                          aria-label={t('settings.dpvrColorMode')}
+                          value={settings.lab.dpvrColorMode}
+                          options={colorModeOptions}
+                          disabled={!props.dpvrControlsEnabled}
+                          onChange={(color) =>
+                            props.onMutateSetting('lab', ['dpvrColorMode'], color, 'immediate')
+                          }
+                        />
+                      </div>
+
+                      <div className="setting-inset-divider" />
+                      <div className="setting-aggregate-row column">
+                        <span className="setting-label">{t('settings.dpvrGamma')}</span>
+                        <PicoSlider
+                          aria-label={t('settings.dpvrGamma')}
+                          min={0.5}
+                          max={1.5}
+                          step={0.01}
+                          decimals={2}
+                          disabled={!props.dpvrControlsEnabled}
+                          value={settings.lab.dpvrGamma}
+                          onChange={(val) =>
+                            props.onMutateSetting('lab', ['dpvrGamma'], val, 'debounce')
+                          }
+                        />
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </>
         ) : null}
       </div>
 
-      {/* UHD / UHD+ Resolution Risk Modal */}
-      {pendingResModal !== null ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="uhd-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="uhd-modal-title" className="modal-title">
-              {t('modals.uhdRiskTitle')}
-            </h2>
-            <p className="modal-desc">
-              {pendingResModal === 'uhd' ? t('modals.uhdRiskDesc') : t('modals.uhdPlusRiskDesc')}
-            </p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={() => setPendingResModal(null)}
-              >
-                {t('modals.cancel')}
-              </button>
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => {
-                  const chosen = pendingResModal;
-                  setPendingResModal(null);
+      {/* Modals */}
+      <PicoModal
+        visible={pendingResModal !== null}
+        title={t('modals.uhdRiskTitle')}
+        titleId="uhd-modal-title"
+        onClose={() => setPendingResModal(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setPendingResModal(null)}
+            >
+              {t('modals.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                const chosen = pendingResModal;
+                setPendingResModal(null);
+                if (chosen) {
                   props.onMutateSetting('game', ['resolution'], chosen, 'immediate');
-                }}
-              >
-                {t('modals.confirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+                }
+              }}
+            >
+              {t('modals.confirm')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          {pendingResModal === 'uhd' ? t('modals.uhdRiskDesc') : t('modals.uhdPlusRiskDesc')}
+        </p>
+      </PicoModal>
 
-      {/* High Bitrate Hint Modal */}
-      {bitrateHintVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="hint-bitrate-title"
-        >
-          <div className="modal-card">
-            <h2 id="hint-bitrate-title" className="modal-title">
-              {t('modals.highBitrateHintTitle')}
-            </h2>
-            <p className="modal-desc">{t('modals.highBitrateHintDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => setBitrateHintVisible(false)}
-              >
-                {t('modals.gotIt')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <PicoModal
+        visible={bitrateHintVisible}
+        title={t('modals.highBitrateHintTitle')}
+        titleId="hint-bitrate-title"
+        onClose={() => setBitrateHintVisible(false)}
+        footer={
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => setBitrateHintVisible(false)}
+          >
+            {t('modals.gotIt')}
+          </button>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('modals.highBitrateHintDesc')}</p>
+      </PicoModal>
 
-      {/* Ultra-High Bitrate Warning (> 600 Mbps) with 3-second mandatory countdown (WP-9 §3.3) */}
-      {ultraBitrateVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="ultra-bitrate-title"
-        >
-          <div className="modal-card">
-            <h2 id="ultra-bitrate-title" className="modal-title">
-              {t('modals.ultraBitrateWarnTitle')}
-            </h2>
-            <p className="modal-desc">{t('modals.ultraBitrateWarnDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="primary-pill-btn"
-                data-testid="ultra-bitrate-confirm"
-                disabled={ultraCountdown > 0}
-                onClick={() => setUltraBitrateVisible(false)}
-              >
-                {ultraCountdown > 0
-                  ? t('modals.countdownBtn', { seconds: ultraCountdown })
-                  : t('modals.gotIt')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <PicoModal
+        visible={ultraBitrateVisible}
+        title={t('modals.ultraBitrateWarnTitle')}
+        titleId="ultra-bitrate-title"
+        footer={
+          <button
+            type="button"
+            className="btn-primary"
+            data-testid="ultra-bitrate-confirm"
+            disabled={ultraCountdown > 0}
+            onClick={() => setUltraBitrateVisible(false)}
+          >
+            {ultraCountdown > 0
+              ? t('modals.countdownBtn', { seconds: ultraCountdown })
+              : t('modals.gotIt')}
+          </button>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('modals.ultraBitrateWarnDesc')}</p>
+      </PicoModal>
 
-      {/* Reset Settings Confirm Modal */}
-      {resetModalScope !== null ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reset-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="reset-modal-title" className="modal-title">
-              {t('settings.resetConfirmTitle')}
-            </h2>
-            <p className="modal-desc">{t('settings.resetConfirmDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={() => setResetModalScope(null)}
-              >
-                {t('modals.cancel')}
-              </button>
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => {
-                  const scope = resetModalScope;
-                  setResetModalScope(null);
+      <PicoModal
+        visible={resetModalScope !== null}
+        title={t('settings.resetConfirmTitle')}
+        titleId="reset-modal-title"
+        onClose={() => setResetModalScope(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setResetModalScope(null)}
+            >
+              {t('modals.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                const scope = resetModalScope;
+                setResetModalScope(null);
+                if (scope) {
                   props.onResetScope(scope);
-                }}
-              >
-                {t('modals.confirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+                }
+              }}
+            >
+              {t('modals.confirm')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('settings.resetConfirmDesc')}</p>
+      </PicoModal>
 
-      {/* Developer Mode Confirm Modal */}
-      {devConfirmVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="dev-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="dev-modal-title" className="modal-title">
-              {t('settings.devConfirmTitle')}
-            </h2>
-            <p className="modal-desc">{t('settings.devConfirmDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={() => setDevConfirmVisible(false)}
-              >
-                {t('modals.cancel')}
-              </button>
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => {
-                  setDevConfirmVisible(false);
-                  props.onMutateSetting('lab', ['developerMode'], true, 'immediate');
-                }}
-              >
-                {t('modals.confirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <PicoModal
+        visible={devConfirmVisible}
+        title={t('settings.devConfirmTitle')}
+        titleId="dev-modal-title"
+        onClose={() => setDevConfirmVisible(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setDevConfirmVisible(false)}
+            >
+              {t('modals.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                setDevConfirmVisible(false);
+                props.onMutateSetting('lab', ['developerMode'], true, 'immediate');
+              }}
+            >
+              {t('modals.confirm')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('settings.devConfirmDesc')}</p>
+      </PicoModal>
 
-      {/* OpenXR Runtime Switch Failure Modal */}
-      {xrFailVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="xr-fail-title"
-        >
-          <div className="modal-card">
-            <h2 id="xr-fail-title" className="modal-title">
-              {t('settings.xrSwitchFailTitle')}
-            </h2>
-            <p className="modal-desc">{t('settings.xrSwitchFailDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => setXrFailVisible(false)}
-              >
-                {t('modals.gotIt')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <PicoModal
+        visible={xrFailVisible}
+        title={t('settings.xrSwitchFailTitle')}
+        titleId="xr-fail-title"
+        onClose={() => setXrFailVisible(false)}
+        footer={
+          <button type="button" className="btn-primary" onClick={() => setXrFailVisible(false)}>
+            {t('modals.gotIt')}
+          </button>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('settings.xrSwitchFailDesc')}</p>
+      </PicoModal>
 
-      {/* VST Custom Color Picker Modal */}
       <VstColorPickerModal
         visible={vstPickerOpen}
         config={settings.lab.vstChromaKey}

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { PlatformType, UpgradeInfoPayload } from '../../bridge/contract';
+import { PicoModal } from '../../components/ui';
 import { WIRELESS_CONFIRM_TIMEOUT_SECONDS } from '../../domain/settings';
 
 export type UpgradeModalPhase =
@@ -62,243 +63,182 @@ export function GlobalModals(props: GlobalModalsProps): ReactElement {
 
   return (
     <>
-      {wirelessConfirm.visible ? (
+      <PicoModal
+        visible={wirelessConfirm.visible}
+        title={t('modals.wirelessConfirmTitle')}
+        titleId="wireless-modal-title"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => onWirelessConfirmResult(false)}
+            >
+              {t('modals.reject')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => onWirelessConfirmResult(true)}
+            >
+              {t('modals.allow')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: '0 0 10px' }}>
+          {t('modals.wirelessConfirmDesc', {
+            device: wirelessConfirm.deviceName || 'PICO Space Pro',
+          })}
+        </p>
         <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="wireless-modal-title"
+          style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)' }}
+          data-testid="wireless-countdown"
         >
-          <div className="modal-card">
-            <h2 id="wireless-modal-title" className="modal-title">
-              {t('modals.wirelessConfirmTitle')}
-            </h2>
-            <p className="modal-desc">
-              {t('modals.wirelessConfirmDesc', {
-                device: wirelessConfirm.deviceName || 'PICO Space Pro',
+          {t('modals.wirelessCountdown', { seconds: wirelessSecondsLeft })}
+        </div>
+      </PicoModal>
+
+      <PicoModal
+        visible={props.closeToTrayVisible}
+        title={t('modals.closeToTrayTitle')}
+        titleId="tray-modal-title"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => props.onCloseToTrayResult(false)}
+            >
+              {t('modals.exitDirectly')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => props.onCloseToTrayResult(true)}
+            >
+              {t('modals.minimizeToTray')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('modals.closeToTrayDesc')}</p>
+      </PicoModal>
+
+      <PicoModal
+        visible={props.quitConfirmVisible}
+        title={t('modals.quitStreamingTitle')}
+        titleId="quit-modal-title"
+        footer={
+          <>
+            <button type="button" className="btn-secondary" onClick={props.onQuitConfirmCancel}>
+              {t('modals.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-danger"
+              style={{ height: 48 }}
+              onClick={props.onQuitConfirmAgree}
+            >
+              {t('modals.quit')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('modals.quitStreamingDesc')}</p>
+      </PicoModal>
+
+      <PicoModal
+        visible={props.versionMismatchVisible}
+        title={t('modals.versionMismatchTitle')}
+        titleId="mismatch-modal-title"
+        onClose={props.onVersionMismatchClose}
+        footer={
+          <>
+            <button
+              type="button"
+              className={hasUpdate ? 'btn-secondary' : 'btn-primary'}
+              onClick={props.onVersionMismatchClose}
+            >
+              {hasUpdate ? t('modals.cancel') : t('modals.gotIt')}
+            </button>
+            {hasUpdate ? (
+              <button type="button" className="btn-primary" onClick={props.onVersionMismatchUpdate}>
+                {t('modals.updateNow')}
+              </button>
+            ) : null}
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{t('modals.versionMismatchDesc')}</p>
+      </PicoModal>
+
+      <PicoModal
+        visible={props.upgradeModalVisible}
+        title={t('modals.upgradeTitle')}
+        titleId="upgrade-modal-title"
+        onClose={props.upgradePhase === 'upgrading' ? undefined : props.onUpgradeClose}
+        footer={
+          props.upgradePhase === 'no-upgrade' ? (
+            <button type="button" className="btn-primary" onClick={props.onUpgradeClose}>
+              {t('modals.gotIt')}
+            </button>
+          ) : props.upgradePhase === 'wait-upgrade' ? (
+            <>
+              <button type="button" className="btn-secondary" onClick={props.onUpgradeClose}>
+                {t('modals.later')}
+              </button>
+              <button type="button" className="btn-primary" onClick={props.onDownloadUpdate}>
+                {t('modals.updateNow')}
+              </button>
+            </>
+          ) : props.upgradePhase === 'upgrade-finished' ? (
+            <button type="button" className="btn-primary" onClick={props.onInstallUpdate}>
+              {t('modals.gotIt')}
+            </button>
+          ) : props.upgradePhase === 'upgrade-error' ? (
+            <>
+              <button type="button" className="btn-secondary" onClick={props.onUpgradeClose}>
+                {t('modals.later')}
+              </button>
+              <button type="button" className="btn-primary" onClick={props.onRedownloadUpdate}>
+                {t('modals.retry')}
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {props.upgradePhase === 'no-upgrade' ? (
+          <p style={{ margin: 0 }}>{t('modals.upgradeNoUpdate', { version: props.appVersion })}</p>
+        ) : null}
+        {props.upgradePhase === 'wait-upgrade' ? (
+          <p style={{ margin: 0 }}>{t('modals.upgradeAvailable', { version: latestVersion })}</p>
+        ) : null}
+        {props.upgradePhase === 'upgrading' ? (
+          <>
+            <p style={{ margin: 0 }}>
+              {t('modals.upgradeDownloading', {
+                mb: props.upgradeProgress.downloadedMB.toFixed(1),
+                pct: Math.round(props.upgradeProgress.percentage),
               })}
             </p>
-            <div style={{ marginBottom: 18 }}>
-              <span className="pill-badge warn" data-testid="wireless-countdown">
-                {t('modals.wirelessCountdown', { seconds: wirelessSecondsLeft })}
-              </span>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${Math.min(100, Math.max(0, props.upgradeProgress.percentage))}%`,
+                }}
+              />
             </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={() => onWirelessConfirmResult(false)}
-              >
-                {t('modals.reject')}
-              </button>
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => onWirelessConfirmResult(true)}
-              >
-                {t('modals.allow')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {props.closeToTrayVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="tray-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="tray-modal-title" className="modal-title">
-              {t('modals.closeToTrayTitle')}
-            </h2>
-            <p className="modal-desc">{t('modals.closeToTrayDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={() => props.onCloseToTrayResult(false)}
-              >
-                {t('modals.exitDirectly')}
-              </button>
-              <button
-                type="button"
-                className="primary-pill-btn"
-                onClick={() => props.onCloseToTrayResult(true)}
-              >
-                {t('modals.minimizeToTray')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {props.quitConfirmVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="quit-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="quit-modal-title" className="modal-title">
-              {t('modals.quitStreamingTitle')}
-            </h2>
-            <p className="modal-desc">{t('modals.quitStreamingDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={props.onQuitConfirmCancel}
-              >
-                {t('modals.cancel')}
-              </button>
-              <button type="button" className="danger-pill-btn" onClick={props.onQuitConfirmAgree}>
-                {t('modals.quit')}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {props.versionMismatchVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="mismatch-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="mismatch-modal-title" className="modal-title">
-              {t('modals.versionMismatchTitle')}
-            </h2>
-            <p className="modal-desc">{t('modals.versionMismatchDesc')}</p>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="secondary-pill-btn"
-                onClick={props.onVersionMismatchClose}
-              >
-                {hasUpdate ? t('modals.cancel') : t('modals.gotIt')}
-              </button>
-              {hasUpdate ? (
-                <button
-                  type="button"
-                  className="primary-pill-btn"
-                  onClick={props.onVersionMismatchUpdate}
-                >
-                  {t('modals.updateNow')}
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {props.upgradeModalVisible ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="upgrade-modal-title"
-        >
-          <div className="modal-card">
-            <h2 id="upgrade-modal-title" className="modal-title">
-              {t('modals.upgradeTitle')}
-            </h2>
-            {props.upgradePhase === 'no-upgrade' ? (
-              <>
-                <p className="modal-desc">
-                  {t('modals.upgradeNoUpdate', { version: props.appVersion })}
-                </p>
-                <div className="modal-footer">
-                  <button type="button" className="primary-pill-btn" onClick={props.onUpgradeClose}>
-                    {t('modals.gotIt')}
-                  </button>
-                </div>
-              </>
-            ) : null}
-            {props.upgradePhase === 'wait-upgrade' ? (
-              <>
-                <p className="modal-desc">
-                  {t('modals.upgradeAvailable', { version: latestVersion })}
-                </p>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="secondary-pill-btn"
-                    onClick={props.onUpgradeClose}
-                  >
-                    {t('modals.later')}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-pill-btn"
-                    onClick={props.onDownloadUpdate}
-                  >
-                    {t('modals.updateNow')}
-                  </button>
-                </div>
-              </>
-            ) : null}
-            {props.upgradePhase === 'upgrading' ? (
-              <>
-                <p className="modal-desc">
-                  {t('modals.upgradeDownloading', {
-                    mb: props.upgradeProgress.downloadedMB.toFixed(1),
-                    pct: Math.round(props.upgradeProgress.percentage),
-                  })}
-                </p>
-                <div className="progress-track">
-                  <div
-                    className="progress-fill"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, props.upgradeProgress.percentage))}%`,
-                    }}
-                  />
-                </div>
-              </>
-            ) : null}
-            {props.upgradePhase === 'upgrade-finished' ? (
-              <>
-                <p className="modal-desc">{t('modals.upgradeFinished')}</p>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="primary-pill-btn"
-                    onClick={props.onInstallUpdate}
-                  >
-                    {t('modals.gotIt')}
-                  </button>
-                </div>
-              </>
-            ) : null}
-            {props.upgradePhase === 'upgrade-error' ? (
-              <>
-                <p className="modal-desc">{t('modals.upgradeError')}</p>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="secondary-pill-btn"
-                    onClick={props.onUpgradeClose}
-                  >
-                    {t('modals.later')}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-pill-btn"
-                    onClick={props.onRedownloadUpdate}
-                  >
-                    {t('modals.retry')}
-                  </button>
-                </div>
-              </>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+          </>
+        ) : null}
+        {props.upgradePhase === 'upgrade-finished' ? (
+          <p style={{ margin: 0 }}>{t('modals.upgradeFinished')}</p>
+        ) : null}
+        {props.upgradePhase === 'upgrade-error' ? (
+          <p style={{ margin: 0 }}>{t('modals.upgradeError')}</p>
+        ) : null}
+      </PicoModal>
     </>
   );
 }

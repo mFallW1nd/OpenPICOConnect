@@ -1,30 +1,37 @@
 import { useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { DetectResultsPayload, LinuxDiagnosticsReport } from '../../bridge/contract';
+import type {
+  DetectResultsPayload,
+  LinuxDiagnosticsReport,
+  ServiceStatePayload,
+} from '../../bridge/contract';
+import { PicoModal } from '../../components/ui';
 
 interface DiagnosticsViewProps {
   detectResults: DetectResultsPayload | null;
   linuxReport: LinuxDiagnosticsReport | null;
+  serviceState: ServiceStatePayload;
   onRecheckAll: () => void;
   onSelectSteamvrPath: (currentPath: string) => void;
-  onExportLogs: () => void;
+  onRestartService: () => void;
 }
 
+/**
+ * Calm Diagnostics View (ORIGINAL_UI_DESIGN_SPEC §4.6):
+ * - Clean header with circular status indicator + quiet action pills
+ * - 622px borderless 2px-gap stacks with circular dots + human-readable status (NO rainbow badges!)
+ */
 export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
   const { t } = useTranslation();
   const [specsModalOpen, setSpecsModalOpen] = useState(false);
 
   const status = props.detectResults?.systemSpecs.detectStatus ?? 'passed';
-  const bannerClass =
-    status === 'error' || status === 'failed'
-      ? 'error'
-      : status === 'warning'
-        ? 'warning'
-        : 'passed';
-  const bannerText =
-    bannerClass === 'error'
+  const dotClass =
+    status === 'error' || status === 'failed' ? 'error' : status === 'warning' ? 'warn' : 'ok';
+  const statusText =
+    dotClass === 'error'
       ? t('diagnostics.statusError')
-      : bannerClass === 'warning'
+      : dotClass === 'warn'
         ? t('diagnostics.statusWarning')
         : t('diagnostics.statusPassed');
 
@@ -32,198 +39,190 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
     returnObjects: true,
   }) as readonly string[];
 
+  const serviceOk =
+    props.serviceState.serviceStatus === 0 && !props.serviceState.serviceUpdateRequired;
+
+  const encoderRows = props.linuxReport
+    ? [
+        { id: 'nvenc', label: 'NVENC', ok: props.linuxReport.encoders.nvenc },
+        { id: 'vaapi', label: 'VA-API', ok: props.linuxReport.encoders.vaapi },
+        { id: 'vulkan', label: 'Vulkan Video', ok: props.linuxReport.encoders.vulkanVideo },
+        { id: 'hevc10', label: 'HEVC 10-bit', ok: props.linuxReport.encoders.hevc10 },
+        { id: 'av1', label: 'AV1', ok: props.linuxReport.encoders.av1 },
+      ]
+    : [];
+
   return (
-    <div className="pane-scroll">
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          gap: 12,
-          marginBottom: 14,
-        }}
-      >
+    <div className="diag-shell">
+      <div className="diag-header">
         <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>{t('diagnostics.title')}</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
-            {t('diagnostics.subtitle')}
-          </p>
+          <h1 className="diag-title">{t('diagnostics.title')}</h1>
+          <div className="diag-status-line">
+            <span className={`status-dot ${dotClass}`} />
+            <span>
+              {statusText} · {t('diagnostics.subtitle')}
+            </span>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+        <div className="diag-header-actions">
           <button
             type="button"
-            className="secondary-pill-btn"
+            className="btn-secondary sm"
             onClick={() => setSpecsModalOpen(true)}
           >
             {t('diagnostics.recommendedSpecs')}
           </button>
-          <button type="button" className="primary-pill-btn" onClick={props.onRecheckAll}>
+          <button type="button" className="btn-primary sm" onClick={props.onRecheckAll}>
             {t('diagnostics.recheckAll')}
           </button>
         </div>
       </div>
 
-      <div className={`diag-banner ${bannerClass}`}>{bannerText}</div>
-
-      {/* Linux Hardware Encoder & Subsystem Matrix */}
-      {props.linuxReport ? (
-        <div className="surface-card" style={{ marginBottom: 14 }}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              marginBottom: 10,
-            }}
-          >
-            <strong>{t('diagnostics.linuxStackCard')}</strong>
-            <span className="pill-badge blue">
-              {props.linuxReport.sessionType.toUpperCase()} · {props.linuxReport.renderNode}
-            </span>
-          </div>
-
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-            {t('diagnostics.sessionLabel')}: {props.linuxReport.compositor} ·{' '}
-            {t('diagnostics.daemonUnitLabel')}: {props.linuxReport.daemonUnit} (
-            {props.linuxReport.pipePath})
-          </div>
-
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-            {t('diagnostics.encodersTitle')}
-          </div>
-          <div className="encoder-chip-grid" style={{ marginBottom: 12 }}>
-            <span className={`pill-badge ${props.linuxReport.encoders.nvenc ? 'success' : 'warn'}`}>
-              NVENC {props.linuxReport.encoders.nvenc ? '✓' : '—'}
-            </span>
-            <span className={`pill-badge ${props.linuxReport.encoders.vaapi ? 'success' : 'warn'}`}>
-              VA-API {props.linuxReport.encoders.vaapi ? '✓' : '—'}
-            </span>
-            <span
-              className={`pill-badge ${props.linuxReport.encoders.vulkanVideo ? 'success' : 'warn'}`}
-            >
-              Vulkan Video {props.linuxReport.encoders.vulkanVideo ? '✓' : '—'}
-            </span>
-            <span
-              className={`pill-badge ${props.linuxReport.encoders.hevc10 ? 'success' : 'warn'}`}
-            >
-              HEVC 10-bit {props.linuxReport.encoders.hevc10 ? '✓' : '—'}
-            </span>
-            <span className={`pill-badge ${props.linuxReport.encoders.av1 ? 'success' : 'warn'}`}>
-              AV1 {props.linuxReport.encoders.av1 ? '✓' : '—'}
-            </span>
-          </div>
-
-          {props.linuxReport.capabilities.map((cap) => (
-            <div key={cap.id} className="diag-item-row">
-              <div>
-                <div style={{ fontWeight: 600 }}>{cap.label}</div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{cap.detail}</div>
-              </div>
-              <span
-                className={`pill-badge ${
-                  cap.status === 'ok' ? 'success' : cap.status === 'warn' ? 'warn' : 'danger'
-                }`}
-              >
-                {cap.status.toUpperCase()}
-              </span>
+      <div className="diag-scroll-body thin-scroll">
+        {/* Encoders & Graphics Stack */}
+        {props.linuxReport ? (
+          <div>
+            <div className="diag-section-heading">{t('diagnostics.encodersSection')}</div>
+            <div className="diag-encoder-strip">
+              {encoderRows.map((enc) => (
+                <div key={enc.id} className="diag-encoder-cell">
+                  <span className="diag-encoder-name">{enc.label}</span>
+                  <span className="diag-status-cell" style={{ fontSize: 12 }}>
+                    <span className={`status-dot ${enc.ok ? 'ok' : 'warn'}`} />
+                    <span>
+                      {enc.ok ? t('diagnostics.available') : t('diagnostics.unavailable')}
+                    </span>
+                  </span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      ) : null}
+            <div className="settings-group">
+              {props.linuxReport.capabilities.map((cap) => (
+                <div key={cap.id} className="diag-row">
+                  <div className="setting-info">
+                    <span className="setting-label" style={{ fontSize: 15 }}>
+                      {cap.label}
+                    </span>
+                    <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                      {cap.detail}
+                    </span>
+                  </div>
+                  <span className="diag-status-cell">
+                    <span className={`status-dot ${cap.status}`} />
+                    <span>
+                      {cap.status === 'ok'
+                        ? t('diagnostics.ready')
+                        : cap.status === 'warn'
+                          ? t('diagnostics.warning')
+                          : t('diagnostics.failed')}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
-      {/* Hardware Spec Items */}
-      {props.detectResults ? (
-        <div className="surface-card" style={{ marginBottom: 14 }}>
-          <strong style={{ display: 'block', marginBottom: 8 }}>
-            {t('diagnostics.hardwareCard')}
-          </strong>
-          {props.detectResults.systemSpecs.detectItems.map((item) => (
-            <div key={item.key} className="diag-item-row">
-              <div>
-                <div style={{ fontWeight: 600 }}>{item.id.toUpperCase()}</div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{item.desc}</div>
-              </div>
-              <span
-                className={`pill-badge ${
+        {/* Hardware Specifications */}
+        {props.detectResults ? (
+          <div>
+            <div className="diag-section-heading">{t('diagnostics.hardwareSection')}</div>
+            <div className="settings-group">
+              {props.detectResults.systemSpecs.detectItems.map((item) => {
+                const itemDot =
                   item.result === 'unqualified'
-                    ? 'danger'
+                    ? 'error'
                     : item.result === 'unknown'
                       ? 'warn'
-                      : 'success'
-                }`}
-              >
-                {item.result}
-              </span>
+                      : 'ok';
+                const itemLabel =
+                  itemDot === 'error'
+                    ? t('diagnostics.failed')
+                    : itemDot === 'warn'
+                      ? t('diagnostics.warning')
+                      : t('diagnostics.ready');
+                return (
+                  <div key={item.key} className="diag-row">
+                    <div className="setting-info">
+                      <span className="setting-label" style={{ fontSize: 15 }}>
+                        {item.id.toUpperCase()}
+                      </span>
+                      <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                        {item.desc}
+                      </span>
+                    </div>
+                    <span className="diag-status-cell">
+                      <span className={`status-dot ${itemDot}`} />
+                      <span>{itemLabel}</span>
+                    </span>
+                  </div>
+                );
+              })}
             </div>
-          ))}
-        </div>
-      ) : null}
-
-      {/* SteamVR Environment Card */}
-      <div
-        className="surface-card"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
-      >
-        <div>
-          <strong style={{ display: 'block', marginBottom: 4 }}>
-            {t('diagnostics.steamvrCard')}
-          </strong>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            {props.detectResults?.steamvrInfo.installed
-              ? `${t('diagnostics.steamvrInstalled')}: ${props.detectResults.steamvrInfo.path}`
-              : t('diagnostics.steamvrMissing')}
           </div>
-        </div>
-        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="secondary-pill-btn"
-            onClick={() => props.onSelectSteamvrPath(props.detectResults?.steamvrInfo.path ?? '')}
-          >
-            {t('diagnostics.selectPath')}
-          </button>
-          <button type="button" className="secondary-pill-btn" onClick={props.onExportLogs}>
-            {t('diagnostics.exportLogs')}
-          </button>
-        </div>
-      </div>
+        ) : null}
 
-      {specsModalOpen ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rec-specs-title"
-        >
-          <div className="modal-card">
-            <h2 id="rec-specs-title" className="modal-title">
-              {t('diagnostics.recommendedTitle')}
-            </h2>
-            <ul
-              style={{
-                margin: '0 0 18px',
-                paddingLeft: 18,
-                fontSize: 13,
-                lineHeight: 1.7,
-                color: 'var(--text-secondary)',
-              }}
-            >
-              {recommendedItems.map((line) => (
-                <li key={line}>{line}</li>
-              ))}
-            </ul>
-            <div className="modal-footer">
+        {/* SteamVR & Background Service */}
+        <div>
+          <div className="diag-section-heading">{t('diagnostics.runtimeSection')}</div>
+          <div className="settings-group">
+            <div className="diag-row">
+              <div className="setting-info">
+                <span className="setting-label" style={{ fontSize: 15 }}>
+                  {t('diagnostics.steamvrLabel')}
+                </span>
+                <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                  {props.detectResults?.steamvrInfo.installed
+                    ? props.detectResults.steamvrInfo.path
+                    : t('diagnostics.steamvrMissing')}
+                </span>
+              </div>
               <button
                 type="button"
-                className="primary-pill-btn"
-                onClick={() => setSpecsModalOpen(false)}
+                className="btn-secondary sm"
+                onClick={() =>
+                  props.onSelectSteamvrPath(props.detectResults?.steamvrInfo.path ?? '')
+                }
               >
-                {t('modals.gotIt')}
+                {t('diagnostics.selectPath')}
+              </button>
+            </div>
+
+            <div className="diag-row">
+              <div className="setting-info">
+                <span className="setting-label" style={{ fontSize: 15 }}>
+                  {t('diagnostics.serviceLabel')}
+                </span>
+                <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                  {serviceOk ? t('diagnostics.serviceHealthy') : t('service.notRunning')}
+                </span>
+              </div>
+              <button type="button" className="btn-secondary sm" onClick={props.onRestartService}>
+                {t('diagnostics.restartService')}
               </button>
             </div>
           </div>
         </div>
-      ) : null}
+      </div>
+
+      <PicoModal
+        visible={specsModalOpen}
+        align="left"
+        title={t('diagnostics.recommendedTitle')}
+        titleId="rec-specs-title"
+        onClose={() => setSpecsModalOpen(false)}
+        footer={
+          <button type="button" className="btn-primary" onClick={() => setSpecsModalOpen(false)}>
+            {t('modals.gotIt')}
+          </button>
+        }
+      >
+        <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
+          {recommendedItems.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      </PicoModal>
     </div>
   );
 }

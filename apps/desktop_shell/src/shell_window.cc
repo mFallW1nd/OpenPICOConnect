@@ -220,20 +220,33 @@ void ShellWindow::OnActivate(GtkApplication* app) {
       std::make_unique<SettingsStore>(cfg_dir), std::make_unique<RealConnectCoreAdapter>(),
       std::move(supervisor), this, orch_cfg);
 
+  GdkScreen* screen = gdk_screen_get_default();
+  const bool screen_composited =
+      (screen != nullptr) && (gdk_screen_is_composited(screen) != FALSE);
+  const bool use_custom_titlebar =
+      ShouldUseCustomTitlebar(screen_composited, std::getenv("OPENPICO_NATIVE_DECORATIONS"));
+
   WebKitBridgeConfig bridge_cfg{};
+  bridge_cfg.preload.has_custom_titlebar = use_custom_titlebar;
   bridge_cfg.enable_devtools =
       options_.enable_devtools || (std::getenv("OPENPICO_DEVTOOLS") != nullptr);
+  bridge_cfg.dark_background = options_.offscreen;
+  bridge_cfg.on_start_window_drag = [this]() { StartWindowDrag(); };
   webkit_bridge_ =
       std::make_unique<WebKitBridge>(std::move(resolver), orchestrator_.get(), this, bridge_cfg);
 
   window_ = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window_),
                        options_.offscreen ? "OpenPICOConnect Overlay" : "OpenPICOConnect");
+  gtk_window_set_decorated(GTK_WINDOW(window_), use_custom_titlebar ? FALSE : TRUE);
   const int width = options_.offscreen ? kOffscreenWindowWidth : kMainWindowWidth;
   const int height = options_.offscreen ? kOffscreenWindowHeight : kMainWindowHeight;
+  gtk_widget_set_size_request(window_, width, height);
   gtk_window_set_default_size(GTK_WINDOW(window_), width, height);
   gtk_window_set_resizable(GTK_WINDOW(window_), FALSE);
   gtk_window_set_position(GTK_WINDOW(window_), GTK_WIN_POS_CENTER);
+  spdlog::info("ShellWindow: initialized {}x{} (custom_titlebar={}, composited={})", width, height,
+               use_custom_titlebar, screen_composited);
 
   GtkWidget* web_widget = webkit_bridge_->CreateWidget();
   gtk_container_add(GTK_CONTAINER(window_), web_widget);
@@ -317,6 +330,33 @@ void ShellWindow::ToggleWindowVisibility() {
   }
 }
 
+void ShellWindow::StartWindowDrag() {
+  if (window_ == nullptr || !GTK_IS_WINDOW(window_)) {
+    return;
+  }
+  GdkWindow* gdk_win = gtk_widget_get_window(window_);
+  if (gdk_win == nullptr) {
+    return;
+  }
+  GdkDisplay* display = gdk_window_get_display(gdk_win);
+  if (display == nullptr) {
+    return;
+  }
+  GdkSeat* seat = gdk_display_get_default_seat(display);
+  if (seat == nullptr) {
+    return;
+  }
+  GdkDevice* pointer = gdk_seat_get_pointer(seat);
+  if (pointer == nullptr) {
+    return;
+  }
+  gint root_x = 0;
+  gint root_y = 0;
+  gdk_device_get_position(pointer, nullptr, &root_x, &root_y);
+  const guint32 event_time = gtk_get_current_event_time();
+  gtk_window_begin_move_drag(GTK_WINDOW(window_), GDK_BUTTON_PRIMARY, root_x, root_y, event_time);
+}
+
 void ShellWindow::ExecuteWindowCommandOnMainThread(ShellWindowCommand command) {
   switch (command) {
     case ShellWindowCommand::kMinimize:
@@ -339,6 +379,9 @@ void ShellWindow::ExecuteWindowCommandOnMainThread(ShellWindowCommand command) {
       if (app_ != nullptr) {
         g_application_quit(G_APPLICATION(app_));
       }
+      break;
+    case ShellWindowCommand::kStartWindowDrag:
+      StartWindowDrag();
       break;
   }
 }

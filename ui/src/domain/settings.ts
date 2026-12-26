@@ -635,6 +635,8 @@ export function applySettingsMutation(
       next.audio.micDenoise = value;
     } else if (key === 'desktopSpatialAudioEnabled' && typeof value === 'boolean') {
       next.audio.desktopSpatialAudioEnabled = value;
+    } else if (key === 'latency' && typeof value === 'number') {
+      next.audio.latency = Math.min(100, Math.max(10, Math.round(value)));
     }
     return next;
   }
@@ -671,6 +673,10 @@ export function applySettingsMutation(
   const key = keyPath[0];
   if (key === 'controllerSensitivity' && typeof value === 'number') {
     next.lab.controllerSensitivity = Math.min(100, Math.max(0, Math.round(value)));
+  } else if (key === 'quic' && typeof value === 'boolean') {
+    next.lab.quic = value;
+  } else if (key === 'bodyTracking' && typeof value === 'boolean') {
+    next.lab.bodyTracking = value;
   } else if (key === 'runtime' && typeof value === 'string') {
     next.lab.runtime = value as 'steamxr' | 'openxr';
   } else if (key === 'developerMode' && typeof value === 'boolean') {

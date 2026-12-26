@@ -115,6 +115,12 @@ GtkWidget* WebKitBridge::CreateWidget() {
   g_object_unref(settings);
 
   WebKitWebView* view = WEBKIT_WEB_VIEW(widget);
+  // Set initial neutral pearl #eceef1 (or dark #101319 for offscreen) background before
+  // first paint to prevent a harsh white flash during WebKitGTK startup.
+  const GdkRGBA bg = config_.dark_background
+                         ? GdkRGBA{16.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0, 1.0}
+                         : GdkRGBA{236.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0, 1.0};
+  webkit_web_view_set_background_color(view, &bg);
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->web_view = view;
@@ -244,6 +250,10 @@ void WebKitBridge::HandleScriptMessage(WebKitJavascriptResult* js_result) {
   }
 
   if (kind == "send") {
+    if (channel == "window-start-drag" && config_.on_start_window_drag) {
+      config_.on_start_window_drag();
+      return;
+    }
     orchestrator_->HandleSend(channel, args);
   }
 }

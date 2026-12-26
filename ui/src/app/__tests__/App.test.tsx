@@ -7,26 +7,55 @@ import { createMockBridge, type MockBridgeController } from '../../bridge/mockAp
 import { applyAppLanguage } from '../../i18n';
 import { App } from '../App';
 
+function selectPicoDropdownOption(comboboxLabel: string, optionName: string | RegExp): void {
+  const trigger = screen.getByRole('combobox', { name: comboboxLabel });
+  fireEvent.click(trigger);
+  const option = screen.getByRole('option', { name: optionName });
+  fireEvent.click(option);
+}
+
 describe('OpenPICOConnect Main Desktop App', () => {
   let bridge: MockBridgeController;
 
   beforeEach(async () => {
+    delete window.__OPENPICO_LINUX__;
     await applyAppLanguage('en-US');
     bridge = createMockBridge({ platform: 'linux', locale: 'en-US', enableStatsTicker: false });
     installCustomMockBridge(bridge);
   });
 
   afterEach(() => {
+    delete window.__OPENPICO_LINUX__;
     vi.useRealTimers();
     resetBridgeForTests();
   });
 
-  it('renders Linux offline-first home view, confirms wireless pairing with 30s countdown, and displays connected perf panel + virtual displays', async () => {
+  it('enforces double-titlebar immunity and wires window-start-drag only when hasCustomTitlebar is true', async () => {
+    const { unmount } = render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-wifi')).toBeInTheDocument();
+    // Default (no native frameless chrome) -> ZERO duplicate window buttons
+    expect(screen.queryByRole('button', { name: 'Minimize' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument();
+    // Healthy daemon -> ZERO noisy green service banner on ConnectView
+    expect(screen.queryByTestId('service-error-banner')).not.toBeInTheDocument();
+    unmount();
+
+    const startDrag = vi.fn();
+    window.__OPENPICO_LINUX__ = { hasCustomTitlebar: true, startWindowDrag: startDrag };
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Minimize' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    const topbar = document.querySelector('.app-topbar');
+    expect(topbar).not.toBeNull();
+    if (topbar) {
+      fireEvent.pointerDown(topbar, { button: 0 });
+    }
+    expect(startDrag).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders serene home view, confirms wireless pairing with 30s countdown, and displays connected perf panel + virtual displays', async () => {
     render(<App />);
 
-    expect(await screen.findByTestId('service-banner')).toHaveTextContent(
-      'openpico-server daemon running',
-    );
     expect(await screen.findByTestId('device-card-pico-4-ultra-wifi')).toBeInTheDocument();
 
     // Connect wireless device -> triggers 30s wireless confirm modal
@@ -55,7 +84,7 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(screen.getByTestId('display-slot-0')).toHaveTextContent('2560 × 1440');
 
     // Add a virtual display -> slot 1 renders Virtual Display 1
-    fireEvent.click(screen.getByRole('button', { name: 'Add Virtual Display (2560×1440)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Display' }));
     await waitFor(() => {
       expect(screen.getByTestId('display-slot-1')).toHaveTextContent('Virtual Display 1');
     });
@@ -93,39 +122,46 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(confirmResults[0]?.args).toEqual([false]);
   });
 
-  it('shows all 5 Linux settings tabs, fixes reset dirty-check, gates UHD+ modal, and enforces 3-second countdown for >600 Mbps AVC bitrate', async () => {
+  it('uses zero raw selects/ranges, shows all 5 Linux settings tabs, fixes reset dirty-check, gates UHD+ modal, and enforces 3s countdown for >600 Mbps AVC bitrate', async () => {
     render(<App />);
     expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
 
     // Open Settings tab
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
 
-    // Verify all 5 tabs present on Linux
+    // Verify all 5 tabs present on Linux and ZERO raw browser <select> / <input type="range">
     expect(await screen.findByRole('tab', { name: 'Desktop' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Game' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Audio' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'General' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Lab' })).toBeInTheDocument();
+    expect(document.querySelectorAll('select')).toHaveLength(0);
+    expect(document.querySelectorAll('input[type="range"]')).toHaveLength(0);
 
     // Bug #1 fix: Reset button must be disabled on fresh defaults
     expect(screen.getByTestId('reset-game-btn')).toBeDisabled();
 
     // Selecting UHD triggers confirmation risk modal before updating resolution
-    fireEvent.change(screen.getByLabelText('Video Resolution'), { target: { value: 'uhd' } });
-    expect(screen.getByText('High Resolution Warning')).toBeInTheDocument();
+    selectPicoDropdownOption('Resolution', /Ultra HD(?!\+)/);
+    expect(screen.getByText('High Resolution Notice')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.getByLabelText('Video Resolution')).toHaveValue('sd');
+    expect(screen.getByRole('combobox', { name: 'Resolution' })).toHaveAttribute(
+      'data-value',
+      'sd',
+    );
 
     // Switch resolution to HD (enables AVC 20-1000 Mbps extended range) and flush SteamVR probe
+    fireEvent.click(screen.getByRole('combobox', { name: 'Resolution' }));
+    const hdOption = screen.getByRole('option', { name: /High Definition/ });
     await act(async () => {
-      fireEvent.change(screen.getByLabelText('Video Resolution'), { target: { value: 'hd' } });
+      fireEvent.click(hdOption);
       await Promise.resolve();
     });
     expect(screen.getByTestId('reset-game-btn')).not.toBeDisabled();
 
-    // Slide bitrate above 600 Mbps -> opens Ultra-High Bitrate Warning with 3s mandatory countdown
+    // Set bitrate above 600 Mbps via inline numeric input -> opens Ultra-High Bitrate Warning with 3s countdown
     vi.useFakeTimers();
-    fireEvent.change(screen.getByLabelText('Bitrate Cap'), { target: { value: '750' } });
+    fireEvent.change(screen.getByLabelText('Bitrate value'), { target: { value: '750' } });
 
     const confirmBtn = screen.getByTestId('ultra-bitrate-confirm');
     expect(confirmBtn).toBeDisabled();
@@ -139,9 +175,9 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(confirmBtn).toHaveTextContent('Got It');
     fireEvent.click(confirmBtn);
 
-    // Selecting Color Mode = "none" also sets Gamma = 1.11 (WP-9 §3.4)
-    fireEvent.change(screen.getByLabelText('Color Enhancement'), { target: { value: 'none' } });
-    expect(screen.getByLabelText('Gamma')).toHaveValue('1.11');
+    // Selecting Color Enhancement = "Off" ("none") also sets Gamma = 1.11 (WP-9 §3.4)
+    selectPicoDropdownOption('Color Enhancement', 'Off');
+    expect(screen.getByLabelText('Gamma value')).toHaveValue('1.11');
   });
 
   it('preserves independent debounced setting mutations without clobbering and syncs VstColorPickerModal on re-open', async () => {
@@ -149,13 +185,13 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    expect(await screen.findByLabelText('Image Sharpening')).toBeInTheDocument();
+    expect(await screen.findByLabelText('Image Sharpening value')).toBeInTheDocument();
 
     vi.useFakeTimers();
 
     // Edit TWO different debounced settings within the same tick -> neither should clobber the other
-    fireEvent.change(screen.getByLabelText('Image Sharpening'), { target: { value: '88' } });
-    fireEvent.change(screen.getByLabelText('Gamma'), { target: { value: '1.25' } });
+    fireEvent.change(screen.getByLabelText('Image Sharpening value'), { target: { value: '88' } });
+    fireEvent.change(screen.getByLabelText('Gamma value'), { target: { value: '1.25' } });
 
     act(() => {
       vi.advanceTimersByTime(500);
@@ -168,18 +204,16 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(bridge.getSettings().game.sharpenRate).toBe(88);
     expect(bridge.getSettings().game.gamma).toBe(1.25);
 
-    // Enable VST Chroma Key, open picker (sees default #FF595E), close, select #29C770 green swatch, re-open picker -> synced!
-    fireEvent.click(
-      screen.getByRole('switch', { name: 'VST Environment Passthrough (Chroma Key)' }),
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Custom Picker' }));
-    expect(screen.getByText('#FF595E')).toBeInTheDocument();
+    // Enable VST Passthrough, open picker (sees #FF595E), close, select #29C770, re-open -> synced!
+    fireEvent.click(screen.getByRole('switch', { name: 'VST Passthrough' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
+    expect(screen.getByTestId('vst-picker-hex')).toHaveTextContent('#FF595E');
+    expect(document.querySelectorAll('input[type="range"]')).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
-    // Pick green preset swatch (#29C770) externally and re-open picker
     fireEvent.click(screen.getByRole('button', { name: '#29C770' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Custom Picker' }));
-    expect(screen.getByText('#29C770')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
+    expect(screen.getByTestId('vst-picker-hex')).toHaveTextContent('#29C770');
   });
 
   it('handles Lab OpenXR runtime rollback failure modal and Developer Mode confirmation', async () => {
@@ -191,20 +225,29 @@ describe('OpenPICOConnect Main Desktop App', () => {
     fireEvent.click(await screen.findByRole('tab', { name: 'Lab' }));
 
     // Switching OpenXR runtime when host returns false shows failure modal and keeps steamxr
-    fireEvent.change(screen.getByLabelText('OpenXR Runtime'), { target: { value: 'openxr' } });
-    expect(await screen.findByText('Failed to Switch Runtime')).toBeInTheDocument();
+    selectPicoDropdownOption('OpenXR Runtime', 'PICO XR');
+    expect(await screen.findByText('Runtime Switch Failed')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Got It' }));
-    expect(screen.getByLabelText('OpenXR Runtime')).toHaveValue('steamxr');
+    expect(screen.getByRole('combobox', { name: 'OpenXR Runtime' })).toHaveAttribute(
+      'data-value',
+      'steamxr',
+    );
 
     // Turning on Developer Mode opens confirmation modal -> exposes Alpha & Depth switches
-    fireEvent.click(screen.getByRole('switch', { name: 'PICOXR Developer Mode' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Developer Mode' }));
     expect(screen.getByText('Enable Developer Mode')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
-    expect(screen.getByRole('switch', { name: 'Alpha Channel Extension' })).toBeChecked();
-    expect(screen.getByRole('switch', { name: 'Depth Channel Extension' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Alpha Channel' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByRole('switch', { name: 'Depth Channel' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
   });
 
-  it('handles both frequency and upstream typo freqency feedback events, live CN/EN toggle, Linux Diagnostics, and Export Logs', async () => {
+  it('handles both frequency and upstream typo freqency feedback events, live CN/EN switch via General, Diagnostics, and Export Logs', async () => {
     render(<App />);
     expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
 
@@ -222,22 +265,23 @@ describe('OpenPICOConnect Main Desktop App', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }));
     expect(await screen.findByText('NVENC Hardware Encoder')).toBeInTheDocument();
 
-    // Open Support tab and export logs
+    // Open Support tab (zero header) and export logs
     fireEvent.click(screen.getByRole('button', { name: 'Support' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Export Logs' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
     await waitFor(() => {
-      expect(screen.getByTestId('app-toast')).toHaveTextContent('Diagnostic logs exported locally');
+      expect(screen.getByTestId('app-toast')).toHaveTextContent('Logs saved locally');
     });
 
-    // Quick CN/EN toggle switches live UI text to Simplified Chinese
-    fireEvent.click(screen.getByRole('button', { name: 'Switch Language' }));
+    // Switch Language & Appearance cleanly inside Settings -> General
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'General' }));
+    selectPicoDropdownOption('Language', '简体中文');
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '设置' })).toBeInTheDocument();
     });
   });
 
   it('renders real proto3 MessageToJsonString stats, avoids fake initial battery, resets state on disconnect, and caps only virtual displays at 3', async () => {
-    // Provide 3 physical displays initially so P1-6 canAddVirtual must STILL allow 3 virtual displays
     const threePhysical = [
       {
         displayId: '1001',
@@ -301,9 +345,9 @@ describe('OpenPICOConnect Main Desktop App', () => {
       });
 
     render(<App />);
-    expect(await screen.findByTestId('service-banner')).toBeInTheDocument();
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
 
-    // Direct hmd-connect with NO battery events yet -> MUST show unknown '—' (never fake 75%/25%)
+    // Direct hmd-connect with NO battery events yet -> MUST show unknown '—'
     act(() => {
       bridge.emit('hmd-connect', 1, 'SPARROW');
     });
@@ -360,16 +404,16 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(screen.getByTestId('perf-current-bitrate')).toHaveTextContent('60 Mbps');
     expect(screen.getByTestId('perf-bitrate-limit')).toHaveTextContent('100 Mbps');
     expect(screen.getByTestId('perf-fps')).toHaveTextContent('90 fps');
-    expect(screen.getByTestId('perf-latency-breakdown')).toHaveTextContent('4 / 6 / 5 ms');
+    expect(screen.getByTestId('perf-latency-breakdown')).toHaveTextContent('4/6/5 ms');
     expect(screen.getByTestId('perf-total-latency')).toHaveTextContent('15 ms');
     expect(screen.getByTestId('display-slot-0')).toHaveTextContent('3840 × 2160');
     expect(screen.getByTestId('display-slot-1')).toHaveTextContent('2560 × 1440');
 
-    // Even with 3 physical displays, Add Virtual Display MUST stay enabled!
-    const addBtn = screen.getByRole('button', { name: 'Add Virtual Display (2560×1440)' });
+    // Even with 3 physical displays, Add Display MUST stay enabled
+    const addBtn = screen.getByRole('button', { name: 'Add Display' });
     expect(addBtn).not.toBeDisabled();
 
-    // Disconnect clears battery, stats, hmdEvent, and wirelessConfirm cleanly; reconnect starts fresh!
+    // Disconnect clears battery, stats, hmdEvent, and wirelessConfirm cleanly
     act(() => {
       bridge.emit('wireless-connect-confirm', true, 'Stale HMD');
       bridge.emit('hmd-disconnect');

@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ControllerPose } from '../bridge/contract';
+import { PicoSlider } from '../components/ui';
 import {
   CONTROLLER_POSE_PRESETS,
   isControllerPoseZero,
@@ -80,9 +81,7 @@ export function ControllerPoseView({
     const value = pose[axis.key];
     return (
       <div key={axis.key} className="pose-axis-row">
-        <label htmlFor={`pose-${axis.key}`} className="pose-axis-label">
-          {t(axis.i18nKey)}
-        </label>
+        <span className="pose-axis-label">{t(axis.i18nKey)}</span>
         <button
           type="button"
           className="pose-step-btn"
@@ -97,17 +96,18 @@ export function ControllerPoseView({
         >
           −
         </button>
-        <input
-          id={`pose-${axis.key}`}
-          type="range"
+        <PicoSlider
+          variant="overlay"
+          showInlineInput={false}
+          aria-label={t(axis.i18nKey)}
           min={axis.min}
           max={axis.max}
           step={axis.step}
+          decimals={axis.decimals}
           value={value}
-          className="pose-range"
-          onChange={(e) =>
+          onChange={(nextVal) =>
             onChangePose(
-              { ...pose, [axis.key]: clampAxis(axis, Number(e.target.value)) },
+              { ...pose, [axis.key]: clampAxis(axis, nextVal) },
               axis.key,
               'position_bar',
             )

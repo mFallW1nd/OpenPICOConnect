@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -24,6 +25,8 @@ namespace openpico::shell {
 struct WebKitBridgeConfig {
   PreloadConfig preload;
   bool enable_devtools = false;
+  bool dark_background = false;
+  std::function<void()> on_start_window_drag;
 };
 
 // Manages the WebKitGTK-4.1 WebView, custom `openpico://` URI scheme handler,

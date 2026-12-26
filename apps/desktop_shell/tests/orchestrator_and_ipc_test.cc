@@ -575,6 +575,9 @@ TEST_F(OrchestratorTest, All47FunctionalAnd38TelemetrySendChannelsAndDisplayFlow
   orch_->HandleSend("app-minimize", json::array());
   EXPECT_EQ(sink_.window_commands_.back(), ShellWindowCommand::kMinimize);
 
+  orch_->HandleSend("window-start-drag", json::array());
+  EXPECT_EQ(sink_.window_commands_.back(), ShellWindowCommand::kStartWindowDrag);
+
   // Settings & bones & pose.
   orch_->HandleSend("update-perf-panel-state", json::array({true}));
   EXPECT_EQ(orch_->HandleInvoke("get-perf-panel-state", json::array()).value, true);

@@ -25,6 +25,7 @@ enum class ShellWindowCommand {
   kHideToTray,
   kShowAndFocus,
   kRequestQuit,
+  kStartWindowDrag,
 };
 
 // Host UI sink implemented by WebKitBridge/ShellWindow in production and by mocks in tests.

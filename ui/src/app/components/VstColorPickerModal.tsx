@@ -1,6 +1,13 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import type { RgbNormalized, VstChromaKeyConfig } from '../../bridge/contract';
+import { PicoModal } from '../../components/ui';
 import {
   bytesToNormalizedRgb,
   colorsClose,
@@ -19,6 +26,11 @@ interface VstColorPickerModalProps {
   onConfirm: (nextConfig: VstChromaKeyConfig) => void;
 }
 
+/**
+ * Clean-room 360px VST Chroma Key color picker (ORIGINAL_UI_DESIGN_SPEC §4.7):
+ * Interactive 2D SV gradient canvas + rainbow Hue strip + checkerboard Transparency strip
+ * + borderless R/G/B/T% pill inputs + 24px circular swatches. ZERO raw `<input type="range">`.
+ */
 export function VstColorPickerModal({
   visible,
   config,
@@ -28,6 +40,10 @@ export function VstColorPickerModal({
   const { t } = useTranslation();
   const [currentRgb, setCurrentRgb] = useState<RgbNormalized>(config.keyColor);
   const [transparencyPct, setTransparencyPct] = useState(Math.round(config.transparency * 100));
+  const [dragTarget, setDragTarget] = useState<'sv' | 'hue' | 'alpha' | null>(null);
+  const svRef = useRef<HTMLDivElement | null>(null);
+  const hueRef = useRef<HTMLDivElement | null>(null);
+  const alphaRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!visible) {
@@ -42,10 +58,76 @@ export function VstColorPickerModal({
   }
 
   const hsv = rgbNormalizedToHsv(currentRgb);
-  const satPct = Math.round(hsv.s * 100);
-  const valPct = Math.round(hsv.v * 100);
   const [rByte, gByte, bByte] = normalizedRgbToBytes(currentRgb);
   const currentHex = normalizedRgbToHex(currentRgb);
+  const pureHueHex = normalizedRgbToHex(hsvToRgbNormalized(hsv.h, 1, 1));
+
+  const updateSv = (clientX: number, clientY: number): void => {
+    const el = svRef.current;
+    if (!el) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
+    const s = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const v = Math.min(1, Math.max(0, 1 - (clientY - rect.top) / rect.height));
+    setCurrentRgb(hsvToRgbNormalized(hsv.h, s, v));
+  };
+
+  const updateHue = (clientX: number): void => {
+    const el = hueRef.current;
+    if (!el) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) {
+      return;
+    }
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    setCurrentRgb(hsvToRgbNormalized(Math.round(ratio * 359), hsv.s, hsv.v));
+  };
+
+  const updateAlpha = (clientX: number): void => {
+    const el = alphaRef.current;
+    if (!el) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) {
+      return;
+    }
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    setTransparencyPct(Math.round(ratio * 100));
+  };
+
+  const handleSvPointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    setDragTarget('sv');
+    if (typeof e.currentTarget.setPointerCapture === 'function') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    updateSv(e.clientX, e.clientY);
+  };
+
+  const handleHuePointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    setDragTarget('hue');
+    if (typeof e.currentTarget.setPointerCapture === 'function') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    updateHue(e.clientX);
+  };
+
+  const handleAlphaPointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    setDragTarget('alpha');
+    if (typeof e.currentTarget.setPointerCapture === 'function') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    updateAlpha(e.clientX);
+  };
 
   const handleByteInput = (channel: 0 | 1 | 2, raw: string): void => {
     const parsed = Number.parseInt(raw, 10);
@@ -66,205 +148,238 @@ export function VstColorPickerModal({
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="vst-picker-title"
-    >
-      <div className="modal-card compact">
-        <h2 id="vst-picker-title" className="modal-title">
-          {t('modals.vstPickerTitle')}
-        </h2>
-
-        <div
-          style={{
-            height: 68,
-            borderRadius: 10,
-            marginBottom: 14,
-            border: '1px solid var(--border-subtle)',
-            background: currentHex,
-            opacity: Math.max(0.15, transparencyPct / 100),
-            display: 'flex',
-            alignItems: 'flex-end',
-            justifyContent: 'space-between',
-            padding: '8px 12px',
-            color: '#ffffff',
-            textShadow: '0 1px 3px rgba(0,0,0,0.6)',
-            fontFamily: 'var(--font-mono)',
-            fontSize: 12,
-            fontWeight: 700,
-          }}
-        >
-          <span data-testid="vst-picker-hex">{currentHex}</span>
-          <span>T {transparencyPct}%</span>
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
-          <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>Hue ({hsv.h}°)</span>
-            <input
-              type="range"
-              min={0}
-              max={359}
-              value={hsv.h}
-              className="native-range"
-              onChange={(e) =>
-                setCurrentRgb(hsvToRgbNormalized(Number(e.target.value), hsv.s, hsv.v))
-              }
-            />
-          </label>
-          <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>Saturation ({satPct}%)</span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={satPct}
-              className="native-range"
-              onChange={(e) =>
-                setCurrentRgb(hsvToRgbNormalized(hsv.h, Number(e.target.value) / 100, hsv.v))
-              }
-            />
-          </label>
-          <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>Brightness ({valPct}%)</span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={valPct}
-              className="native-range"
-              onChange={(e) =>
-                setCurrentRgb(hsvToRgbNormalized(hsv.h, hsv.s, Number(e.target.value) / 100))
-              }
-            />
-          </label>
-          <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>
-              {t('settings.vstTransparency')} ({transparencyPct}%)
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={transparencyPct}
-              className="native-range"
-              onChange={(e) => setTransparencyPct(Number(e.target.value))}
-            />
-          </label>
-        </div>
-
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(4, 1fr)',
-            gap: 6,
-            marginBottom: 14,
-          }}
-        >
-          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            R
-            <input
-              type="number"
-              min={0}
-              max={255}
-              value={rByte}
-              className="text-input"
-              style={{ width: '100%', marginTop: 2 }}
-              onChange={(e) => handleByteInput(0, e.target.value)}
-            />
-          </label>
-          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            G
-            <input
-              type="number"
-              min={0}
-              max={255}
-              value={gByte}
-              className="text-input"
-              style={{ width: '100%', marginTop: 2 }}
-              onChange={(e) => handleByteInput(1, e.target.value)}
-            />
-          </label>
-          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            B
-            <input
-              type="number"
-              min={0}
-              max={255}
-              value={bByte}
-              className="text-input"
-              style={{ width: '100%', marginTop: 2 }}
-              onChange={(e) => handleByteInput(2, e.target.value)}
-            />
-          </label>
-          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            T%
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={transparencyPct}
-              className="text-input"
-              style={{ width: '100%', marginTop: 2 }}
-              onChange={(e) =>
-                setTransparencyPct(Math.min(100, Math.max(0, Number(e.target.value) || 0)))
-              }
-            />
-          </label>
-        </div>
-
-        <div style={{ marginBottom: 12 }}>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
-            {t('modals.vstPresetsLabel')}
-          </div>
-          <div className="vst-swatch-row">
-            {VST_COLOR_PRESETS.map((preset) => (
-              <button
-                key={preset.hex}
-                type="button"
-                aria-label={preset.hex}
-                className={`vst-swatch-btn${colorsClose(currentRgb, preset.rgb) ? ' selected' : ''}`}
-                style={{ backgroundColor: preset.hex }}
-                onClick={() => setCurrentRgb(preset.rgb)}
-              />
-            ))}
-          </div>
-        </div>
-
-        {config.historyColors.length > 0 ? (
-          <div style={{ marginBottom: 14 }}>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
-              {t('modals.vstHistoryLabel')}
-            </div>
-            <div className="vst-swatch-row">
-              {config.historyColors.map((histColor, idx) => {
-                const hex = normalizedRgbToHex(histColor);
-                return (
-                  <button
-                    key={`${hex}-${idx}`}
-                    type="button"
-                    aria-label={hex}
-                    className={`vst-swatch-btn${colorsClose(currentRgb, histColor) ? ' selected' : ''}`}
-                    style={{ backgroundColor: hex }}
-                    onClick={() => setCurrentRgb(histColor)}
-                  />
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="modal-footer">
-          <button type="button" className="secondary-pill-btn" onClick={onCancel}>
+    <PicoModal
+      visible={visible}
+      compact
+      align="left"
+      title={t('modals.vstPickerTitle')}
+      titleId="vst-picker-title"
+      onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn-secondary" onClick={onCancel}>
             {t('modals.cancel')}
           </button>
-          <button type="button" className="primary-pill-btn" onClick={handleConfirm}>
+          <button type="button" className="btn-primary" onClick={handleConfirm}>
             {t('modals.confirm')}
           </button>
+        </>
+      }
+    >
+      {/* 2D Saturation / Value Gradient Canvas */}
+      <div
+        ref={svRef}
+        className="vst-sv-canvas"
+        onPointerDown={handleSvPointerDown}
+        onPointerMove={(e) => {
+          if (dragTarget === 'sv') {
+            updateSv(e.clientX, e.clientY);
+          }
+        }}
+        onPointerUp={() => setDragTarget(null)}
+        onPointerCancel={() => setDragTarget(null)}
+      >
+        <div className="vst-sv-clip" style={{ backgroundColor: pureHueHex }}>
+          <div className="vst-sv-white" />
+          <div className="vst-sv-black" />
+        </div>
+        <div
+          className="vst-sv-cursor"
+          style={{
+            left: `${Math.round(hsv.s * 100)}%`,
+            top: `${Math.round((1 - hsv.v) * 100)}%`,
+            backgroundColor: currentHex,
+          }}
+        />
+      </div>
+
+      {/* Rainbow Hue Strip */}
+      <div
+        ref={hueRef}
+        role="slider"
+        tabIndex={0}
+        aria-label="Hue"
+        aria-valuemin={0}
+        aria-valuemax={359}
+        aria-valuenow={hsv.h}
+        className="vst-strip-hit"
+        onPointerDown={handleHuePointerDown}
+        onPointerMove={(e) => {
+          if (dragTarget === 'hue') {
+            updateHue(e.clientX);
+          }
+        }}
+        onPointerUp={() => setDragTarget(null)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight') {
+            setCurrentRgb(hsvToRgbNormalized((hsv.h + 5) % 360, hsv.s, hsv.v));
+          } else if (e.key === 'ArrowLeft') {
+            setCurrentRgb(hsvToRgbNormalized((hsv.h + 355) % 360, hsv.s, hsv.v));
+          }
+        }}
+      >
+        <div className="vst-hue-track" />
+        <div className="vst-strip-thumb" style={{ left: `${(hsv.h / 359) * 100}%` }} />
+      </div>
+
+      {/* Transparency Checkerboard Strip */}
+      <div
+        ref={alphaRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={t('settings.vstTransparency')}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={transparencyPct}
+        className="vst-strip-hit"
+        style={{ marginBottom: 10 }}
+        onPointerDown={handleAlphaPointerDown}
+        onPointerMove={(e) => {
+          if (dragTarget === 'alpha') {
+            updateAlpha(e.clientX);
+          }
+        }}
+        onPointerUp={() => setDragTarget(null)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight') {
+            setTransparencyPct((p) => Math.min(100, p + 5));
+          } else if (e.key === 'ArrowLeft') {
+            setTransparencyPct((p) => Math.max(0, p - 5));
+          }
+        }}
+      >
+        <div className="vst-alpha-track">
+          <div
+            className="vst-alpha-fill"
+            style={{ background: `linear-gradient(90deg, transparent, ${currentHex})` }}
+          />
+        </div>
+        <div className="vst-strip-thumb" style={{ left: `${transparencyPct}%` }} />
+      </div>
+
+      {/* Color Hex readout + 4-column Borderless R/G/B/T% Pill Inputs */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          marginBottom: 10,
+          fontSize: 12,
+          color: 'var(--ink-secondary)',
+        }}
+      >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <span
+            style={{
+              width: 16,
+              height: 16,
+              borderRadius: '50%',
+              background: currentHex,
+              opacity: Math.max(0.15, transparencyPct / 100),
+            }}
+          />
+          <strong
+            style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-primary)' }}
+            data-testid="vst-picker-hex"
+          >
+            {currentHex}
+          </strong>
+        </span>
+        <span>{transparencyPct}%</span>
+      </div>
+
+      <div className="vst-rgba-grid">
+        <label className="vst-rgba-cell">
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="R"
+            value={rByte}
+            className="vst-rgba-input"
+            onChange={(e) => handleByteInput(0, e.target.value)}
+          />
+          <span>R</span>
+        </label>
+        <label className="vst-rgba-cell">
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="G"
+            value={gByte}
+            className="vst-rgba-input"
+            onChange={(e) => handleByteInput(1, e.target.value)}
+          />
+          <span>G</span>
+        </label>
+        <label className="vst-rgba-cell">
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="B"
+            value={bByte}
+            className="vst-rgba-input"
+            onChange={(e) => handleByteInput(2, e.target.value)}
+          />
+          <span>B</span>
+        </label>
+        <label className="vst-rgba-cell">
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="T%"
+            value={transparencyPct}
+            className="vst-rgba-input"
+            onChange={(e) =>
+              setTransparencyPct(
+                Math.min(100, Math.max(0, Number.parseInt(e.target.value, 10) || 0)),
+              )
+            }
+          />
+          <span>T%</span>
+        </label>
+      </div>
+
+      {/* 7 Default Preset Swatches */}
+      <div style={{ marginBottom: config.historyColors.length > 0 ? 12 : 0 }}>
+        <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginBottom: 8 }}>
+          {t('modals.vstPresetsLabel')}
+        </div>
+        <div className="vst-swatch-row">
+          {VST_COLOR_PRESETS.map((preset) => (
+            <button
+              key={preset.hex}
+              type="button"
+              aria-label={preset.hex}
+              className={`vst-swatch-btn${colorsClose(currentRgb, preset.rgb) ? ' selected' : ''}`}
+              style={{ backgroundColor: preset.hex }}
+              onClick={() => setCurrentRgb(preset.rgb)}
+            />
+          ))}
         </div>
       </div>
-    </div>
+
+      {config.historyColors.length > 0 ? (
+        <div>
+          <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginBottom: 8 }}>
+            {t('modals.vstHistoryLabel')}
+          </div>
+          <div className="vst-swatch-row">
+            {config.historyColors.map((histColor, idx) => {
+              const hex = normalizedRgbToHex(histColor);
+              return (
+                <button
+                  key={`${hex}-${idx}`}
+                  type="button"
+                  aria-label={hex}
+                  className={`vst-swatch-btn${colorsClose(currentRgb, histColor) ? ' selected' : ''}`}
+                  style={{ backgroundColor: hex }}
+                  onClick={() => setCurrentRgb(histColor)}
+                />
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </PicoModal>
   );
 }

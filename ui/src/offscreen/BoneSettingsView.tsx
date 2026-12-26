@@ -1,8 +1,8 @@
-import { Switch } from '@douyinfe/semi-ui';
 import { useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { BoneKey, BoneSettingsState } from '../bridge/contract';
 import { BodySilhouetteSvg } from '../components/Icons';
+import { PicoSwitch } from '../components/ui';
 import { BONE_TOGGLE_DEFS, isUltraSilhouetteDevice } from '../domain/settings';
 
 interface BoneSettingsViewProps {
@@ -47,7 +47,7 @@ export function BoneSettingsView({
               <span className="bone-toggle-title">{t(def.i18nKey)}</span>
               <div className="bone-toggle-footer">
                 <span className={`bone-status-dot${checked ? ' active' : ''}`} />
-                <Switch
+                <PicoSwitch
                   size="small"
                   checked={checked}
                   aria-label={t(def.i18nKey)}

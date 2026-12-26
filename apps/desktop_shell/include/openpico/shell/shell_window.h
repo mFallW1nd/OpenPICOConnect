@@ -50,6 +50,7 @@ class ShellWindow final : public IUiEventSink {
   void OnActivate(GtkApplication* app);
   void OnShutdown();
   void ToggleWindowVisibility();
+  void StartWindowDrag();
   void ExecuteWindowCommandOnMainThread(ShellWindowCommand command);
   static int64_t MonotonicNowMs();
 

@@ -7,6 +7,18 @@
 
 namespace openpico::shell {
 
+bool ShouldUseCustomTitlebar(bool screen_composited,
+                             const char* native_decorations_env) noexcept {
+  if (!screen_composited) {
+    return false;
+  }
+  if (native_decorations_env != nullptr &&
+      std::string_view(native_decorations_env) == "1") {
+    return false;
+  }
+  return true;
+}
+
 std::string BuildPreloadScript(const PreloadConfig& config) {
   std::ostringstream js;
   js << "(() => {\n"
@@ -15,6 +27,8 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
      << "  const REGION = " << nlohmann::json(config.region).dump() << ";\n"
      << "  const BUILD_FLAVOR = " << nlohmann::json(config.build_flavor).dump() << ";\n"
      << "  const PLATFORM = " << nlohmann::json(config.platform).dump() << ";\n"
+     << "  const HAS_CUSTOM_TITLEBAR = " << (config.has_custom_titlebar ? "true" : "false")
+     << ";\n"
      << "  const HANDLER_NAME = " << nlohmann::json(kScriptMessageHandlerName).dump() << ";\n"
      << "  const pending = new Map();\n"
      << "  const listeners = new Map();\n"
@@ -105,7 +119,8 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
      << "      let set = listeners.get(channel);\n"
      << "      if (!set) { set = new Set(); listeners.set(channel, set); }\n"
      << "      set.add(cb);\n"
-     << "    },\n";
+     << "    },\n"
+     << "    ipcRendererSend: (channel, ...args) => { sendNative(channel, args); },\n";
 
   // 20 invoke RPCs.
   for (const auto& entry : kInvokeChannels) {
@@ -135,8 +150,14 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
     js << "    " << entry.js_method << ": (...args) => invokeNative('linuxInvoke', "
        << nlohmann::json(entry.ipc_channel).dump() << ", args),\n";
   }
-  js << "    onDevicesUpdated: (cb) => subscribeLinux('devices-updated', cb),\n"
+  js << "    hasCustomTitlebar: HAS_CUSTOM_TITLEBAR,\n"
+     << "    startWindowDrag: () => { sendNative('window-start-drag', []); },\n"
+     << "    onDevicesUpdated: (cb) => subscribeLinux('devices-updated', cb),\n"
      << "    onDisplaysUpdated: (cb) => subscribeLinux('displays-updated', cb),\n"
+     << "  };\n\n"
+     << "  const linuxWindowBridge = {\n"
+     << "    hasCustomTitlebar: HAS_CUSTOM_TITLEBAR,\n"
+     << "    startWindowDrag: () => { sendNative('window-start-drag', []); },\n"
      << "  };\n\n"
      << "  Object.defineProperty(window, 'apis', {\n"
      << "    value: Object.freeze(apis),\n"
@@ -145,6 +166,11 @@ std::string BuildPreloadScript(const PreloadConfig& config) {
      << "  });\n"
      << "  Object.defineProperty(window, 'openpicoLinux', {\n"
      << "    value: Object.freeze(openpicoLinux),\n"
+     << "    writable: false,\n"
+     << "    configurable: false,\n"
+     << "  });\n"
+     << "  Object.defineProperty(window, '__OPENPICO_LINUX__', {\n"
+     << "    value: Object.freeze(linuxWindowBridge),\n"
      << "    writable: false,\n"
      << "    configurable: false,\n"
      << "  });\n"

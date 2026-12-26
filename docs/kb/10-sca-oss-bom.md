@@ -11,7 +11,7 @@
 1. **Ultra-Lean Core Streaming Stack (Only 5 Runtime C++ OSS Libraries):** Across all 12 core binaries (`ps_server`, `libps_base`, `libps_common`, `libps_pico_connect_external_sdk`, `libpico_connect_core`, `PicoVirtual{Speaker,Microphone}`, `ps_service_launcher`, `permcli`), PICO Connect uses **only 5 runtime third-party C/C++ OSS libraries**: `Boost 1.81.0`, `Google Protobuf 3.21.12` (pre-Abseil), `nlohmann/json 3.11.3`, `spdlog 1.11.x` + `fmt 9.x`, and dynamically linked `libusb 1.0.26.11742`.
 2. **Confirmed Absences Dramatically Simplify Linux Porting:** Verified **zero** hits across all 12 core binaries for OpenSSL/TLS/BoringSSL, FFmpeg, Opus (wire audio is raw 48 kHz/2ch/S16LE PCM), WebRTC/SRTP/SCTP, Abseil, gRPC, libcurl, zlib/zstd, libyuv, x264/x265, and **zero** third-party OSS inside `PicoVirtual{Speaker,Microphone}`.
 3. **>525 MB Electron & ByteDance Wrapper Baggage (`OMIT_PROPRIETARY`):** Custom Electron `36.4.0` (`368 MB`) plus closed-source ByteDance frameworks (`lynx 62.6 MB`, `RenderkitMacOS 33.0 MB`, `libsscronet 16.6 MB`, `Parfait 9.6 MB`, `libMetaSecML 9.6 MB`, `libcapture_service_client 6.6 MB`), unused `libffmpeg` (`7.2 MB`), `40` ByteDance internal npm packages, and `~69 MB` of dev bloat accidentally shipped in production `dependencies` (`typescript@4.9.5` = `63.46 MB` alone) have **zero** role in the PICO wire protocol.
-4. **Clean Permissive License Verdict (`MIT` / `Apache-2.0`):** Zero GPL/AGPL anywhere (and **0 GPL/AGPL/LGPL** across all 740 top-level npm packages!). ByteDance's **`@douyinfe/semi-ui@2.73.0`** (+ 8 companion packages) is publicly open-sourced under **`MIT`** (`DouyinFE/semi-design`), allowing exact visual parity on Linux with zero proprietary dependencies.
+4. **Clean Permissive License Verdict (`MIT` / `Apache-2.0`):** Zero GPL/AGPL anywhere (and **0 GPL/AGPL/LGPL** across all 740 upstream npm packages). While upstream uses MIT `@douyinfe/semi-ui@2.73.0`, OpenPICOConnect Linux replaced it completely during the UI visual overhaul (`#283`) with pure React 18 + 4 zero-dependency clean-room primitives (`-153` packages, CSS `602 KiB → 34.86 KiB`, `7.31 KiB` gzipped, `-94%`).
 
 ---
 
@@ -40,10 +40,11 @@ None of the following participate in the PICO streaming protocol (combined `>525
 ## 4. Frontend & Node.js SCA (`740` Top-Level Packages, `283.93 MB`, `VERIFIED_JS`)
 
 - **License Distribution:** **`0` GPL / `0` AGPL / `0` LGPL** (`542 MIT`, `115 Apache-2.0`, `46 ISC`, `21 BSD`, `10` other permissive, `6 UNSPECIFIED` [5 ByteDance internal + 1 MIT on GitHub]).
-- **Direct Visual-Parity Reuse (`REUSE_DIRECT`, `MIT`):**
-  - **`@douyinfe/semi-ui@2.73.0`** (+ 8 companion `@douyinfe/semi-*` packages, public GitHub `DouyinFE/semi-design`), **`react@18.3.1`**, **`react-dom@18.3.1`**, **`lottie-web@5.13.0`**, `classnames`, `lodash` (`lodash-es`), `dayjs`/`date-fns`.
+- **OpenPICOConnect Linux Frontend BOM Verdict (`REPLACE_CLEAN_ROOM`, `#283`):**
+  - **Adopted (`MIT`):** `react@18.3.1`, `react-dom@18.3.1`, `react-i18next` + local CN/EN dictionaries (`0` GPL/AGPL/LGPL packages).
+  - **Removed (`-153` packages, `-94%` CSS):** `@douyinfe/semi-ui` and `@douyinfe/semi-icons` (originally MIT upstream, `~602 KiB` bundled CSS) were **completely removed** in favor of **4 zero-dependency accessible clean-room primitives** (`PicoSwitch`, `PicoDropdown`, `PicoSlider`, `PicoModal`), slashing production CSS to **`34.86 KiB`** (`31.45 kB` main + `4.25 kB` offscreen; **`7.31 KiB` gzipped**) with zero raw `<select>`/`<input type="range">` controls.
 - **40 ByteDance Internal/Cloud Packages (`OMIT_PROPRIETARY` / `REPLACE_LINUX_NATIVE`):**
-  - `@okee-uikit/*` (7) -> replace with public MIT `@douyinfe/semi-ui`.
+  - `@okee-uikit/*` (7) -> replaced by clean-room primitives (`PicoSwitch`/`Dropdown`/`Slider`/`Modal`).
   - `@ies/starling_*` (6) -> replace with `react-i18next` (`MIT`) + local CN/EN JSON dicts.
   - `@dp/tea-sdk-*`, `@slardar/*`, `@logsdk/*` (7), `@byted-service/tos` + `@volcengine/tos-sdk` (3), `@byted-sdk/account-api`, `@byted-overpass/ngcc_im_session_rpc`, `@ies/tron-client`, `@byted/sec_sdk_build` (4), and 13 internal microservice transitives -> **omit completely**.
 - **Native npm `.node` Addons Replaced:** `node-unix-socket@0.2.7` (use native sockets), `images@3.2.4` (use native web/canvas/image libs), `@byted-service/fnv` (omit).

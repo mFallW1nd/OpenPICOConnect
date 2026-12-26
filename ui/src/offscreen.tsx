@@ -1,5 +1,5 @@
-import '@douyinfe/semi-ui/dist/css/semi.min.css';
 import './styles/tokens.css';
+import './styles/app.css';
 import './styles/offscreen.css';
 import './i18n';
 
