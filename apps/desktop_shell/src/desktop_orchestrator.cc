@@ -13,8 +13,12 @@
 #include <utility>
 
 #include "openpico/common/desktop_stream_params.h"
+#include "openpico/media/video/encoder_probe.h"
 #include "openpico/shell/ipc_channels.h"
 #include "openpico/shell/webkit_ipc_codec.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/steamvr_manager.h"
+#include "openpico/vr/vrcft_osc_server.h"
 
 namespace openpico::shell {
 
@@ -393,6 +397,56 @@ bool ContainsDpDisplay(const std::vector<CaptureObject>& displays) {
     const std::string name = BoundedCString(obj.name, sizeof(obj.name));
     if (capture::IsPicoPhysicalDisplayName(name)) {
       return true;
+    }
+  }
+  return false;
+}
+
+std::string FindDpDisplayName(const std::vector<CaptureObject>& displays) {
+  for (const auto& obj : displays) {
+    if (obj.dead) {
+      continue;
+    }
+    const std::string name = BoundedCString(obj.name, sizeof(obj.name));
+    if (obj.type == static_cast<int32_t>(capture::DisplayType::kPicoPhysical) ||
+        capture::IsPicoPhysicalDisplayName(name)) {
+      return name.empty() ? std::string("PICO DP-VR") : name;
+    }
+  }
+  return {};
+}
+
+std::string SteamVrInstallKindToString(vr::SteamVrInstallKind kind) {
+  switch (kind) {
+    case vr::SteamVrInstallKind::kCustom:
+      return "custom";
+    case vr::SteamVrInstallKind::kNativeSteam:
+      return "native";
+    case vr::SteamVrInstallKind::kFlatpakSteam:
+      return "flatpak";
+    case vr::SteamVrInstallKind::kNone:
+    default:
+      return "none";
+  }
+}
+
+bool HasOpenPicoDriverInList(const std::vector<std::string>& drivers,
+                             const std::filesystem::path& install_dir) {
+  std::error_code ec;
+  const std::filesystem::path norm_install =
+      install_dir.empty() ? std::filesystem::path{}
+                          : std::filesystem::weakly_canonical(install_dir, ec);
+  for (const auto& entry : drivers) {
+    const std::filesystem::path p(entry);
+    const std::string fname = p.filename().string();
+    if (fname == "driver_openpico_linux" || fname == "openpico") {
+      return true;
+    }
+    if (!norm_install.empty()) {
+      const std::filesystem::path norm_entry = std::filesystem::weakly_canonical(p, ec);
+      if (!ec && norm_entry == norm_install) {
+        return true;
+      }
     }
   }
   return false;
@@ -924,6 +978,7 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
             ""};
   }
   if (channel == "apply-dpvr-cloud-setting") {
+    (void)ProbeDpVrDisplayState(/*emit_events=*/true, /*force_emit_dp_state=*/true);
     return {true, true, ""};
   }
   if (channel == "export-pc-logs") {
@@ -1041,11 +1096,37 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
       game_wire = SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_);
     }
     PushChangeConfig({{"game", game_wire}});
+    if (runtime == "steamxr") {
+      const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+      const json res = {
+          {"installed", svr.installed},
+          {"path", svr.path},
+          {"driverRegistered", svr.driver_registered},
+          {"installKind", svr.install_kind},
+      };
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!detect_results_.is_object()) {
+          detect_results_ = json::object();
+        }
+        detect_results_["steamvrInfo"] = res;
+      }
+      if (ui_sink_) {
+        ui_sink_->EmitIpcEvent("steamvr-detect-finished", json::array({res}));
+      }
+    }
     return {true, true, ""};
   }
   if (channel == "check-ft-status") {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return {true, ComputeFaceTrackingEnabledLocked(), ""};
+    bool enabled = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      enabled = ComputeFaceTrackingEnabledLocked();
+    }
+    if (ui_sink_) {
+      ui_sink_->EmitIpcEvent("enable-ft-settings", json::array({enabled}));
+    }
+    return {true, enabled, ""};
   }
   if (channel == "check-streaming-status") {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1053,12 +1134,19 @@ InvokeResult DesktopOrchestrator::HandleInvoke(std::string_view channel,
   }
   if (channel == "detect-steamvr-process") {
     const bool running = service_supervisor_ ? service_supervisor_->CheckSteamVrRunning() : false;
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
     json snap;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       snap = SyncSteamVrSnapshotLocked(running);
     }
-    return {true, {{"processExists", running}, {"defaultStreamingConfig", snap}}, ""};
+    return {true,
+            {{"processExists", running},
+             {"defaultStreamingConfig", snap},
+             {"installed", svr.installed},
+             {"driverRegistered", svr.driver_registered},
+             {"path", svr.path}},
+            ""};
   }
   if (channel == "desktop-artifact-update-check") {
     if (ui_sink_) {
@@ -1365,12 +1453,20 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
       std::string gpu_model;
       bool av1 = false;
       bool hevc10 = false;
+      bool has_sys_enc = false;
+      bool sys_nvenc = false;
+      bool sys_vaapi = false;
+      bool sys_vulkan = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         report = cached_codec_report_;
         gpu_model = cached_gpu_model_;
         av1 = cached_av1_supported_;
         hevc10 = cached_hevc10_supported_;
+        has_sys_enc = has_system_encoder_probe_;
+        sys_nvenc = cached_nvenc_supported_;
+        sys_vaapi = cached_vaapi_supported_;
+        sys_vulkan = cached_vulkan_video_supported_;
       }
       const auto flags = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
           report, gpu_model, render_node_exists);
@@ -1380,11 +1476,17 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
       diag["encoders"]["software"] = true;
       diag["encoders"]["av1"] = av1;
       diag["encoders"]["hevc10"] = hevc10;
-      if (report.summary.find("nvenc=") != std::string::npos) {
-        diag["encoders"]["nvenc"] = flags.nvenc;
-      }
-      if (report.summary.find("vaapi=") != std::string::npos) {
-        diag["encoders"]["vaapi"] = flags.vaapi;
+      if (has_sys_enc) {
+        diag["encoders"]["nvenc"] = sys_nvenc;
+        diag["encoders"]["vaapi"] = sys_vaapi;
+        diag["encoders"]["vulkanVideo"] = sys_vulkan;
+      } else {
+        if (report.summary.find("nvenc=") != std::string::npos) {
+          diag["encoders"]["nvenc"] = flags.nvenc;
+        }
+        if (report.summary.find("vaapi=") != std::string::npos) {
+          diag["encoders"]["vaapi"] = flags.vaapi;
+        }
       }
     }
     return {true, diag, ""};
@@ -1469,6 +1571,157 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
              {"changedCount", changed_count},
              {"recommendation", std::move(after_json)}},
             ""};
+  }
+
+  if (channel == "linux:get-capabilities") {
+    RefreshCachedCodecSupport(/*force_refresh=*/false);
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+    const DpVrProbeSnapshot dp = ProbeDpVrDisplayState(/*emit_events=*/false);
+    const bool wayland_vd =
+        service_supervisor_ ? service_supervisor_->ProbeWaylandVirtualDisplaySupported() : false;
+    const bool wayland_pch =
+        service_supervisor_ ? service_supervisor_->ProbeWaylandPchSupported() : false;
+
+    bool vrcft_enabled = false;
+    int32_t vrcft_port = 9000;
+    bool hdr10_supported = false;
+    bool av1_supported = false;
+    std::string pch_edge = "disabled";
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const json& lx = settings_.contains("linux") && settings_["linux"].is_object()
+                           ? settings_["linux"]
+                           : json::object();
+      vrcft_enabled = JsonBoolField(lx, "vrcftOscEnabled", false);
+      vrcft_port = JsonIntField(lx, "vrcftOscPort", 9000);
+      pch_edge = JsonStringField(lx, "pchEdge", "disabled");
+      hdr10_supported = cached_hevc10_supported_;
+      av1_supported = cached_av1_supported_;
+    }
+    return {true,
+            {{"steamvrInstalled", svr.installed},
+             {"steamvrDriverRegistered", svr.driver_registered},
+             {"steamvrPath", svr.path},
+             {"vrcftOscEnabled", vrcft_enabled},
+             {"vrcftOscPort", vrcft_port},
+             {"dpvrDetected", dp.detected},
+             {"dpvrDisplayName", dp.display_name},
+             {"hdr10Supported", hdr10_supported},
+             {"av1Supported", av1_supported},
+             {"waylandVirtualDisplaySupported", wayland_vd},
+             {"waylandPchSupported", wayland_pch},
+             {"pchEdge", pch_edge}},
+            ""};
+  }
+
+  if (channel == "linux:install-steamvr-driver") {
+    vr::SteamVrDiscoveryOptions opts{};
+    std::filesystem::path install_dir;
+    std::filesystem::path source_dir;
+    bool explicit_source = false;
+    bool explicit_install = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      opts = BuildSteamVrDiscoveryOptionsLocked();
+      install_dir = ResolveSteamVrDriverInstallDirLocked(opts);
+      source_dir = FindSteamVrDriverSourceDirLocked();
+      explicit_source = !config_.steamvr_driver_source_dir.empty();
+      explicit_install = !config_.steamvr_driver_install_dir.empty();
+    }
+
+    bool ok = false;
+    std::string message;
+    std::error_code ec;
+    if (!source_dir.empty() && std::filesystem::is_directory(source_dir, ec)) {
+      const auto res = vr::SteamVrManager::InstallOrRefreshDriver(
+          source_dir, install_dir, kProjectVersion, opts);
+      if (res.has_value()) {
+        ok = true;
+        message = "Registered SteamVR driver at " + res->installed_driver_dir.string();
+      } else {
+        const std::string_view desc = res.error().description();
+        message = desc.empty() ? "Failed to install SteamVR driver" : std::string(desc);
+      }
+    } else if (explicit_source) {
+      message = "Source SteamVR driver directory does not exist";
+    } else if (explicit_install ||
+               std::filesystem::exists(install_dir / "driver.vrdrivermanifest", ec)) {
+      const auto res = vr::SteamVrManager::RegisterDriver(install_dir, kProjectVersion, opts);
+      if (res.ok()) {
+        ok = true;
+        message = "Registered SteamVR driver at " + install_dir.string();
+      } else {
+        const std::string_view desc = res.description();
+        message = desc.empty() ? "Failed to register SteamVR driver" : std::string(desc);
+      }
+    } else {
+      message = "OpenPICO SteamVR driver bundle not found on this system";
+    }
+
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+    const json detect_payload = {
+        {"installed", svr.installed},
+        {"path", svr.path},
+        {"driverRegistered", svr.driver_registered},
+        {"installKind", svr.install_kind},
+    };
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!detect_results_.is_object()) {
+        detect_results_ = json::object();
+      }
+      detect_results_["steamvrInfo"] = detect_payload;
+      (void)settings_store_->SaveDetectResults(detect_results_);
+    }
+    if (ui_sink_) {
+      ui_sink_->EmitIpcEvent("steamvr-detect-finished", json::array({detect_payload}));
+    }
+    return {true,
+            {{"ok", ok}, {"message", message}, {"registered", svr.driver_registered}},
+            ""};
+  }
+
+  if (channel == "linux:uninstall-steamvr-driver") {
+    vr::SteamVrDiscoveryOptions opts{};
+    std::filesystem::path install_dir;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      opts = BuildSteamVrDiscoveryOptionsLocked();
+      install_dir = ResolveSteamVrDriverInstallDirLocked(opts);
+    }
+    const auto res = vr::SteamVrManager::UnregisterDriver(install_dir, opts);
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+    const json detect_payload = {
+        {"installed", svr.installed},
+        {"path", svr.path},
+        {"driverRegistered", svr.driver_registered},
+        {"installKind", svr.install_kind},
+    };
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!detect_results_.is_object()) {
+        detect_results_ = json::object();
+      }
+      detect_results_["steamvrInfo"] = detect_payload;
+      (void)settings_store_->SaveDetectResults(detect_results_);
+    }
+    if (ui_sink_) {
+      ui_sink_->EmitIpcEvent("steamvr-detect-finished", json::array({detect_payload}));
+    }
+    const bool ok = res.ok();
+    const std::string_view desc = res.description();
+    const std::string message =
+        ok ? "Unregistered SteamVR driver"
+           : (desc.empty() ? "Failed to unregister SteamVR driver" : std::string(desc));
+    return {true,
+            {{"ok", ok}, {"message", message}, {"registered", svr.driver_registered}},
+            ""};
+  }
+
+  if (channel == "linux:probe-dpvr") {
+    const DpVrProbeSnapshot dp =
+        ProbeDpVrDisplayState(/*emit_events=*/true, /*force_emit_dp_state=*/true);
+    return {true, BuildDpVrProbeJson(dp), ""};
   }
 
   return {false, nullptr, "Unknown linux invoke channel: " + std::string(channel)};
@@ -1759,8 +2012,15 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
   }
 
   if (channel == "start-steamvr-detect") {
-    const json res = service_supervisor_ ? service_supervisor_->ProbeSteamVrDetect()
-                                         : json{{"installed", false}, {"path", ""}};
+    const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+    const json res = {
+        {"installed", svr.installed},
+        {"path", svr.path},
+        {"driverRegistered", svr.driver_registered},
+        {"installKind", svr.install_kind},
+    };
+    const bool running = service_supervisor_ ? service_supervisor_->CheckSteamVrRunning() : false;
+    json snap;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!detect_results_.is_object()) {
@@ -1768,9 +2028,11 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       }
       detect_results_["steamvrInfo"] = res;
       (void)settings_store_->SaveDetectResults(detect_results_);
+      snap = SyncSteamVrSnapshotLocked(running);
     }
     if (ui_sink_) {
       ui_sink_->EmitIpcEvent("steamvr-detect-finished", json::array({res}));
+      ui_sink_->EmitIpcEvent("set-restart-button-state", json::array({running, snap}));
     }
     return;
   }
@@ -1849,14 +2111,26 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
       const std::string chosen_str = chosen.string();
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        custom_steamvr_path_ = chosen;
+      }
+      const SteamVrStatusSnapshot svr = ProbeSteamVrStatus();
+      const json res = {
+          {"installed", true},
+          {"path", chosen_str},
+          {"driverRegistered", svr.driver_registered},
+          {"installKind", svr.installed ? svr.install_kind : std::string("custom")},
+      };
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!detect_results_.is_object()) {
           detect_results_ = json::object();
         }
-        detect_results_["steamvrInfo"] = {{"installed", true}, {"path", chosen_str}};
+        detect_results_["steamvrInfo"] = res;
         (void)settings_store_->SaveDetectResults(detect_results_);
       }
       if (ui_sink_) {
         ui_sink_->EmitIpcEvent("steamvr-path-selected", json::array({chosen_str}));
+        ui_sink_->EmitIpcEvent("steamvr-detect-finished", json::array({res}));
       }
     }
     return;
@@ -2014,6 +2288,8 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     bool autostart_changed = false;
     bool new_autostart = false;
     bool trusted_devices_changed = false;
+    bool ft_state_changed = false;
+    bool new_ft_enabled = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (args_array[0].is_object() && !args_array[0].empty()) {
@@ -2058,6 +2334,12 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
         } else if (key_path.size() == 1 && key_path[0] == "trustedDevices") {
           trusted_devices_changed = true;
         }
+      } else if (section == "linux") {
+        change_payload["linux"] = SettingsStore::BuildLinuxConfigWire(settings_);
+        if (key_path.size() == 1 && key_path[0] == "vrcftOscEnabled") {
+          ft_state_changed = true;
+          new_ft_enabled = ComputeFaceTrackingEnabledLocked();
+        }
       }
     }
     if (autostart_changed) {
@@ -2065,6 +2347,9 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     }
     if (trusted_devices_changed) {
       EmitDiscoveredDevicesUpdate();
+    }
+    if (ft_state_changed && ui_sink_) {
+      ui_sink_->EmitIpcEvent("enable-ft-settings", json::array({new_ft_enabled}));
     }
     if (clipboard_changed && core_adapter_) {
       core_adapter_->SetClipboardSyncEnabled(new_clipboard);
@@ -2136,6 +2421,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
           {"audio", SettingsStore::BuildAudioConfigWire(settings_)},
           {"connect",
            SettingsStore::BuildConnectConfigWire(settings_, guest_mode_, "", discovery_mode_)},
+          {"linux", SettingsStore::BuildLinuxConfigWire(settings_)},
       };
     }
     if (core_adapter_) {
@@ -4076,6 +4362,7 @@ void DesktopOrchestrator::EmitSettingsAndCodecState() {
   bool guest_mode = true;
   bool av1 = false;
   bool hevc10 = false;
+  bool ft_enabled = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     settings_copy = settings_;
@@ -4083,10 +4370,12 @@ void DesktopOrchestrator::EmitSettingsAndCodecState() {
     guest_mode = guest_mode_;
     av1 = cached_av1_supported_;
     hevc10 = cached_hevc10_supported_;
+    ft_enabled = ComputeFaceTrackingEnabledLocked();
   }
   if (ui_sink_) {
     ui_sink_->EmitIpcEvent("set-av1-option-state", json::array({av1}));
     ui_sink_->EmitIpcEvent("set-hevc-main10-option-state", json::array({hevc10}));
+    ui_sink_->EmitIpcEvent("enable-ft-settings", json::array({ft_enabled}));
     ui_sink_->EmitIpcEvent("set-settings-state",
                            json::array({settings_copy, logged_in, guest_mode}));
   }
@@ -4113,20 +4402,7 @@ void DesktopOrchestrator::EmitNetworkInterfaceUpdate() {
     ui_sink_->EmitIpcEvent("update-network-interface",
                            json::array({net.interface_or_ssid, net.ipv4_addresses}));
   }
-  if (core_adapter_) {
-    const bool dp = ContainsDpDisplay(core_adapter_->GetCaptureObjectList());
-    bool dp_changed = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (dp != dp_cable_connected_) {
-        dp_cable_connected_ = dp;
-        dp_changed = true;
-      }
-    }
-    if (dp_changed) {
-      ui_sink_->EmitIpcEvent("update-dp-state", json::array({dp}));
-    }
-  }
+  (void)ProbeDpVrDisplayState(/*emit_events=*/true);
 }
 
 void DesktopOrchestrator::EmitVirtualDisplaysUpdate() {
@@ -4201,12 +4477,14 @@ void DesktopOrchestrator::EmitDiscoveredDevicesUpdate() {
 
 void DesktopOrchestrator::RefreshCachedCodecSupport(bool force_refresh) {
   std::string gpu_model;
+  bool allow_sys_probe = true;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (codec_probe_cached_ && !force_refresh) {
       return;
     }
     gpu_model = cached_gpu_model_;
+    allow_sys_probe = config_.probe_system_encoders;
   }
   capture::CodecSupportReport report{};
   if (core_adapter_) {
@@ -4217,10 +4495,54 @@ void DesktopOrchestrator::RefreshCachedCodecSupport(bool force_refresh) {
                                       : LinuxServiceSupervisor::HasAnyDrmRenderNode();
   const auto enc = LinuxServiceSupervisor::EvaluateEncoderCapabilities(
       report, gpu_model, render_node_exists);
+
+  bool has_sys_hw = false;
+  bool sys_nvenc = false;
+  bool sys_vaapi = false;
+  bool sys_vulkan = false;
+  bool sys_hevc10 = false;
+  bool sys_av1 = false;
+  if (allow_sys_probe && service_supervisor_) {
+    const auto sys_encoders = service_supervisor_->ProbeSystemEncoders();
+    for (const auto& cap : sys_encoders) {
+      if (cap.backend == media::video::EncoderBackendType::kSoftware) {
+        continue;
+      }
+      has_sys_hw = true;
+      const bool any_codec = cap.supports_h264 || cap.supports_hevc_8bit ||
+                             cap.supports_hevc_10bit || cap.supports_av1;
+      if (cap.backend == media::video::EncoderBackendType::kNvenc && any_codec) {
+        sys_nvenc = true;
+      } else if (cap.backend == media::video::EncoderBackendType::kVaapi && any_codec) {
+        sys_vaapi = true;
+      } else if (cap.backend == media::video::EncoderBackendType::kVulkanVideo && any_codec) {
+        sys_vulkan = true;
+      }
+      if (cap.supports_hevc_10bit) {
+        sys_hevc10 = true;
+      }
+      if (cap.supports_av1) {
+        sys_av1 = true;
+      }
+    }
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
   cached_codec_report_ = std::move(report);
-  cached_av1_supported_ = enc.av1;
-  cached_hevc10_supported_ = enc.hevc10;
+  has_system_encoder_probe_ = has_sys_hw;
+  if (has_sys_hw) {
+    cached_nvenc_supported_ = sys_nvenc;
+    cached_vaapi_supported_ = sys_vaapi;
+    cached_vulkan_video_supported_ = sys_vulkan;
+    cached_av1_supported_ = sys_av1;
+    cached_hevc10_supported_ = sys_hevc10;
+  } else {
+    cached_nvenc_supported_ = enc.nvenc;
+    cached_vaapi_supported_ = enc.vaapi;
+    cached_vulkan_video_supported_ = enc.vulkan_video;
+    cached_av1_supported_ = enc.av1;
+    cached_hevc10_supported_ = enc.hevc10;
+  }
   codec_probe_cached_ = true;
 }
 
@@ -4472,14 +4794,189 @@ bool DesktopOrchestrator::ComputeHevc10OptionEnabledLocked() const {
 }
 
 bool DesktopOrchestrator::ComputeFaceTrackingEnabledLocked() const {
+  const bool builtin_vrcft = !vr::VrcftParamCatalog().empty();
+  const bool vrcft_osc_on =
+      settings_.contains("linux") && settings_["linux"].is_object() &&
+      JsonBoolField(settings_["linux"], "vrcftOscEnabled", false);
+  if (builtin_vrcft && vrcft_osc_on) {
+    return true;
+  }
   const std::string plat = UpperAscii(hmd_state_.device_platform);
   const std::string name = UpperAscii(hmd_state_.device_name);
   if (plat.find("PRO") != std::string::npos || plat.find("ENTERPRISE") != std::string::npos ||
-      plat.find("SPARROW") != std::string::npos || name.find("PRO") != std::string::npos ||
-      name.find("ULTRA") != std::string::npos) {
+      plat.find("SPARROW") != std::string::npos || plat.find("SWAN") != std::string::npos ||
+      name.find("PRO") != std::string::npos || name.find("ULTRA") != std::string::npos ||
+      name.find("SWAN") != std::string::npos) {
     return true;
   }
-  return !hmd_connected_;
+  return builtin_vrcft && !hmd_connected_;
+}
+
+vr::SteamVrDiscoveryOptions DesktopOrchestrator::BuildSteamVrDiscoveryOptionsLocked() const {
+  vr::SteamVrDiscoveryOptions opts = config_.steamvr_options;
+  if (opts.custom_steamvr_path.empty() && !custom_steamvr_path_.empty()) {
+    opts.custom_steamvr_path = custom_steamvr_path_;
+  }
+  return opts;
+}
+
+std::filesystem::path DesktopOrchestrator::ResolveSteamVrDriverInstallDirLocked(
+    const vr::SteamVrDiscoveryOptions& opts) const {
+  if (!config_.steamvr_driver_install_dir.empty()) {
+    return config_.steamvr_driver_install_dir;
+  }
+  if (!opts.home_dir.empty()) {
+    return opts.home_dir / ".local" / "share" / "openpicoconnect" / "driver_openpico_linux";
+  }
+  if (const char* xdg_data = std::getenv("XDG_DATA_HOME");
+      xdg_data != nullptr && *xdg_data != '\0') {
+    return std::filesystem::path(xdg_data) / "openpicoconnect" / "driver_openpico_linux";
+  }
+  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+    return std::filesystem::path(home) / ".local" / "share" / "openpicoconnect" /
+           "driver_openpico_linux";
+  }
+  return config_.config_dir / "driver_openpico_linux";
+}
+
+std::filesystem::path DesktopOrchestrator::FindSteamVrDriverSourceDirLocked() const {
+  std::error_code ec;
+  if (!config_.steamvr_driver_source_dir.empty()) {
+    if (std::filesystem::is_directory(config_.steamvr_driver_source_dir, ec)) {
+      return config_.steamvr_driver_source_dir;
+    }
+    return {};
+  }
+  std::vector<std::filesystem::path> candidates;
+  if (!config_.executable_path.empty()) {
+    const auto exe_dir = config_.executable_path.parent_path();
+    candidates.push_back(exe_dir / "steamvr_driver");
+    candidates.push_back(exe_dir.parent_path() / "share" / "openpicoconnect" / "steamvr_driver");
+    candidates.push_back(exe_dir.parent_path().parent_path() / "steamvr_driver");
+  }
+  candidates.push_back("/usr/share/openpicoconnect/steamvr_driver");
+  candidates.push_back("/usr/local/share/openpicoconnect/steamvr_driver");
+  candidates.push_back("/usr/lib/openpicoconnect/steamvr_driver");
+  for (const auto& dir : candidates) {
+    if (std::filesystem::is_directory(dir, ec) &&
+        std::filesystem::exists(dir / "driver.vrdrivermanifest", ec)) {
+      return dir;
+    }
+  }
+  return {};
+}
+
+DesktopOrchestrator::SteamVrStatusSnapshot DesktopOrchestrator::ProbeSteamVrStatus() {
+  vr::SteamVrDiscoveryOptions opts{};
+  std::filesystem::path install_dir;
+  bool use_direct_manager = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    opts = BuildSteamVrDiscoveryOptionsLocked();
+    install_dir = ResolveSteamVrDriverInstallDirLocked(opts);
+    use_direct_manager = !opts.home_dir.empty() || !opts.xdg_config_home.empty() ||
+                         !opts.custom_steamvr_path.empty() || !opts.openvrpaths_override.empty() ||
+                         !opts.allow_env_overrides || !service_supervisor_;
+  }
+
+  SteamVrStatusSnapshot snap{};
+  if (use_direct_manager) {
+    const vr::SteamVrInstallation inst = vr::SteamVrManager::DiscoverInstallation(opts);
+    snap.installed = inst.found;
+    snap.path = inst.steamvr_root.string();
+    snap.install_kind = SteamVrInstallKindToString(inst.kind);
+    snap.openvrpaths_file = inst.openvrpaths_file;
+    if (const auto drivers = vr::SteamVrManager::ListRegisteredDrivers(inst.openvrpaths_file);
+        drivers.has_value()) {
+      snap.driver_registered = HasOpenPicoDriverInList(*drivers, install_dir);
+    }
+    return snap;
+  }
+
+  const json probed = service_supervisor_->ProbeSteamVrDetect();
+  snap.installed = JsonBoolField(probed, "installed", false);
+  snap.path = JsonStringField(probed, "path", "");
+  snap.driver_registered = JsonBoolField(probed, "driverRegistered", false);
+  snap.install_kind = JsonStringField(probed, "installKind", snap.installed ? "native" : "none");
+  return snap;
+}
+
+DesktopOrchestrator::DpVrProbeSnapshot DesktopOrchestrator::ProbeDpVrDisplayState(
+    bool emit_events, bool force_emit_dp_state) {
+  std::filesystem::path sysfs_override;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sysfs_override = config_.dpvr_sysfs_drm_root;
+  }
+
+  std::vector<vr::DpVrConnectorInfo> connectors;
+  if (!sysfs_override.empty()) {
+    vr::DpVrDiscoveryOptions dp_opts{};
+    dp_opts.sysfs_drm_root = sysfs_override;
+    dp_opts.allow_env_override = false;
+    connectors = vr::DiscoverDpVrDisplays(dp_opts);
+  } else if (service_supervisor_) {
+    connectors = service_supervisor_->ProbeDpVrDisplays();
+  }
+
+  DpVrProbeSnapshot snap{};
+  snap.wayland_drm_lease_compiled = vr::WaylandDrmLeaseManager::IsCompiledWithWaylandDrmLease();
+  for (const auto& conn : connectors) {
+    if (conn.connected && conn.is_pico_hmd) {
+      snap.detected = true;
+      snap.connector_name = conn.connector_name;
+      snap.drm_card_path = conn.drm_card_path;
+      snap.width = conn.preferred_width;
+      snap.height = conn.preferred_height;
+      snap.refresh_hz = conn.preferred_refresh_hz;
+      if (conn.edid.has_value() && !conn.edid->monitor_name.empty()) {
+        snap.display_name = conn.edid->monitor_name;
+      } else if (!conn.connector_name.empty()) {
+        snap.display_name = "PICO DP-VR (" + conn.connector_name + ")";
+      } else {
+        snap.display_name = "PICO DP-VR";
+      }
+      break;
+    }
+  }
+
+  if (!snap.detected && core_adapter_) {
+    const auto displays = core_adapter_->GetCaptureObjectList();
+    if (ContainsDpDisplay(displays)) {
+      snap.detected = true;
+      snap.display_name = FindDpDisplayName(displays);
+    }
+  }
+
+  bool dp_changed = false;
+  bool dpvr_controls_enabled = true;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dp_changed = (snap.detected != dp_cable_connected_);
+    dp_cable_connected_ = snap.detected;
+    last_dpvr_probe_ = snap;
+    dpvr_controls_enabled = !streaming_active_ || (hmd_state_.connection_type == 4);
+  }
+  if (emit_events && ui_sink_) {
+    if (dp_changed || force_emit_dp_state) {
+      ui_sink_->EmitIpcEvent("update-dp-state", json::array({snap.detected}));
+    }
+    ui_sink_->EmitIpcEvent("set-dpvr-settings-enabled", json::array({dpvr_controls_enabled}));
+  }
+  return snap;
+}
+
+json DesktopOrchestrator::BuildDpVrProbeJson(const DpVrProbeSnapshot& snap) {
+  return {
+      {"detected", snap.detected},
+      {"displayName", snap.display_name},
+      {"connectorName", snap.connector_name},
+      {"drmCardPath", snap.drm_card_path},
+      {"width", snap.width},
+      {"height", snap.height},
+      {"refreshHz", snap.refresh_hz},
+      {"waylandDrmLeaseCompiled", snap.wayland_drm_lease_compiled},
+  };
 }
 
 }  // namespace openpico::shell

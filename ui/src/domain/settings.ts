@@ -11,7 +11,9 @@ import type {
   DesktopStreamingHmdEvent,
   DesktopStreamingStats,
   GameSettings,
+  LinuxSettings,
   LocaleCode,
+  PchEdge,
   PlatformType,
   ProtoInt64,
   RefreshRateHz,
@@ -112,6 +114,13 @@ export const RESOLUTION_PRESETS: readonly ResolutionPresetDef[] = [
 ] as const;
 
 export const REFRESH_RATE_OPTIONS: readonly RefreshRateHz[] = [72, 90, 120] as const;
+export const PCH_EDGE_OPTIONS: readonly PchEdge[] = [
+  'disabled',
+  'left',
+  'right',
+  'top',
+  'bottom',
+] as const;
 
 export const SUPPORTED_LOCALES: ReadonlyArray<{
   readonly code: LocaleCode;
@@ -384,6 +393,15 @@ export function createDefaultGameSettings(): GameSettings {
   };
 }
 
+export function createDefaultLinuxSettings(): LinuxSettings {
+  return {
+    vrcftOscEnabled: false,
+    vrcftOscPort: 9000,
+    hdr10Enabled: false,
+    pchEdge: 'disabled',
+  };
+}
+
 export function createDefaultSettings(
   platform: PlatformType = 'linux',
   language: LocaleCode = 'zh-Hans-CN',
@@ -435,6 +453,7 @@ export function createDefaultSettings(
       dpvrGamma: 1,
       vstChromaKey: createDefaultVstChromaKey(),
     },
+    linux: createDefaultLinuxSettings(),
   };
 }
 
@@ -568,6 +587,33 @@ export function sanitizeVstChromaKey(raw: unknown): VstChromaKeyConfig {
   };
 }
 
+export function isPchEdge(val: unknown): val is PchEdge {
+  return (
+    val === 'disabled' || val === 'left' || val === 'right' || val === 'top' || val === 'bottom'
+  );
+}
+
+export function sanitizeLinuxSettings(raw: unknown): LinuxSettings {
+  const def = createDefaultLinuxSettings();
+  if (!raw || typeof raw !== 'object') {
+    return def;
+  }
+  const obj = raw as Partial<LinuxSettings>;
+  const rawPort =
+    typeof obj.vrcftOscPort === 'number' && Number.isFinite(obj.vrcftOscPort)
+      ? Math.round(obj.vrcftOscPort)
+      : def.vrcftOscPort;
+  const vrcftOscPort = rawPort >= 1 && rawPort <= 65535 ? rawPort : def.vrcftOscPort;
+  const pchEdge: PchEdge = isPchEdge(obj.pchEdge) ? obj.pchEdge : def.pchEdge;
+  return {
+    vrcftOscEnabled:
+      typeof obj.vrcftOscEnabled === 'boolean' ? obj.vrcftOscEnabled : def.vrcftOscEnabled,
+    vrcftOscPort,
+    hdr10Enabled: typeof obj.hdr10Enabled === 'boolean' ? obj.hdr10Enabled : def.hdr10Enabled,
+    pchEdge,
+  };
+}
+
 export function sanitizeIncomingSettings(incoming: Settings): Settings {
   return {
     ...incoming,
@@ -575,6 +621,7 @@ export function sanitizeIncomingSettings(incoming: Settings): Settings {
       ...incoming.lab,
       vstChromaKey: sanitizeVstChromaKey(incoming.lab.vstChromaKey),
     },
+    linux: sanitizeLinuxSettings((incoming as Partial<Settings>).linux),
   };
 }
 
@@ -607,6 +654,7 @@ export function applySettingsMutation(
         historyColors: safeVst.historyColors.map((c) => [...c] as RgbNormalized),
       },
     },
+    linux: sanitizeLinuxSettings((prev as Partial<Settings>).linux),
   };
 
   if (section === 'game') {
@@ -735,6 +783,21 @@ export function applySettingsMutation(
       next.general.trustedDevices = unique;
     } else if (key === 'autoKmReverseControl' && typeof value === 'boolean') {
       next.general.autoKmReverseControl = value;
+    }
+    return next;
+  }
+
+  if (section === 'linux') {
+    const key = keyPath[0];
+    if (key === 'vrcftOscEnabled' && typeof value === 'boolean') {
+      next.linux.vrcftOscEnabled = value;
+    } else if (key === 'vrcftOscPort' && typeof value === 'number' && Number.isFinite(value)) {
+      const rounded = Math.round(value);
+      next.linux.vrcftOscPort = rounded >= 1 && rounded <= 65535 ? rounded : 9000;
+    } else if (key === 'hdr10Enabled' && typeof value === 'boolean') {
+      next.linux.hdr10Enabled = value;
+    } else if (key === 'pchEdge' && isPchEdge(value)) {
+      next.linux.pchEdge = value;
     }
     return next;
   }

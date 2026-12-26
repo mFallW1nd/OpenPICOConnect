@@ -914,4 +914,91 @@ describe('OpenPICOConnect Main Desktop App', () => {
     expect(codecCombo).toHaveAttribute('aria-expanded', 'false');
     expect(document.activeElement).toBe(codecCombo);
   });
+
+  it('wires SteamVR driver install/uninstall, VRCFT OSC, HDR10/AV1 capability gating, Wayland PCH edge, DP-VR badge, and ZH/EN i18n', async () => {
+    bridge.linux.probeDpvr = vi.fn().mockResolvedValue({
+      detected: true,
+      displayName: 'PICO Space Pro DP',
+      connectorName: 'DP-2',
+      drmCardPath: '/dev/dri/card1',
+      width: 5176,
+      height: 2804,
+      refreshHz: 90,
+      waylandDrmLeaseCompiled: true,
+    });
+
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
+
+    // Open Settings -> Game tab
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(await screen.findByTestId('setting-row-hdr10')).toBeInTheDocument();
+    expect(document.querySelectorAll('select')).toHaveLength(0);
+    expect(document.querySelectorAll('input[type="range"]')).toHaveLength(0);
+
+    // HDR10 toggle works when 10-bit HEVC is supported, and disables cleanly when unsupported.
+    const hdr10Switch = screen.getByRole('switch', { name: 'HDR10 (10-bit PQ BT.2020)' });
+    expect(hdr10Switch).not.toBeDisabled();
+    fireEvent.click(hdr10Switch);
+    expect(bridge.getSettings().linux.hdr10Enabled).toBe(true);
+
+    act(() => {
+      bridge.emit('set-hevc-main10-option-state', false);
+      bridge.emit('set-av1-option-state', false);
+    });
+    expect(hdr10Switch).toBeDisabled();
+    expect(screen.getByTestId('setting-row-hdr10')).toHaveTextContent(
+      'Requires hardware 10-bit HEVC Main10 GPU support.',
+    );
+
+    // AV1 option inside Codec dropdown is disabled when set-av1-option-state(false) fired.
+    fireEvent.click(screen.getByRole('combobox', { name: 'Video Codec' }));
+    expect(screen.getByRole('option', { name: /AV1/ })).toBeDisabled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // VRCFaceTracking (OSC) displays port 127.0.0.1:9000 and persists linux.vrcftOscEnabled.
+    expect(screen.getByTestId('setting-row-vrcft-osc')).toHaveTextContent('127.0.0.1:9000');
+    const vrcftSwitch = screen.getByRole('switch', { name: 'VRCFaceTracking (OSC)' });
+    fireEvent.click(vrcftSwitch);
+    expect(bridge.getSettings().linux.vrcftOscEnabled).toBe(true);
+
+    // SteamVR Linux Driver one-click Install -> Uninstall lifecycle.
+    expect(screen.getByTestId('steamvr-driver-status')).toHaveTextContent('Not Registered');
+    fireEvent.click(screen.getByTestId('steamvr-driver-action-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('steamvr-driver-status')).toHaveTextContent('Installed');
+      expect(screen.getByTestId('steamvr-driver-action-btn')).toHaveTextContent('Uninstall');
+    });
+    fireEvent.click(screen.getByTestId('steamvr-driver-action-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('steamvr-driver-status')).toHaveTextContent('Not Registered');
+      expect(screen.getByTestId('steamvr-driver-action-btn')).toHaveTextContent('Install Driver');
+    });
+
+    // DP-VR Direct Mode probe updates badge in Game Settings and Diagnostics.
+    expect(screen.getByTestId('game-dpvr-status')).toHaveTextContent('Not Detected');
+    fireEvent.click(screen.getByTestId('game-dpvr-probe-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('game-dpvr-status')).toHaveTextContent('Detected');
+      expect(screen.getByTestId('setting-row-dpvr-status')).toHaveTextContent('PICO Space Pro DP');
+    });
+
+    // General tab -> Wayland PCH Edge selector updates linux.pchEdge.
+    fireEvent.click(screen.getByRole('tab', { name: 'General' }));
+    expect(await screen.findByTestId('setting-row-pch-edge')).toBeInTheDocument();
+    selectPicoDropdownOption('Wayland Edge Control (PCH)', 'Right');
+    expect(bridge.getSettings().linux.pchEdge).toBe('right');
+
+    // Diagnostics view shows live DP-VR Direct Mode status.
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    expect(await screen.findByTestId('diag-dpvr-row')).toHaveTextContent('PICO Space Pro DP');
+    expect(screen.getByTestId('diag-dpvr-status')).toHaveTextContent('Detected');
+
+    // Switch language to Chinese and verify localized strings render without missing keys.
+    await act(async () => {
+      await applyAppLanguage('zh-Hans-CN');
+    });
+    expect(screen.getByTestId('diag-dpvr-row')).toHaveTextContent('DP-VR 直连显示');
+    expect(screen.getByTestId('diag-dpvr-status')).toHaveTextContent('已检测到');
+  });
 });

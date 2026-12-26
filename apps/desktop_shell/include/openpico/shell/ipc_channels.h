@@ -208,8 +208,8 @@ inline constexpr std::array<std::string_view, 45> kUniqueListenerChannels = {
     "set-swift-tab-state",
 };
 
-// Optional Linux-native extension invoke channels on window.openpicoLinux.
-inline constexpr std::array<ChannelBinding, 12> kLinuxExtensionInvokeChannels = {{
+// Optional Linux-native extension invoke channels on window.openpicoLinux & window.__OPENPICO_LINUX__.
+inline constexpr std::array<ChannelBinding, 16> kLinuxExtensionInvokeChannels = {{
     {"getDiscoveredDevices", "linux:get-discovered-devices"},
     {"connectDevice", "linux:connect-device"},
     {"connectManualIp", "linux:connect-manual-ip"},
@@ -222,6 +222,10 @@ inline constexpr std::array<ChannelBinding, 12> kLinuxExtensionInvokeChannels = 
     {"getLinuxDiagnostics", "linux:get-diagnostics"},
     {"getOptimalConfig", "linux:get-optimal-config"},
     {"applyOptimalConfig", "linux:apply-optimal-config"},
+    {"getLinuxCapabilities", "linux:get-capabilities"},
+    {"installSteamvrDriver", "linux:install-steamvr-driver"},
+    {"uninstallSteamvrDriver", "linux:uninstall-steamvr-driver"},
+    {"probeDpvr", "linux:probe-dpvr"},
 }};
 
 static_assert(kHelperMethods.size() + kInvokeChannels.size() + kFunctionalSendChannels.size() +

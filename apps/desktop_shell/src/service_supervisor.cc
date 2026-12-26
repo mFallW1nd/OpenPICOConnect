@@ -23,10 +23,16 @@
 #include <sstream>
 #include <thread>
 
+#include "openpico/capture/input_capture_portal.h"
 #include "openpico/capture/system_info.h"
+#include "openpico/capture/virtual_display_manager.h"
+#include "openpico/capture/wayland_display_probe.h"
+#include "openpico/media/video/encoder_probe.h"
 #include "openpico/shell/ipc_channels.h"
 #include "openpico/shell/platform_env.h"
 #include "openpico/shell/webkit_ipc_codec.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/steamvr_manager.h"
 
 namespace openpico::shell {
 
@@ -1106,25 +1112,75 @@ nlohmann::json LinuxServiceSupervisor::ProbeHardwareDetect() {
 }
 
 nlohmann::json LinuxServiceSupervisor::ProbeSteamVrDetect() {
-  std::error_code ec;
-  std::string found_path;
-  if (const char* home = std::getenv("HOME"); home != nullptr && *home) {
-    const std::array<std::filesystem::path, 2> candidates = {
-        std::filesystem::path(home) / ".local" / "share" / "Steam" / "steamapps" / "common" /
-            "SteamVR",
-        std::filesystem::path(home) / ".steam" / "steam" / "steamapps" / "common" / "SteamVR",
-    };
-    for (const auto& c : candidates) {
-      if (std::filesystem::is_directory(c, ec)) {
-        found_path = c.string();
+  const vr::SteamVrInstallation install = vr::SteamVrManager::DiscoverInstallation();
+  bool driver_registered = false;
+  if (const auto drivers = vr::SteamVrManager::ListRegisteredDrivers(install.openvrpaths_file);
+      drivers.has_value()) {
+    for (const auto& entry : *drivers) {
+      const std::string fname = std::filesystem::path(entry).filename().string();
+      if (fname == "driver_openpico_linux" || fname == "openpico") {
+        driver_registered = true;
         break;
       }
     }
   }
+  std::string_view kind_str = "none";
+  switch (install.kind) {
+    case vr::SteamVrInstallKind::kCustom:
+      kind_str = "custom";
+      break;
+    case vr::SteamVrInstallKind::kNativeSteam:
+      kind_str = "native";
+      break;
+    case vr::SteamVrInstallKind::kFlatpakSteam:
+      kind_str = "flatpak";
+      break;
+    case vr::SteamVrInstallKind::kNone:
+    default:
+      kind_str = "none";
+      break;
+  }
   return nlohmann::json{
-      {"installed", !found_path.empty()},
-      {"path", found_path},
+      {"installed", install.found},
+      {"path", install.steamvr_root.string()},
+      {"driverRegistered", driver_registered},
+      {"installKind", std::string(kind_str)},
   };
+}
+
+std::vector<media::video::GpuEncoderCapability> LinuxServiceSupervisor::ProbeSystemEncoders() {
+#if defined(__SANITIZE_THREAD__)
+  // Avoid dlopen'ing uninstrumented system GPU drivers under TSan.
+  return {};
+#else
+  return media::video::ProbeSystemEncoders();
+#endif
+}
+
+std::vector<vr::DpVrConnectorInfo> LinuxServiceSupervisor::ProbeDpVrDisplays() {
+  return vr::DiscoverDpVrDisplays();
+}
+
+bool LinuxServiceSupervisor::ProbeWaylandVirtualDisplaySupported() const {
+  if (DetectSessionType() != "wayland") {
+    return false;
+  }
+  capture::VirtualDisplayEnvironment env{};
+  env.has_wayland = true;
+  const char* hypr_sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+  env.has_hyprland_sig = (hypr_sig != nullptr && *hypr_sig != '\0');
+  env.has_hyprctl = env.has_hyprland_sig && capture::detail::IsExecutableInPath("hyprctl");
+  const char* sway_sock = std::getenv("SWAYSOCK");
+  env.has_swaysock = (sway_sock != nullptr && *sway_sock != '\0');
+  env.has_swaymsg = env.has_swaysock && capture::detail::IsExecutableInPath("swaymsg");
+  env.portal_available_source_types = PipeWireSocketPresent() ? 4U : 0U;
+  return capture::SelectVirtualDisplayBackendKind(env) !=
+         capture::VirtualDisplayBackendKind::kHeadless;
+}
+
+bool LinuxServiceSupervisor::ProbeWaylandPchSupported() const {
+  return DetectSessionType() == "wayland" &&
+         capture::InputCapturePortalBackend::IsCompiledWithSupport();
 }
 
 nlohmann::json LinuxServiceSupervisor::ProbeLinuxPermissions() {

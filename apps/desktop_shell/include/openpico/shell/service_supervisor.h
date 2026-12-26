@@ -10,6 +10,8 @@
 #include "openpico/base/net_utils.h"
 #include "openpico/capture/system_info.h"
 #include "openpico/common/hardware_auto_tune.h"
+#include "openpico/media/video/encoder_probe.h"
+#include "openpico/vr/dp_vr_display.h"
 
 namespace openpico::shell {
 
@@ -69,6 +71,12 @@ class IServiceSupervisor {
   [[nodiscard]] virtual std::string GetHostname() = 0;
   [[nodiscard]] virtual bool HasDrmRenderNode() const { return false; }
   [[nodiscard]] virtual common::HardwareProfileInput ProbeHardwareProfile() = 0;
+  [[nodiscard]] virtual std::vector<media::video::GpuEncoderCapability> ProbeSystemEncoders() {
+    return {};
+  }
+  [[nodiscard]] virtual std::vector<vr::DpVrConnectorInfo> ProbeDpVrDisplays() { return {}; }
+  [[nodiscard]] virtual bool ProbeWaylandVirtualDisplaySupported() const { return false; }
+  [[nodiscard]] virtual bool ProbeWaylandPchSupported() const { return false; }
 
   [[nodiscard]] virtual LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,
@@ -98,6 +106,10 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
   [[nodiscard]] std::string GetHostname() override;
   [[nodiscard]] bool HasDrmRenderNode() const override;
   [[nodiscard]] common::HardwareProfileInput ProbeHardwareProfile() override;
+  [[nodiscard]] std::vector<media::video::GpuEncoderCapability> ProbeSystemEncoders() override;
+  [[nodiscard]] std::vector<vr::DpVrConnectorInfo> ProbeDpVrDisplays() override;
+  [[nodiscard]] bool ProbeWaylandVirtualDisplaySupported() const override;
+  [[nodiscard]] bool ProbeWaylandPchSupported() const override;
 
   [[nodiscard]] LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,

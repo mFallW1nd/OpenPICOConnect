@@ -385,10 +385,16 @@ TEST(AssetResolverTest, ValidAssetsAndStrictSecurityRejections) {
   EXPECT_FALSE(resolver.ResolveUriPath("openpico://app/assets/escape.js").has_value());
 }
 
-TEST(PreloadScriptTest, ExposesExact111WindowApisAnd12LinuxExtensions) {
+TEST(PreloadScriptTest, ExposesExact111WindowApisAnd16LinuxExtensions) {
+  static_assert(kHelperMethods.size() + kInvokeChannels.size() + kFunctionalSendChannels.size() +
+                    kTelemetrySendChannels.size() ==
+                111U);
+  static_assert(kLinuxExtensionInvokeChannels.size() == 16U);
+
   const std::string js = BuildPreloadScript({"cn", "main", "linux"});
   EXPECT_NE(js.find("Object.defineProperty(window, 'apis'"), std::string::npos);
   EXPECT_NE(js.find("Object.defineProperty(window, 'openpicoLinux'"), std::string::npos);
+  EXPECT_NE(js.find("Object.defineProperty(window, '__OPENPICO_LINUX__'"), std::string::npos);
   EXPECT_NE(js.find("window.__openpicoResolve"), std::string::npos);
   EXPECT_NE(js.find("window.__openpicoEmit"), std::string::npos);
   EXPECT_NE(js.find("window.__openpicoLinuxEmit"), std::string::npos);
@@ -408,6 +414,10 @@ TEST(PreloadScriptTest, ExposesExact111WindowApisAnd12LinuxExtensions) {
   for (const auto& entry : kLinuxExtensionInvokeChannels) {
     EXPECT_NE(js.find(std::string(entry.js_method) + ":"), std::string::npos) << entry.js_method;
   }
+  EXPECT_NE(js.find("linux:get-capabilities"), std::string::npos);
+  EXPECT_NE(js.find("linux:install-steamvr-driver"), std::string::npos);
+  EXPECT_NE(js.find("linux:uninstall-steamvr-driver"), std::string::npos);
+  EXPECT_NE(js.find("linux:probe-dpvr"), std::string::npos);
 }
 
 TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
@@ -1191,6 +1201,60 @@ TEST(VirtualDisplayQueueTest, DeterministicStdSortOrderingParityPreservesRelativ
   ASSERT_EQ(net.ipv4_addresses.size(), 2U);
   EXPECT_EQ(net.ipv4_addresses[0], "192.168.1.50");
   EXPECT_EQ(net.ipv4_addresses[1], "192.168.1.51");
+}
+
+TEST(SettingsStoreTest, LinuxSettingsPersistenceValidationAndLegacyBackwardCompatibility) {
+  ScopedTempDir tmp;
+  // Write a legacy settings.json that predates the `linux` section.
+  const json legacy = {
+      {"game", {{"resolution", "hd"}, {"codec", "hevc"}, {"bitDepth", 10}}},
+      {"desktop", {{"clipboard", true}}},
+      {"audio", {{"volume", 70}}},
+      {"general", {{"language", "en-US"}, {"theme", "dark"}}},
+      {"lab", {{"runtime", "openxr"}}},
+  };
+  ASSERT_TRUE(SettingsStore::WriteFileAtomic(tmp.Path() / "settings.json", legacy.dump(2)));
+
+  SettingsStore store(tmp.Path());
+  const json loaded = store.LoadSettings();
+  EXPECT_EQ(loaded["game"]["resolution"], "hd");
+  EXPECT_EQ(loaded["general"]["language"], "en-US");
+  EXPECT_EQ(loaded["linux"]["vrcftOscEnabled"], false);
+  EXPECT_EQ(loaded["linux"]["vrcftOscPort"], 9000);
+  EXPECT_EQ(loaded["linux"]["hdr10Enabled"], false);
+  EXPECT_EQ(loaded["linux"]["pchEdge"], "disabled");
+
+  json updated = SettingsStore::ApplyMutation(loaded, "linux", {"vrcftOscEnabled"}, true);
+  updated = SettingsStore::ApplyMutation(updated, "linux", {"vrcftOscPort"}, 9123);
+  updated = SettingsStore::ApplyMutation(updated, "linux", {"hdr10Enabled"}, true);
+  updated = SettingsStore::ApplyMutation(updated, "linux", {"pchEdge"}, "right");
+  ASSERT_TRUE(store.SaveSettings(updated));
+
+  const json reloaded = store.LoadSettings();
+  EXPECT_EQ(reloaded["linux"]["vrcftOscEnabled"], true);
+  EXPECT_EQ(reloaded["linux"]["vrcftOscPort"], 9123);
+  EXPECT_EQ(reloaded["linux"]["hdr10Enabled"], true);
+  EXPECT_EQ(reloaded["linux"]["pchEdge"], "right");
+
+  // Invalid linux values normalize cleanly back to safe defaults.
+  json invalid = SettingsStore::ApplyMutation(reloaded, "linux", {"vrcftOscPort"}, 70000);
+  invalid = SettingsStore::ApplyMutation(invalid, "linux", {"pchEdge"}, "diagonal");
+  EXPECT_EQ(invalid["linux"]["vrcftOscPort"], 9000);
+  EXPECT_EQ(invalid["linux"]["pchEdge"], "disabled");
+
+  const json wire = SettingsStore::BuildLinuxConfigWire(reloaded);
+  EXPECT_EQ(wire["vrcftOscEnabled"], true);
+  EXPECT_EQ(wire["vrcftOscPort"], 9123);
+  EXPECT_EQ(wire["hdr10Enabled"], true);
+  EXPECT_EQ(wire["pchEdge"], "right");
+
+  const json init_evt = SettingsStore::BuildInitializeInfoEvent(
+      reloaded, SettingsStore::DefaultBoneSettings(), {}, true, "", "Linux", "CPU", 32, "GPU");
+  const json cfg = json::parse(init_evt["config_json_string"].get<std::string>());
+  EXPECT_EQ(cfg["linux"]["vrcftOscEnabled"], true);
+  EXPECT_EQ(cfg["linux"]["vrcftOscPort"], 9123);
+  EXPECT_EQ(cfg["linux"]["hdr10Enabled"], true);
+  EXPECT_EQ(cfg["linux"]["pchEdge"], "right");
 }
 
 }  // namespace

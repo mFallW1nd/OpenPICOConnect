@@ -302,6 +302,13 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   std::string GetHostname() override { return "linux-test-host"; }
   bool HasDrmRenderNode() const override { return has_drm_render_node_; }
   common::HardwareProfileInput ProbeHardwareProfile() override { return hw_profile_; }
+  std::vector<media::video::GpuEncoderCapability> ProbeSystemEncoders() override {
+    ++probe_system_encoders_calls_;
+    return system_encoders_;
+  }
+  std::vector<vr::DpVrConnectorInfo> ProbeDpVrDisplays() override { return dpvr_connectors_; }
+  bool ProbeWaylandVirtualDisplaySupported() const override { return wayland_vd_supported_; }
+  bool ProbeWaylandPchSupported() const override { return wayland_pch_supported_; }
 
   LogExportResult ExportLogsArchive(const std::filesystem::path& destination_path,
                                     const std::filesystem::path& /*config_dir*/,
@@ -314,7 +321,12 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   ServiceStatusSnapshot service_status_{0, false, true, true};
   bool steamvr_running_ = true;
   bool has_drm_render_node_ = true;
+  bool wayland_vd_supported_ = true;
+  bool wayland_pch_supported_ = true;
   int32_t restart_calls_ = 0;
+  int32_t probe_system_encoders_calls_ = 0;
+  std::vector<media::video::GpuEncoderCapability> system_encoders_;
+  std::vector<vr::DpVrConnectorInfo> dpvr_connectors_;
   common::HardwareProfileInput hw_profile_{
       .gpu_name = "NVIDIA GeForce RTX 3060",
       .gpu_vram_mib = 12288U,
@@ -2368,6 +2380,158 @@ TEST_F(OrchestratorTest, IncomingChangeConfigPrivacyModeAppliesAndRevertsHonestl
       json{{"contents", json{{"desktop", {{"privacyMode", true}}}}.dump()}}.dump());
   EXPECT_EQ(orch_->CurrentSettings()["desktop"]["privacyMode"], false);
   EXPECT_EQ(sink_.LastEventArgs("set-settings-state")[0]["desktop"]["privacyMode"], false);
+}
+
+TEST(OrchestratorWave2CTest, SteamVrDriverInstallUninstallCapabilitiesDpVrAndEncoderProbe) {
+  ScopedTempDir tmp;
+  const auto fake_home = tmp.Path() / "home";
+  const auto steamvr_root =
+      fake_home / ".local" / "share" / "Steam" / "steamapps" / "common" / "SteamVR";
+  const auto vrpath_file = fake_home / ".config" / "openvr" / "openvrpaths.vrpath";
+  const auto src_driver = tmp.Path() / "src_driver";
+  const auto dst_driver = tmp.Path() / "installed" / "driver_openpico_linux";
+
+  std::filesystem::create_directories(steamvr_root / "bin" / "linux64");
+  {
+    std::ofstream f(steamvr_root / "bin" / "vrstartup.sh");
+    f << "#!/bin/sh\n";
+  }
+  std::filesystem::create_directories(src_driver / "bin" / "linux64");
+  {
+    std::ofstream f(src_driver / "driver.vrdrivermanifest");
+    f << R"({"name":"openpico"})";
+  }
+  {
+    std::ofstream f(src_driver / "bin" / "linux64" / "driver_openpico_linux.so");
+    f << "mock-so";
+  }
+
+  auto core = std::make_unique<FakeConnectCoreAdapter>();
+  auto sup = std::make_unique<FakeServiceSupervisor>();
+  auto* sup_ptr = sup.get();
+
+  media::video::GpuEncoderCapability nv_cap{};
+  nv_cap.render_node = "/dev/dri/renderD128";
+  nv_cap.gpu_name = "NVIDIA RTX 4080";
+  nv_cap.driver_name = "nvidia";
+  nv_cap.backend = media::video::EncoderBackendType::kNvenc;
+  nv_cap.supports_h264 = true;
+  nv_cap.supports_hevc_8bit = true;
+  nv_cap.supports_hevc_10bit = true;
+  nv_cap.supports_av1 = false;
+  sup_ptr->system_encoders_ = {nv_cap};
+
+  vr::DpVrConnectorInfo dp_conn{};
+  dp_conn.connector_name = "DP-2";
+  dp_conn.sysfs_name = "card1-DP-2";
+  dp_conn.drm_card_path = "/dev/dri/card1";
+  dp_conn.connected = true;
+  dp_conn.is_pico_hmd = true;
+  dp_conn.preferred_width = 5176U;
+  dp_conn.preferred_height = 2804U;
+  dp_conn.preferred_refresh_hz = 90.0F;
+  vr::EdidInfo edid{};
+  edid.manufacturer_id = "PIR";
+  edid.product_code = 0x3241U;
+  edid.monitor_name = "PICO Space Pro DP";
+  dp_conn.edid = edid;
+  sup_ptr->dpvr_connectors_ = {dp_conn};
+  sup_ptr->wayland_vd_supported_ = true;
+  sup_ptr->wayland_pch_supported_ = true;
+
+  RecordingUiSink sink;
+  OrchestratorConfig cfg{};
+  cfg.config_dir = tmp.Path() / "cfg";
+  cfg.log_dir = tmp.Path() / "logs";
+  cfg.steamvr_options.home_dir = fake_home;
+  cfg.steamvr_options.openvrpaths_override = vrpath_file;
+  cfg.steamvr_options.allow_env_overrides = false;
+  cfg.steamvr_driver_source_dir = src_driver;
+  cfg.steamvr_driver_install_dir = dst_driver;
+  cfg.probe_system_encoders = true;
+
+  DesktopOrchestrator orch(std::make_unique<SettingsStore>(cfg.config_dir), std::move(core),
+                           std::move(sup), &sink, cfg);
+  ASSERT_TRUE(orch.Start(1000));
+
+  // 1. Hardware capability broadcast uses ProbeSystemEncoders() (cached, non-blocking).
+  orch.HandleSend("renderer-ready", json::array());
+  EXPECT_EQ(sink.LastEventArgs("set-hevc-main10-option-state")[0], true);
+  EXPECT_EQ(sink.LastEventArgs("set-av1-option-state")[0], false);
+  EXPECT_EQ(sup_ptr->probe_system_encoders_calls_, 1);
+  orch.HandleSend("get-settings-state", json::array());
+  EXPECT_EQ(sup_ptr->probe_system_encoders_calls_, 1);  // Cached on subsequent calls.
+
+  // 2. check-ft-status reports real built-in VRCFT capability and emits enable-ft-settings.
+  const auto ft_res = orch.HandleInvoke("check-ft-status", json::array());
+  EXPECT_TRUE(ft_res.ok);
+  EXPECT_EQ(ft_res.value, true);
+  EXPECT_EQ(sink.LastEventArgs("enable-ft-settings")[0], true);
+
+  // 3. start-steamvr-detect & detect-steamvr-process detect native SteamVR in temp dir.
+  orch.HandleSend("start-steamvr-detect", json::array());
+  const json detect_evt = sink.LastEventArgs("steamvr-detect-finished");
+  ASSERT_TRUE(detect_evt.is_array() && !detect_evt.empty());
+  EXPECT_EQ(detect_evt[0]["installed"], true);
+  EXPECT_EQ(detect_evt[0]["driverRegistered"], false);
+  EXPECT_EQ(detect_evt[0]["path"], steamvr_root.string());
+  EXPECT_TRUE(sink.HasEvent("set-restart-button-state"));
+
+  const auto proc_res = orch.HandleInvoke("detect-steamvr-process", json::array());
+  EXPECT_TRUE(proc_res.ok);
+  EXPECT_EQ(proc_res.value["processExists"], true);
+  EXPECT_EQ(proc_res.value["installed"], true);
+  EXPECT_EQ(proc_res.value["driverRegistered"], false);
+
+  // 4. installSteamvrDriver registers driver in temp openvrpaths.vrpath; uninstall removes it.
+  const auto inst_res = orch.HandleInvoke("linux:install-steamvr-driver", json::array());
+  ASSERT_TRUE(inst_res.ok);
+  EXPECT_EQ(inst_res.value["ok"], true);
+  EXPECT_EQ(inst_res.value["registered"], true);
+  EXPECT_TRUE(std::filesystem::exists(vrpath_file));
+  EXPECT_TRUE(std::filesystem::exists(dst_driver / "driver.vrdrivermanifest"));
+
+  // Verify linux:get-capabilities reflects installed SteamVR driver, DP-VR, HDR10/AV1, and PCH.
+  orch.HandleSend("update-settings",
+                  json::array({orch.CurrentSettings(), "linux", json::array({"vrcftOscEnabled"}),
+                               true}));
+  orch.HandleSend("update-settings",
+                  json::array({orch.CurrentSettings(), "linux", json::array({"pchEdge"}), "left"}));
+  const auto caps_res = orch.HandleInvoke("linux:get-capabilities", json::array());
+  ASSERT_TRUE(caps_res.ok);
+  EXPECT_EQ(caps_res.value["steamvrInstalled"], true);
+  EXPECT_EQ(caps_res.value["steamvrDriverRegistered"], true);
+  EXPECT_EQ(caps_res.value["steamvrPath"], steamvr_root.string());
+  EXPECT_EQ(caps_res.value["vrcftOscEnabled"], true);
+  EXPECT_EQ(caps_res.value["vrcftOscPort"], 9000);
+  EXPECT_EQ(caps_res.value["dpvrDetected"], true);
+  EXPECT_EQ(caps_res.value["dpvrDisplayName"], "PICO Space Pro DP");
+  EXPECT_EQ(caps_res.value["hdr10Supported"], true);
+  EXPECT_EQ(caps_res.value["av1Supported"], false);
+  EXPECT_EQ(caps_res.value["waylandVirtualDisplaySupported"], true);
+  EXPECT_EQ(caps_res.value["waylandPchSupported"], true);
+  EXPECT_EQ(caps_res.value["pchEdge"], "left");
+
+  // 5. probeDpvr & apply-dpvr-cloud-setting emit update-dp-state and set-dpvr-settings-enabled.
+  const auto dp_res = orch.HandleInvoke("linux:probe-dpvr", json::array());
+  ASSERT_TRUE(dp_res.ok);
+  EXPECT_EQ(dp_res.value["detected"], true);
+  EXPECT_EQ(dp_res.value["displayName"], "PICO Space Pro DP");
+  EXPECT_EQ(dp_res.value["connectorName"], "DP-2");
+  EXPECT_EQ(dp_res.value["width"], 5176U);
+  EXPECT_EQ(dp_res.value["height"], 2804U);
+  EXPECT_EQ(sink.LastEventArgs("update-dp-state")[0], true);
+  EXPECT_EQ(sink.LastEventArgs("set-dpvr-settings-enabled")[0], true);
+
+  // 6. uninstallSteamvrDriver unregisters driver cleanly.
+  const auto uninst_res = orch.HandleInvoke("linux:uninstall-steamvr-driver", json::array());
+  ASSERT_TRUE(uninst_res.ok);
+  EXPECT_EQ(uninst_res.value["ok"], true);
+  EXPECT_EQ(uninst_res.value["registered"], false);
+  const auto caps_after = orch.HandleInvoke("linux:get-capabilities", json::array());
+  EXPECT_EQ(caps_after.value["steamvrDriverRegistered"], false);
+
+  orch.Shutdown();
 }
 
 }  // namespace

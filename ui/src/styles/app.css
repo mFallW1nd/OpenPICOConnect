@@ -307,7 +307,8 @@ body {
 
 .sidebar-account-label,
 .perf-kv-value,
-.auto-opt-hw-name {
+.auto-opt-hw-name,
+.setting-path {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -333,6 +334,7 @@ body {
 /* Ultra-thin macOS/PICO scrollbar */
 .thin-scroll {
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .thin-scroll::-webkit-scrollbar,
@@ -1413,6 +1415,11 @@ button.support-row:hover {
   gap: 4px;
   max-width: 460px;
   min-width: 0;
+}
+
+.setting-row:not(.setting-row-column) > .setting-info,
+.diag-row > .setting-info {
+  flex: 1;
 }
 
 .setting-label {

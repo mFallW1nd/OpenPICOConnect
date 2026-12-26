@@ -27,6 +27,8 @@ target_link_libraries(openpico_desktop_orchestrator
     openpico::common
     openpico::capture_core
     openpico::client_sdk
+    openpico::media_video
+    openpico::vr
     nlohmann_json::nlohmann_json
     spdlog::spdlog
 )

@@ -34,6 +34,9 @@ constexpr std::array<std::string_view, 4> kAllowedColorModes = {
 constexpr std::array<std::string_view, 3> kAllowedAudioOutputs = {"hmd", "pc", "both"};
 constexpr std::array<std::string_view, 2> kAllowedRuntimes = {"steamxr", "openxr"};
 constexpr std::array<std::string_view, 2> kAllowedThemes = {"light", "dark"};
+constexpr std::array<std::string_view, 5> kAllowedPchEdges = {
+    "disabled", "left", "right", "top", "bottom",
+};
 
 template <size_t N>
 bool ContainsString(const std::array<std::string_view, N>& list, std::string_view val) noexcept {
@@ -517,6 +520,13 @@ nlohmann::json SettingsStore::DefaultSettings() {
            {"dpvrGamma", 1.0},
            {"vstChromaKey", DefaultVstChromaKey()},
        }},
+      {"linux",
+       {
+           {"vrcftOscEnabled", false},
+           {"vrcftOscPort", 9000},
+           {"hdr10Enabled", false},
+           {"pchEdge", "disabled"},
+       }},
   };
 }
 
@@ -757,6 +767,21 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     }
   }
 
+  // Validate `linux` extension settings (backward-compatible when omitted from older settings.json).
+  if (raw.contains("linux") && raw.at("linux").is_object()) {
+    const auto& src_linux = raw.at("linux");
+    auto& lx = out["linux"];
+    lx["vrcftOscEnabled"] = ReadBoolOr(src_linux, "vrcftOscEnabled", false);
+    int32_t osc_port = ReadIntOr(src_linux, "vrcftOscPort", 9000);
+    if (osc_port < 1 || osc_port > 65535) {
+      osc_port = 9000;
+    }
+    lx["vrcftOscPort"] = osc_port;
+    lx["hdr10Enabled"] = ReadBoolOr(src_linux, "hdr10Enabled", false);
+    const std::string pch_edge = ReadStringOr(src_linux, "pchEdge", "disabled");
+    lx["pchEdge"] = ContainsString(kAllowedPchEdges, pch_edge) ? pch_edge : "disabled";
+  }
+
   return out;
 }
 
@@ -828,6 +853,8 @@ nlohmann::json SettingsStore::ApplyMutation(const nlohmann::json& current,
     } else {
       l[key_path[0]] = value;
     }
+  } else if (section == "linux") {
+    next["linux"][key_path[0]] = value;
   }
 
   return ValidateAndNormalizeSettings(std::move(next));
@@ -1229,6 +1256,17 @@ nlohmann::json SettingsStore::BuildAudioConfigWire(const nlohmann::json& setting
   };
 }
 
+nlohmann::json SettingsStore::BuildLinuxConfigWire(const nlohmann::json& settings) {
+  const auto norm = ValidateAndNormalizeSettings(settings);
+  const auto& lx = norm.at("linux");
+  return nlohmann::json{
+      {"vrcftOscEnabled", lx.at("vrcftOscEnabled").get<bool>()},
+      {"vrcftOscPort", lx.at("vrcftOscPort").get<int32_t>()},
+      {"hdr10Enabled", lx.at("hdr10Enabled").get<bool>()},
+      {"pchEdge", lx.at("pchEdge").get<std::string>()},
+  };
+}
+
 nlohmann::json SettingsStore::BuildConnectConfigWire(const nlohmann::json& settings,
                                                      bool guest_mode,
                                                      std::string_view token,
@@ -1300,6 +1338,7 @@ nlohmann::json SettingsStore::BuildInitializeInfoEvent(
       {"desktop", BuildDesktopConfigWire(norm)},
       {"audio", BuildAudioConfigWire(norm)},
       {"connect", BuildConnectConfigWire(norm, guest_mode, token, discovery_mode)},
+      {"linux", BuildLinuxConfigWire(norm)},
       {"virtualDisplays", std::move(vd_arr)},
   };
 

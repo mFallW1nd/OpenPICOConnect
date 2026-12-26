@@ -2,6 +2,7 @@ import { memo, useMemo, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   DetectResultsPayload,
+  LinuxCapabilities,
   LinuxDiagnosticsReport,
   ServiceStatePayload,
 } from '../../bridge/contract';
@@ -10,11 +11,14 @@ import { PicoModal } from '../../components/ui';
 interface DiagnosticsViewProps {
   detectResults: DetectResultsPayload | null;
   linuxReport: LinuxDiagnosticsReport | null;
+  linuxCapabilities?: LinuxCapabilities | null;
   serviceState: ServiceStatePayload;
+  dpvrProbing?: boolean;
   onRecheckAll: () => void;
   onOpenAutoOptimize: () => void;
   onSelectSteamvrPath: (currentPath: string) => void;
   onRestartService: () => void;
+  onProbeDpvr?: () => void;
 }
 
 /**
@@ -193,7 +197,11 @@ export const DiagnosticsView = memo(function DiagnosticsView(
                 <span className="setting-label" style={{ fontSize: 15 }}>
                   {t('diagnostics.steamvrLabel')}
                 </span>
-                <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                <span
+                  className="setting-desc setting-path"
+                  style={{ fontSize: 12.5 }}
+                  title={props.detectResults?.steamvrInfo.path || undefined}
+                >
                   {props.detectResults?.steamvrInfo.installed
                     ? props.detectResults.steamvrInfo.path
                     : t('diagnostics.steamvrMissing')}
@@ -208,6 +216,42 @@ export const DiagnosticsView = memo(function DiagnosticsView(
               >
                 {t('diagnostics.selectPath')}
               </button>
+            </div>
+
+            <div className="diag-row" data-testid="diag-dpvr-row">
+              <div className="setting-info">
+                <span className="setting-label" style={{ fontSize: 15 }}>
+                  {t('settings.dpvrDirectMode')}
+                </span>
+                <span className="setting-desc" style={{ fontSize: 12.5 }}>
+                  {props.linuxCapabilities?.dpvrDetected && props.linuxCapabilities.dpvrDisplayName
+                    ? props.linuxCapabilities.dpvrDisplayName
+                    : t('settings.dpvrNotDetected')}
+                </span>
+              </div>
+              <div className="diag-header-actions">
+                <span className="diag-status-cell" data-testid="diag-dpvr-status">
+                  <span
+                    className={`status-dot ${
+                      props.linuxCapabilities?.dpvrDetected ? 'ok' : 'muted'
+                    }`}
+                  />
+                  <span>
+                    {props.linuxCapabilities?.dpvrDetected
+                      ? t('settings.dpvrDetected')
+                      : t('settings.dpvrNotDetected')}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary sm"
+                  data-testid="diag-dpvr-probe-btn"
+                  disabled={Boolean(props.dpvrProbing)}
+                  onClick={() => props.onProbeDpvr?.()}
+                >
+                  {t('settings.dpvrProbeBtn')}
+                </button>
+              </div>
             </div>
 
             <div className="diag-row">

@@ -156,6 +156,10 @@ class SettingsStore {
   // WP-8 §8.3 `up()` — serializes `audio` fields (`volume` -> `micVolume`).
   [[nodiscard]] static nlohmann::json BuildAudioConfigWire(const nlohmann::json& settings);
 
+  // OpenPICOConnect Linux extension settings (`vrcftOscEnabled`, `vrcftOscPort`,
+  // `hdr10Enabled`, `pchEdge`).
+  [[nodiscard]] static nlohmann::json BuildLinuxConfigWire(const nlohmann::json& settings);
+
   // WP-8 §6.1 `lc()` — FLAT `connect` payload (`verification: bool`, `token: string`).
   [[nodiscard]] static nlohmann::json BuildConnectConfigWire(
       const nlohmann::json& settings,

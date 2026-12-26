@@ -15,9 +15,11 @@ import type {
   DetectResultsPayload,
   DiscoveredDevice,
   DiscoveryMode,
+  DpvrProbeResult,
   ExportLogsResult,
   IpcEventMap,
   IpcListenerChannel,
+  LinuxCapabilities,
   LinuxDiagnosticsReport,
   LocaleCode,
   LoginStatusResult,
@@ -29,6 +31,7 @@ import type {
   SettingMutationValue,
   Settings,
   SettingsSection,
+  SteamvrDriverActionResult,
   SteamVrProcessResult,
   VirtualDisplayInfo,
   WindowApis,
@@ -80,6 +83,7 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
   let connectedDevice: DiscoveredDevice | null = null;
   let pendingWirelessDevice: DiscoveredDevice | null = null;
   let steamvrPath = '/home/user/.local/share/Steam/steamapps/common/SteamVR';
+  let steamvrDriverRegistered = false;
   let controllerPose: ControllerPose = { ...ZERO_CONTROLLER_POSE };
   let boneSettings: BoneSettingsState = createDefaultBoneSettings();
   let serviceState: ServiceStatePayload = { serviceStatus: 0, serviceUpdateRequired: false };
@@ -288,6 +292,8 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       steamvrInfo: {
         installed: true,
         path: steamvrPath,
+        driverRegistered: steamvrDriverRegistered,
+        installKind: 'native',
       },
     };
   }
@@ -991,6 +997,55 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
         recommendation: buildOptimalConfig(),
       };
       return Promise.resolve(result);
+    },
+    getLinuxCapabilities: (): Promise<LinuxCapabilities> =>
+      Promise.resolve({
+        steamvrInstalled: true,
+        steamvrDriverRegistered,
+        steamvrPath,
+        vrcftOscEnabled: settings.linux.vrcftOscEnabled,
+        vrcftOscPort: settings.linux.vrcftOscPort,
+        dpvrDetected: false,
+        dpvrDisplayName: '',
+        hdr10Supported: true,
+        av1Supported: true,
+        waylandVirtualDisplaySupported: true,
+        waylandPchSupported: true,
+        pchEdge: settings.linux.pchEdge,
+      }),
+    installSteamvrDriver: (): Promise<SteamvrDriverActionResult> => {
+      steamvrDriverRegistered = true;
+      recordSend('linux:install-steamvr-driver', []);
+      emit('steamvr-detect-finished', buildDetectResults().steamvrInfo);
+      return Promise.resolve({
+        ok: true,
+        message: 'SteamVR Linux driver registered',
+        registered: true,
+      });
+    },
+    uninstallSteamvrDriver: (): Promise<SteamvrDriverActionResult> => {
+      steamvrDriverRegistered = false;
+      recordSend('linux:uninstall-steamvr-driver', []);
+      emit('steamvr-detect-finished', buildDetectResults().steamvrInfo);
+      return Promise.resolve({
+        ok: true,
+        message: 'SteamVR Linux driver removed',
+        registered: false,
+      });
+    },
+    probeDpvr: (): Promise<DpvrProbeResult> => {
+      recordSend('linux:probe-dpvr', []);
+      emit('update-dp-state', false);
+      return Promise.resolve({
+        detected: false,
+        displayName: '',
+        connectorName: '',
+        drmCardPath: '',
+        width: 0,
+        height: 0,
+        refreshHz: 0,
+        waylandDrmLeaseCompiled: true,
+      });
     },
     setThemeBackground: (theme) => recordSend('set-theme-background', [theme]),
     onDevicesUpdated: (cb) => {

@@ -12,11 +12,15 @@ import { useTranslation } from 'react-i18next';
 import {
   APP_LISTENER_CHANNELS,
   getApis,
+  getLinuxCapabilities,
   getLinuxExtensions,
   hasCustomTitlebar,
+  installSteamvrDriver,
   isMockBridge,
+  probeDpvr,
   setNativeThemeBackground,
   startWindowDrag,
+  uninstallSteamvrDriver,
   type AccountInfo,
   type AppTheme,
   type DesktopStreamingHmdEvent,
@@ -25,6 +29,7 @@ import {
   type DeviceFrameState,
   type DiscoveredDevice,
   type DiscoveryMode,
+  type LinuxCapabilities,
   type LinuxDiagnosticsReport,
   type LocaleCode,
   type MainPageId,
@@ -213,6 +218,9 @@ export function App(): ReactElement {
   // Diagnostics & Support state
   const [detectResults, setDetectResults] = useState<DetectResultsPayload | null>(null);
   const [linuxReport, setLinuxReport] = useState<LinuxDiagnosticsReport | null>(null);
+  const [linuxCapabilities, setLinuxCapabilities] = useState<LinuxCapabilities | null>(null);
+  const [steamvrDriverBusy, setSteamvrDriverBusy] = useState(false);
+  const [dpvrProbing, setDpvrProbing] = useState(false);
   const [exportingLogs, setExportingLogs] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -344,6 +352,16 @@ export function App(): ReactElement {
         systemSpecs: prev?.systemSpecs ?? { detectStatus: 'not-detected', detectItems: [] },
         steamvrInfo: steamvr,
       }));
+      setLinuxCapabilities((prev) =>
+        prev
+          ? {
+              ...prev,
+              steamvrInstalled: steamvr.installed,
+              steamvrPath: steamvr.path,
+              steamvrDriverRegistered: steamvr.driverRegistered ?? prev.steamvrDriverRegistered,
+            }
+          : prev,
+      );
     });
     bridge.ipcRendererOn('steamvr-path-selected', (path) => {
       setDetectResults((prev) => ({
@@ -570,15 +588,20 @@ export function App(): ReactElement {
 
       if (ext) {
         try {
-          const [devices, displays, report] = await Promise.all([
+          const [devices, displays, report, caps] = await Promise.all([
             ext.getDiscoveredDevices(),
             ext.getVirtualDisplays(),
             ext.getLinuxDiagnostics(),
+            getLinuxCapabilities(),
           ]);
           if (mountState.active) {
             setDiscoveredDevices(preview.preview === 'connect-idle' ? [] : devices);
             setVirtualDisplays(displays);
             setLinuxReport(report);
+            setLinuxCapabilities(caps);
+            setAv1Supported(caps.av1Supported);
+            setHevc10Supported(caps.hdr10Supported);
+            setDpConnected(caps.dpvrDetected);
           }
         } catch {
           // Optional Linux extensions may be partially implemented
@@ -982,6 +1005,73 @@ export function App(): ReactElement {
     [apis],
   );
 
+  const handleInstallSteamvrDriver = useCallback(() => {
+    void (async () => {
+      setSteamvrDriverBusy(true);
+      try {
+        const res = await installSteamvrDriver();
+        const caps = await getLinuxCapabilities();
+        setLinuxCapabilities(caps);
+        showToast(
+          res.ok ? 'success' : 'error',
+          res.ok
+            ? tRef.current('settings.steamvrDriverInstalledToast')
+            : res.message || tRef.current('settings.steamvrDriverActionFailed'),
+          3500,
+        );
+      } catch {
+        showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+      } finally {
+        setSteamvrDriverBusy(false);
+      }
+    })();
+  }, [showToast]);
+
+  const handleUninstallSteamvrDriver = useCallback(() => {
+    void (async () => {
+      setSteamvrDriverBusy(true);
+      try {
+        const res = await uninstallSteamvrDriver();
+        const caps = await getLinuxCapabilities();
+        setLinuxCapabilities(caps);
+        showToast(
+          res.ok ? 'success' : 'error',
+          res.ok
+            ? tRef.current('settings.steamvrDriverUninstalledToast')
+            : res.message || tRef.current('settings.steamvrDriverActionFailed'),
+          3500,
+        );
+      } catch {
+        showToast('error', tRef.current('settings.steamvrDriverActionFailed'), 3500);
+      } finally {
+        setSteamvrDriverBusy(false);
+      }
+    })();
+  }, [showToast]);
+
+  const handleProbeDpvr = useCallback(() => {
+    void (async () => {
+      setDpvrProbing(true);
+      try {
+        const res = await probeDpvr();
+        setDpConnected(res.detected);
+        setLinuxCapabilities((prev) =>
+          prev
+            ? {
+                ...prev,
+                dpvrDetected: res.detected,
+                dpvrDisplayName: res.displayName,
+              }
+            : prev,
+        );
+      } catch {
+        // Ignore probe errors cleanly
+      } finally {
+        setDpvrProbing(false);
+      }
+    })();
+  }, []);
+
   // Stabilized DiagnosticsView callbacks
   const handleRecheckAll = useCallback(() => {
     apis.startHardwareDetect();
@@ -991,6 +1081,11 @@ export function App(): ReactElement {
         if (report) {
           setLinuxReport(report);
         }
+      })
+      .catch(() => undefined);
+    void getLinuxCapabilities()
+      .then((caps) => {
+        setLinuxCapabilities(caps);
       })
       .catch(() => undefined);
   }, [apis, linuxExt]);
@@ -1269,6 +1364,9 @@ export function App(): ReactElement {
               dpvrControlsEnabled={dpvrControlsEnabled}
               steamvrRunning={steamvrRunning}
               steamvrConfig={steamvrConfig}
+              linuxCapabilities={linuxCapabilities}
+              steamvrDriverBusy={steamvrDriverBusy}
+              dpvrProbing={dpvrProbing}
               previewOpenDropdown={previewOpenDropdown}
               previewOpenVstModal={previewOpenVstModal}
               onTabChange={handleSettingsTabChange}
@@ -1281,6 +1379,9 @@ export function App(): ReactElement {
               onRestartSteamVR={handleRestartSteamVR}
               onCheckUpdate={handleCheckUpdate}
               onUpdateXrRuntime={handleUpdateXrRuntime}
+              onInstallSteamvrDriver={handleInstallSteamvrDriver}
+              onUninstallSteamvrDriver={handleUninstallSteamvrDriver}
+              onProbeDpvr={handleProbeDpvr}
             />
           ) : null}
 
@@ -1288,11 +1389,14 @@ export function App(): ReactElement {
             <DiagnosticsView
               detectResults={detectResults}
               linuxReport={linuxReport}
+              linuxCapabilities={linuxCapabilities}
               serviceState={serviceState}
+              dpvrProbing={dpvrProbing}
               onRecheckAll={handleRecheckAll}
               onOpenAutoOptimize={handleOpenAutoOptimize}
               onSelectSteamvrPath={handleSelectSteamvrPath}
               onRestartService={handleRestartService}
+              onProbeDpvr={handleProbeDpvr}
             />
           ) : null}
 

@@ -4,13 +4,17 @@ import {
   APP_LISTENER_CHANNELS,
   FUNCTIONAL_SEND_CHANNEL_MAP,
   getApis,
+  getLinuxCapabilities,
   getLinuxExtensions,
   HELPER_METHODS,
+  installSteamvrDriver,
   INVOKE_CHANNEL_MAP,
   isMockBridge,
   OFFSCREEN_LISTENER_CHANNELS,
+  probeDpvr,
   resetBridgeForTests,
   TELEMETRY_SEND_CHANNEL_MAP,
+  uninstallSteamvrDriver,
   UNIQUE_LISTENER_CHANNELS,
 } from '../apis';
 import { createMockBridge } from '../mockApis';
@@ -90,5 +94,41 @@ describe('WP-9 window.apis IPC contract', () => {
     expect(afterRemove).toHaveLength(1);
 
     mock.dispose();
+  });
+
+  it('exposes typed window.__OPENPICO_LINUX__ capability, SteamVR driver, and DP-VR helpers with safe fallbacks', async () => {
+    delete window.__OPENPICO_LINUX__;
+    const caps = await getLinuxCapabilities();
+    expect(caps.steamvrInstalled).toBe(true);
+    expect(caps.steamvrDriverRegistered).toBe(false);
+    expect(caps.vrcftOscPort).toBe(9000);
+    expect(caps.pchEdge).toBe('disabled');
+
+    const inst = await installSteamvrDriver();
+    expect(inst.ok).toBe(true);
+    expect(inst.registered).toBe(true);
+    expect((await getLinuxCapabilities()).steamvrDriverRegistered).toBe(true);
+
+    const uninst = await uninstallSteamvrDriver();
+    expect(uninst.ok).toBe(true);
+    expect(uninst.registered).toBe(false);
+
+    // Explicit window.__OPENPICO_LINUX__ bridge takes precedence over window.openpicoLinux.
+    const customProbe = vi.fn().mockResolvedValue({
+      detected: true,
+      displayName: 'PICO Space Pro DP',
+      connectorName: 'DP-2',
+      drmCardPath: '/dev/dri/card1',
+      width: 5176,
+      height: 2804,
+      refreshHz: 90,
+      waylandDrmLeaseCompiled: true,
+    });
+    window.__OPENPICO_LINUX__ = { probeDpvr: customProbe };
+    const dp = await probeDpvr();
+    expect(customProbe).toHaveBeenCalledTimes(1);
+    expect(dp.detected).toBe(true);
+    expect(dp.displayName).toBe('PICO Space Pro DP');
+    delete window.__OPENPICO_LINUX__;
   });
 });

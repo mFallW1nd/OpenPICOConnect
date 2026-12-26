@@ -1,8 +1,11 @@
 import type {
   AppTheme,
+  DpvrProbeResult,
   IpcListenerCallback,
   IpcListenerChannel,
+  LinuxCapabilities,
   OpenPicoLinuxExtensions,
+  SteamvrDriverActionResult,
   WindowApis,
 } from './contract';
 import { createMockBridge, type MockBridgeController } from './mockApis';
@@ -41,6 +44,89 @@ export function getApis(): WindowApis {
 export function getLinuxExtensions(): OpenPicoLinuxExtensions | undefined {
   ensureApis();
   return typeof window !== 'undefined' ? window.openpicoLinux : mockController?.linux;
+}
+
+const FALLBACK_LINUX_CAPABILITIES: LinuxCapabilities = {
+  steamvrInstalled: false,
+  steamvrDriverRegistered: false,
+  steamvrPath: '',
+  vrcftOscEnabled: false,
+  vrcftOscPort: 9000,
+  dpvrDetected: false,
+  dpvrDisplayName: '',
+  hdr10Supported: false,
+  av1Supported: false,
+  waylandVirtualDisplaySupported: false,
+  waylandPchSupported: false,
+  pchEdge: 'disabled',
+};
+
+const FALLBACK_DPVR_PROBE: DpvrProbeResult = {
+  detected: false,
+  displayName: '',
+  connectorName: '',
+  drmCardPath: '',
+  width: 0,
+  height: 0,
+  refreshHz: 0,
+  waylandDrmLeaseCompiled: false,
+};
+
+/** Queries Linux capabilities via `window.__OPENPICO_LINUX__` with safe browser fallback. */
+export async function getLinuxCapabilities(): Promise<LinuxCapabilities> {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.__OPENPICO_LINUX__?.getLinuxCapabilities === 'function'
+  ) {
+    return window.__OPENPICO_LINUX__.getLinuxCapabilities();
+  }
+  const ext = getLinuxExtensions();
+  if (typeof ext?.getLinuxCapabilities === 'function') {
+    return ext.getLinuxCapabilities();
+  }
+  return { ...FALLBACK_LINUX_CAPABILITIES };
+}
+
+/** Registers the OpenPICO Linux SteamVR driver via `window.__OPENPICO_LINUX__`. */
+export async function installSteamvrDriver(): Promise<SteamvrDriverActionResult> {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.__OPENPICO_LINUX__?.installSteamvrDriver === 'function'
+  ) {
+    return window.__OPENPICO_LINUX__.installSteamvrDriver();
+  }
+  const ext = getLinuxExtensions();
+  if (typeof ext?.installSteamvrDriver === 'function') {
+    return ext.installSteamvrDriver();
+  }
+  return { ok: false, message: 'Linux native bridge unavailable', registered: false };
+}
+
+/** Unregisters the OpenPICO Linux SteamVR driver via `window.__OPENPICO_LINUX__`. */
+export async function uninstallSteamvrDriver(): Promise<SteamvrDriverActionResult> {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.__OPENPICO_LINUX__?.uninstallSteamvrDriver === 'function'
+  ) {
+    return window.__OPENPICO_LINUX__.uninstallSteamvrDriver();
+  }
+  const ext = getLinuxExtensions();
+  if (typeof ext?.uninstallSteamvrDriver === 'function') {
+    return ext.uninstallSteamvrDriver();
+  }
+  return { ok: false, message: 'Linux native bridge unavailable', registered: false };
+}
+
+/** Probes connected PICO DP-VR displays via `window.__OPENPICO_LINUX__`. */
+export async function probeDpvr(): Promise<DpvrProbeResult> {
+  if (typeof window !== 'undefined' && typeof window.__OPENPICO_LINUX__?.probeDpvr === 'function') {
+    return window.__OPENPICO_LINUX__.probeDpvr();
+  }
+  const ext = getLinuxExtensions();
+  if (typeof ext?.probeDpvr === 'function') {
+    return ext.probeDpvr();
+  }
+  return { ...FALLBACK_DPVR_PROBE };
 }
 
 export function isMockBridge(): boolean {

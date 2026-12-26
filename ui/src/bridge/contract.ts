@@ -51,8 +51,9 @@ export type FaceTrackingProtocol = 0 | 2;
 export type FaceTrackingDropdownId = 0 | 1 | 3 | 4;
 export type DpvrClarityMode = 1 | 2 | 3;
 export type RefreshRateHz = 72 | 90 | 120;
+export type PchEdge = 'disabled' | 'left' | 'right' | 'top' | 'bottom';
 
-export type SettingsSection = 'game' | 'desktop' | 'audio' | 'general' | 'lab';
+export type SettingsSection = 'game' | 'desktop' | 'audio' | 'general' | 'lab' | 'linux';
 export type SettingsTabId = 'desktop' | 'game' | 'audio' | 'general' | 'lab';
 export type MainPageId = 'device' | 'library' | 'settings' | 'support' | 'feedback' | 'account';
 export type DeviceFrameState = 'detection' | 'connecting' | 'connected';
@@ -162,6 +163,13 @@ export interface LabSettings {
   vstChromaKey: VstChromaKeyConfig;
 }
 
+export interface LinuxSettings {
+  vrcftOscEnabled: boolean;
+  vrcftOscPort: number;
+  hdr10Enabled: boolean;
+  pchEdge: PchEdge;
+}
+
 export interface Settings {
   game: GameSettings;
   desktop: DesktopSettings;
@@ -169,6 +177,7 @@ export interface Settings {
   audio: AudioSettings;
   general: GeneralSettings;
   lab: LabSettings;
+  linux: LinuxSettings;
 }
 
 export interface AccountInfo {
@@ -208,6 +217,8 @@ export interface HardwareDetectResult {
 export interface SteamVrDetectResult {
   installed: boolean;
   path: string;
+  driverRegistered?: boolean;
+  installKind?: string;
 }
 
 export interface DetectResultsPayload {
@@ -843,6 +854,38 @@ export interface ApplyOptimalConfigResult {
   recommendation: OptimalConfigRecommendation;
 }
 
+export interface LinuxCapabilities {
+  steamvrInstalled: boolean;
+  steamvrDriverRegistered: boolean;
+  steamvrPath: string;
+  vrcftOscEnabled: boolean;
+  vrcftOscPort: number;
+  dpvrDetected: boolean;
+  dpvrDisplayName: string;
+  hdr10Supported: boolean;
+  av1Supported: boolean;
+  waylandVirtualDisplaySupported: boolean;
+  waylandPchSupported: boolean;
+  pchEdge: PchEdge;
+}
+
+export interface SteamvrDriverActionResult {
+  ok: boolean;
+  message: string;
+  registered: boolean;
+}
+
+export interface DpvrProbeResult {
+  detected: boolean;
+  displayName: string;
+  connectorName: string;
+  drmCardPath: string;
+  width: number;
+  height: number;
+  refreshHz: number;
+  waylandDrmLeaseCompiled: boolean;
+}
+
 export interface OpenPicoLinuxExtensions {
   hasCustomTitlebar?: boolean;
   startWindowDrag?(): void;
@@ -863,6 +906,10 @@ export interface OpenPicoLinuxExtensions {
   getLinuxDiagnostics(): Promise<LinuxDiagnosticsReport>;
   getOptimalConfig?(): Promise<OptimalConfigRecommendation>;
   applyOptimalConfig?(): Promise<ApplyOptimalConfigResult>;
+  getLinuxCapabilities?(): Promise<LinuxCapabilities>;
+  installSteamvrDriver?(): Promise<SteamvrDriverActionResult>;
+  uninstallSteamvrDriver?(): Promise<SteamvrDriverActionResult>;
+  probeDpvr?(): Promise<DpvrProbeResult>;
   onDevicesUpdated?(cb: (devices: DiscoveredDevice[]) => void): () => void;
   onDisplaysUpdated?(cb: (displays: VirtualDisplayInfo[]) => void): () => void;
 }
@@ -871,6 +918,12 @@ export interface NativeShellChromeBridge {
   hasCustomTitlebar?: boolean;
   startWindowDrag?(): void;
   setThemeBackground?(theme: AppTheme): void;
+  getOptimalConfig?(): Promise<OptimalConfigRecommendation>;
+  applyOptimalConfig?(): Promise<ApplyOptimalConfigResult>;
+  getLinuxCapabilities?(): Promise<LinuxCapabilities>;
+  installSteamvrDriver?(): Promise<SteamvrDriverActionResult>;
+  uninstallSteamvrDriver?(): Promise<SteamvrDriverActionResult>;
+  probeDpvr?(): Promise<DpvrProbeResult>;
 }
 
 declare global {

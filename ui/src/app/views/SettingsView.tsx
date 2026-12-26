@@ -7,7 +7,9 @@ import type {
   DiscoveryMode,
   DpvrClarityMode,
   FaceTrackingDropdownId,
+  LinuxCapabilities,
   LocaleCode,
+  PchEdge,
   PlatformType,
   RefreshRateHz,
   ResolutionPresetId,
@@ -40,6 +42,7 @@ import {
   isExtendedAvcBitrateActive,
   isSettingsDirty,
   MIN_BITRATE_MBPS,
+  PCH_EDGE_OPTIONS,
   REFRESH_RATE_OPTIONS,
   RESOLUTION_PRESETS,
   SUPPORTED_LOCALES,
@@ -67,6 +70,9 @@ export interface SettingsViewProps {
   dpvrControlsEnabled: boolean;
   steamvrRunning: boolean;
   steamvrConfig: SteamVrStreamingConfigSnapshot | null;
+  linuxCapabilities?: LinuxCapabilities | null;
+  steamvrDriverBusy?: boolean;
+  dpvrProbing?: boolean;
   previewOpenDropdown?: 'resolution' | 'codec' | undefined;
   previewOpenVstModal?: boolean | undefined;
   onTabChange: (tab: SettingsTabId) => void;
@@ -84,6 +90,9 @@ export interface SettingsViewProps {
   onRestartSteamVR: () => void;
   onCheckUpdate: () => void;
   onUpdateXrRuntime: (runtime: XrRuntimeType) => Promise<boolean>;
+  onInstallSteamvrDriver?: () => void;
+  onUninstallSteamvrDriver?: () => void;
+  onProbeDpvr?: () => void;
 }
 
 /**
@@ -281,6 +290,31 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
     ],
     [t],
   );
+
+  const pchEdgeOptions = useMemo<readonly PicoDropdownOption<PchEdge>[]>(
+    () =>
+      PCH_EDGE_OPTIONS.map((edge) => ({
+        value: edge,
+        label: t(`settings.pchEdges.${edge}`),
+      })),
+    [t],
+  );
+
+  const linuxCaps = props.linuxCapabilities;
+  const steamvrInstalled = linuxCaps?.steamvrInstalled ?? false;
+  const steamvrDriverRegistered = linuxCaps?.steamvrDriverRegistered ?? false;
+  const steamvrDriverDotClass = steamvrDriverRegistered
+    ? 'ok'
+    : steamvrInstalled
+      ? 'warn'
+      : 'muted';
+  const steamvrDriverStatusText = steamvrDriverRegistered
+    ? t('settings.steamvrDriverInstalled')
+    : steamvrInstalled
+      ? t('settings.steamvrDriverNotRegistered')
+      : t('settings.steamvrDriverNotFound');
+  const dpvrDetected = linuxCaps?.dpvrDetected ?? false;
+  const dpvrDisplayName = linuxCaps?.dpvrDisplayName ?? '';
 
   const bitrateMarks = useMemo(
     () =>
@@ -544,6 +578,31 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                 />
               </div>
 
+              {props.platform === 'linux' ? (
+                <div
+                  className="setting-row"
+                  data-testid="setting-row-hdr10"
+                  title={!props.hevc10Supported ? t('settings.hdr10Unsupported') : undefined}
+                >
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.hdr10')}</span>
+                    <span className="setting-desc">
+                      {props.hevc10Supported
+                        ? t('settings.hdr10Desc')
+                        : t('settings.hdr10Unsupported')}
+                    </span>
+                  </div>
+                  <PicoSwitch
+                    checked={props.hevc10Supported && settings.linux.hdr10Enabled}
+                    disabled={dpvrLocked || !props.hevc10Supported}
+                    aria-label={t('settings.hdr10')}
+                    onChange={(checked) =>
+                      props.onMutateSetting('linux', ['hdr10Enabled'], checked, 'immediate')
+                    }
+                  />
+                </div>
+              ) : null}
+
               <div className="setting-aggregate">
                 <div className="setting-aggregate-row column">
                   <div className="setting-info">
@@ -806,6 +865,24 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                 />
               </div>
 
+              {props.platform === 'linux' ? (
+                <div className="setting-row" data-testid="setting-row-vrcft-osc">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.vrcftOsc')}</span>
+                    <span className="setting-desc">
+                      {t('settings.vrcftOscDesc', { port: settings.linux.vrcftOscPort })}
+                    </span>
+                  </div>
+                  <PicoSwitch
+                    checked={settings.linux.vrcftOscEnabled}
+                    aria-label={t('settings.vrcftOsc')}
+                    onChange={(checked) =>
+                      props.onMutateSetting('linux', ['vrcftOscEnabled'], checked, 'immediate')
+                    }
+                  />
+                </div>
+              ) : null}
+
               <div className="setting-row setting-row-column">
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.controllerSensitivity')}</span>
@@ -824,6 +901,76 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                 />
               </div>
             </div>
+
+            {props.platform === 'linux' ? (
+              <div className="settings-group">
+                <div className="setting-row" data-testid="setting-row-steamvr-driver">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.steamvrDriver')}</span>
+                    <span
+                      className="setting-desc setting-path"
+                      title={linuxCaps?.steamvrPath || undefined}
+                    >
+                      {linuxCaps?.steamvrPath || t('diagnostics.steamvrMissing')}
+                    </span>
+                  </div>
+                  <div className="diag-header-actions">
+                    <span className="diag-status-cell" data-testid="steamvr-driver-status">
+                      <span className={`status-dot ${steamvrDriverDotClass}`} />
+                      <span>{steamvrDriverStatusText}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary sm"
+                      data-testid="steamvr-driver-action-btn"
+                      disabled={
+                        Boolean(props.steamvrDriverBusy) ||
+                        (!steamvrInstalled && !steamvrDriverRegistered)
+                      }
+                      onClick={() => {
+                        if (steamvrDriverRegistered) {
+                          props.onUninstallSteamvrDriver?.();
+                        } else {
+                          props.onInstallSteamvrDriver?.();
+                        }
+                      }}
+                    >
+                      {steamvrDriverRegistered
+                        ? t('settings.steamvrDriverUninstall')
+                        : t('settings.steamvrDriverInstall')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row" data-testid="setting-row-dpvr-status">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.dpvrDirectMode')}</span>
+                    <span className="setting-desc">
+                      {dpvrDetected && dpvrDisplayName
+                        ? dpvrDisplayName
+                        : t('settings.dpvrNotDetected')}
+                    </span>
+                  </div>
+                  <div className="diag-header-actions">
+                    <span className="diag-status-cell" data-testid="game-dpvr-status">
+                      <span className={`status-dot ${dpvrDetected ? 'ok' : 'muted'}`} />
+                      <span>
+                        {dpvrDetected ? t('settings.dpvrDetected') : t('settings.dpvrNotDetected')}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary sm"
+                      data-testid="game-dpvr-probe-btn"
+                      disabled={Boolean(props.dpvrProbing)}
+                      onClick={() => props.onProbeDpvr?.()}
+                    >
+                      {t('settings.dpvrProbeBtn')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             <div className="settings-reset-wrap">
               <button
@@ -1070,6 +1217,23 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
                   }
                 />
               </div>
+
+              {props.platform === 'linux' ? (
+                <div className="setting-row" data-testid="setting-row-pch-edge">
+                  <div className="setting-info">
+                    <span className="setting-label">{t('settings.pchEdge')}</span>
+                    <span className="setting-desc">{t('settings.pchEdgeDesc')}</span>
+                  </div>
+                  <PicoDropdown
+                    aria-label={t('settings.pchEdge')}
+                    value={settings.linux.pchEdge}
+                    options={pchEdgeOptions}
+                    onChange={(edge) =>
+                      props.onMutateSetting('linux', ['pchEdge'], edge, 'immediate')
+                    }
+                  />
+                </div>
+              ) : null}
             </div>
 
             {/* Group 2: App & System (Language & Appearance live cleanly here!) */}

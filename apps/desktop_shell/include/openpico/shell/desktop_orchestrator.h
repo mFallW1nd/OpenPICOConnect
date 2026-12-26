@@ -17,6 +17,8 @@
 #include "openpico/shell/service_supervisor.h"
 #include "openpico/shell/settings_store.h"
 #include "openpico/shell/virtual_display_queue.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/steamvr_manager.h"
 
 namespace openpico::shell {
 
@@ -70,6 +72,11 @@ struct OrchestratorConfig {
   std::filesystem::path executable_path;
   bool opened_by_system = false;
   std::string app_version = "20.6.7";
+  vr::SteamVrDiscoveryOptions steamvr_options{};
+  std::filesystem::path steamvr_driver_source_dir;
+  std::filesystem::path steamvr_driver_install_dir;
+  std::filesystem::path dpvr_sysfs_drm_root;
+  bool probe_system_encoders = true;
 };
 
 // Pure C++23 WP-8 Main-Process Orchestrator (100% headless & unit-testable).
@@ -184,6 +191,25 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
     uint64_t last_seen_seq = 0;
   };
 
+  struct SteamVrStatusSnapshot {
+    bool installed = false;
+    bool driver_registered = false;
+    std::string path;
+    std::string install_kind = "none";
+    std::filesystem::path openvrpaths_file;
+  };
+
+  struct DpVrProbeSnapshot {
+    bool detected = false;
+    std::string display_name;
+    std::string connector_name;
+    std::string drm_card_path;
+    uint32_t width = 0U;
+    uint32_t height = 0U;
+    float refresh_hz = 0.0F;
+    bool wayland_drm_lease_compiled = false;
+  };
+
   // Outgoing JSON event sender honoring VirtualDisplayQueue buffering (`ac` SFI#84649).
   void SendJsonEventThroughQueue(std::string_view event_type, const nlohmann::json& payload);
   void FlushVirtualDisplayBatch(const VirtualDisplayFlushBatch& batch);
@@ -238,6 +264,14 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   [[nodiscard]] bool ComputeAv1OptionEnabledLocked() const;
   [[nodiscard]] bool ComputeHevc10OptionEnabledLocked() const;
   [[nodiscard]] bool ComputeFaceTrackingEnabledLocked() const;
+  [[nodiscard]] vr::SteamVrDiscoveryOptions BuildSteamVrDiscoveryOptionsLocked() const;
+  [[nodiscard]] std::filesystem::path ResolveSteamVrDriverInstallDirLocked(
+      const vr::SteamVrDiscoveryOptions& opts) const;
+  [[nodiscard]] std::filesystem::path FindSteamVrDriverSourceDirLocked() const;
+  [[nodiscard]] SteamVrStatusSnapshot ProbeSteamVrStatus();
+  [[nodiscard]] DpVrProbeSnapshot ProbeDpVrDisplayState(bool emit_events,
+                                                        bool force_emit_dp_state = false);
+  [[nodiscard]] static nlohmann::json BuildDpVrProbeJson(const DpVrProbeSnapshot& snap);
   [[nodiscard]] nlohmann::json BuildCurrentSteamVrConfigSnapshotLocked() const;
   [[nodiscard]] nlohmann::json SyncSteamVrSnapshotLocked(bool running);
   [[nodiscard]] bool ApplyPrivacyToPhysicalDisplays(bool enabled);
@@ -302,8 +336,14 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   capture::CodecSupportReport cached_codec_report_{};
   bool cached_av1_supported_ = false;
   bool cached_hevc10_supported_ = false;
+  bool cached_nvenc_supported_ = false;
+  bool cached_vaapi_supported_ = false;
+  bool cached_vulkan_video_supported_ = false;
+  bool has_system_encoder_probe_ = false;
   bool steamvr_was_running_ = false;
   std::optional<nlohmann::json> steamvr_launch_config_;
+  std::filesystem::path custom_steamvr_path_;
+  DpVrProbeSnapshot last_dpvr_probe_{};
   GPUUtilization latest_gpu_util_{};
 };
 
