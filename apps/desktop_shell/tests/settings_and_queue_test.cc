@@ -431,6 +431,14 @@ TEST(PreloadScriptTest, CustomTitlebarPolicyAndWindowDragBridge) {
       js_custom.find(
           "setThemeBackground: (theme) => { sendNative('set-theme-background', [theme]); }"),
       std::string::npos);
+  EXPECT_NE(js_custom.find("linux:get-optimal-config"), std::string::npos);
+  EXPECT_NE(js_custom.find("linux:apply-optimal-config"), std::string::npos);
+  EXPECT_NE(js_custom.find("getOptimalConfig: () => invokeNative('linuxInvoke', "
+                           "'linux:get-optimal-config', [])"),
+            std::string::npos);
+  EXPECT_NE(js_custom.find("applyOptimalConfig: () => invokeNative('linuxInvoke', "
+                           "'linux:apply-optimal-config', [])"),
+            std::string::npos);
   EXPECT_NE(js_custom.find("ipcRendererSend: (channel, ...args) => { sendNative(channel, args); }"),
             std::string::npos);
 
@@ -553,6 +561,23 @@ TEST(SettingsStoreTest, ThemePersistenceAndCompleteWireConfigs) {
 
   const json defaults = store.LoadSettings();
   EXPECT_EQ(defaults["general"]["theme"], "light");
+  ASSERT_TRUE(defaults["general"]["trustedDevices"].is_array());
+  EXPECT_TRUE(defaults["general"]["trustedDevices"].empty());
+
+  // trustedDevices deduplicates, strips empty/"pico-hmd", caps at 32 entries, and clears cleanly.
+  json raw_trusted = json::array({"", "  ", "pico-hmd", "DEV-A", " DEV-A ", "DEV-B"});
+  for (int i = 0; i < 40; ++i) {
+    raw_trusted.push_back("DEV-" + std::to_string(i));
+  }
+  const json with_trusted =
+      SettingsStore::ApplyMutation(defaults, "general", {"trustedDevices"}, raw_trusted);
+  ASSERT_TRUE(with_trusted["general"]["trustedDevices"].is_array());
+  EXPECT_EQ(with_trusted["general"]["trustedDevices"].size(), 32U);
+  EXPECT_EQ(with_trusted["general"]["trustedDevices"][0], "DEV-A");
+  EXPECT_EQ(with_trusted["general"]["trustedDevices"][1], "DEV-B");
+  const json cleared_trusted =
+      SettingsStore::ApplyMutation(with_trusted, "general", {"trustedDevices"}, json::array());
+  EXPECT_TRUE(cleared_trusted["general"]["trustedDevices"].empty());
 
   json updated = SettingsStore::ApplyMutation(defaults, "general", {"theme"}, "dark");
   updated = SettingsStore::ApplyMutation(updated, "audio", {"latency"}, 45);
@@ -701,6 +726,25 @@ TEST(TrayStringsTest, LocalizesChineseAndEnglishLabels) {
 
   const auto en_wifi = FormatTrayMenuStrings("en-US", true, false, "PICO 4");
   EXPECT_EQ(en_wifi.status, "Status: Connected (Wi-Fi) - PICO 4");
+}
+
+TEST(ServiceSupervisorTest, ParsesNvidiaSmiAndPrefersDiscreteGpu) {
+  const auto single =
+      LinuxServiceSupervisor::ParseNvidiaSmiNameAndVram("NVIDIA GeForce RTX 3060, 12288\n");
+  EXPECT_EQ(single.first, "NVIDIA GeForce RTX 3060");
+  EXPECT_EQ(single.second, 12288U);
+
+  const auto multi = LinuxServiceSupervisor::ParseNvidiaSmiNameAndVram(
+      "NVIDIA GeForce GTX 1060, 6144\nNVIDIA GeForce RTX 4090, 24576\n");
+  EXPECT_EQ(multi.first, "NVIDIA GeForce RTX 4090");
+  EXPECT_EQ(multi.second, 24576U);
+
+  EXPECT_EQ(LinuxServiceSupervisor::SelectPreferredGpuName(
+                {"AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 3060"}, true),
+            "NVIDIA GeForce RTX 3060");
+  EXPECT_EQ(LinuxServiceSupervisor::SelectPreferredGpuName(
+                {"AMD Radeon(TM) Graphics", "AMD Radeon RX 7900 XTX"}, false),
+            "AMD Radeon RX 7900 XTX");
 }
 
 }  // namespace

@@ -137,7 +137,7 @@ inline std::vector<std::byte> BuildH264SpsPps(uint32_t width, uint32_t height, u
   sps.WriteBit(full_range ? 1U : 0U);
   sps.WriteBit(1U);        // colour_description_present_flag
   sps.WriteBits(1U, 8U);   // colour_primaries = BT.709
-  sps.WriteBits(13U, 8U);  // transfer_characteristics = sRGB (IEC 61966-2-1)
+  sps.WriteBits(1U, 8U);   // transfer_characteristics = BT.709
   sps.WriteBits(1U, 8U);   // matrix_coefficients = BT.709
   sps.WriteBit(0U);        // chroma_loc_info_present_flag
   sps.WriteBit(1U);        // timing_info_present_flag
@@ -260,7 +260,7 @@ inline std::vector<std::byte> BuildHevcVpsSpsPps(uint32_t width, uint32_t height
   sps.WriteBit(full_range ? 1U : 0U);
   sps.WriteBit(1U);        // colour_description_present_flag
   sps.WriteBits(1U, 8U);   // colour_primaries = BT.709
-  sps.WriteBits(13U, 8U);  // transfer_characteristics = sRGB
+  sps.WriteBits(1U, 8U);   // transfer_characteristics = BT.709
   sps.WriteBits(1U, 8U);   // matrix_coeffs = BT.709
   sps.WriteBit(0U);        // chroma_loc_info_present_flag
   sps.WriteBit(0U);        // neutral_chroma_indication_flag
@@ -354,7 +354,7 @@ inline std::vector<uint8_t> BuildAv1SequenceHeaderPayload(uint32_t width, uint32
   bw.WriteBit(0U);                 // mono_chrome = 0
   bw.WriteBit(1U);                 // color_description_present_flag = 1
   bw.WriteBits(1U, 8U);            // color_primaries = BT.709
-  bw.WriteBits(13U, 8U);           // transfer_characteristics = sRGB
+  bw.WriteBits(1U, 8U);            // transfer_characteristics = BT.709
   bw.WriteBits(1U, 8U);            // matrix_coefficients = BT.709
   bw.WriteBit(full_range ? 1U : 0U);
   bw.WriteBits(0U, 2U);  // chroma_sample_position = UNKNOWN

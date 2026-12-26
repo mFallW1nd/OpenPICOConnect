@@ -301,6 +301,7 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   int32_t GetTotalMemoryGb() override { return 32; }
   std::string GetHostname() override { return "linux-test-host"; }
   bool HasDrmRenderNode() const override { return has_drm_render_node_; }
+  common::HardwareProfileInput ProbeHardwareProfile() override { return hw_profile_; }
 
   LogExportResult ExportLogsArchive(const std::filesystem::path& destination_path,
                                     const std::filesystem::path& /*config_dir*/,
@@ -314,6 +315,19 @@ class FakeServiceSupervisor final : public IServiceSupervisor {
   bool steamvr_running_ = true;
   bool has_drm_render_node_ = true;
   int32_t restart_calls_ = 0;
+  common::HardwareProfileInput hw_profile_{
+      .gpu_name = "NVIDIA GeForce RTX 3060",
+      .gpu_vram_mib = 12288U,
+      .cpu_cores = 16U,
+      .ram_mib = 32768U,
+      .has_nvenc = true,
+      .has_vaapi = false,
+      .has_hevc_10bit = true,
+      .has_av1 = false,
+      .pc_wired_ethernet = false,
+      .hmd_usb_connected = false,
+      .hmd_model = "",
+  };
 };
 
 class RecordingUiSink final : public IUiEventSink {
@@ -1840,6 +1854,205 @@ TEST_F(OrchestratorTest, Rsi2PrivacyModeSyncAndWaylandDeclineAndDrmProbe) {
   ASSERT_TRUE(diag.ok);
   EXPECT_EQ(diag.value["encoders"]["av1"], false);
   EXPECT_EQ(diag.value["encoders"]["hevc10"], false);
+}
+
+TEST_F(OrchestratorTest, HardwareAutoOptimizeGetAndApplyEndToEnd) {
+  // 1) RTX 3060 12 GB on Wi-Fi PC -> hd (2208px) / hevc_10bit / 80 Mbps / 90 Hz / autoBitrate=true.
+  const auto get1 = orch_->HandleInvoke("linux:get-optimal-config", json::array());
+  ASSERT_TRUE(get1.ok);
+  const json& rec1 = get1.value;
+  EXPECT_EQ(rec1["gpuTier"], "high");
+  EXPECT_EQ(rec1["resolutionPreset"], "hd");
+  EXPECT_EQ(rec1["perEyeWidth"], 2208);
+  EXPECT_EQ(rec1["codecId"], "hevc_10bit");
+  EXPECT_EQ(rec1["bitrateMbps"], 80);
+  EXPECT_EQ(rec1["autoBitrate"], true);
+  EXPECT_EQ(rec1["refreshRateHz"], 90);
+  EXPECT_EQ(rec1["videoBuffer"], true);
+  EXPECT_EQ(rec1["superResolution"], false);
+  EXPECT_EQ(rec1["asw"], false);
+  EXPECT_NEAR(rec1["sharpen"].get<double>(), 0.5, 1e-6);
+  EXPECT_NEAR(rec1["desktopSharpen"].get<double>(), 0.25, 1e-6);
+  EXPECT_NEAR(rec1["antiFlicker"].get<double>(), 0.2, 1e-6);
+  EXPECT_EQ(rec1["audioLatencyMs"], 30);
+  EXPECT_EQ(rec1["micDenoise"], true);
+  EXPECT_EQ(rec1["desktopSpatialAudio"], true);
+  EXPECT_EQ(rec1["transportProfile"], "wifi_wireless_pc");
+  EXPECT_EQ(rec1["gpuName"], "NVIDIA GeForce RTX 3060");
+  EXPECT_EQ(rec1["gpuVramMib"], 12288);
+  EXPECT_EQ(rec1["cpuCores"], 16);
+  EXPECT_EQ(rec1["ramMib"], 32768);
+  EXPECT_NE(rec1["hardwareSummary"].get<std::string>().find("RTX 3060"), std::string::npos);
+  ASSERT_TRUE(rec1["changes"].is_array());
+  EXPECT_GE(rec1["changes"].size(), 5U);
+
+  // 2) Apply optimal config -> persists settings.json, pushes ChangeConfigEvent & set-settings-state.
+  core_->sent_events_.clear();
+  const auto apply1 = orch_->HandleInvoke("linux:apply-optimal-config", json::array());
+  ASSERT_TRUE(apply1.ok);
+  EXPECT_EQ(apply1.value["applied"], true);
+  EXPECT_EQ(apply1.value["changedCount"], rec1["changes"].size());
+  EXPECT_TRUE(apply1.value["recommendation"]["changes"].empty());
+
+  const json cur = orch_->CurrentSettings();
+  EXPECT_EQ(cur["game"]["resolution"], "hd");
+  EXPECT_EQ(cur["game"]["codec"], "hevc");
+  EXPECT_EQ(cur["game"]["bitDepth"], 10);
+  EXPECT_EQ(cur["game"]["bitrate"]["hd"], 80);
+  EXPECT_EQ(cur["game"]["refreshRate"], 90);
+  EXPECT_EQ(cur["game"]["sharpenRate"], 50);
+  EXPECT_EQ(cur["desktop"]["sharpenRate"], 25);
+  EXPECT_NEAR(cur["desktop"]["mipmapBias"].get<double>(), -0.2, 1e-6);
+  EXPECT_EQ(cur["audio"]["latency"], 30);
+
+  // Persisted to settings.json on disk.
+  const json reloaded = SettingsStore(tmp_.Path() / "config").LoadSettings();
+  EXPECT_EQ(reloaded["game"]["resolution"], "hd");
+  EXPECT_EQ(reloaded["game"]["codec"], "hevc");
+  EXPECT_EQ(reloaded["game"]["bitDepth"], 10);
+  EXPECT_EQ(reloaded["game"]["bitrate"]["hd"], 80);
+
+  // Emitted ChangeConfigEvent to daemon and set-settings-state to UI.
+  ASSERT_FALSE(core_->sent_events_.empty());
+  EXPECT_EQ(core_->sent_events_.back().first, "ChangeConfigEvent");
+  ASSERT_TRUE(sink_.HasEvent("set-settings-state"));
+  EXPECT_EQ(sink_.LastEventArgs("set-settings-state")[0]["game"]["resolution"], "hd");
+
+  // 3) Re-querying is idempotent (changes == []).
+  const auto get2 = orch_->HandleInvoke("linux:get-optimal-config", json::array());
+  ASSERT_TRUE(get2.ok);
+  EXPECT_TRUE(get2.value["changes"].empty());
+  const auto apply2 = orch_->HandleInvoke("linux:apply-optimal-config", json::array());
+  ASSERT_TRUE(apply2.ok);
+  EXPECT_EQ(apply2.value["changedCount"], 0);
+
+  // 4) Flagship RTX 4090 24 GB + USB PICO 4 Ultra -> uhdplus (3480px) / av1 / 250 Mbps / usb.
+  sup_->hw_profile_.gpu_name = "NVIDIA GeForce RTX 4090";
+  sup_->hw_profile_.gpu_vram_mib = 24576U;
+  sup_->hw_profile_.has_av1 = true;
+  const json usb_req = {
+      {"connection_type", 3},
+      {"hmd_device_info", {{"device_id", "hmd-4u"}, {"device_name", "PICO 4 Ultra"}}},
+      {"app_info", {{"app_version_name", "20.6.7"}}},
+  };
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", usb_req.dump());
+
+  const auto get_usb = orch_->HandleInvoke("linux:get-optimal-config", json::array());
+  ASSERT_TRUE(get_usb.ok);
+  EXPECT_EQ(get_usb.value["gpuTier"], "flagship");
+  EXPECT_EQ(get_usb.value["resolutionPreset"], "uhdplus");
+  EXPECT_EQ(get_usb.value["perEyeWidth"], 3480);
+  EXPECT_EQ(get_usb.value["codecId"], "av1");
+  EXPECT_EQ(get_usb.value["bitrateMbps"], 250);
+  EXPECT_EQ(get_usb.value["autoBitrate"], false);
+  EXPECT_EQ(get_usb.value["videoBuffer"], false);
+  EXPECT_EQ(get_usb.value["superResolution"], true);
+  EXPECT_EQ(get_usb.value["transportProfile"], "usb");
+
+  const auto apply_usb = orch_->HandleInvoke("linux:apply-optimal-config", json::array());
+  ASSERT_TRUE(apply_usb.ok);
+  EXPECT_GT(apply_usb.value["changedCount"].get<size_t>(), 0U);
+  EXPECT_TRUE(apply_usb.value["recommendation"]["changes"].empty());
+  EXPECT_EQ(orch_->CurrentSettings()["game"]["resolution"], "uhdplus");
+  EXPECT_EQ(orch_->CurrentSettings()["game"]["codec"], "av1");
+  EXPECT_EQ(orch_->CurrentSettings()["game"]["bitrate"]["uhdplus"], 250);
+  EXPECT_EQ(orch_->CurrentSettings()["game"]["frameBuffer"], false);
+}
+
+TEST_F(OrchestratorTest, WirelessConfirmTrustsDeviceAfterFirstApprovalAndRespectsClear) {
+  auto make_wifi_req = [](const std::string& dev_id, const std::string& dev_name) {
+    return json{
+        {"connection_type", "kConnectionTcp"},
+        {"local_address", "192.168.1.50"},
+        {"peer_address", "192.168.1.9"},
+        {"hmd_device_info",
+         {{"device_id", dev_id},
+          {"device_name", dev_name},
+          {"device_os_type", "SPARROW"},
+          {"device_version", "5.12"}}},
+        {"app_info", {{"app_version_name", "20.6.7"}}},
+    };
+  };
+
+  const json req_primary = make_wifi_req("PB3210MGLC070181B", "PICO 4 Ultra");
+
+  // 1) First Wi-Fi connect pops the confirmation modal.
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", req_primary.dump());
+  EXPECT_TRUE(orch_->IsWirelessConfirmPending());
+  EXPECT_FALSE(orch_->IsHmdConnected());
+  EXPECT_EQ(sink_.LastEventArgs("wireless-connect-confirm")[0], true);
+
+  // 2) Rejecting does NOT trust the device.
+  orch_->HandleSend("wireless-connect-confirm-result", json::array({false}));
+  EXPECT_FALSE(orch_->IsHmdConnected());
+  EXPECT_TRUE(orch_->CurrentSettings()["general"]["trustedDevices"].empty());
+
+  // 3) Approving persists device_id in settings.json ("general.trustedDevices") and emits settings.
+  orch_->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", req_primary.dump());
+  EXPECT_TRUE(orch_->IsWirelessConfirmPending());
+  orch_->HandleSend("wireless-connect-confirm-result", json::array({true}));
+  EXPECT_TRUE(orch_->IsHmdConnected());
+  ASSERT_EQ(orch_->CurrentSettings()["general"]["trustedDevices"].size(), 1U);
+  EXPECT_EQ(orch_->CurrentSettings()["general"]["trustedDevices"][0], "PB3210MGLC070181B");
+  const json persisted = SettingsStore(tmp_.Path() / "config").LoadSettings();
+  ASSERT_EQ(persisted["general"]["trustedDevices"].size(), 1U);
+  EXPECT_EQ(persisted["general"]["trustedDevices"][0], "PB3210MGLC070181B");
+  ASSERT_TRUE(sink_.HasEvent("set-settings-state"));
+  EXPECT_EQ(sink_.LastEventArgs("set-settings-state")[0]["general"]["trustedDevices"][0],
+            "PB3210MGLC070181B");
+
+  // Disconnect -> discovered device still reports paired=true because it is trusted.
+  orch_->OnReceiveJsonEvent("DisconnectFromPeerDeviceRequest", "{}");
+  EXPECT_FALSE(orch_->IsHmdConnected());
+  const auto disc_trusted =
+      orch_->HandleInvoke("linux:get-discovered-devices", json::array()).value;
+  ASSERT_EQ(disc_trusted.size(), 1U);
+  EXPECT_EQ(disc_trusted[0]["id"], "PB3210MGLC070181B");
+  EXPECT_EQ(disc_trusted[0]["paired"], true);
+
+  // 4) Second Wi-Fi connect across a FRESH DesktopOrchestrator restart auto-approves with 0 modal!
+  orch_->Shutdown();
+  orch_.reset();
+  auto core2 = std::make_unique<FakeConnectCoreAdapter>();
+  auto sup2 = std::make_unique<FakeServiceSupervisor>();
+  RecordingUiSink sink2;
+  OrchestratorConfig cfg{};
+  cfg.config_dir = tmp_.Path() / "config";
+  cfg.log_dir = tmp_.Path() / "logs";
+  cfg.app_version = "20.6.7";
+  auto orch2 = std::make_unique<DesktopOrchestrator>(
+      std::make_unique<SettingsStore>(cfg.config_dir), std::move(core2), std::move(sup2), &sink2,
+      cfg);
+  ASSERT_TRUE(orch2->Start(2000));
+
+  orch2->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", req_primary.dump());
+  EXPECT_FALSE(orch2->IsWirelessConfirmPending());
+  EXPECT_TRUE(orch2->IsHmdConnected());
+  EXPECT_FALSE(sink2.HasEvent("wireless-connect-confirm"));
+
+  // Disconnect before testing another unknown device and trust clear.
+  orch2->OnReceiveJsonEvent("DisconnectFromPeerDeviceRequest", "{}");
+  EXPECT_FALSE(orch2->IsHmdConnected());
+
+  // 5) A DIFFERENT unknown device_id STILL pops the confirmation modal.
+  const json req_other = make_wifi_req("PB9999OTHER000001", "Guest PICO 4");
+  orch2->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", req_other.dump());
+  EXPECT_TRUE(orch2->IsWirelessConfirmPending());
+  EXPECT_FALSE(orch2->IsHmdConnected());
+  EXPECT_EQ(sink2.LastEventArgs("wireless-connect-confirm")[0], true);
+  orch2->HandleSend("wireless-connect-confirm-result", json::array({false}));
+
+  // 6) Clearing general.trustedDevices = [] restores confirmation on next connect for primary HMD.
+  orch2->HandleSend(
+      "update-settings",
+      json::array({orch2->CurrentSettings(), "general", json::array({"trustedDevices"}),
+                   json::array()}));
+  EXPECT_TRUE(orch2->CurrentSettings()["general"]["trustedDevices"].empty());
+
+  orch2->OnReceiveJsonEvent("ConnectToExternalDeviceRequest", req_primary.dump());
+  EXPECT_TRUE(orch2->IsWirelessConfirmPending());
+  EXPECT_FALSE(orch2->IsHmdConnected());
+  orch2->Shutdown();
 }
 
 }  // namespace

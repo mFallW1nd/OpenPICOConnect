@@ -117,10 +117,40 @@ uint32_t ClampDesktopBitrateKbps(uint32_t requested_kbps, common::ConnectionType
 
 media::video::AbrConfig ParseDesktopAbrConfig(std::string_view config_json,
                                               std::string_view description,
-                                              common::ConnectionType conn_type) noexcept {
+                                              common::ConnectionType conn_type,
+                                              uint32_t max_stream_width,
+                                              uint32_t max_stream_height) noexcept {
   media::video::AbrConfig abr_cfg{};
-  bool has_explicit_auto_bitrate = false;
+  const bool is_wifi_desktop =
+      (conn_type == common::ConnectionType::kTcp && description == "desktop");
+  if (is_wifi_desktop) {
+    // Smooth Wi-Fi desktop-text-friendly ABR defaults (applied BEFORE JSON overrides so explicit
+    // settings still win, while leaving AbrController's standalone struct defaults untouched).
+    abr_cfg.queue_congested_ms = 80;
+    abr_cfg.queue_healthy_ms = 20;
+    abr_cfg.hard_limit_ms = 160;
+    abr_cfg.skip_encode_on_ms = 140;
+    abr_cfg.skip_encode_off_ms = 50;
+    abr_cfg.hard_backoff_ratio_percent = 70;
+    abr_cfg.backoff_ratio_percent = 80;
+    abr_cfg.tcp_info_initial_backoff_ratio_percent = 80;
+    abr_cfg.rtt_trigger_min_ms = 120;
+    abr_cfg.rtt_trigger_delta_ms = 80;
+    abr_cfg.hold_ms = 2000;
 
+    // Scale floor sanely for high-res (>= 2560px / QHD / 4K) desktop streams so text never drops
+    // into 15 Mbps blurry soup (e.g. 32 Mbps floor on an 80 Mbps 4K ceiling).
+    const uint32_t long_edge = std::max(max_stream_width, max_stream_height);
+    const uint64_t pixel_area =
+        static_cast<uint64_t>(max_stream_width) * static_cast<uint64_t>(max_stream_height);
+    if (long_edge >= 2560U || pixel_area >= (2560ULL * 1440ULL)) {
+      abr_cfg.floor_ratio_percent = 40;
+      abr_cfg.floor_min_kbps = 30000;
+      abr_cfg.floor_max_kbps = 60000;
+    }
+  }
+
+  bool has_explicit_auto_bitrate = false;
   if (!config_json.empty()) {
     const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
     if (!parsed.is_discarded() && parsed.is_object()) {
@@ -140,8 +170,10 @@ media::video::AbrConfig ParseDesktopAbrConfig(std::string_view config_json,
     }
   }
 
-  if (!has_explicit_auto_bitrate && conn_type == common::ConnectionType::kTcp &&
-      description == "desktop") {
+  if (abr_cfg.floor_max_kbps < abr_cfg.floor_min_kbps) {
+    abr_cfg.floor_max_kbps = abr_cfg.floor_min_kbps;
+  }
+  if (!has_explicit_auto_bitrate && is_wifi_desktop) {
     abr_cfg.auto_bitrate = true;
   }
   return abr_cfg;
@@ -335,8 +367,9 @@ StreamingSessionRuntime::BuildVideoStreams(
           size_t queued_bytes = 0U;
           if (auto st = weak_state.lock()) {
             queued_bytes = bound_ch->QueuedBytes();
+            const int64_t now_ms = base::TimestampMs();
             std::lock_guard<std::mutex> lock(st->mutex);
-            if (st->abr.IsEnabled() &&
+            if (st->abr.IsEnabled() && now_ms >= st->abr_grace_until_ms &&
                 st->abr.ShouldDropAtEnqueue(static_cast<int64_t>(queued_bytes), meta)) {
               drop_for_abr = true;
             }
@@ -433,6 +466,7 @@ StreamingSessionRuntime::BuildVideoStreams(
     effective_params.fps = effective_fps;
     effective_params.target_kbps = effective_kbps;
     effective_params.low_latency = true;
+    effective_params.full_range = true;
     effective_params.allow_software_fallback = config_.allow_software_fallback;
 
     std::shared_ptr<media::video::VideoSendStream> sender;
@@ -732,14 +766,40 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     }
   }
 
-  // Parse ABR config from top-level, nested "game", and nested "desktop" JSON sections.
-  const media::video::AbrConfig abr_cfg =
-      ParseDesktopAbrConfig(options.config_json, options.description, conn_type);
+  // Flush any stale pre-session queued media packets before arming ABR.
+  if (!created_videos.empty() && created_videos.front().channel) {
+    const size_t flushed = created_videos.front().channel->DropQueuedMedia(/*skip_front=*/true);
+    if (flushed > 0U) {
+      OPENPICO_LOG_INFO("Flushed {} stale queued media packet(s) before starting session ABR",
+                        flushed);
+    }
+  }
 
+  uint32_t max_render_w = 0U;
+  uint32_t max_render_h = 0U;
+  uint64_t max_render_area = 0U;
+  for (const auto& ve : created_videos) {
+    const uint64_t area =
+        static_cast<uint64_t>(ve.render_width) * static_cast<uint64_t>(ve.render_height);
+    if (area > max_render_area ||
+        (area == max_render_area &&
+         std::max(ve.render_width, ve.render_height) > std::max(max_render_w, max_render_h))) {
+      max_render_w = ve.render_width;
+      max_render_h = ve.render_height;
+      max_render_area = area;
+    }
+  }
+
+  // Parse ABR config from top-level, nested "game", and nested "desktop" JSON sections.
+  const media::video::AbrConfig abr_cfg = ParseDesktopAbrConfig(
+      options.config_json, options.description, conn_type, max_render_w, max_render_h);
+
+  const int64_t pre_session_ka_ts = conn ? conn->LastKeepAliveMs() : -1;
   bool start_abr_timer = false;
   int32_t abr_target_kbps = 0;
   int32_t abr_floor_kbps = 0;
   {
+    const int64_t now_ms = base::TimestampMs();
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->active = true;
     state_->connection = std::move(conn);
@@ -760,6 +820,8 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->last_logged_skip_encode = false;
     state_->abr_timer_running = false;
     state_->hmd_screen_on = true;
+    state_->abr_grace_until_ms = now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms);
+    state_->last_consumed_ka_ts_ms = (pre_session_ka_ts > 0) ? pre_session_ka_ts : -1;
     state_->latest_qos_rx_kbps = 0;
     state_->latest_qos_ts_ms = -1;
     state_->latest_hmd_decode_ms = 0;
@@ -767,7 +829,7 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     state_->latest_hmd_stream_decode_ms.clear();
     state_->abr.SetConfig(abr_cfg);
     state_->abr.SetEnabled(abr_cfg.auto_bitrate, total_ceiling_kbps,
-                           conn_type == common::ConnectionType::kTcp, base::TimestampMs());
+                           conn_type == common::ConnectionType::kTcp, now_ms);
     start_abr_timer = state_->abr.IsEnabled();
     state_->abr_timer_running = start_abr_timer;
     abr_target_kbps = state_->abr.TargetKbps();
@@ -815,9 +877,37 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
     return std::unexpected(built.error());
   }
 
-  const media::video::AbrConfig abr_cfg =
-      ParseDesktopAbrConfig(config_json, session_desc, conn_type);
+  // Flush stale pre-reconfigure queued media BEFORE arming ABR so millisecond-1 ticks cannot
+  // cliff-dive on packets left over from the previous video stream.
+  std::shared_ptr<protocol::BoundMediaChannel> first_new_ch =
+      built->entries.empty() ? nullptr : built->entries.front().channel;
+  if (first_new_ch) {
+    const size_t flushed = first_new_ch->DropQueuedMedia(/*skip_front=*/true);
+    if (flushed > 0U) {
+      OPENPICO_LOG_INFO("Flushed {} stale queued media packet(s) before reconfiguring ABR",
+                        flushed);
+    }
+  }
 
+  uint32_t max_render_w = 0U;
+  uint32_t max_render_h = 0U;
+  uint64_t max_render_area = 0U;
+  for (const auto& ve : built->entries) {
+    const uint64_t area =
+        static_cast<uint64_t>(ve.render_width) * static_cast<uint64_t>(ve.render_height);
+    if (area > max_render_area ||
+        (area == max_render_area &&
+         std::max(ve.render_width, ve.render_height) > std::max(max_render_w, max_render_h))) {
+      max_render_w = ve.render_width;
+      max_render_h = ve.render_height;
+      max_render_area = area;
+    }
+  }
+
+  const media::video::AbrConfig abr_cfg =
+      ParseDesktopAbrConfig(config_json, session_desc, conn_type, max_render_w, max_render_h);
+
+  const int64_t pre_reconfig_ka_ts = conn ? conn->LastKeepAliveMs() : -1;
   std::vector<VideoStreamEntry> old_videos;
   common::SessionParam updated_param{};
   bool should_start_abr_timer = false;
@@ -825,6 +915,7 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
   int32_t abr_floor_kbps = 0;
   bool abr_enabled = false;
   {
+    const int64_t now_ms = base::TimestampMs();
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->active || state_->connection != conn) {
       for (auto& ve : built->entries) {
@@ -846,10 +937,15 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
     }
     // New video channels await remote channel ID binding from SetStreamingSessionParamResponse.
     state_->media_ready = false;
+    state_->tcp_info_tracker.Reset();
+    state_->last_logged_abr_state = media::video::AbrState::kNormal;
+    state_->last_logged_skip_encode = false;
+    state_->abr_grace_until_ms = now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms);
+    state_->last_consumed_ka_ts_ms = (pre_reconfig_ka_ts > 0) ? pre_reconfig_ka_ts : -1;
 
     state_->abr.SetConfig(abr_cfg);
     state_->abr.SetEnabled(abr_cfg.auto_bitrate, built->total_ceiling_kbps,
-                           conn_type == common::ConnectionType::kTcp, base::TimestampMs());
+                           conn_type == common::ConnectionType::kTcp, now_ms);
     abr_enabled = state_->abr.IsEnabled();
     abr_target_kbps = state_->abr.TargetKbps();
     abr_floor_kbps = state_->abr.FloorKbps();
@@ -870,6 +966,13 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
     }
     if (ve.sender) {
       ve.sender->Shutdown();
+    }
+  }
+  if (first_new_ch) {
+    const size_t post_flushed = first_new_ch->DropQueuedMedia(/*skip_front=*/true);
+    if (post_flushed > 0U) {
+      OPENPICO_LOG_INFO("Flushed {} trailing old-stream packet(s) after video reconfigure",
+                        post_flushed);
     }
   }
 
@@ -1002,9 +1105,13 @@ common::Result StreamingSessionRuntime::ApplyRemoteSessionParam(
   }
 
   {
+    const int64_t now_ms = base::TimestampMs();
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->active) {
       state_->media_ready = true;
+      state_->abr_grace_until_ms =
+          std::max(state_->abr_grace_until_ms,
+                   now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms));
     }
   }
 
@@ -1047,6 +1154,8 @@ void StreamingSessionRuntime::Reset() {
     state_->encoder_device_name.clear();
     state_->encoder_backend_name.clear();
     state_->hmd_screen_on = true;
+    state_->abr_grace_until_ms = 0;
+    state_->last_consumed_ka_ts_ms = -1;
     state_->latest_hmd_decode_ms = 0;
     state_->latest_hmd_decode_ts_ms = -1;
     state_->latest_hmd_stream_decode_ms.clear();
@@ -1329,8 +1438,22 @@ void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_conf
     }
     const common::ConnectionType conn_type = state_->connection->ConnectionType();
     const bool is_tcp = (conn_type == common::ConnectionType::kTcp);
-    const media::video::AbrConfig new_abr_cfg =
-        ParseDesktopAbrConfig(merged_config_json, state_->local_param.description, conn_type);
+    uint32_t max_render_w = 0U;
+    uint32_t max_render_h = 0U;
+    uint64_t max_render_area = 0U;
+    for (const auto& ve : state_->video_streams) {
+      const uint64_t area =
+          static_cast<uint64_t>(ve.render_width) * static_cast<uint64_t>(ve.render_height);
+      if (area > max_render_area ||
+          (area == max_render_area &&
+           std::max(ve.render_width, ve.render_height) > std::max(max_render_w, max_render_h))) {
+        max_render_w = ve.render_width;
+        max_render_h = ve.render_height;
+        max_render_area = area;
+      }
+    }
+    const media::video::AbrConfig new_abr_cfg = ParseDesktopAbrConfig(
+        merged_config_json, state_->local_param.description, conn_type, max_render_w, max_render_h);
 
     std::vector<std::pair<std::string, int32_t>> weights;
     weights.reserve(state_->video_streams.size());
@@ -1360,6 +1483,9 @@ void StreamingSessionRuntime::UpdateLiveVideoConfig(std::string_view merged_conf
     } else {
       if (was_abr_enabled != want_abr || state_->abr.CeilingKbps() != total_ceiling_kbps) {
         any_changed = true;
+      }
+      if (!was_abr_enabled && want_abr) {
+        state_->abr_grace_until_ms = now_ms + std::max<int64_t>(0, config_.abr_startup_grace_ms);
       }
       state_->abr.SetEnabled(new_abr_cfg.auto_bitrate, total_ceiling_kbps, is_tcp, now_ms);
     }
@@ -1617,6 +1743,11 @@ int32_t StreamingSessionRuntime::AbrCeilingKbps() const noexcept {
   return state_->active ? state_->abr.CeilingKbps() : 0;
 }
 
+int32_t StreamingSessionRuntime::AbrFloorKbps() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->active ? state_->abr.FloorKbps() : 0;
+}
+
 std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
 StreamingSessionRuntime::BuildDesktopStreamingStatsProto(int64_t now_ms) const {
   struct StreamSnapshot {
@@ -1827,8 +1958,11 @@ void StreamingSessionRuntime::RunAbrTick(const std::shared_ptr<SharedState>& sta
       state->tcp_info_tracker.ConsumeDeltas();
     }
   }
+  uint16_t raw_ka_rtt_ms = 0U;
+  int64_t ka_ts_ms = -1;
   if (conn) {
-    sample.keepalive_rtt_ms = static_cast<int32_t>(conn->LatestKeepAliveRttMs());
+    raw_ka_rtt_ms = conn->LatestKeepAliveRttMs();
+    ka_ts_ms = conn->LastKeepAliveMs();
   }
   if (qos_ts_ms >= 0) {
     sample.final_rx_kbps = qos_rx_kbps;
@@ -1850,20 +1984,46 @@ void StreamingSessionRuntime::RunAbrTick(const std::shared_ptr<SharedState>& sta
   media::video::AbrState prev_abr_state = media::video::AbrState::kNormal;
   bool prev_skip_encode = false;
   bool hmd_screen_on = true;
+  bool in_grace_window = false;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->active) {
       return;
     }
     hmd_screen_on = state->hmd_screen_on;
-    prev_abr_state = state->last_logged_abr_state;
-    prev_skip_encode = state->last_logged_skip_encode;
-    tick_res = state->abr.Tick(sample);
-    state->last_logged_abr_state = tick_res.state;
-    state->last_logged_skip_encode = tick_res.skip_encode;
-    if (tick_res.bitrate_changed) {
-      allocs = state->abr.AllocateStreamBitrates(weights);
+    in_grace_window = (now_ms < state->abr_grace_until_ms);
+    if (in_grace_window) {
+      // Absorb any pre-settle KeepAlive timestamp so stale RTT spikes cannot fire post-grace.
+      if (ka_ts_ms > 0) {
+        state->last_consumed_ka_ts_ms = ka_ts_ms;
+      }
+    } else {
+      if (raw_ka_rtt_ms > 0U) {
+        const bool is_new_ka = (ka_ts_ms <= 0) || (ka_ts_ms != state->last_consumed_ka_ts_ms);
+        if (is_new_ka) {
+          sample.keepalive_rtt_ms = static_cast<int32_t>(raw_ka_rtt_ms);
+          if (ka_ts_ms > 0) {
+            state->last_consumed_ka_ts_ms = ka_ts_ms;
+          }
+        }
+      }
+      prev_abr_state = state->last_logged_abr_state;
+      prev_skip_encode = state->last_logged_skip_encode;
+      tick_res = state->abr.Tick(sample);
+      state->last_logged_abr_state = tick_res.state;
+      state->last_logged_skip_encode = tick_res.skip_encode;
+      if (tick_res.bitrate_changed) {
+        allocs = state->abr.AllocateStreamBitrates(weights);
+      }
     }
+  }
+
+  if (in_grace_window) {
+    const bool effective_skip = !hmd_screen_on;
+    for (auto& s : senders) {
+      if (s) s->SetSkipEncode(effective_skip, now_ms);
+    }
+    return;
   }
 
   if (tick_res.bitrate_changed || tick_res.state != prev_abr_state ||

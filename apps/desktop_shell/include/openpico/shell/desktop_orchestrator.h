@@ -213,7 +213,9 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   void HandleUpdateDeviceStateEvent(const nlohmann::json& req);
 
   // Connection lifecycle helpers (`Mp`, `Np`, `cc`, `dc`, `xc`, `gc`, `lc`).
-  void ApproveHmdConnection(const PendingConnectRequest& req);
+  void ApproveHmdConnection(const PendingConnectRequest& req, bool trust_wireless_device = false);
+  [[nodiscard]] bool IsTrustedDeviceLocked(std::string_view device_id) const;
+  bool TrustDeviceLocked(std::string_view device_id);
   void ReplyConnectToExternalDevice(const PendingConnectRequest& req, bool agree);
   void SendDisconnectFromPeer(std::string_view description);
   void RunDisconnectCleanup();
@@ -235,6 +237,10 @@ class DesktopOrchestrator final : public IConnectCoreCallbacks {
   [[nodiscard]] nlohmann::json BuildCurrentSteamVrConfigSnapshotLocked() const;
   [[nodiscard]] nlohmann::json SyncSteamVrSnapshotLocked(bool running);
   [[nodiscard]] bool ApplyPrivacyToPhysicalDisplays(bool enabled);
+  [[nodiscard]] common::HardwareProfileInput CollectOptimalConfigProfile();
+  [[nodiscard]] nlohmann::json SerializeOptimalConfigRecommendationLocked(
+      const common::HardwareProfileInput& profile,
+      const common::OptimalStreamingRecommendation& rec) const;
 
   // Linux-extension IPC handlers (`window.openpicoLinux`).
   [[nodiscard]] InvokeResult HandleLinuxExtensionInvoke(std::string_view channel,

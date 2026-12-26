@@ -216,6 +216,14 @@ std::string FormatUsage(std::string_view topic) {
     oss << "Usage: openpico-cli logs export --out <path> [--source-dir <dir>] [--json]\n";
     return oss.str();
   }
+  if (topic == "optimize") {
+    oss << "Usage: openpico-cli optimize [--dry-run] [--json] [--usb] [--hmd <model>]\n"
+        << "                             [--config <path>] [--timeout-ms <ms>]\n\n"
+        << "Probe local Linux GPU/VRAM/CPU/RAM, hardware encoders, and network/USB transport,\n"
+        << "compute optimal PICO Connect streaming settings, and atomically update settings.json.\n"
+        << "Pass --dry-run to preview recommendations without writing settings.json.\n";
+    return oss.str();
+  }
 
   oss << "OpenPICOConnect CLI — Linux host control & diagnostics\n"
       << "Protocol target: " << kProtocolTarget << "\n\n"
@@ -223,6 +231,7 @@ std::string FormatUsage(std::string_view topic) {
       << "Commands:\n"
       << "  version        Show CLI version, build features, and protocol target\n"
       << "  doctor         Run comprehensive live Linux hardware/runtime self-check\n"
+      << "  optimize       Auto-tune streaming settings.json for this host's hardware\n"
       << "  status         Query openpico-server status over local IPC\n"
       << "  connect        Initiate peer connection to a PICO headset by IP\n"
       << "  disconnect     Disconnect active peer headset session\n"
@@ -725,6 +734,46 @@ std::expected<CliOptions, ParseError> ParseCliArgs(
       return std::unexpected(ParseError{
           "Missing required option --out <path> for 'logs export'",
           "Run 'openpico-cli help logs' for usage."});
+    }
+    return opts;
+  }
+
+  if (cmd == "optimize") {
+    opts.command = CommandKind::kOptimize;
+    for (; i < args.size(); ++i) {
+      ParseError err{};
+      const int common_rc = TryConsumeCommonFlag(args, &i, &opts, &err);
+      if (common_rc < 0) return std::unexpected(std::move(err));
+      if (common_rc > 0) continue;
+
+      const std::string_view arg = args[i];
+      if (arg == "--dry-run") {
+        opts.optimize_dry_run = true;
+      } else if (arg == "--usb") {
+        opts.optimize_usb = true;
+      } else if (arg == "--hmd") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty()) {
+          return std::unexpected(ParseError{
+              "--hmd model must not be empty",
+              "Run 'openpico-cli help optimize' for usage."});
+        }
+        opts.optimize_hmd_model = std::string(*val);
+      } else if (arg == "--config") {
+        auto val = RequireValue(args, &i, arg);
+        if (!val) return std::unexpected(std::move(val.error()));
+        if (val->empty()) {
+          return std::unexpected(ParseError{
+              "--config path must not be empty",
+              "Run 'openpico-cli help optimize' for usage."});
+        }
+        opts.optimize_config_path = std::string(*val);
+      } else {
+        return std::unexpected(ParseError{
+            "Unknown option '" + std::string(arg) + "' for 'optimize'",
+            "Run 'openpico-cli help optimize' for usage."});
+      }
     }
     return opts;
   }

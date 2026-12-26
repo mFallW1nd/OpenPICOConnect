@@ -26,6 +26,7 @@ import {
   type LinuxDiagnosticsReport,
   type LocaleCode,
   type MainPageId,
+  type OptimalConfigRecommendation,
   type ServiceStatePayload,
   type SettingMutationValue,
   type Settings,
@@ -53,6 +54,7 @@ import {
   createGameResetSettings,
 } from '../domain/settings';
 import { applyAppLanguage } from '../i18n';
+import { AutoOptimizeModal } from './components/AutoOptimizeModal';
 import { GlobalModals, type UpgradeModalPhase } from './components/GlobalModals';
 import { ConnectedView, type BatteryState } from './views/ConnectedView';
 import { ConnectView, type ConnectionPhase } from './views/ConnectView';
@@ -122,7 +124,10 @@ export function App(): ReactElement {
     if (previewParams.preview === 'support') {
       return 'support';
     }
-    if (previewParams.preview === 'diagnostics') {
+    if (
+      previewParams.preview === 'diagnostics' ||
+      previewParams.preview === 'auto-optimize-modal'
+    ) {
       return 'diagnostics';
     }
     return 'device';
@@ -197,6 +202,11 @@ export function App(): ReactElement {
   const [upgradeModalVisible, setUpgradeModalVisible] = useState(false);
   const [upgradePhase, setUpgradePhase] = useState<UpgradeModalPhase>('no-upgrade');
   const [upgradeProgress, setUpgradeProgress] = useState({ downloadedMB: 0, percentage: 0 });
+  const [autoOptimizeOpen, setAutoOptimizeOpen] = useState(false);
+  const [autoOptimizeLoading, setAutoOptimizeLoading] = useState(false);
+  const [autoOptimizeApplying, setAutoOptimizeApplying] = useState(false);
+  const [autoOptimizeError, setAutoOptimizeError] = useState<string | null>(null);
+  const [autoOptimizeRec, setAutoOptimizeRec] = useState<OptimalConfigRecommendation | null>(null);
 
   // Refs for per-key debounced/throttled settings updates and live closures
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
@@ -540,6 +550,25 @@ export function App(): ReactElement {
             enabled: true,
           }),
         );
+      } else if (preview.preview === 'auto-optimize-modal' && ext?.getOptimalConfig) {
+        const isMounted = (): boolean => mountState.active;
+        setAutoOptimizeOpen(true);
+        setAutoOptimizeLoading(true);
+        try {
+          const rec = await ext.getOptimalConfig();
+          if (isMounted()) {
+            setAutoOptimizeRec(rec);
+            setAutoOptimizeError(null);
+          }
+        } catch {
+          if (isMounted()) {
+            setAutoOptimizeError(tRef.current('autoOptimize.loadFailed'));
+          }
+        } finally {
+          if (isMounted()) {
+            setAutoOptimizeLoading(false);
+          }
+        }
       }
     })();
 
@@ -697,6 +726,56 @@ export function App(): ReactElement {
     } finally {
       setExportingLogs(false);
     }
+  };
+
+  const handleOpenAutoOptimize = (): void => {
+    setAutoOptimizeOpen(true);
+    setAutoOptimizeLoading(true);
+    setAutoOptimizeError(null);
+    setAutoOptimizeRec(null);
+    if (!linuxExt?.getOptimalConfig) {
+      setAutoOptimizeLoading(false);
+      setAutoOptimizeError(t('autoOptimize.loadFailed'));
+      return;
+    }
+    void linuxExt
+      .getOptimalConfig()
+      .then((rec) => {
+        setAutoOptimizeRec(rec);
+      })
+      .catch(() => {
+        setAutoOptimizeError(tRef.current('autoOptimize.loadFailed'));
+      })
+      .finally(() => {
+        setAutoOptimizeLoading(false);
+      });
+  };
+
+  const handleApplyAutoOptimize = (): void => {
+    if (!linuxExt?.applyOptimalConfig) {
+      return;
+    }
+    setAutoOptimizeApplying(true);
+    void linuxExt
+      .applyOptimalConfig()
+      .then((res) => {
+        setAutoOptimizeRec(res.recommendation);
+        apis.getSettingsState();
+        setAutoOptimizeOpen(false);
+        showToast(
+          res.applied ? 'success' : 'error',
+          res.applied
+            ? tRef.current('autoOptimize.appliedToast')
+            : tRef.current('autoOptimize.applyFailedToast'),
+          3500,
+        );
+      })
+      .catch(() => {
+        showToast('error', tRef.current('autoOptimize.applyFailedToast'), 3500);
+      })
+      .finally(() => {
+        setAutoOptimizeApplying(false);
+      });
   };
 
   const connectionPhase: ConnectionPhase =
@@ -907,6 +986,10 @@ export function App(): ReactElement {
               }}
               onMutateSetting={handleMutateSetting}
               onResetScope={handleResetScope}
+              onOpenAutoOptimize={handleOpenAutoOptimize}
+              onClearTrustedDevices={() =>
+                showToast('success', t('settings.trustedDevicesCleared'), 2500)
+              }
               onRestartSteamVR={() => apis.restartSteamVR()}
               onCheckUpdate={() => {
                 void apis.checkAppUpdate();
@@ -939,6 +1022,7 @@ export function App(): ReactElement {
                 apis.startSteamvrDetect();
                 void linuxExt?.getLinuxDiagnostics().then(setLinuxReport);
               }}
+              onOpenAutoOptimize={handleOpenAutoOptimize}
               onSelectSteamvrPath={(path) => apis.selectSteamvrPath(path)}
               onRestartService={() => {
                 void (async () => {
@@ -1035,6 +1119,16 @@ export function App(): ReactElement {
             setUpgradePhase('upgrading');
             apis.redownloadLatestRelease();
           }}
+        />
+
+        <AutoOptimizeModal
+          visible={autoOptimizeOpen}
+          loading={autoOptimizeLoading}
+          applying={autoOptimizeApplying}
+          error={autoOptimizeError}
+          recommendation={autoOptimizeRec}
+          onClose={() => setAutoOptimizeOpen(false)}
+          onApply={handleApplyAutoOptimize}
         />
 
         {toast ? (

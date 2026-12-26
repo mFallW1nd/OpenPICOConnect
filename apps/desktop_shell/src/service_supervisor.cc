@@ -434,6 +434,75 @@ bool IsPrivateLanIp(std::string_view ip) {
   return false;
 }
 
+std::string TrimAsciiCopy(std::string_view sv) {
+  size_t b = 0;
+  while (b < sv.size() && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\r' || sv[b] == '\n')) {
+    ++b;
+  }
+  size_t e = sv.size();
+  while (e > b &&
+         (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) {
+    --e;
+  }
+  return std::string(sv.substr(b, e - b));
+}
+
+uint32_t ReadTotalMemoryMib() {
+  std::ifstream ifs("/proc/meminfo");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.starts_with("MemTotal:")) {
+      std::istringstream iss(line.substr(9));
+      uint64_t kb = 0;
+      if (iss >> kb) {
+        return static_cast<uint32_t>(std::min<uint64_t>(kb / 1024ULL, UINT32_MAX));
+      }
+    }
+  }
+  return 0U;
+}
+
+uint32_t DetectLogicalCpuCores() {
+  const unsigned int hc = std::thread::hardware_concurrency();
+  if (hc > 0U) {
+    return static_cast<uint32_t>(hc);
+  }
+  std::ifstream ifs("/proc/cpuinfo");
+  std::string line;
+  uint32_t count = 0U;
+  while (std::getline(ifs, line)) {
+    if (line.starts_with("processor")) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+uint32_t ReadMaxDrmSysfsVramMib() {
+  std::error_code ec;
+  const std::filesystem::path drm_root("/sys/class/drm");
+  if (!std::filesystem::is_directory(drm_root, ec)) {
+    return 0U;
+  }
+  uint64_t max_bytes = 0ULL;
+  for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with("card") || name.find('-') != std::string::npos) {
+      continue;
+    }
+    const auto vram_path = entry.path() / "device" / "mem_info_vram_total";
+    std::ifstream ifs(vram_path);
+    uint64_t bytes = 0ULL;
+    if (ifs >> bytes && bytes > max_bytes) {
+      max_bytes = bytes;
+    }
+  }
+  return static_cast<uint32_t>(std::min<uint64_t>(max_bytes / (1024ULL * 1024ULL), UINT32_MAX));
+}
+
 std::string UpperAsciiCopy(std::string_view sv) {
   std::string out(sv);
   std::transform(out.begin(), out.end(), out.begin(),
@@ -734,6 +803,107 @@ bool LinuxServiceSupervisor::HasAnyDrmRenderNode() {
 
 bool LinuxServiceSupervisor::HasDrmRenderNode() const {
   return HasAnyDrmRenderNode();
+}
+
+std::pair<std::string, uint32_t> LinuxServiceSupervisor::ParseNvidiaSmiNameAndVram(
+    std::string_view output) {
+  std::string best_name;
+  uint32_t best_vram_mib = 0U;
+  size_t pos = 0U;
+  while (pos < output.size()) {
+    const size_t nl = output.find('\n', pos);
+    const std::string_view line =
+        (nl == std::string_view::npos) ? output.substr(pos) : output.substr(pos, nl - pos);
+    const size_t comma = line.rfind(',');
+    if (comma != std::string_view::npos) {
+      const std::string name = TrimAsciiCopy(line.substr(0, comma));
+      const std::string vram_str = TrimAsciiCopy(line.substr(comma + 1));
+      uint64_t mib = 0ULL;
+      try {
+        if (!vram_str.empty() && std::isdigit(static_cast<unsigned char>(vram_str[0])) != 0) {
+          mib = std::stoull(vram_str);
+        }
+      } catch (...) {
+        mib = 0ULL;
+      }
+      const uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(mib, UINT32_MAX));
+      if (!name.empty() && (best_name.empty() || clamped > best_vram_mib)) {
+        best_name = name;
+        best_vram_mib = clamped;
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1U;
+  }
+  return {best_name, best_vram_mib};
+}
+
+std::string LinuxServiceSupervisor::SelectPreferredGpuName(const std::vector<std::string>& gpus,
+                                                           bool prefer_nvidia) {
+  if (gpus.empty()) {
+    return "Linux GPU";
+  }
+  if (prefer_nvidia) {
+    for (const auto& gpu : gpus) {
+      const std::string upper = UpperAsciiCopy(gpu);
+      if (upper.find("NVIDIA") != std::string::npos ||
+          upper.find("GEFORCE") != std::string::npos || upper.find("RTX") != std::string::npos) {
+        return gpu;
+      }
+    }
+  }
+  std::string best = gpus.front();
+  uint8_t best_rank = static_cast<uint8_t>(common::ClassifyGpuTier(best, 0U, 0U));
+  for (size_t i = 1U; i < gpus.size(); ++i) {
+    const uint8_t rank = static_cast<uint8_t>(common::ClassifyGpuTier(gpus[i], 0U, 0U));
+    if (rank > best_rank) {
+      best = gpus[i];
+      best_rank = rank;
+    }
+  }
+  return best;
+}
+
+common::HardwareProfileInput LinuxServiceSupervisor::ProbeHardwareProfile() {
+  common::HardwareProfileInput profile;
+  const auto codecs = capture::SystemInfo::ProbeHardwareCodecs();
+  const auto gpus = capture::SystemInfo::GetGpus();
+  const bool summary_nvenc = codecs.summary.find("nvenc=yes") != std::string::npos;
+
+  std::error_code ec;
+  const bool nvidia_dev_present = std::filesystem::exists("/dev/nvidiactl", ec);
+  if (summary_nvenc || nvidia_dev_present) {
+    const auto cap = CaptureCommandStdoutNoShell(
+        {"nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"}, 4096U,
+        1500);
+    if (cap.ok && !cap.output.empty()) {
+      auto [nv_name, nv_vram] = ParseNvidiaSmiNameAndVram(cap.output);
+      if (!nv_name.empty()) {
+        profile.gpu_name = std::move(nv_name);
+        profile.gpu_vram_mib = nv_vram;
+      }
+    }
+  }
+
+  if (profile.gpu_name.empty()) {
+    profile.gpu_name = SelectPreferredGpuName(gpus, summary_nvenc || nvidia_dev_present);
+  }
+  if (profile.gpu_vram_mib == 0U) {
+    profile.gpu_vram_mib = ReadMaxDrmSysfsVramMib();
+  }
+
+  const EncoderCapabilityFlags enc =
+      EvaluateEncoderCapabilities(codecs, profile.gpu_name, HasAnyDrmRenderNode());
+  profile.has_nvenc = enc.nvenc;
+  profile.has_vaapi = enc.vaapi;
+  profile.has_hevc_10bit = enc.hevc10;
+  profile.has_av1 = enc.av1;
+  profile.cpu_cores = DetectLogicalCpuCores();
+  profile.ram_mib = ReadTotalMemoryMib();
+  profile.pc_wired_ethernet = ProbeLocalNetwork().wired;
+  return profile;
 }
 
 std::string LinuxServiceSupervisor::RedactSensitiveConfigContent(

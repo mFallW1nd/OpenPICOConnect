@@ -44,6 +44,7 @@ inline constexpr uint32_t kMinDesktopBitrateKbps = 5000U;
 inline constexpr uint32_t kMaxWifiDesktopBitrateKbps = 80000U;
 inline constexpr uint32_t kMaxUsbDesktopBitrateKbps = 204800U;
 inline constexpr int64_t kHmdDecodeStatsStaleMs = 5000;
+inline constexpr int64_t kAbrStartupGraceMs = 1500;
 
 // Normalizes desktop frame rate: converts millihertz (> 1000, e.g. 90000 -> 90) and
 // clamps into [kMinDesktopFps, kMaxDesktopFps] (defaulting to 60 when <= 0).
@@ -61,10 +62,12 @@ inline constexpr int64_t kHmdDecodeStatsStaleMs = 5000;
                                                std::string_view config_json = {}) noexcept;
 
 // Parses ABR config from top-level, nested "game", and nested "desktop" JSON sections.
-// Auto-enables ABR on TCP desktop sessions unless explicitly disabled via "autoBitrate": false.
+// Auto-enables ABR on TCP desktop sessions unless explicitly disabled via "autoBitrate": false,
+// applying Wi-Fi desktop-text-friendly defaults and scaling floor >= 30 Mbps for >= 2560px streams.
 [[nodiscard]] media::video::AbrConfig ParseDesktopAbrConfig(
     std::string_view config_json, std::string_view description,
-    common::ConnectionType conn_type) noexcept;
+    common::ConnectionType conn_type, uint32_t max_stream_width = 0U,
+    uint32_t max_stream_height = 0U) noexcept;
 
 struct SessionRuntimeConfig {
   bool enable_pipewire = true;
@@ -73,6 +76,7 @@ struct SessionRuntimeConfig {
   bool allow_software_fallback = false;
   std::string udp_probe_bind_host = "0.0.0.0";
   uint32_t abr_tick_interval_ms = 50U;
+  int64_t abr_startup_grace_ms = kAbrStartupGraceMs;
   media::audio::AudioDeviceManagerOptions audio_device_options{};
   std::shared_ptr<media::audio::IAudioBackend> custom_audio_backend;
   media::audio::AudioClockFn custom_audio_clock;
@@ -187,6 +191,7 @@ class StreamingSessionRuntime {
   [[nodiscard]] bool IsAbrEnabled() const noexcept;
   [[nodiscard]] int32_t AbrTargetKbps() const noexcept;
   [[nodiscard]] int32_t AbrCeilingKbps() const noexcept;
+  [[nodiscard]] int32_t AbrFloorKbps() const noexcept;
   [[nodiscard]] std::optional<ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent>
   BuildDesktopStreamingStatsProto(int64_t now_ms = 0) const;
   [[nodiscard]] std::optional<media::video::VideoSendStreamCounters> VideoCounters(
@@ -261,6 +266,8 @@ class StreamingSessionRuntime {
     bool last_logged_skip_encode = false;
     bool abr_timer_running = false;
     bool hmd_screen_on = true;
+    int64_t abr_grace_until_ms = 0;
+    int64_t last_consumed_ka_ts_ms = -1;
     int32_t latest_qos_rx_kbps = 0;
     int64_t latest_qos_ts_ms = -1;
     int64_t latest_hmd_decode_ms = 0;

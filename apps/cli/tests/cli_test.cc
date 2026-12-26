@@ -1,5 +1,6 @@
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include "openpico/cli/control_shim_client.h"
 #include "openpico/cli/doctor.h"
 #include "openpico/cli/ipc_commands.h"
+#include "openpico/cli/optimize.h"
 #include "openpico/common/error_codes.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
 #include "openpico/protocol/rpc_endpoint.h"
@@ -372,6 +374,18 @@ TEST(ArgParserTest, ParsesAllValidSubcommandsAndFlags) {
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res->command, CommandKind::kSendEvent);
   }
+  {
+    const std::vector<std::string_view> args{"optimize", "--dry-run", "--json", "--usb", "--hmd",
+                                             "PICO 4 Ultra", "--config", "/tmp/test_settings.json"};
+    const auto res = ParseCliArgs(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->command, CommandKind::kOptimize);
+    EXPECT_TRUE(res->optimize_dry_run);
+    EXPECT_TRUE(res->json);
+    EXPECT_TRUE(res->optimize_usb);
+    EXPECT_EQ(res->optimize_hmd_model, "PICO 4 Ultra");
+    EXPECT_EQ(res->optimize_config_path, "/tmp/test_settings.json");
+  }
 }
 
 TEST(ArgParserTest, RejectsInvalidFlagsAndValuesWithExitCode2) {
@@ -399,6 +413,11 @@ TEST(ArgParserTest, RejectsInvalidFlagsAndValuesWithExitCode2) {
       {"logs"},
       {"logs", "export"},
       {"status", "--tcp", "127.0.0.1:abc"},
+      {"optimize", "--bogus"},
+      {"optimize", "--hmd"},
+      {"optimize", "--config"},
+      {"optimize", "--hmd", ""},
+      {"optimize", "--config", ""},
   };
 
   for (const auto& args : invalid_cases) {
@@ -449,7 +468,16 @@ TEST(VersionAndHelpTest, EmitsValidJsonAndUsageText) {
     const std::vector<std::string_view> args{"--help"};
     EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
     EXPECT_NE(out.str().find("doctor"), std::string::npos);
+    EXPECT_NE(out.str().find("optimize"), std::string::npos);
     EXPECT_NE(out.str().find("send-event"), std::string::npos);
+  }
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"help", "optimize"};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk);
+    EXPECT_NE(out.str().find("--dry-run"), std::string::npos);
+    EXPECT_NE(out.str().find("--hmd"), std::string::npos);
   }
 }
 
@@ -925,6 +953,302 @@ TEST(DoctorDeepEncodeLiveTest, LiveHwEncodeForcedIdrAndFfmpegDecode) {
     EXPECT_TRUE(doc["deep_encode"]["decode_verified"].get<bool>()) << out.str();
   }
 #endif
+}
+
+TEST(OptimizeCommandTest, DryRunAtomicPatchPreserveKeysAndIdempotentRerun) {
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() /
+      ("openpico_cli_opt_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(base_tmp, ec));
+
+  const auto cfg_path = base_tmp / "settings.json";
+  const std::string cfg_str = cfg_path.string();
+  const nlohmann::json initial_cfg = {
+      {"game",
+       {
+           {"resolution", "sd"},
+           {"bitrate", {{"smooth", 20}, {"sd", 60}, {"hd", 100}, {"ultra", 150}, {"uhd", 150},
+                        {"uhdplus", 150}, {"legend", 150}, {"legendplus", 150}}},
+           {"autoBitrate", true},
+           {"refreshRate", 72},
+           {"frameBuffer", true},
+           {"codec", "avc"},
+           {"bitDepth", 8},
+           {"asw", false},
+           {"sharpenRate", 75},
+           {"superResolution", false},
+           {"colorMode", "rec2020"},
+           {"gamma", 1.1},
+       }},
+      {"desktop",
+       {
+           {"sharpenRate", 0},
+           {"mipmapBias", -0.25},
+           {"clipboard", true},
+           {"privacyMode", true},
+       }},
+      {"audio",
+       {
+           {"mic", true},
+           {"volume", 90},
+           {"output", "hmd"},
+           {"latency", 50},
+           {"changeDefaultMic", false},
+           {"micDenoise", false},
+           {"desktopSpatialAudioEnabled", false},
+       }},
+      {"general", {{"language", "en-US"}, {"theme", "dark"}, {"closeToTray", false}}},
+      {"lab", {{"developerMode", true}, {"runtime", "openxr"}}},
+      {"customUserKey", "preserve-me"},
+  };
+  {
+    std::ofstream out(cfg_path, std::ios::binary);
+    ASSERT_TRUE(out.is_open());
+    out << initial_cfg.dump(2) << "\n";
+  }
+
+  CliRuntimeConfig rt{};
+  rt.hardware_profile_override = common::HardwareProfileInput{
+      .gpu_name = "NVIDIA GeForce RTX 3060",
+      .gpu_vram_mib = 12288U,
+      .cpu_cores = 16U,
+      .ram_mib = 32768U,
+      .has_nvenc = true,
+      .has_vaapi = false,
+      .has_hevc_10bit = true,
+      .has_av1 = false,
+      .pc_wired_ethernet = false,
+      .hmd_usb_connected = false,
+      .hmd_model = "PICO 4 Ultra",
+  };
+
+  // 1. --dry-run --json reports exact RTX 3060 Wi-Fi recommendation without modifying disk.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--dry-run", "--json", "--config",
+                                             cfg_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    EXPECT_TRUE(err.str().empty());
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_EQ(doc["gpuTier"], "high");
+    EXPECT_EQ(doc["resolutionPreset"], "hd");
+    EXPECT_EQ(doc["perEyeWidth"].get<uint32_t>(), 2208U);
+    EXPECT_EQ(doc["codecId"], "hevc_10bit");
+    EXPECT_EQ(doc["bitrateMbps"].get<int32_t>(), 80);
+    EXPECT_TRUE(doc["autoBitrate"].get<bool>());
+    EXPECT_EQ(doc["refreshRateHz"].get<int32_t>(), 90);
+    EXPECT_TRUE(doc["videoBuffer"].get<bool>());
+    EXPECT_FALSE(doc["superResolution"].get<bool>());
+    EXPECT_FALSE(doc["asw"].get<bool>());
+    EXPECT_DOUBLE_EQ(doc["sharpen"].get<double>(), 0.5);
+    EXPECT_DOUBLE_EQ(doc["desktopSharpen"].get<double>(), 0.25);
+    EXPECT_DOUBLE_EQ(doc["antiFlicker"].get<double>(), 0.2);
+    EXPECT_EQ(doc["audioLatencyMs"].get<int32_t>(), 30);
+    EXPECT_TRUE(doc["micDenoise"].get<bool>());
+    EXPECT_TRUE(doc["desktopSpatialAudio"].get<bool>());
+    EXPECT_EQ(doc["transportProfile"], "wifi_wireless_pc");
+    EXPECT_EQ(doc["gpuName"], "NVIDIA GeForce RTX 3060");
+    EXPECT_EQ(doc["gpuVramMib"].get<uint32_t>(), 12288U);
+    EXPECT_EQ(doc["cpuCores"].get<uint32_t>(), 16U);
+    EXPECT_EQ(doc["ramMib"].get<uint32_t>(), 32768U);
+    EXPECT_FALSE(doc["applied"].get<bool>());
+    EXPECT_TRUE(doc["dryRun"].get<bool>());
+    EXPECT_EQ(doc["settings_path"], cfg_str);
+    EXPECT_EQ(doc["changedCount"].get<size_t>(), doc["changes"].size());
+    EXPECT_GT(doc["changedCount"].get<size_t>(), 0U);
+
+    // File on disk must remain untouched.
+    std::ifstream check_in(cfg_path);
+    const auto disk_doc = nlohmann::json::parse(check_in);
+    EXPECT_EQ(disk_doc["game"]["resolution"], "sd");
+    EXPECT_EQ(disk_doc["game"]["codec"], "avc");
+  }
+
+  // 2. Real apply writes tuned keys atomically (0600) while preserving all unrelated keys.
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--json", "--config", cfg_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    EXPECT_TRUE(err.str().empty());
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["applied"].get<bool>());
+    EXPECT_FALSE(doc["dryRun"].get<bool>());
+    EXPECT_GT(doc["changedCount"].get<size_t>(), 0U);
+
+    struct stat st {};
+    ASSERT_EQ(::stat(cfg_path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600);
+
+    std::ifstream in(cfg_path);
+    const auto disk = nlohmann::json::parse(in);
+    EXPECT_EQ(disk["game"]["resolution"], "hd");
+    EXPECT_EQ(disk["game"]["codec"], "hevc");
+    EXPECT_EQ(disk["game"]["bitDepth"].get<int32_t>(), 10);
+    EXPECT_EQ(disk["game"]["bitrate"]["hd"].get<int32_t>(), 80);
+    EXPECT_EQ(disk["game"]["refreshRate"].get<int32_t>(), 90);
+    EXPECT_EQ(disk["game"]["sharpenRate"].get<int32_t>(), 50);
+    EXPECT_EQ(disk["desktop"]["sharpenRate"].get<int32_t>(), 25);
+    EXPECT_NEAR(disk["desktop"]["mipmapBias"].get<double>(), -0.2, 1e-6);
+    EXPECT_EQ(disk["audio"]["latency"].get<int32_t>(), 30);
+    EXPECT_TRUE(disk["audio"]["micDenoise"].get<bool>());
+    EXPECT_TRUE(disk["audio"]["desktopSpatialAudioEnabled"].get<bool>());
+
+    // Unrelated keys must remain 100% preserved.
+    EXPECT_EQ(disk["game"]["colorMode"], "rec2020");
+    EXPECT_DOUBLE_EQ(disk["game"]["gamma"].get<double>(), 1.1);
+    EXPECT_TRUE(disk["desktop"]["clipboard"].get<bool>());
+    EXPECT_TRUE(disk["desktop"]["privacyMode"].get<bool>());
+    EXPECT_EQ(disk["audio"]["output"], "hmd");
+    EXPECT_EQ(disk["audio"]["volume"].get<int32_t>(), 90);
+    EXPECT_EQ(disk["general"]["language"], "en-US");
+    EXPECT_EQ(disk["general"]["theme"], "dark");
+    EXPECT_TRUE(disk["lab"]["developerMode"].get<bool>());
+    EXPECT_EQ(disk["customUserKey"], "preserve-me");
+  }
+
+  // 3. Second run on the same config is strictly idempotent (changedCount == 0).
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--json", "--config", cfg_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(doc["applied"].get<bool>());
+    EXPECT_EQ(doc["changedCount"].get<size_t>(), 0U);
+    EXPECT_TRUE(doc["changes"].empty());
+  }
+
+  // 4. --usb and --hmd overrides on RTX 4090 (non-Ultra PICO 4 skips AV1 -> hevc_10bit, uhdplus).
+  {
+    CliRuntimeConfig rt4090{};
+    rt4090.hardware_profile_override = common::HardwareProfileInput{
+        .gpu_name = "NVIDIA GeForce RTX 4090",
+        .gpu_vram_mib = 24576U,
+        .cpu_cores = 32U,
+        .ram_mib = 65536U,
+        .has_nvenc = true,
+        .has_vaapi = false,
+        .has_hevc_10bit = true,
+        .has_av1 = true,
+        .pc_wired_ethernet = false,
+        .hmd_usb_connected = false,
+        .hmd_model = "",
+    };
+    const std::string cfg4090 = (base_tmp / "settings_4090.json").string();
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--usb", "--hmd", "PICO 4", "--json",
+                                             "--config", cfg4090};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt4090), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_EQ(doc["gpuTier"], "flagship");
+    EXPECT_EQ(doc["resolutionPreset"], "uhdplus");
+    EXPECT_EQ(doc["perEyeWidth"].get<uint32_t>(), 3480U);
+    EXPECT_EQ(doc["codecId"], "hevc_10bit");
+    EXPECT_EQ(doc["bitrateMbps"].get<int32_t>(), 250);
+    EXPECT_FALSE(doc["autoBitrate"].get<bool>());
+    EXPECT_FALSE(doc["videoBuffer"].get<bool>());
+    EXPECT_EQ(doc["transportProfile"], "usb");
+    EXPECT_TRUE(doc["applied"].get<bool>());
+
+    // Idempotent second run for flagship tier.
+    std::ostringstream out2;
+    std::ostringstream err2;
+    EXPECT_EQ(RunCli(args, CliIo{&out2, &err2}, rt4090), kExitOk);
+    const auto doc2 = nlohmann::json::parse(out2.str());
+    EXPECT_EQ(doc2["changedCount"].get<size_t>(), 0U);
+  }
+
+  // 5. Auto-detect connected USB peer & HMD model via ControlShimServer.
+  {
+    const std::string shim_path = UniqueTempSocketPath("opt_shim");
+    const nlohmann::json shim_payload = {
+        {"running", true},
+        {"service_id", "xre_opt"},
+        {"peers",
+         nlohmann::json::array({{
+             {"connection_type", 3},
+             {"device_name", "PICO 4 Ultra"},
+         }})},
+    };
+    MockControlShimSocket shim(shim_path, shim_payload.dump());
+    ASSERT_TRUE(shim.Start());
+
+    CliRuntimeConfig rt_shim{};
+    rt_shim.control_shim_override = shim_path;
+    rt_shim.hardware_profile_override = common::HardwareProfileInput{
+        .gpu_name = "NVIDIA GeForce RTX 4090",
+        .gpu_vram_mib = 24576U,
+        .cpu_cores = 16U,
+        .ram_mib = 32768U,
+        .has_nvenc = true,
+        .has_vaapi = false,
+        .has_hevc_10bit = true,
+        .has_av1 = true,
+        .pc_wired_ethernet = false,
+        .hmd_usb_connected = false,
+        .hmd_model = "",
+    };
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--dry-run", "--json", "--config",
+                                             cfg_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt_shim), kExitOk) << err.str();
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_EQ(doc["transportProfile"], "usb");
+    EXPECT_EQ(doc["codecId"], "av1");
+    EXPECT_EQ(doc["bitrateMbps"].get<int32_t>(), 250);
+    shim.Stop();
+  }
+
+  // 6. Corrupt settings.json refuses to overwrite and returns exit code 1.
+  {
+    const auto bad_path = base_tmp / "corrupt.json";
+    {
+      std::ofstream out(bad_path);
+      out << "{broken json";
+    }
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string bad_str = bad_path.string();
+    const std::vector<std::string_view> args{"optimize", "--json", "--config", bad_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitError);
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["applied"].get<bool>());
+    EXPECT_TRUE(doc.contains("error"));
+  }
+
+  // 7. Human table output check (dry-run and already-optimal).
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string_view> args{"optimize", "--dry-run", "--config", cfg_str};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}, rt), kExitOk);
+    EXPECT_NE(out.str().find("NVIDIA GeForce RTX 3060"), std::string::npos);
+    EXPECT_NE(out.str().find("Dry-run"), std::string::npos);
+  }
+
+  // 8. Live host probe smoke test (--dry-run --json, 0 stderr bytes).
+  {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string live_cfg = (base_tmp / "nonexistent_live.json").string();
+    const std::vector<std::string_view> args{"optimize", "--dry-run", "--json", "--config",
+                                             live_cfg};
+    EXPECT_EQ(RunCli(args, CliIo{&out, &err}), kExitOk) << err.str();
+    EXPECT_TRUE(err.str().empty());
+    const auto doc = nlohmann::json::parse(out.str());
+    EXPECT_FALSE(doc["hardwareSummary"].get<std::string>().empty());
+    EXPECT_GT(doc["cpuCores"].get<uint32_t>(), 0U);
+    EXPECT_GT(doc["ramMib"].get<uint32_t>(), 0U);
+    EXPECT_FALSE(doc["applied"].get<bool>());
+  }
+
+  std::filesystem::remove_all(base_tmp, ec);
 }
 
 }  // namespace

@@ -506,4 +506,83 @@ describe('OpenPICOConnect Main Desktop App', () => {
       expect(diagSpy.mock.calls.length).toBeGreaterThan(callsBeforeRestart);
     });
   });
+
+  it('previews hardware Auto-Optimize diff from Diagnostics, applies optimal settings, and shows already-optimal state from Settings', async () => {
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-usb')).toBeInTheDocument();
+
+    // Open Auto-Optimize from Diagnostics header
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    fireEvent.click(await screen.findByTestId('diag-auto-optimize-btn'));
+
+    expect(await screen.findByTestId('auto-optimize-hw-summary')).toHaveTextContent(
+      'NVIDIA GeForce RTX 3060 (12 GB) · NVENC',
+    );
+    expect(screen.getByTestId('auto-opt-row-resolution')).toHaveTextContent(
+      'High Definition (2208px)',
+    );
+    expect(screen.getByTestId('auto-opt-row-codec')).toHaveTextContent('HEVC 10-bit');
+    expect(screen.getByTestId('auto-opt-row-bitrate')).toHaveTextContent('80 Mbps');
+    expect(screen.getByTestId('auto-opt-row-refreshRate')).toHaveTextContent('90 Hz');
+    expect(screen.getByTestId('auto-opt-row-sharpen')).toHaveTextContent('Image Sharpening');
+    for (const label of document.querySelectorAll('.auto-opt-label')) {
+      expect(label.textContent).not.toContain('settings.');
+    }
+
+    // Apply optimal settings -> updates state, closes modal, shows toast
+    fireEvent.click(screen.getByTestId('auto-optimize-apply-btn'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('auto-optimize-diff-list')).not.toBeInTheDocument();
+      expect(screen.getByTestId('app-toast')).toHaveTextContent(
+        'Applied optimal settings for your hardware',
+      );
+    });
+    expect(bridge.getSettings().game.resolution).toBe('hd');
+    expect(bridge.getSettings().game.codec).toBe('hevc');
+    expect(bridge.getSettings().game.bitDepth).toBe(10);
+    expect(bridge.getSettings().game.refreshRate).toBe(90);
+
+    // Re-open from Settings -> Game footer -> shows serene already-optimal state with single Close button
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByTestId('settings-auto-optimize-btn'));
+    expect(await screen.findByTestId('auto-optimize-already-optimal')).toHaveTextContent(
+      'Your settings already match the optimal profile for this hardware.',
+    );
+    expect(screen.queryByTestId('auto-optimize-apply-btn')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('auto-optimize-close-btn'));
+    expect(screen.queryByTestId('auto-optimize-already-optimal')).not.toBeInTheDocument();
+  });
+
+  it('hides Clear Trusted Devices when empty, shows count after first wireless approval, and clears cleanly', async () => {
+    render(<App />);
+    expect(await screen.findByTestId('device-card-pico-4-ultra-wifi')).toBeInTheDocument();
+
+    // Initially empty -> Clear Trusted button must NOT be rendered
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'General' }));
+    expect(screen.queryByTestId('clear-trusted-devices-btn')).not.toBeInTheDocument();
+
+    // First wireless connection prompts confirm -> approving trusts the headset
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }));
+    const wifiCard = await screen.findByTestId('device-card-pico-4-ultra-wifi');
+    const connectBtn = wifiCard.querySelector('button');
+    expect(connectBtn).not.toBeNull();
+    if (connectBtn) {
+      fireEvent.click(connectBtn);
+    }
+    expect(await screen.findByTestId('wireless-countdown')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Allow' }));
+    expect(await screen.findByTestId('connected-device-name')).toBeInTheDocument();
+    expect(bridge.getSettings().general.trustedDevices).toEqual(['pico-4-ultra-wifi']);
+
+    // Navigate to Settings -> General -> shows Clear Trusted (1), clicking clears to [] + shows toast
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'General' }));
+    const clearBtn = await screen.findByTestId('clear-trusted-devices-btn');
+    expect(clearBtn).toHaveTextContent('Clear Trusted (1)');
+    fireEvent.click(clearBtn);
+    expect(bridge.getSettings().general.trustedDevices).toEqual([]);
+    expect(screen.queryByTestId('clear-trusted-devices-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('app-toast')).toHaveTextContent('Trusted devices cleared');
+  });
 });

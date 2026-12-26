@@ -20,6 +20,58 @@ namespace {
 
 using nlohmann::json;
 
+double Round2Decimals(double value) noexcept {
+  return std::round(value * 100.0) / 100.0;
+}
+
+std::string CanonicalResolutionPresetForPixels(uint32_t per_eye_width,
+                                               std::string_view fallback_preset) {
+  switch (per_eye_width) {
+    case 1728U:
+      return "smooth";
+    case 1920U:
+      return "sd";
+    case 2208U:
+      return "hd";
+    case 2592U:
+      return "ultra";
+    case 3120U:
+      return "uhd";
+    case 3480U:
+      return "uhdplus";
+    case 4320U:
+      return "legend";
+    case 5184U:
+      return "legendplus";
+    default:
+      break;
+  }
+  if (fallback_preset == "ultra_plus") {
+    return "uhdplus";
+  }
+  return std::string(fallback_preset.empty() ? "sd" : fallback_preset);
+}
+
+std::pair<std::string, int32_t> CodecIdToStoredCodecAndDepth(std::string_view codec_id) {
+  if (codec_id == "hevc_10bit" || codec_id == "hevc10") {
+    return {"hevc", 10};
+  }
+  if (codec_id == "hevc") {
+    return {"hevc", 8};
+  }
+  if (codec_id == "av1") {
+    return {"av1", 8};
+  }
+  return {"avc", 8};
+}
+
+std::string StoredCodecToCodecId(std::string_view codec, int32_t bit_depth) {
+  if (codec == "hevc" && bit_depth == 10) {
+    return "hevc_10bit";
+  }
+  return std::string(codec);
+}
+
 std::string BoundedCString(const char* buf, size_t max_len) {
   if (buf == nullptr) {
     return {};
@@ -1034,7 +1086,7 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
         if (ui_sink_) {
           ui_sink_->EmitIpcEvent("wireless-connect-confirm", json::array({false}));
         }
-        ApproveHmdConnection(*matched_pending);
+        ApproveHmdConnection(*matched_pending, /*trust_wireless_device=*/true);
       } else {
         spdlog::info("DesktopOrchestrator: linux:connect-device id={} transport={} addr={}",
                      device_id, transport, addr);
@@ -1308,6 +1360,87 @@ InvokeResult DesktopOrchestrator::HandleLinuxExtensionInvoke(std::string_view ch
       }
     }
     return {true, diag, ""};
+  }
+
+  if (channel == "linux:get-optimal-config") {
+    const common::HardwareProfileInput profile = CollectOptimalConfigProfile();
+    const common::OptimalStreamingRecommendation rec =
+        common::ComputeOptimalStreamingConfig(profile);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {true, SerializeOptimalConfigRecommendationLocked(profile, rec), ""};
+  }
+
+  if (channel == "linux:apply-optimal-config") {
+    const common::HardwareProfileInput profile = CollectOptimalConfigProfile();
+    const common::OptimalStreamingRecommendation rec =
+        common::ComputeOptimalStreamingConfig(profile);
+    const std::string target_res =
+        CanonicalResolutionPresetForPixels(rec.per_eye_width, rec.resolution_preset);
+    const auto [target_codec, target_bit_depth] = CodecIdToStoredCodecAndDepth(rec.codec_id);
+    const int32_t target_game_sharpen =
+        static_cast<int32_t>(std::lround(std::clamp(rec.sharpen, 0.0, 1.0) * 100.0));
+    const int32_t target_desktop_sharpen =
+        static_cast<int32_t>(std::lround(std::clamp(rec.desktop_sharpen, 0.0, 1.0) * 100.0));
+    const double target_mipmap_bias =
+        Round2Decimals(-std::clamp(rec.anti_flicker, 0.0, 1.0));
+
+    size_t changed_count = 0U;
+    json change_payload;
+    json settings_copy;
+    json after_json;
+    bool logged_in = false;
+    bool guest_mode = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const json before_json = SerializeOptimalConfigRecommendationLocked(profile, rec);
+      changed_count = before_json["changes"].size();
+      if (changed_count > 0U) {
+        json next = settings_;
+        next = SettingsStore::ApplyMutation(next, "game", {"resolution"}, target_res);
+        next = SettingsStore::ApplyMutation(
+            next, "game", {"codec", "bitDepth"}, json::array({target_codec, target_bit_depth}));
+        next = SettingsStore::ApplyMutation(next, "game", {"bitrate", target_res},
+                                            rec.bitrate_mbps);
+        next = SettingsStore::ApplyMutation(next, "game", {"autoBitrate"}, rec.auto_bitrate);
+        next = SettingsStore::ApplyMutation(next, "game", {"refreshRate"}, rec.refresh_rate_hz);
+        next = SettingsStore::ApplyMutation(next, "game", {"frameBuffer"}, rec.video_buffer);
+        next =
+            SettingsStore::ApplyMutation(next, "game", {"superResolution"}, rec.super_resolution);
+        next = SettingsStore::ApplyMutation(next, "game", {"asw"}, rec.asw);
+        next = SettingsStore::ApplyMutation(next, "game", {"sharpenRate"}, target_game_sharpen);
+        next =
+            SettingsStore::ApplyMutation(next, "desktop", {"sharpenRate"}, target_desktop_sharpen);
+        next = SettingsStore::ApplyMutation(next, "desktop", {"mipmapBias"}, target_mipmap_bias);
+        next = SettingsStore::ApplyMutation(next, "audio", {"latency"}, rec.audio_latency_ms);
+        next = SettingsStore::ApplyMutation(next, "audio", {"micDenoise"}, rec.mic_denoise);
+        next = SettingsStore::ApplyMutation(next, "audio", {"desktopSpatialAudioEnabled"},
+                                            rec.desktop_spatial_audio);
+        settings_ = std::move(next);
+        (void)settings_store_->SaveSettings(settings_);
+        settings_copy = settings_;
+        logged_in = logged_in_;
+        guest_mode = guest_mode_;
+        change_payload = {
+            {"game", SettingsStore::BuildGameConfigWire(settings_, perf_panel_enabled_)},
+            {"desktop", SettingsStore::BuildDesktopConfigWire(settings_)},
+            {"audio", SettingsStore::BuildAudioConfigWire(settings_)},
+        };
+      }
+      after_json = SerializeOptimalConfigRecommendationLocked(profile, rec);
+    }
+
+    if (changed_count > 0U) {
+      PushChangeConfig(change_payload);
+      if (ui_sink_) {
+        ui_sink_->EmitIpcEvent("set-settings-state",
+                               json::array({settings_copy, logged_in, guest_mode}));
+      }
+    }
+    return {true,
+            {{"applied", true},
+             {"changedCount", changed_count},
+             {"recommendation", std::move(after_json)}},
+            ""};
   }
 
   return {false, nullptr, "Unknown linux invoke channel: " + std::string(channel)};
@@ -1746,7 +1879,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     }
     if (pending.has_value()) {
       if (allow) {
-        ApproveHmdConnection(*pending);
+        ApproveHmdConnection(*pending, /*trust_wireless_device=*/true);
       } else {
         ReplyConnectToExternalDevice(*pending, false);
       }
@@ -1839,6 +1972,7 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
     std::string new_language;
     bool autostart_changed = false;
     bool new_autostart = false;
+    bool trusted_devices_changed = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (args_array[0].is_object() && !args_array[0].empty()) {
@@ -1880,11 +2014,16 @@ void DesktopOrchestrator::HandleSend(std::string_view channel, const json& args_
         } else if (key_path.size() == 1 && key_path[0] == "language") {
           lang_changed = true;
           new_language = JsonStringField(settings_["general"], "language", "zh-Hans-CN");
+        } else if (key_path.size() == 1 && key_path[0] == "trustedDevices") {
+          trusted_devices_changed = true;
         }
       }
     }
     if (autostart_changed) {
       ApplyAutostartDesktopEntry(new_autostart);
+    }
+    if (trusted_devices_changed) {
+      EmitDiscoveredDevicesUpdate();
     }
     if (clipboard_changed && core_adapter_) {
       core_adapter_->SetClipboardSyncEnabled(new_clipboard);
@@ -2579,15 +2718,20 @@ void DesktopOrchestrator::HandleConnectRequest(const json& req) {
   }
 
   bool needs_confirm = false;
+  bool auto_approved_trusted = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool confirm_setting =
         JsonBoolField(settings_["general"], "confirmWirelessConnect", true);
     const bool is_wired = (pending.connection_type == 3 || pending.connection_type == 4);
     if (guest_mode_ && confirm_setting && !is_wired) {
-      needs_confirm = true;
-      pending.deadline_ms = last_tick_ms_ + kWirelessConfirmTimeoutMs;
-      pending_wireless_confirm_ = pending;
+      if (IsTrustedDeviceLocked(pending.device_id)) {
+        auto_approved_trusted = true;
+      } else {
+        needs_confirm = true;
+        pending.deadline_ms = last_tick_ms_ + kWirelessConfirmTimeoutMs;
+        pending_wireless_confirm_ = pending;
+      }
     }
   }
 
@@ -2599,6 +2743,10 @@ void DesktopOrchestrator::HandleConnectRequest(const json& req) {
     return;
   }
 
+  if (auto_approved_trusted) {
+    spdlog::info("DesktopOrchestrator: auto-approving trusted wireless device '{}'",
+                 pending.device_id);
+  }
   ApproveHmdConnection(pending);
 }
 
@@ -3512,16 +3660,64 @@ void DesktopOrchestrator::HandleUpdateDeviceStateEvent(const json& req) {
   EmitDiscoveredDevicesUpdate();
 }
 
-void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req) {
+bool DesktopOrchestrator::IsTrustedDeviceLocked(std::string_view device_id) const {
+  const std::string trimmed = TrimAscii(device_id);
+  if (trimmed.empty() || trimmed == "pico-hmd") {
+    return false;
+  }
+  if (!settings_.is_object() || !settings_.contains("general") ||
+      !settings_["general"].is_object() || !settings_["general"].contains("trustedDevices") ||
+      !settings_["general"]["trustedDevices"].is_array()) {
+    return false;
+  }
+  for (const auto& item : settings_["general"]["trustedDevices"]) {
+    if (item.is_string() && item.get<std::string>() == trimmed) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DesktopOrchestrator::TrustDeviceLocked(std::string_view device_id) {
+  const std::string trimmed = TrimAscii(device_id);
+  if (trimmed.empty() || trimmed == "pico-hmd" || IsTrustedDeviceLocked(trimmed)) {
+    return false;
+  }
+  json trusted = (settings_.contains("general") && settings_["general"].is_object() &&
+                  settings_["general"].contains("trustedDevices") &&
+                  settings_["general"]["trustedDevices"].is_array())
+                     ? settings_["general"]["trustedDevices"]
+                     : json::array();
+  trusted.push_back(trimmed);
+  settings_ = SettingsStore::ApplyMutation(settings_, "general", {"trustedDevices"}, trusted);
+  if (settings_store_) {
+    (void)settings_store_->SaveSettings(settings_);
+  }
+  return true;
+}
+
+void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req,
+                                               bool trust_wireless_device) {
   ReplyConnectToExternalDevice(req, true);
 
   json change_payload;
+  json trusted_settings_copy;
+  bool emit_trusted_settings = false;
+  bool trusted_logged_in = false;
+  bool trusted_guest_mode = true;
   bool ft_enabled = false;
   bool dpvr_enabled = false;
   bool want_privacy = false;
   bool clipboard_enabled = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool is_wired = (req.connection_type == 3 || req.connection_type == 4);
+    if (trust_wireless_device && !is_wired && TrustDeviceLocked(req.device_id)) {
+      emit_trusted_settings = true;
+      trusted_settings_copy = settings_;
+      trusted_logged_in = logged_in_;
+      trusted_guest_mode = guest_mode_;
+    }
     hmd_connected_ = true;
     hmd_state_.connection_type = req.connection_type;
     hmd_state_.device_id = req.device_id;
@@ -3589,6 +3785,11 @@ void DesktopOrchestrator::ApproveHmdConnection(const PendingConnectRequest& req)
     }
   }
 
+  if (emit_trusted_settings && ui_sink_) {
+    ui_sink_->EmitIpcEvent("set-settings-state",
+                           json::array({trusted_settings_copy, trusted_logged_in,
+                                        trusted_guest_mode}));
+  }
   if (ui_sink_) {
     ui_sink_->EmitIpcEvent("hmd-connect", json::array({req.connection_type, req.device_name}));
     ui_sink_->EmitIpcEvent("enable-ft-settings", json::array({ft_enabled}));
@@ -3814,7 +4015,8 @@ json DesktopOrchestrator::BuildDiscoveredDevicesJsonLocked() const {
         {"transport", entry.transport.empty() ? "wifi" : entry.transport},
         {"address", entry.address.empty() ? "LAN" : entry.address},
         {"appVersion", entry.app_version.empty() ? config_.app_version : entry.app_version},
-        {"paired", entry.paired || (hmd_connected_ && id == hmd_state_.device_id)},
+        {"paired", entry.paired || IsTrustedDeviceLocked(id) ||
+                       (hmd_connected_ && id == hmd_state_.device_id)},
     };
     if (!entry.usb_speed.empty()) {
       item["usbSpeed"] = entry.usb_speed;
@@ -3924,6 +4126,130 @@ bool DesktopOrchestrator::ApplyPrivacyToPhysicalDisplays(bool enabled) {
     return true;
   }
   return physical_count == 0 || applied_count > 0;
+}
+
+common::HardwareProfileInput DesktopOrchestrator::CollectOptimalConfigProfile() {
+  common::HardwareProfileInput profile =
+      service_supervisor_ ? service_supervisor_->ProbeHardwareProfile()
+                          : common::HardwareProfileInput{};
+  std::lock_guard<std::mutex> lock(mutex_);
+  profile.hmd_usb_connected = hmd_connected_ && (hmd_state_.connection_type == 3);
+  if (hmd_connected_ && !hmd_state_.device_name.empty()) {
+    profile.hmd_model = hmd_state_.device_name;
+  }
+  return profile;
+}
+
+json DesktopOrchestrator::SerializeOptimalConfigRecommendationLocked(
+    const common::HardwareProfileInput& profile,
+    const common::OptimalStreamingRecommendation& rec) const {
+  constexpr double kFloatDiffEpsilon = 0.005;
+  const std::string target_res =
+      CanonicalResolutionPresetForPixels(rec.per_eye_width, rec.resolution_preset);
+  const double target_sharpen = Round2Decimals(rec.sharpen);
+  const double target_desktop_sharpen = Round2Decimals(rec.desktop_sharpen);
+  const double target_anti_flicker = Round2Decimals(rec.anti_flicker);
+
+  const json& game = settings_["game"];
+  const json& desktop = settings_["desktop"];
+  const json& audio = settings_["audio"];
+
+  const std::string cur_res = JsonStringField(game, "resolution", "sd");
+  const std::string cur_codec = StoredCodecToCodecId(JsonStringField(game, "codec", "avc"),
+                                                     JsonIntField(game, "bitDepth", 8));
+  const int32_t cur_bitrate = JsonIntField(game["bitrate"], cur_res, 60);
+  const bool cur_auto_bitrate = JsonBoolField(game, "autoBitrate", true);
+  const int32_t cur_refresh = JsonIntField(game, "refreshRate", 72);
+  const bool cur_video_buffer = JsonBoolField(game, "frameBuffer", true);
+  const bool cur_super_res = JsonBoolField(game, "superResolution", false);
+  const bool cur_asw = JsonBoolField(game, "asw", false);
+  const double cur_sharpen =
+      Round2Decimals(static_cast<double>(JsonIntField(game, "sharpenRate", 75)) / 100.0);
+  const double cur_desktop_sharpen =
+      Round2Decimals(static_cast<double>(JsonIntField(desktop, "sharpenRate", 0)) / 100.0);
+  const double cur_anti_flicker =
+      Round2Decimals(std::abs(JsonDoubleField(desktop, "mipmapBias", -0.25)));
+  const int32_t cur_latency = JsonIntField(audio, "latency", 30);
+  const bool cur_mic_denoise = JsonBoolField(audio, "micDenoise", true);
+  const bool cur_spatial = JsonBoolField(audio, "desktopSpatialAudioEnabled", true);
+
+  json changes = json::array();
+  auto push_change = [&](const char* section, const char* key, json cur_v, json rec_v) {
+    changes.push_back({{"section", section},
+                       {"key", key},
+                       {"currentValue", std::move(cur_v)},
+                       {"recommendedValue", std::move(rec_v)}});
+  };
+
+  if (cur_res != target_res) {
+    push_change("game", "resolution", cur_res, target_res);
+  }
+  if (cur_codec != rec.codec_id) {
+    push_change("game", "codec", cur_codec, rec.codec_id);
+  }
+  if (cur_bitrate != rec.bitrate_mbps) {
+    push_change("game", "bitrate", cur_bitrate, rec.bitrate_mbps);
+  }
+  if (cur_auto_bitrate != rec.auto_bitrate) {
+    push_change("game", "autoBitrate", cur_auto_bitrate, rec.auto_bitrate);
+  }
+  if (cur_refresh != rec.refresh_rate_hz) {
+    push_change("game", "refreshRate", cur_refresh, rec.refresh_rate_hz);
+  }
+  if (cur_video_buffer != rec.video_buffer) {
+    push_change("game", "videoBuffer", cur_video_buffer, rec.video_buffer);
+  }
+  if (cur_super_res != rec.super_resolution) {
+    push_change("game", "superResolution", cur_super_res, rec.super_resolution);
+  }
+  if (cur_asw != rec.asw) {
+    push_change("game", "asw", cur_asw, rec.asw);
+  }
+  if (std::abs(cur_sharpen - target_sharpen) > kFloatDiffEpsilon) {
+    push_change("game", "sharpen", cur_sharpen, target_sharpen);
+  }
+  if (std::abs(cur_desktop_sharpen - target_desktop_sharpen) > kFloatDiffEpsilon) {
+    push_change("desktop", "desktopSharpen", cur_desktop_sharpen, target_desktop_sharpen);
+  }
+  if (std::abs(cur_anti_flicker - target_anti_flicker) > kFloatDiffEpsilon) {
+    push_change("desktop", "antiFlicker", cur_anti_flicker, target_anti_flicker);
+  }
+  if (cur_latency != rec.audio_latency_ms) {
+    push_change("audio", "latency", cur_latency, rec.audio_latency_ms);
+  }
+  if (cur_mic_denoise != rec.mic_denoise) {
+    push_change("audio", "micDenoise", cur_mic_denoise, rec.mic_denoise);
+  }
+  if (cur_spatial != rec.desktop_spatial_audio) {
+    push_change("audio", "desktopSpatialAudioEnabled", cur_spatial, rec.desktop_spatial_audio);
+  }
+
+  return {
+      {"gpuTier", rec.tier_id},
+      {"resolutionPreset", target_res},
+      {"perEyeWidth", rec.per_eye_width},
+      {"codecId", rec.codec_id},
+      {"bitrateMbps", rec.bitrate_mbps},
+      {"autoBitrate", rec.auto_bitrate},
+      {"refreshRateHz", rec.refresh_rate_hz},
+      {"videoBuffer", rec.video_buffer},
+      {"superResolution", rec.super_resolution},
+      {"asw", rec.asw},
+      {"sharpen", target_sharpen},
+      {"desktopSharpen", target_desktop_sharpen},
+      {"antiFlicker", target_anti_flicker},
+      {"audioLatencyMs", rec.audio_latency_ms},
+      {"micDenoise", rec.mic_denoise},
+      {"desktopSpatialAudio", rec.desktop_spatial_audio},
+      {"transportProfile", rec.transport_profile},
+      {"hardwareSummary", rec.hardware_summary},
+      {"gpuName", profile.gpu_name},
+      {"gpuVramMib", profile.gpu_vram_mib},
+      {"cpuCores", profile.cpu_cores},
+      {"ramMib", profile.ram_mib},
+      {"reasonCodes", rec.reason_codes},
+      {"changes", std::move(changes)},
+  };
 }
 
 std::filesystem::path DesktopOrchestrator::ResolveAutostartDesktopPath() const {

@@ -5,8 +5,10 @@ import {
   ZERO_CONTROLLER_POSE,
 } from '../domain/settings';
 import type {
+  ApplyOptimalConfigResult,
   BoneKey,
   BoneSettingsState,
+  CodecId,
   ControllerPose,
   DesktopStreamingHmdEvent,
   DesktopStreamingStats,
@@ -20,6 +22,8 @@ import type {
   LocaleCode,
   LoginStatusResult,
   OpenPicoLinuxExtensions,
+  OptimalConfigChange,
+  OptimalConfigRecommendation,
   PlatformType,
   ServiceStatePayload,
   SettingMutationValue,
@@ -288,6 +292,173 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
     };
   }
 
+  function buildOptimalConfig(): OptimalConfigRecommendation {
+    const targetRes = 'hd' as const;
+    const targetCodec: CodecId = 'hevc_10bit';
+    const targetBitrate = 80;
+    const targetAutoBitrate = true;
+    const targetRefresh = 90;
+    const targetVideoBuffer = true;
+    const targetSuperRes = false;
+    const targetAsw = false;
+    const targetSharpen = 0.5;
+    const targetDesktopSharpen = 0.25;
+    const targetAntiFlicker = 0.2;
+    const targetLatency = 30;
+    const targetMicDenoise = true;
+    const targetSpatial = true;
+
+    const currentCodec: CodecId =
+      settings.game.codec === 'hevc' && settings.game.bitDepth === 10
+        ? 'hevc_10bit'
+        : settings.game.codec;
+    const currentBitrate = settings.game.bitrate[settings.game.resolution];
+    const currentSharpen = Number((settings.game.sharpenRate / 100).toFixed(2));
+    const currentDesktopSharpen = Number((settings.desktop.sharpenRate / 100).toFixed(2));
+    const currentAntiFlicker = Number(Math.abs(settings.desktop.mipmapBias).toFixed(2));
+
+    const changes: OptimalConfigChange[] = [];
+    if (settings.game.resolution !== targetRes) {
+      changes.push({
+        section: 'game',
+        key: 'resolution',
+        currentValue: settings.game.resolution,
+        recommendedValue: targetRes,
+      });
+    }
+    if (currentCodec !== targetCodec) {
+      changes.push({
+        section: 'game',
+        key: 'codec',
+        currentValue: currentCodec,
+        recommendedValue: targetCodec,
+      });
+    }
+    if (currentBitrate !== targetBitrate) {
+      changes.push({
+        section: 'game',
+        key: 'bitrate',
+        currentValue: currentBitrate,
+        recommendedValue: targetBitrate,
+      });
+    }
+    if (settings.game.autoBitrate !== targetAutoBitrate) {
+      changes.push({
+        section: 'game',
+        key: 'autoBitrate',
+        currentValue: settings.game.autoBitrate,
+        recommendedValue: targetAutoBitrate,
+      });
+    }
+    if (settings.game.refreshRate !== targetRefresh) {
+      changes.push({
+        section: 'game',
+        key: 'refreshRate',
+        currentValue: settings.game.refreshRate,
+        recommendedValue: targetRefresh,
+      });
+    }
+    if (settings.game.frameBuffer !== targetVideoBuffer) {
+      changes.push({
+        section: 'game',
+        key: 'videoBuffer',
+        currentValue: settings.game.frameBuffer,
+        recommendedValue: targetVideoBuffer,
+      });
+    }
+    if (settings.game.superResolution !== targetSuperRes) {
+      changes.push({
+        section: 'game',
+        key: 'superResolution',
+        currentValue: settings.game.superResolution,
+        recommendedValue: targetSuperRes,
+      });
+    }
+    if (settings.game.asw !== targetAsw) {
+      changes.push({
+        section: 'game',
+        key: 'asw',
+        currentValue: settings.game.asw,
+        recommendedValue: targetAsw,
+      });
+    }
+    if (Math.abs(currentSharpen - targetSharpen) > 0.01) {
+      changes.push({
+        section: 'game',
+        key: 'sharpen',
+        currentValue: currentSharpen,
+        recommendedValue: targetSharpen,
+      });
+    }
+    if (Math.abs(currentDesktopSharpen - targetDesktopSharpen) > 0.01) {
+      changes.push({
+        section: 'desktop',
+        key: 'desktopSharpen',
+        currentValue: currentDesktopSharpen,
+        recommendedValue: targetDesktopSharpen,
+      });
+    }
+    if (Math.abs(currentAntiFlicker - targetAntiFlicker) > 0.01) {
+      changes.push({
+        section: 'desktop',
+        key: 'antiFlicker',
+        currentValue: currentAntiFlicker,
+        recommendedValue: targetAntiFlicker,
+      });
+    }
+    if (settings.audio.latency !== targetLatency) {
+      changes.push({
+        section: 'audio',
+        key: 'latency',
+        currentValue: settings.audio.latency,
+        recommendedValue: targetLatency,
+      });
+    }
+    if (settings.audio.micDenoise !== targetMicDenoise) {
+      changes.push({
+        section: 'audio',
+        key: 'micDenoise',
+        currentValue: settings.audio.micDenoise,
+        recommendedValue: targetMicDenoise,
+      });
+    }
+    if (settings.audio.desktopSpatialAudioEnabled !== targetSpatial) {
+      changes.push({
+        section: 'audio',
+        key: 'desktopSpatialAudioEnabled',
+        currentValue: settings.audio.desktopSpatialAudioEnabled,
+        recommendedValue: targetSpatial,
+      });
+    }
+
+    return {
+      gpuTier: 'high',
+      resolutionPreset: targetRes,
+      perEyeWidth: 2208,
+      codecId: targetCodec,
+      bitrateMbps: targetBitrate,
+      autoBitrate: targetAutoBitrate,
+      refreshRateHz: targetRefresh,
+      videoBuffer: targetVideoBuffer,
+      superResolution: targetSuperRes,
+      asw: targetAsw,
+      sharpen: targetSharpen,
+      desktopSharpen: targetDesktopSharpen,
+      antiFlicker: targetAntiFlicker,
+      audioLatencyMs: targetLatency,
+      micDenoise: targetMicDenoise,
+      desktopSpatialAudio: targetSpatial,
+      transportProfile: 'wifi_wireless_pc',
+      hardwareSummary: 'NVIDIA GeForce RTX 3060 (12 GB) · NVENC',
+      gpuName: 'NVIDIA GeForce RTX 3060',
+      gpuVramMib: 12288,
+      cpuCores: 16,
+      ramMib: 32768,
+      reasonCodes: ['gpu_tier_high', 'codec_hevc_10bit', 'wifi_pc_wireless_cap'],
+      changes,
+    };
+  }
+
   function buildLinuxDiagnostics(): LinuxDiagnosticsReport {
     return {
       sessionType: 'wayland',
@@ -536,6 +707,16 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       const pending = pendingWirelessDevice;
       pendingWirelessDevice = null;
       if (allow && pending) {
+        const existing = settings.general.trustedDevices ?? [];
+        if (!existing.includes(pending.id)) {
+          settings = applySettingsMutation(
+            settings,
+            'general',
+            ['trustedDevices'],
+            [...existing, pending.id],
+          );
+          emit('set-settings-state', settings, loggedIn, guestMode);
+        }
         completeConnection(pending);
       }
     },
@@ -671,7 +852,13 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       if (!target) {
         return Promise.resolve();
       }
-      if (target.transport === 'wifi' && guestMode && settings.general.confirmWirelessConnect) {
+      const isTrusted = (settings.general.trustedDevices ?? []).includes(target.id);
+      if (
+        target.transport === 'wifi' &&
+        guestMode &&
+        settings.general.confirmWirelessConnect &&
+        !isTrusted
+      ) {
         pendingWirelessDevice = target;
         emit('wireless-connect-confirm', true, target.name);
         return Promise.resolve();
@@ -700,7 +887,8 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
         discoveredDevices = [...discoveredDevices, manualDevice];
         notifyDevices();
       }
-      if (guestMode && settings.general.confirmWirelessConnect) {
+      const isTrusted = (settings.general.trustedDevices ?? []).includes(manualDevice.id);
+      if (guestMode && settings.general.confirmWirelessConnect && !isTrusted) {
         pendingWirelessDevice = manualDevice;
         emit('wireless-connect-confirm', true, manualDevice.name);
       } else {
@@ -759,6 +947,51 @@ export function createMockBridge(options: CreateMockBridgeOptions = {}): MockBri
       return Promise.resolve(enabled);
     },
     getLinuxDiagnostics: () => Promise.resolve(buildLinuxDiagnostics()),
+    getOptimalConfig: () => Promise.resolve(buildOptimalConfig()),
+    applyOptimalConfig: () => {
+      const before = buildOptimalConfig();
+      const changedCount = before.changes.length;
+      if (changedCount > 0) {
+        let next = settings;
+        next = applySettingsMutation(next, 'game', ['resolution'], 'hd');
+        next = applySettingsMutation(next, 'game', ['codec', 'bitDepth'], ['hevc', 10]);
+        next = applySettingsMutation(next, 'game', ['bitrate', 'hd'], before.bitrateMbps);
+        next = applySettingsMutation(next, 'game', ['autoBitrate'], before.autoBitrate);
+        next = applySettingsMutation(next, 'game', ['refreshRate'], before.refreshRateHz);
+        next = applySettingsMutation(next, 'game', ['frameBuffer'], before.videoBuffer);
+        next = applySettingsMutation(next, 'game', ['superResolution'], before.superResolution);
+        next = applySettingsMutation(next, 'game', ['asw'], before.asw);
+        next = applySettingsMutation(
+          next,
+          'game',
+          ['sharpenRate'],
+          Math.round(before.sharpen * 100),
+        );
+        next = applySettingsMutation(
+          next,
+          'desktop',
+          ['sharpenRate'],
+          Math.round(before.desktopSharpen * 100),
+        );
+        next = applySettingsMutation(next, 'desktop', ['mipmapBias'], -before.antiFlicker);
+        next = applySettingsMutation(next, 'audio', ['latency'], before.audioLatencyMs);
+        next = applySettingsMutation(next, 'audio', ['micDenoise'], before.micDenoise);
+        next = applySettingsMutation(
+          next,
+          'audio',
+          ['desktopSpatialAudioEnabled'],
+          before.desktopSpatialAudio,
+        );
+        settings = next;
+        emit('set-settings-state', settings, loggedIn, guestMode);
+      }
+      const result: ApplyOptimalConfigResult = {
+        applied: true,
+        changedCount,
+        recommendation: buildOptimalConfig(),
+      };
+      return Promise.resolve(result);
+    },
     setThemeBackground: (theme) => recordSend('set-theme-background', [theme]),
     onDevicesUpdated: (cb) => {
       deviceListeners.add(cb);

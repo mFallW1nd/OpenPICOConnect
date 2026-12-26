@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -186,6 +188,7 @@ TEST(SoftwareEncoderTest, EncodesAllCodecsAndBitDepthsWithHotBitrateUpdate) {
 TEST(SoftwareEncoderTest, DefaultParamsDisallowSoftwareFallback) {
   const VideoEncoderParams defaults{};
   EXPECT_FALSE(defaults.allow_software_fallback);
+  EXPECT_TRUE(defaults.full_range);
 
   // Even when kSoftware is requested as preferred_backend, allow_software_fallback == false
   // must never silently construct SoftwareFallbackEncoder when no HW encoder supports the codec.
@@ -274,7 +277,9 @@ TEST(HardwareEncoderLiveTest, NvencLiveEncodeAndHotReconfigure) {
     EXPECT_TRUE(req_idr->is_closed_rap);
 
     // Hot bitrate update via nvEncReconfigureEncoder + cross-thread encode (verifies CUDA TLS pop).
-    EXPECT_TRUE(enc->UpdateBitrate(20000U, 24000U).ok());
+    EXPECT_TRUE(enc->UpdateBitrate(80000U, 96000U).ok());
+    EXPECT_TRUE(enc->UpdateBitrate(15000U, 18000U).ok());
+    EXPECT_TRUE(enc->UpdateBitrate(32000U, 38400U).ok());
     bool worker_ok = false;
     std::thread worker([&]() {
       std::vector<uint8_t> worker_bgra;
@@ -582,7 +587,205 @@ bool DecodeFirstFrameRgb24WithFfmpeg(common::VideoCodecType codec,
   return ok;
 }
 
+struct FfprobeColorimetry {
+  std::string pix_fmt;
+  std::string color_range;
+  std::string color_space;
+  std::string color_transfer;
+  std::string color_primaries;
+};
+
+bool ProbeColorimetryWithFfprobe(common::VideoCodecType codec, std::span<const std::byte> annexb,
+                                 FfprobeColorimetry* out) {
+  if (out == nullptr || annexb.empty()) return false;
+  if (::access("/usr/bin/ffprobe", X_OK) != 0) return false;
+
+  const std::string tag = std::to_string(::getpid()) + "_" + std::to_string(annexb.size());
+  const std::filesystem::path in_path =
+      std::filesystem::temp_directory_path() / ("openpico_probe_" + tag + ".bs");
+  const std::filesystem::path out_path =
+      std::filesystem::temp_directory_path() / ("openpico_probe_" + tag + ".txt");
+
+  {
+    std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(annexb.data()),
+              static_cast<std::streamsize>(annexb.size()));
+  }
+
+  const char* fmt = (codec == common::VideoCodecType::kH264) ? "h264" : "hevc";
+  const std::string cmd =
+      std::string("/usr/bin/ffprobe -v error -f ") + fmt + " -i \"" + in_path.string() +
+      "\" -select_streams v:0 -show_entries "
+      "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries "
+      "-of default=noprint_wrappers=1 > \"" +
+      out_path.string() + "\"";
+  const int rc = std::system(cmd.c_str());
+
+  bool ok = false;
+  if (rc == 0 && std::filesystem::exists(out_path)) {
+    std::ifstream ifs(out_path);
+    std::string line;
+    *out = FfprobeColorimetry{};
+    while (std::getline(ifs, line)) {
+      const size_t eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      const std::string key = line.substr(0U, eq);
+      const std::string val = line.substr(eq + 1U);
+      if (key == "pix_fmt") out->pix_fmt = val;
+      if (key == "color_range") out->color_range = val;
+      if (key == "color_space") out->color_space = val;
+      if (key == "color_transfer") out->color_transfer = val;
+      if (key == "color_primaries") out->color_primaries = val;
+    }
+    ok = !out->pix_fmt.empty();
+  }
+  std::error_code ec;
+  std::filesystem::remove(in_path, ec);
+  std::filesystem::remove(out_path, ec);
+  return ok;
+}
+
+// 5-band BGRx (alpha=0x00, matching PipeWire SPA_VIDEO_FORMAT_BGRx) color accuracy test card:
+// [0]=Neutral Gray (128,128,128), [1]=White (255,255,255),
+// [2]=Red (240,10,10), [3]=Green (10,240,10), [4]=Blue (10,10,240).
+RawVideoSurface MakeFiveBandBgrx(std::vector<uint8_t>& buf, uint32_t w, uint32_t h, uint32_t idx) {
+  buf.resize(static_cast<size_t>(w) * h * 4U);
+  const std::array<std::array<uint8_t, 3>, 5> bands{{
+      {128U, 128U, 128U},
+      {255U, 255U, 255U},
+      {240U, 10U, 10U},
+      {10U, 240U, 10U},
+      {10U, 10U, 240U},
+  }};
+  for (uint32_t y = 0U; y < h; ++y) {
+    uint8_t* row = buf.data() + static_cast<size_t>(y) * w * 4U;
+    for (uint32_t x = 0U; x < w; ++x) {
+      const size_t band = std::min<size_t>(4U, (static_cast<size_t>(x) * 5U) / w);
+      row[x * 4U + 0U] = bands[band][2];  // B
+      row[x * 4U + 1U] = bands[band][1];  // G
+      row[x * 4U + 2U] = bands[band][0];  // R
+      row[x * 4U + 3U] = 0x00U;           // X (alpha=0x00 from PipeWire BGRx)
+    }
+  }
+  RawVideoSurface s{};
+  s.storage = RawVideoSurface::Storage::kCpuBgra;
+  s.plane_data[0] = buf.data();
+  s.stride[0] = w * 4U;
+  s.width = w;
+  s.height = h;
+  s.frame_index = idx;
+  s.timestamp_ns = static_cast<int64_t>(idx) * 11111111LL;
+  return s;
+}
+
 }  // namespace
+
+TEST(HardwareEncoderLiveTest, NvencBt709FullRangeVuiAndZeroGreenCast) {
+  if (kSanitizerBuild) GTEST_SKIP() << "Skipping live GPU + ffprobe/ffmpeg test under sanitizer";
+  if (::access("/usr/bin/ffmpeg", X_OK) != 0 || ::access("/usr/bin/ffprobe", X_OK) != 0) {
+    GTEST_SKIP() << "/usr/bin/ffmpeg or /usr/bin/ffprobe not installed";
+  }
+
+  const auto caps = ProbeSystemEncoders();
+  const GpuEncoderCapability* nv_cap = nullptr;
+  for (const auto& c : caps) {
+    if (c.backend == EncoderBackendType::kNvenc) {
+      nv_cap = &c;
+      break;
+    }
+  }
+  if (nv_cap == nullptr) GTEST_SKIP() << "No NVIDIA NVENC GPU present";
+
+  struct ColorCase {
+    const char* name;
+    common::VideoCodecType codec;
+    common::VideoBitDepth depth;
+    uint32_t w;
+    uint32_t h;
+  };
+  std::vector<ColorCase> cases;
+  if (nv_cap->supports_h264) {
+    cases.push_back({"nvenc_h264_bt709", common::VideoCodecType::kH264,
+                     common::VideoBitDepth::k8Bit, 1920U, 1088U});
+  }
+  if (nv_cap->supports_hevc_8bit) {
+    cases.push_back({"nvenc_hevc8_bt709", common::VideoCodecType::kH265,
+                     common::VideoBitDepth::k8Bit, 3840U, 2176U});
+  }
+  if (nv_cap->supports_hevc_10bit) {
+    cases.push_back({"nvenc_hevc10_bt709", common::VideoCodecType::kH265,
+                     common::VideoBitDepth::k10Bit, 3840U, 2176U});
+  }
+
+  for (const auto& tc : cases) {
+    auto enc = CreateNvencEncoder();
+    VideoEncoderParams params{};  // Default full_range == true (BT.709 full range).
+    ASSERT_TRUE(params.full_range) << tc.name;
+    params.codec = tc.codec;
+    params.bit_depth = tc.depth;
+    params.width = tc.w;
+    params.height = tc.h;
+    params.fps = 90U;
+    params.target_kbps = 60000U;
+    ASSERT_TRUE(enc->Initialize(params).ok()) << tc.name;
+
+    std::vector<uint8_t> bgrx;
+    auto idr = enc->Encode(MakeFiveBandBgrx(bgrx, tc.w, tc.h, 0U), true);
+    ASSERT_TRUE(idr.has_value()) << tc.name;
+    EXPECT_TRUE(idr->is_closed_rap) << tc.name;
+    EXPECT_EQ(idr->full_range_flag, 1) << tc.name;
+    EXPECT_EQ(ParseVideoFullRange(tc.codec, idr->bitstream), 1) << tc.name;
+
+    // Verify exact BT.709 Full-Range VUI tags via real ffprobe.
+    FfprobeColorimetry probe{};
+    ASSERT_TRUE(ProbeColorimetryWithFfprobe(tc.codec, idr->bitstream, &probe)) << tc.name;
+    EXPECT_EQ(probe.color_range, "pc") << tc.name;
+    EXPECT_EQ(probe.color_space, "bt709") << tc.name;
+    EXPECT_EQ(probe.color_primaries, "bt709") << tc.name;
+    EXPECT_EQ(probe.color_transfer, "bt709") << tc.name;
+
+    // Decode via real ffmpeg and verify neutral gray has zero green cast and full-range white.
+    std::vector<uint8_t> rgb;
+    ASSERT_TRUE(DecodeFirstFrameRgb24WithFfmpeg(tc.codec, idr->bitstream, tc.w, tc.h, &rgb))
+        << tc.name;
+    auto band_px = [&](uint32_t band) -> std::array<int, 3> {
+      const uint32_t x = (tc.w * (band * 2U + 1U)) / 10U;
+      const uint32_t y = tc.h / 2U;
+      const size_t off = (static_cast<size_t>(y) * tc.w + x) * 3U;
+      return {static_cast<int>(rgb[off + 0U]), static_cast<int>(rgb[off + 1U]),
+              static_cast<int>(rgb[off + 2U])};
+    };
+
+    const auto gray = band_px(0U);
+    EXPECT_LE(std::abs(gray[1] - gray[0]), 2) << tc.name << " green cast vs R";
+    EXPECT_LE(std::abs(gray[1] - gray[2]), 2) << tc.name << " green cast vs B";
+    EXPECT_LE(std::abs(gray[0] - 128), 3) << tc.name << " gray R drift";
+    EXPECT_LE(std::abs(gray[1] - 128), 3) << tc.name << " gray G drift";
+    EXPECT_LE(std::abs(gray[2] - 128), 3) << tc.name << " gray B drift";
+
+    const auto white = band_px(1U);
+    EXPECT_GE(white[0], 250) << tc.name << " white R (full-range)";
+    EXPECT_GE(white[1], 250) << tc.name << " white G (full-range)";
+    EXPECT_GE(white[2], 250) << tc.name << " white B (full-range)";
+    EXPECT_LE(std::abs(white[1] - white[0]), 2) << tc.name << " white tint";
+
+    const auto red = band_px(2U);
+    EXPECT_GE(red[0], 230) << tc.name << " red R";
+    EXPECT_LE(red[1], 20) << tc.name << " red G";
+    EXPECT_LE(red[2], 20) << tc.name << " red B";
+
+    const auto green = band_px(3U);
+    EXPECT_LE(green[0], 20) << tc.name << " green R";
+    EXPECT_GE(green[1], 230) << tc.name << " green G";
+    EXPECT_LE(green[2], 20) << tc.name << " green B";
+
+    const auto blue = band_px(4U);
+    EXPECT_LE(blue[0], 20) << tc.name << " blue R";
+    EXPECT_LE(blue[1], 20) << tc.name << " blue G";
+    EXPECT_GE(blue[2], 230) << tc.name << " blue B";
+  }
+}
 
 TEST(HardwareEncoderLiveTest, RealFfmpegPixelDecodeVerifiesNonBlackAndExactColors) {
   if (kSanitizerBuild) GTEST_SKIP() << "Skipping live GPU + ffmpeg decode test under sanitizer";

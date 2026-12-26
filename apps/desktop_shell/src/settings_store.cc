@@ -341,6 +341,7 @@ nlohmann::json SettingsStore::DefaultSettings() {
            {"loginItem", true},
            {"closeToTray", true},
            {"confirmWirelessConnect", true},
+           {"trustedDevices", nlohmann::json::array()},
            {"autoKmReverseControl", false},
        }},
       {"lab",
@@ -507,6 +508,33 @@ nlohmann::json SettingsStore::ValidateAndNormalizeSettings(nlohmann::json raw) {
     gen["loginItem"] = ReadBoolOr(src_gen, "loginItem", true);
     gen["closeToTray"] = ReadBoolOr(src_gen, "closeToTray", true);
     gen["confirmWirelessConnect"] = ReadBoolOr(src_gen, "confirmWirelessConnect", true);
+    nlohmann::json trusted = nlohmann::json::array();
+    if (src_gen.contains("trustedDevices") && src_gen.at("trustedDevices").is_array()) {
+      constexpr size_t kMaxTrustedDevices = 32U;
+      for (const auto& item : src_gen.at("trustedDevices")) {
+        if (!item.is_string()) {
+          continue;
+        }
+        const std::string id = Trim(item.get<std::string>());
+        if (id.empty() || id == "pico-hmd") {
+          continue;
+        }
+        bool dup = false;
+        for (const auto& existing : trusted) {
+          if (existing.get<std::string>() == id) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          trusted.push_back(id);
+          if (trusted.size() >= kMaxTrustedDevices) {
+            break;
+          }
+        }
+      }
+    }
+    gen["trustedDevices"] = std::move(trusted);
     gen["autoKmReverseControl"] = ReadBoolOr(src_gen, "autoKmReverseControl", false);
   }
 

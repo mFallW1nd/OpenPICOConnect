@@ -872,5 +872,225 @@ TEST(StreamingServiceDaemonTest, PrimaryClientDisconnectResetsConnectClientInite
   std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
 }
 
+TEST(StreamingSessionRuntimeTest, WifiDesktop4kAbrThresholdsFloorAndJitterTolerance) {
+  const auto cfg_4k =
+      ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp, 3840U, 2160U);
+  EXPECT_TRUE(cfg_4k.auto_bitrate);
+  EXPECT_EQ(cfg_4k.floor_ratio_percent, 40);
+  EXPECT_EQ(cfg_4k.floor_min_kbps, 30000);
+  EXPECT_GE(cfg_4k.floor_max_kbps, 60000);
+  EXPECT_EQ(cfg_4k.queue_congested_ms, 80);
+  EXPECT_EQ(cfg_4k.hard_limit_ms, 160);
+  EXPECT_EQ(cfg_4k.skip_encode_on_ms, 140);
+  EXPECT_EQ(cfg_4k.skip_encode_off_ms, 50);
+  EXPECT_EQ(cfg_4k.hard_backoff_ratio_percent, 70);
+  EXPECT_EQ(cfg_4k.backoff_ratio_percent, 80);
+  EXPECT_EQ(cfg_4k.rtt_trigger_min_ms, 120);
+  EXPECT_EQ(cfg_4k.rtt_trigger_delta_ms, 80);
+  EXPECT_EQ(cfg_4k.hold_ms, 2000);
+
+  // 1080p stream preserves 15 Mbps default floor; 2560px+ scales floor >= 30 Mbps.
+  const auto cfg_1080p =
+      ParseDesktopAbrConfig("", "desktop", common::ConnectionType::kTcp, 1920U, 1080U);
+  EXPECT_EQ(cfg_1080p.floor_min_kbps, 15000);
+
+  // Explicit JSON override still wins and never creates floor_min > floor_max UB.
+  const auto cfg_override = ParseDesktopAbrConfig(
+      R"({"desktop":{"abrFloorMinKbps":70000,"abrHardLimitMs":95}})", "desktop",
+      common::ConnectionType::kTcp, 3840U, 2160U);
+  EXPECT_EQ(cfg_override.floor_min_kbps, 70000);
+  EXPECT_GE(cfg_override.floor_max_kbps, cfg_override.floor_min_kbps);
+  EXPECT_EQ(cfg_override.hard_limit_ms, 95);
+
+  // 4K 80 Mbps desktop ABR: 32 Mbps floor, tolerates 75 ms Wi-Fi jitter without purge/crash!
+  media::video::AbrController abr(cfg_4k);
+  abr.SetEnabled(true, 80000, /*is_tcp=*/true, /*now_ms=*/1000);
+  EXPECT_EQ(abr.FloorKbps(), 32000);
+  EXPECT_EQ(abr.TargetKbps(), 80000);
+
+  media::video::AbrSampleInput jitter{};
+  jitter.now_ms = 1050;
+  jitter.queued_send_bytes = 17646;
+  jitter.queue_sojourn_ms = 75;
+  jitter.keepalive_rtt_ms = 25;
+  const auto jitter_res = abr.Tick(jitter);
+  EXPECT_EQ(jitter_res.decision, media::video::AbrDecision::kNone);
+  EXPECT_EQ(jitter_res.state, media::video::AbrState::kNormal);
+  EXPECT_EQ(jitter_res.target_kbps, 80000);
+  EXPECT_FALSE(jitter_res.should_purge_stale_queue);
+  EXPECT_FALSE(jitter_res.skip_encode);
+
+  // Sustained genuine congestion (>= 160 ms) steps down smoothly (70%) and stops at 32 Mbps floor.
+  int64_t t_ms = 2000;
+  for (int i = 0; i < 6; ++i) {
+    media::video::AbrSampleInput cong{};
+    cong.now_ms = t_ms;
+    cong.queued_send_bytes = 200000;
+    cong.queue_sojourn_ms = 200;
+    const auto r = abr.Tick(cong);
+    if (i == 0) {
+      EXPECT_EQ(r.target_kbps, 56000);  // 80000 * 70% (smooth, not 35% cliff-dive!)
+    }
+    EXPECT_GE(r.target_kbps, 32000);
+    t_ms += 700;
+  }
+  EXPECT_EQ(abr.TargetKbps(), 32000);
+}
+
+TEST(StreamingSessionRuntimeTest, ReconfigureFlushesStaleQueueGraceWindowAndFullRange) {
+  class MockAbrTransportSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 12345}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 54321}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver> /*observer*/) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t /*channel_id*/, std::vector<std::byte> /*payload*/,
+                  const base::TransportMediaMetadata& /*meta*/) override {
+      return true;
+    }
+    size_t QueuedBytes() const override { return queued_bytes_.load(std::memory_order_acquire); }
+    uint64_t OldestQueuedAgeMs() const override {
+      return oldest_age_ms_.load(std::memory_order_acquire);
+    }
+    size_t DropQueuedMedia(bool skip_front) override {
+      last_skip_front_.store(skip_front, std::memory_order_release);
+      drop_calls_.fetch_add(1U, std::memory_order_acq_rel);
+      const size_t prev_bytes = queued_bytes_.load(std::memory_order_acquire);
+      const size_t retained_bytes = retain_front_bytes_.load(std::memory_order_acquire);
+      const uint64_t retained_age = retain_front_age_ms_.load(std::memory_order_acquire);
+      queued_bytes_.store(retained_bytes, std::memory_order_release);
+      oldest_age_ms_.store(retained_age, std::memory_order_release);
+      return (prev_bytes > retained_bytes) ? 3U : 0U;
+    }
+
+    void SetQueueState(size_t bytes, uint64_t age_ms, size_t retain_bytes = 0U,
+                       uint64_t retain_age_ms = 0U) {
+      retain_front_bytes_.store(retain_bytes, std::memory_order_release);
+      retain_front_age_ms_.store(retain_age_ms, std::memory_order_release);
+      queued_bytes_.store(bytes, std::memory_order_release);
+      oldest_age_ms_.store(age_ms, std::memory_order_release);
+    }
+    uint32_t DropCalls() const noexcept { return drop_calls_.load(std::memory_order_acquire); }
+    bool LastSkipFront() const noexcept {
+      return last_skip_front_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::atomic<size_t> queued_bytes_{0U};
+    std::atomic<uint64_t> oldest_age_ms_{0U};
+    std::atomic<size_t> retain_front_bytes_{0U};
+    std::atomic<uint64_t> retain_front_age_ms_{0U};
+    std::atomic<uint32_t> drop_calls_{0U};
+    std::atomic<bool> last_skip_front_{false};
+  };
+
+  auto tq = std::make_shared<base::TaskQueue>("abr-unit-tq");
+  tq->Start();
+
+  auto mock_session = std::make_shared<MockAbrTransportSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(mock_session, pcfg, tq);
+
+  std::mutex enc_mu;
+  std::vector<media::video::VideoEncoderParams> observed_params;
+
+  SessionRuntimeConfig rt_cfg{};
+  rt_cfg.enable_pipewire = false;
+  rt_cfg.enable_udp_probe = false;
+  rt_cfg.abr_tick_interval_ms = 20U;
+  rt_cfg.abr_startup_grace_ms = 400;
+  rt_cfg.audio_device_options.restore_state_path =
+      UniqueTempPath("openpico_abr_restore", ".json");
+  rt_cfg.custom_encoder_factory = [&](const media::video::VideoEncoderParams& p) {
+    {
+      std::lock_guard<std::mutex> lock(enc_mu);
+      observed_params.push_back(p);
+    }
+    return media::video::CreateSoftwareFallbackEncoder();
+  };
+
+  StreamingSessionRuntime runtime(rt_cfg, tq);
+  ASSERT_TRUE(runtime.Init().ok());
+
+  // 1. Seed stale 602 ms / 122 KB queue BEFORE StartSession() -> flushed before ABR arms!
+  mock_session->SetQueueState(122380U, 602U, 0U, 0U);
+  SessionStartOptions start_opts{};
+  start_opts.description = "desktop";
+  start_opts.enable_audio_send = false;
+  start_opts.enable_audio_recv = false;
+  start_opts.enable_event_stream = false;
+  start_opts.enable_udp_probe = false;
+  start_opts.displays.push_back(VideoDisplayRequest{
+      .display_id = "disp_4k",
+      .width = 3840U,
+      .height = 2160U,
+      .fps = 90U,
+      .bitrate_kbps = 204800U,
+      .codec = common::VideoCodecType::kH265,
+  });
+
+  const auto start_res = runtime.StartSession(conn, start_opts);
+  ASSERT_TRUE(start_res.has_value());
+  EXPECT_GE(mock_session->DropCalls(), 1U);
+  EXPECT_TRUE(mock_session->LastSkipFront());
+  EXPECT_TRUE(runtime.IsAbrEnabled());
+  EXPECT_EQ(runtime.AbrCeilingKbps(), 80000);
+  EXPECT_EQ(runtime.AbrFloorKbps(), 32000);
+  EXPECT_EQ(runtime.AbrTargetKbps(), 80000);
+  {
+    std::lock_guard<std::mutex> lock(enc_mu);
+    ASSERT_FALSE(observed_params.empty());
+    EXPECT_TRUE(observed_params.back().full_range);
+  }
+
+  // 2. Seed stale 602 ms / 122 KB backlog (with a lingering in-flight front packet at 602 ms)
+  //    BEFORE ReconfigureVideoStreams(): must flush stale queue AND ignore 602 ms during the
+  //    400 ms settle grace window (ZERO millisecond-1 death spiral to 28/15 Mbps!).
+  const uint32_t drops_before_reconfig = mock_session->DropCalls();
+  mock_session->SetQueueState(122380U, 602U, /*retain_bytes=*/32000U, /*retain_age_ms=*/602U);
+  const auto reconfig_res = runtime.ReconfigureVideoStreams(start_opts.displays, "");
+  ASSERT_TRUE(reconfig_res.has_value());
+  const uint32_t drops_after_reconfig = mock_session->DropCalls();
+  EXPECT_GT(drops_after_reconfig, drops_before_reconfig);
+  EXPECT_TRUE(mock_session->LastSkipFront());
+
+  std::this_thread::sleep_for(140ms);
+  EXPECT_EQ(runtime.AbrTargetKbps(), 80000);
+  EXPECT_EQ(runtime.AbrFloorKbps(), 32000);
+  EXPECT_EQ(mock_session->DropCalls(), drops_after_reconfig);
+  {
+    const auto ctrs = runtime.VideoCounters("disp_4k");
+    ASSERT_TRUE(ctrs.has_value());
+    EXPECT_FALSE(ctrs->skip_encode);
+  }
+
+  // 3. After the 400 ms grace window expires:
+  //    (a) 75 ms / 17646 B Wi-Fi jitter must NOT trigger purge or backoff (stays 80000 kbps).
+  mock_session->SetQueueState(17646U, 75U, 17646U, 75U);
+  std::this_thread::sleep_for(360ms);  // total elapsed >= 500 ms > 400 ms grace!
+  EXPECT_EQ(runtime.AbrTargetKbps(), 80000);
+  EXPECT_EQ(mock_session->DropCalls(), drops_after_reconfig);
+  {
+    const auto ctrs = runtime.VideoCounters("disp_4k");
+    ASSERT_TRUE(ctrs.has_value());
+    EXPECT_FALSE(ctrs->skip_encode);
+  }
+
+  //    (b) Genuine 200 ms hard congestion steps down smoothly and stays >= 32000 kbps floor.
+  mock_session->SetQueueState(250000U, 200U, 250000U, 200U);
+  ASSERT_TRUE(WaitUntil([&]() { return runtime.AbrTargetKbps() < 80000; }, 1500ms));
+  EXPECT_GE(runtime.AbrTargetKbps(), 32000);
+
+  runtime.Shutdown();
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
+}
+
 }  // namespace
 }  // namespace openpico::server

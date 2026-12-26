@@ -12,6 +12,7 @@ interface DiagnosticsViewProps {
   linuxReport: LinuxDiagnosticsReport | null;
   serviceState: ServiceStatePayload;
   onRecheckAll: () => void;
+  onOpenAutoOptimize: () => void;
   onSelectSteamvrPath: (currentPath: string) => void;
   onRestartService: () => void;
 }
@@ -76,8 +77,16 @@ export function DiagnosticsView(props: DiagnosticsViewProps): ReactElement {
           >
             {t('diagnostics.recommendedSpecs')}
           </button>
-          <button type="button" className="btn-primary sm" onClick={props.onRecheckAll}>
+          <button type="button" className="btn-secondary sm" onClick={props.onRecheckAll}>
             {t('diagnostics.recheckAll')}
+          </button>
+          <button
+            type="button"
+            className="btn-primary sm"
+            data-testid="diag-auto-optimize-btn"
+            onClick={props.onOpenAutoOptimize}
+          >
+            {t('autoOptimize.action')}
           </button>
         </div>
       </div>

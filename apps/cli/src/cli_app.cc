@@ -10,6 +10,7 @@
 #include "openpico/cli/doctor.h"
 #include "openpico/cli/ipc_commands.h"
 #include "openpico/cli/logs_export.h"
+#include "openpico/cli/optimize.h"
 
 namespace openpico::cli {
 
@@ -192,6 +193,12 @@ int RunCli(std::span<const std::string_view> args, CliIo io, const CliRuntimeCon
 
     case CommandKind::kLogs: {
       const CommandResult res = RunLogsExportCommand(opts, runtime);
+      EmitResult(res, opts.json, io);
+      return res.exit_code;
+    }
+
+    case CommandKind::kOptimize: {
+      const CommandResult res = RunOptimizeCommand(opts, runtime);
       EmitResult(res, opts.json, io);
       return res.exit_code;
     }

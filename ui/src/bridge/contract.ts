@@ -37,6 +37,9 @@ export type ResolutionPresetId =
 
 export type CodecType = 'avc' | 'hevc' | 'av1';
 export type CodecDropdownId = 'avc' | 'hevc' | 'hevc10' | 'av1';
+export type CodecId = 'avc' | 'hevc' | 'hevc_10bit' | 'hevc10' | 'av1';
+export type HardwareGpuTierId = 'entry' | 'standard' | 'high' | 'ultra' | 'extreme' | 'flagship';
+export type TransportProfileId = 'usb' | 'wifi_wired_pc' | 'wifi_wireless_pc';
 export type BitDepth = 8 | 10;
 export type ColorMode = 'none' | 'default' | 'rec2020' | 'hsv1_4';
 export type AudioOutputMode = 'hmd' | 'pc' | 'both';
@@ -136,6 +139,7 @@ export interface GeneralSettings {
   loginItem: boolean;
   closeToTray: boolean;
   confirmWirelessConnect: boolean;
+  trustedDevices?: string[];
   autoKmReverseControl: boolean;
 }
 
@@ -339,6 +343,7 @@ export type SettingMutationValue =
   | boolean
   | number
   | string
+  | readonly string[]
   | VstChromaKeyConfig
   | readonly [string | number | boolean, string | number | boolean];
 
@@ -798,6 +803,46 @@ export interface LinuxDiagnosticsReport {
   pipePath: string;
 }
 
+export interface OptimalConfigChange {
+  section: 'game' | 'desktop' | 'audio';
+  key: string;
+  currentValue: string | number | boolean;
+  recommendedValue: string | number | boolean;
+}
+
+export interface OptimalConfigRecommendation {
+  gpuTier: HardwareGpuTierId;
+  resolutionPreset: ResolutionPresetId | 'ultra_plus';
+  perEyeWidth: number;
+  codecId: CodecId;
+  bitrateMbps: number;
+  autoBitrate: boolean;
+  refreshRateHz: number;
+  videoBuffer: boolean;
+  superResolution: boolean;
+  asw: boolean;
+  sharpen: number;
+  desktopSharpen: number;
+  antiFlicker: number;
+  audioLatencyMs: number;
+  micDenoise: boolean;
+  desktopSpatialAudio: boolean;
+  transportProfile: TransportProfileId;
+  hardwareSummary: string;
+  gpuName: string;
+  gpuVramMib: number;
+  cpuCores: number;
+  ramMib: number;
+  reasonCodes: string[];
+  changes: OptimalConfigChange[];
+}
+
+export interface ApplyOptimalConfigResult {
+  applied: boolean;
+  changedCount: number;
+  recommendation: OptimalConfigRecommendation;
+}
+
 export interface OpenPicoLinuxExtensions {
   hasCustomTitlebar?: boolean;
   startWindowDrag?(): void;
@@ -816,6 +861,8 @@ export interface OpenPicoLinuxExtensions {
   arrangeDisplaysHorizontally(): Promise<VirtualDisplayInfo[]>;
   setPrivacyScreen(enabled: boolean): Promise<boolean>;
   getLinuxDiagnostics(): Promise<LinuxDiagnosticsReport>;
+  getOptimalConfig?(): Promise<OptimalConfigRecommendation>;
+  applyOptimalConfig?(): Promise<ApplyOptimalConfigResult>;
   onDevicesUpdated?(cb: (devices: DiscoveredDevice[]) => void): () => void;
   onDisplaysUpdated?(cb: (displays: VirtualDisplayInfo[]) => void): () => void;
 }

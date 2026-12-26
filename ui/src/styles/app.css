@@ -219,13 +219,18 @@ body {
   flex-shrink: 0;
 }
 
+.sidebar-account-label,
+.perf-kv-value,
+.auto-opt-hw-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .sidebar-account-label {
   font-size: 15px;
   font-weight: 500;
   color: var(--ink-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* ============================================================================
@@ -247,7 +252,8 @@ body {
   overflow-y: auto;
 }
 
-.thin-scroll::-webkit-scrollbar {
+.thin-scroll::-webkit-scrollbar,
+.pico-dropdown-menu::-webkit-scrollbar {
   width: 4px;
 }
 
@@ -255,8 +261,9 @@ body {
   background: transparent;
 }
 
-.thin-scroll::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.24);
+.thin-scroll::-webkit-scrollbar-thumb,
+.pico-dropdown-menu::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.26);
   border-radius: 2px;
 }
 
@@ -401,15 +408,6 @@ body {
 .pico-dropdown-menu.flip-up {
   top: auto;
   bottom: calc(100% + 6px);
-}
-
-.pico-dropdown-menu::-webkit-scrollbar {
-  width: 4px;
-}
-
-.pico-dropdown-menu::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.28);
-  border-radius: 2px;
 }
 
 .pico-dropdown-item {
@@ -650,11 +648,13 @@ body {
   color: var(--ink-heading);
 }
 
-.pico-modal-title.center {
+.pico-modal-title.center,
+.pico-modal-body.center {
   text-align: center;
 }
 
-.pico-modal-title.left {
+.pico-modal-title.left,
+.pico-modal-body.left {
   text-align: left;
 }
 
@@ -663,14 +663,6 @@ body {
   line-height: 22px;
   color: var(--ink-body);
   margin-bottom: 18px;
-}
-
-.pico-modal-body.center {
-  text-align: center;
-}
-
-.pico-modal-body.left {
-  text-align: left;
 }
 
 .pico-modal-footer {
@@ -685,53 +677,14 @@ body {
 }
 
 /* Pill Buttons (Exact #282828 Matte Charcoal Primary + Subtle Tonal Secondary) */
-.btn-primary {
-  height: 48px;
-  min-width: 104px;
-  padding: 0 24px;
-  border: none;
-  border-radius: var(--radius-pill);
-  background: var(--cta-bg);
-  color: var(--cta-text);
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: 0.2px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  transition:
-    background 0.14s ease,
-    opacity 0.14s ease;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--cta-bg-hover);
-}
-
-.btn-primary:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
-}
-
-.btn-primary.sm {
-  height: 34px;
-  min-width: 72px;
-  padding: 0 16px;
-  font-size: 13px;
-}
-
+.btn-primary,
 .btn-secondary {
   height: 48px;
   min-width: 104px;
   padding: 0 24px;
   border: none;
   border-radius: var(--radius-pill);
-  background: var(--surface-track);
-  color: var(--ink-primary);
   font-size: 15px;
-  font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -742,15 +695,34 @@ body {
     opacity 0.14s ease;
 }
 
+.btn-primary {
+  background: var(--cta-bg);
+  color: var(--cta-text);
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--cta-bg-hover);
+}
+
+.btn-secondary {
+  background: var(--surface-track);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
 .btn-secondary:hover:not(:disabled) {
   background: var(--surface-track-hover);
 }
 
+.btn-primary:disabled,
 .btn-secondary:disabled {
   opacity: 0.3;
   cursor: not-allowed;
 }
 
+.btn-primary.sm,
 .btn-secondary.sm {
   height: 34px;
   min-width: 68px;
@@ -1164,12 +1136,16 @@ body {
 }
 
 /* Unified Frosted Performance Panel Card (654px, radius 12px, horizontal rows + 1px col hairlines) */
-.perf-panel-card {
+.perf-panel-card,
+.vdisplay-card {
   width: 100%;
   border-radius: var(--radius-card);
-  background: var(--surface-panel);
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.perf-panel-card {
+  background: var(--surface-panel);
 }
 
 .perf-panel-toggle-row {
@@ -1241,9 +1217,6 @@ body {
   font-weight: 600;
   color: var(--ink-primary);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   text-align: right;
   min-width: 0;
 }
@@ -1261,11 +1234,7 @@ body {
 
 /* Compact Collapsible Virtual Displays Row (48px) */
 .vdisplay-card {
-  width: 100%;
-  border-radius: var(--radius-card);
   background: var(--surface-row);
-  overflow: hidden;
-  flex-shrink: 0;
 }
 
 .vdisplay-header {
@@ -1318,7 +1287,8 @@ body {
 /* ============================================================================
  * Settings View — Segmented Pill Bar + 622px 2px-gap Borderless Stacks
  * ============================================================================ */
-.settings-shell {
+.settings-shell,
+.diag-shell {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1405,21 +1375,19 @@ body {
   gap: 2px;
 }
 
-.settings-group.locked {
-  opacity: 0.3;
-  pointer-events: none;
-}
-
-.setting-row {
-  width: 622px;
+.setting-row,
+.setting-aggregate-row {
   min-height: 60px;
   padding: 16px;
-  background: var(--surface-row);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  border-radius: 0;
+}
+
+.setting-row {
+  width: 622px;
+  background: var(--surface-row);
 }
 
 .settings-group > .setting-row:first-child,
@@ -1453,13 +1421,15 @@ body {
   background: var(--surface-row-hover);
 }
 
-.setting-row-column {
+.setting-row-column,
+.setting-aggregate-row.column {
   flex-direction: column;
   align-items: stretch;
-  gap: 4px;
+  gap: 5px;
 }
 
-.setting-row-disabled {
+.setting-row-disabled,
+.settings-group.locked {
   opacity: 0.3;
   pointer-events: none;
 }
@@ -1468,23 +1438,6 @@ body {
 .setting-aggregate {
   width: 622px;
   background: var(--surface-row);
-  border-radius: 0;
-  overflow: visible;
-}
-
-.setting-aggregate-row {
-  min-height: 60px;
-  padding: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.setting-aggregate-row.column {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
 }
 
 .setting-inset-divider {
@@ -1518,7 +1471,97 @@ body {
 .settings-reset-wrap {
   width: 622px;
   display: flex;
+  gap: 10px;
+}
+
+.settings-reset-wrap > button {
+  flex: 1 0 0;
+  height: 52px;
+}
+
+.auto-opt-hw-strip {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface-track);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.auto-opt-hw-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-heading);
+}
+
+.auto-opt-hw-net {
+  font-size: 12px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.auto-opt-diff-list {
+  max-height: 240px;
+  padding-right: 4px;
+}
+
+.auto-opt-row {
+  min-height: 38px;
+  padding: 7px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--divider-inset);
+}
+
+.auto-opt-row:last-child {
+  border-bottom: none;
+}
+
+.auto-opt-label {
+  font-size: 13.5px;
+  color: var(--ink-body);
+}
+
+.auto-opt-values {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-opt-old {
+  color: var(--ink-muted);
+}
+
+.auto-opt-arrow {
+  color: var(--ink-faint);
+}
+
+.auto-opt-new {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.auto-opt-empty {
+  padding: 24px 8px;
+  display: flex;
+  align-items: center;
   justify-content: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--ink-body);
+  text-align: center;
+}
+
+.auto-opt-ok-icon {
+  color: var(--status-ok);
+  display: inline-flex;
 }
 
 .btn-reset-pill {
@@ -1588,22 +1631,24 @@ body {
   margin-bottom: 12px;
 }
 
-.vst-sv-clip {
+.vst-sv-clip,
+.vst-sv-white,
+.vst-sv-black,
+.vst-alpha-fill {
   position: absolute;
   inset: 0;
+}
+
+.vst-sv-clip {
   border-radius: 10px;
   overflow: hidden;
 }
 
 .vst-sv-white {
-  position: absolute;
-  inset: 0;
   background: linear-gradient(90deg, #ffffff, rgba(255, 255, 255, 0));
 }
 
 .vst-sv-black {
-  position: absolute;
-  inset: 0;
   background: linear-gradient(0deg, #000000, rgba(0, 0, 0, 0));
 }
 
@@ -1663,11 +1708,6 @@ body {
     0 4px,
     4px -4px,
     -4px 0;
-}
-
-.vst-alpha-fill {
-  position: absolute;
-  inset: 0;
 }
 
 .vst-strip-thumb {
@@ -1803,13 +1843,6 @@ button.support-row:hover {
 /* ============================================================================
  * Diagnostics View — Calm 622px Borderless Stacks w/ Circular Status Dots
  * ============================================================================ */
-.diag-shell {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-}
-
 .diag-header {
   padding: 46px 48px 16px;
   display: flex;

@@ -7,6 +7,7 @@ add_library(openpico_cli_lib STATIC
   src/doctor.cc
   src/ipc_commands.cc
   src/logs_export.cc
+  src/optimize.cc
 )
 add_library(openpico::cli_lib ALIAS openpico_cli_lib)
 

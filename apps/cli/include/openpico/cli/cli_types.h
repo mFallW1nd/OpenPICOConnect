@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include "openpico/common/hardware_auto_tune.h"
+
 namespace openpico::cli {
 
 inline constexpr int kExitOk = 0;
@@ -27,6 +29,7 @@ enum class CommandKind : uint8_t {
   kAudio = 8,
   kSendEvent = 9,
   kLogs = 10,
+  kOptimize = 11,
 };
 
 enum class PairAction : uint8_t {
@@ -110,6 +113,12 @@ struct CliOptions {
   // logs export options.
   std::string logs_out_path;
   std::string logs_source_dir;  // Optional override (useful for tests/custom paths)
+
+  // optimize options.
+  bool optimize_dry_run = false;
+  bool optimize_usb = false;
+  std::string optimize_hmd_model;
+  std::string optimize_config_path;
 };
 
 struct CliIo {
@@ -122,6 +131,7 @@ struct CliRuntimeConfig {
   std::string control_shim_override;  // Optional ControlShimServer socket override for tests
   std::string frame_socket_override;  // Optional frames.sock override for tests
   std::string journalctl_override;    // Optional journalctl binary override for tests
+  std::optional<common::HardwareProfileInput> hardware_profile_override;
 };
 
 }  // namespace openpico::cli

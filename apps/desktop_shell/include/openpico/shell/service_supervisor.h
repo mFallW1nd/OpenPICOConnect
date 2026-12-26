@@ -9,6 +9,7 @@
 
 #include "openpico/base/net_utils.h"
 #include "openpico/capture/system_info.h"
+#include "openpico/common/hardware_auto_tune.h"
 
 namespace openpico::shell {
 
@@ -67,6 +68,7 @@ class IServiceSupervisor {
   [[nodiscard]] virtual int32_t GetTotalMemoryGb() = 0;
   [[nodiscard]] virtual std::string GetHostname() = 0;
   [[nodiscard]] virtual bool HasDrmRenderNode() const { return false; }
+  [[nodiscard]] virtual common::HardwareProfileInput ProbeHardwareProfile() = 0;
 
   [[nodiscard]] virtual LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,
@@ -95,6 +97,7 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
   [[nodiscard]] int32_t GetTotalMemoryGb() override;
   [[nodiscard]] std::string GetHostname() override;
   [[nodiscard]] bool HasDrmRenderNode() const override;
+  [[nodiscard]] common::HardwareProfileInput ProbeHardwareProfile() override;
 
   [[nodiscard]] LogExportResult ExportLogsArchive(
       const std::filesystem::path& destination_path,
@@ -124,6 +127,12 @@ class LinuxServiceSupervisor final : public IServiceSupervisor {
   [[nodiscard]] static EncoderCapabilityFlags EvaluateEncoderCapabilities(
       const capture::CodecSupportReport& codecs, std::string_view gpu_name,
       bool render_node_exists);
+
+  [[nodiscard]] static std::pair<std::string, uint32_t> ParseNvidiaSmiNameAndVram(
+      std::string_view output);
+
+  [[nodiscard]] static std::string SelectPreferredGpuName(const std::vector<std::string>& gpus,
+                                                          bool prefer_nvidia);
 
  private:
   [[nodiscard]] bool IsPipeConnectable() const;

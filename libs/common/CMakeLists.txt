@@ -8,6 +8,7 @@ add_library(openpico_common STATIC
   src/edge_compression.cc
   src/enums.cc
   src/error_codes.cc
+  src/hardware_auto_tune.cc
   src/models.cc
   src/proto_cvt.cc
   src/remote_config_store.cc
@@ -40,6 +41,7 @@ if(OPENPICO_BUILD_TESTS)
     tests/desktop_frame_ipc_test.cc
     tests/desktop_stream_params_test.cc
     tests/enums_and_cvt_test.cc
+    tests/hardware_auto_tune_test.cc
     tests/models_and_extensions_test.cc
     tests/result_and_errors_test.cc
   )

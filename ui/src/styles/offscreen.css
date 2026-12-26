@@ -72,8 +72,9 @@ body.overlay-body {
   color: hsla(0, 0%, 100%, 0.95);
 }
 
-.overlay-tab-btn:disabled {
-  opacity: 0.24;
+.overlay-tab-btn:disabled,
+.overlay-reset-btn:disabled {
+  opacity: 0.28;
   cursor: not-allowed;
 }
 
@@ -253,16 +254,15 @@ body.overlay-body {
   background: hsla(0, 0%, 100%, 0.1);
 }
 
-.overlay-reset-btn:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
-}
-
 /* Swift 14-Bone / 8-Toggle Silhouette Stage (640×524) */
-.bones-stage {
-  position: relative;
+.bones-stage,
+.bones-svg-layer {
   width: 640px;
   height: 524px;
+}
+
+.bones-stage {
+  position: relative;
   overflow: hidden;
   background: radial-gradient(circle at 50% 48%, rgba(0, 255, 194, 0.06) 0%, #1a1c22 68%);
 }
@@ -270,8 +270,6 @@ body.overlay-body {
 .bones-svg-layer {
   position: absolute;
   inset: 0;
-  width: 640px;
-  height: 524px;
   pointer-events: none;
 }
 

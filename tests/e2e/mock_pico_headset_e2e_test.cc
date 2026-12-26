@@ -1193,8 +1193,10 @@ TEST(MockPICOHeadsetE2E, Desktop5400x3037At90000FpsCaptureResolutionAndOversized
   auto audio_backend = std::make_shared<media::audio::NullTestAudioBackend>();
   auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
                                  /*enable_manual=*/true, /*enable_udp_probe=*/false);
+  std::atomic<bool> observed_full_range{false};
   cfg.session_config.custom_encoder_factory =
-      [](const media::video::VideoEncoderParams& /*params*/) {
+      [&observed_full_range](const media::video::VideoEncoderParams& params) {
+        observed_full_range.store(params.full_range, std::memory_order_release);
         return std::make_unique<StrictBoundsEncoder>();
       };
 
@@ -1276,6 +1278,8 @@ TEST(MockPICOHeadsetE2E, Desktop5400x3037At90000FpsCaptureResolutionAndOversized
     EXPECT_EQ(vs.video_codec_config.height, 2176);
     EXPECT_EQ(vs.video_codec_config.fps, 90);
     EXPECT_EQ(daemon.SessionRuntime()->ActiveEncoderDeviceName(), "StrictBoundsMockNVENC");
+    EXPECT_TRUE(observed_full_range.load(std::memory_order_acquire));
+    EXPECT_GE(daemon.SessionRuntime()->AbrFloorKbps(), 30000);
   }
 
   // 2. capture_resolution preference: resolution=5400x3037, capture_resolution=1280x720,

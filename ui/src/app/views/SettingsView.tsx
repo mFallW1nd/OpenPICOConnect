@@ -79,6 +79,8 @@ export interface SettingsViewProps {
     mode: 'immediate' | 'debounce' | 'throttle',
   ) => void;
   onResetScope: (scope: 'game' | 'audio') => void;
+  onOpenAutoOptimize: () => void;
+  onClearTrustedDevices?: () => void;
   onRestartSteamVR: () => void;
   onCheckUpdate: () => void;
   onUpdateXrRuntime: (runtime: XrRuntimeType) => Promise<boolean>;
@@ -782,6 +784,14 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
             <div className="settings-reset-wrap">
               <button
                 type="button"
+                className="btn-primary"
+                data-testid="settings-auto-optimize-btn"
+                onClick={props.onOpenAutoOptimize}
+              >
+                <span>{t('autoOptimize.action')}</span>
+              </button>
+              <button
+                type="button"
                 className="btn-reset-pill"
                 data-testid="reset-game-btn"
                 disabled={!gameDirty}
@@ -959,6 +969,22 @@ export function SettingsView(props: SettingsViewProps): ReactElement {
                 <div className="setting-info">
                   <span className="setting-label">{t('settings.confirmWirelessConnect')}</span>
                   <span className="setting-desc">{t('settings.confirmWirelessConnectDesc')}</span>
+                  {(settings.general.trustedDevices?.length ?? 0) > 0 ? (
+                    <button
+                      type="button"
+                      className="btn-text-link"
+                      data-testid="clear-trusted-devices-btn"
+                      style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                      onClick={() => {
+                        props.onMutateSetting('general', ['trustedDevices'], [], 'immediate');
+                        props.onClearTrustedDevices?.();
+                      }}
+                    >
+                      {t('settings.clearTrustedDevices', {
+                        count: settings.general.trustedDevices?.length ?? 0,
+                      })}
+                    </button>
+                  ) : null}
                 </div>
                 <PicoSwitch
                   checked={settings.general.confirmWirelessConnect}

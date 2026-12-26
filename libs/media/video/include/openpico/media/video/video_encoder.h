@@ -69,7 +69,7 @@ struct VideoEncoderParams {
   uint32_t gop_frames = 0;       // 0 = infinite / IDR-on-demand
   std::string render_node;       // Optional preferred /dev/dri/renderD* node
   bool low_latency = true;       // Enforces B-frames=0, closed GOP, disableCRA=1, repeat headers
-  bool full_range = false;       // VUI video_full_range_flag (0 = limited, 1 = full)
+  bool full_range = true;        // VUI video_full_range_flag (1 = full BT.709 desktop default)
   EncoderBackendType preferred_backend = EncoderBackendType::kNvenc;
   bool allow_software_fallback = false;
 

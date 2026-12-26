@@ -74,6 +74,31 @@ constexpr uint32_t kResTypeCudaDevicePtr = 1U;
 constexpr uint32_t kTuningUltraLowLatency = 3U;
 constexpr uint32_t kPicFlagForceIdr = 1U << 1U;      // NV_ENC_PIC_FLAG_FORCEIDR (0x02)
 constexpr uint32_t kPicFlagOutputSpsPps = 1U << 2U;  // NV_ENC_PIC_FLAG_OUTPUT_SPSPPS (0x04)
+constexpr uint32_t kRcFlagEnableAq = 1U << 3U;       // NV_ENC_RC_PARAMS::enableAQ
+constexpr uint32_t kRcAqStrengthMask = 0xFU << 12U;  // NV_ENC_RC_PARAMS::aqStrength [12..15]
+constexpr uint32_t kRcAqStrengthDefault = 8U;        // Balanced desktop text sharpness @ <10ms 4K
+constexpr uint32_t kMinVbvBits = 2000000U;           // >= 250 KB VBV floor for crisp 4K IDRs
+
+struct NvencRateSettings {
+  uint32_t target_bps = 0U;
+  uint32_t max_bps = 0U;
+  uint32_t vbv_bits = 0U;
+  uint32_t eff_max_kbps = 0U;
+};
+
+NvencRateSettings ComputeNvencRates(uint32_t target_kbps, uint32_t max_kbps) noexcept {
+  constexpr uint64_t kMaxBps = static_cast<uint64_t>(UINT32_MAX);
+  const uint64_t clamped_target_kbps = std::max<uint64_t>(100ULL, target_kbps);
+  const uint64_t eff_max_kbps =
+      (max_kbps > 0U) ? max_kbps : (clamped_target_kbps * 120ULL) / 100ULL;
+  const uint32_t target_bps =
+      static_cast<uint32_t>(std::min<uint64_t>(clamped_target_kbps * 1000ULL, kMaxBps));
+  const uint32_t max_bps = std::max(
+      target_bps, static_cast<uint32_t>(std::min<uint64_t>(eff_max_kbps * 1000ULL, kMaxBps)));
+  // 250 ms VBV window (WP-5 §6.2) with >= 250 KB floor prevents 4K IDR blur at low bitrates.
+  const uint32_t vbv_bits = std::max<uint32_t>(target_bps / 4U, kMinVbvBits);
+  return {target_bps, max_bps, vbv_bits, static_cast<uint32_t>(std::min(eff_max_kbps, kMaxBps))};
+}
 
 struct NvencOpenExParams {
   uint32_t version;
@@ -407,7 +432,7 @@ class NvencEncoder final : public IVideoEncoder {
       }
     }
 
-    // Prefer P1 + ULTRA_LOW_LATENCY for 4K@90fps (<8ms/frame on RTX 3060); fall back to P4.
+    // Prefer P1 + ULTRA_LOW_LATENCY + Spatial AQ for 4K@90fps (<10ms p50 on RTX 3060).
     NvencGuid chosen_preset = kPresetP1;
     preset_cfg_ = NvencPresetConfig{};
     preset_cfg_.version = StructVer(4U);
@@ -426,15 +451,23 @@ class NvencEncoder final : public IVideoEncoder {
       }
     }
 
-    // Configure strict WP-5 low-latency closed-GOP IPPP parameters.
+    // Configure strict WP-5 low-latency closed-GOP IPPP parameters + BT.709 VUI + Spatial AQ.
     const uint32_t gop = (params.gop_frames > 0U) ? params.gop_frames : 0xFFFFFFFFU;
-    const uint32_t target_bps = std::max(100U, params.target_kbps) * 1000U;
-    const uint32_t max_bps = std::max(target_bps, params.EffectiveMaxKbps() * 1000U);
-    const uint32_t vbv_bits =
-        std::max<uint32_t>(target_bps / std::max(1U, params.fps) * 2U, 65536U);
+    const NvencRateSettings rates =
+        ComputeNvencRates(params.target_kbps, params.EffectiveMaxKbps());
+    const uint32_t full_range_bit = params.full_range ? 1U : 0U;
 
     if (params.codec == common::VideoCodecType::kH264) {
       std::memcpy(&preset_cfg_.cfg[1], &kProfileH264High, sizeof(NvencGuid));
+      // h264Config.h264VUIParameters (NVENC v12.0 ABI): instructs NVENC hardware ARGB->YUV CSC
+      // to use BT.709 (full/limited) and embeds matching VUI into SPS to eliminate green tint.
+      preset_cfg_.cfg[0x0f8U / 4U] = 1U;              // videoSignalTypePresentFlag
+      preset_cfg_.cfg[0x0fcU / 4U] = 5U;              // videoFormat = Unspecified
+      preset_cfg_.cfg[0x100U / 4U] = full_range_bit;  // videoFullRangeFlag
+      preset_cfg_.cfg[0x104U / 4U] = 1U;              // colourDescriptionPresentFlag
+      preset_cfg_.cfg[0x108U / 4U] = 1U;              // colourPrimaries = BT.709
+      preset_cfg_.cfg[0x10cU / 4U] = 1U;              // transferCharacteristics = BT.709
+      preset_cfg_.cfg[0x110U / 4U] = 1U;              // colourMatrix = BT.709
     } else if (params.codec == common::VideoCodecType::kH265) {
       const NvencGuid& prof = ten_bit ? kProfileHevcMain10 : kProfileHevcMain;
       std::memcpy(&preset_cfg_.cfg[1], &prof, sizeof(NvencGuid));
@@ -444,15 +477,27 @@ class NvencEncoder final : public IVideoEncoder {
         preset_cfg_.cfg[0x0b8U / 4U] &= ~(0x7U << 11U);
         preset_cfg_.cfg[0x0b8U / 4U] |= (2U << 11U);
       }
+      // hevcConfig.hevcVUIParameters (NVENC v12.0 ABI): BT.709 colorimetry for GPU CSC + SPS.
+      preset_cfg_.cfg[0x0f0U / 4U] = 1U;              // videoSignalTypePresentFlag
+      preset_cfg_.cfg[0x0f4U / 4U] = 5U;              // videoFormat = Unspecified
+      preset_cfg_.cfg[0x0f8U / 4U] = full_range_bit;  // videoFullRangeFlag
+      preset_cfg_.cfg[0x0fcU / 4U] = 1U;              // colourDescriptionPresentFlag
+      preset_cfg_.cfg[0x100U / 4U] = 1U;              // colourPrimaries = BT.709
+      preset_cfg_.cfg[0x104U / 4U] = 1U;              // transferCharacteristics = BT.709
+      preset_cfg_.cfg[0x108U / 4U] = 1U;              // colourMatrix = BT.709
     }
 
-    preset_cfg_.cfg[0x014U / 4U] = gop;       // gopLength
-    preset_cfg_.cfg[0x018U / 4U] = 1U;        // frameIntervalP = 1 (0 B-frames!)
-    preset_cfg_.cfg[0x02cU / 4U] = 2U;        // rateControlMode = CBR
-    preset_cfg_.cfg[0x03cU / 4U] = target_bps;
-    preset_cfg_.cfg[0x040U / 4U] = max_bps;
-    preset_cfg_.cfg[0x044U / 4U] = vbv_bits;  // vbvBufferSize
-    preset_cfg_.cfg[0x048U / 4U] = vbv_bits;  // vbvInitialDelay
+    preset_cfg_.cfg[0x014U / 4U] = gop;               // gopLength
+    preset_cfg_.cfg[0x018U / 4U] = 1U;                // frameIntervalP = 1 (0 B-frames!)
+    preset_cfg_.cfg[0x02cU / 4U] = 2U;                // rateControlMode = CBR
+    preset_cfg_.cfg[0x03cU / 4U] = rates.target_bps;  // averageBitRate
+    preset_cfg_.cfg[0x040U / 4U] = rates.max_bps;     // maxBitRate
+    preset_cfg_.cfg[0x044U / 4U] = rates.vbv_bits;    // vbvBufferSize (250 ms, >= 250 KB)
+    preset_cfg_.cfg[0x048U / 4U] = rates.vbv_bits;    // vbvInitialDelay
+    // Enable Spatial AQ (aqStrength=8) for crisp 4K desktop text within 90fps latency budget.
+    preset_cfg_.cfg[0x04cU / 4U] =
+        (preset_cfg_.cfg[0x04cU / 4U] & ~kRcAqStrengthMask) | kRcFlagEnableAq |
+        (kRcAqStrengthDefault << 12U);
     if (params.codec == common::VideoCodecType::kH265) {
       preset_cfg_.cfg[0x0bcU / 4U] = gop;  // hevcConfig.idrPeriod
     }
@@ -670,16 +715,12 @@ class NvencEncoder final : public IVideoEncoder {
       return common::errors::engine::kNotSupported.ToResult();
     }
 
-    const uint32_t target_bps = target_kbps * 1000U;
-    const uint32_t eff_max_kbps = (max_kbps > 0U) ? max_kbps : (target_kbps * 120U) / 100U;
-    const uint32_t max_bps = std::max(target_bps, eff_max_kbps * 1000U);
-    const uint32_t vbv_bits =
-        std::max<uint32_t>(target_bps / std::max(1U, params_.fps) * 2U, 65536U);
+    const NvencRateSettings rates = ComputeNvencRates(target_kbps, max_kbps);
 
-    preset_cfg_.cfg[0x03cU / 4U] = target_bps;
-    preset_cfg_.cfg[0x040U / 4U] = max_bps;
-    preset_cfg_.cfg[0x044U / 4U] = vbv_bits;
-    preset_cfg_.cfg[0x048U / 4U] = vbv_bits;
+    preset_cfg_.cfg[0x03cU / 4U] = rates.target_bps;
+    preset_cfg_.cfg[0x040U / 4U] = rates.max_bps;
+    preset_cfg_.cfg[0x044U / 4U] = rates.vbv_bits;
+    preset_cfg_.cfg[0x048U / 4U] = rates.vbv_bits;
 
     NvencReconfigureParams rp{};
     rp.version = StructVer(1U) | (1U << 31U);
@@ -691,7 +732,7 @@ class NvencEncoder final : public IVideoEncoder {
       return common::errors::engine::kInvalidEncoder.ToResult();
     }
     params_.target_kbps = target_kbps;
-    params_.max_kbps = eff_max_kbps;
+    params_.max_kbps = rates.eff_max_kbps;
     return common::Result::Ok();
   }
 

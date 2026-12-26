@@ -413,6 +413,7 @@ export function createDefaultSettings(
       loginItem: true,
       closeToTray: true,
       confirmWirelessConnect: true,
+      trustedDevices: [],
       autoKmReverseControl: false,
     },
     lab: {
@@ -529,7 +530,10 @@ export function applySettingsMutation(
     desktop: { ...prev.desktop },
     video: { ...prev.video, bitrate: { ...prev.video.bitrate } },
     audio: { ...prev.audio },
-    general: { ...prev.general },
+    general: {
+      ...prev.general,
+      trustedDevices: [...(prev.general.trustedDevices ?? [])],
+    },
     lab: {
       ...prev.lab,
       vstChromaKey: {
@@ -656,6 +660,14 @@ export function applySettingsMutation(
       next.general.closeToTray = value;
     } else if (key === 'confirmWirelessConnect' && typeof value === 'boolean') {
       next.general.confirmWirelessConnect = value;
+    } else if (key === 'trustedDevices' && Array.isArray(value)) {
+      const unique: string[] = [];
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim().length > 0 && !unique.includes(item)) {
+          unique.push(item);
+        }
+      }
+      next.general.trustedDevices = unique;
     } else if (key === 'autoKmReverseControl' && typeof value === 'boolean') {
       next.general.autoKmReverseControl = value;
     }
