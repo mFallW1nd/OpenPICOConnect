@@ -134,6 +134,22 @@ std::expected<ServerCliOptions, std::string> ParseServerCliArgs(
       opts.enable_pipewire = false;
     } else if (arg == "--allow-software-fallback") {
       opts.allow_software_fallback = true;
+    } else if (arg == "--steamvr-socket-path") {
+      auto val = require_value(i, arg);
+      if (!val) return std::unexpected(val.error());
+      opts.steamvr_socket_path = std::string(*val);
+    } else if (arg == "--no-steamvr-ipc") {
+      opts.enable_steamvr_ipc = false;
+    } else if (arg == "--enable-vrcft-osc") {
+      opts.enable_vrcft_osc = true;
+    } else if (arg == "--vrcft-osc-port") {
+      auto val = require_value(i, arg);
+      if (!val) return std::unexpected(val.error());
+      if (!ParsePort(*val, &opts.vrcft_osc_port) || opts.vrcft_osc_port == 0U) {
+        return std::unexpected("Invalid port for --vrcft-osc-port: " + std::string(*val));
+      }
+    } else if (arg == "--dpvr-direct-mode") {
+      opts.dpvr_direct_mode = true;
     } else if (arg == "--log-level") {
       auto val = require_value(i, arg);
       if (!val) return std::unexpected(val.error());
@@ -173,6 +189,12 @@ std::string FormatServerHelpText() {
       << "  --no-manual                 Disable Manual TCP IP discovery server\n"
       << "  --no-pipewire               Disable PipeWire audio (headless/null backend)\n"
       << "  --allow-software-fallback   Opt-in stub SW encoder for headless CI tests only\n"
+      << "  --steamvr-socket-path <p>   SteamVR driver IPC seqpacket socket path "
+      << "(default: " << vr::DefaultSteamVrSocketPath() << ", empty disables)\n"
+      << "  --no-steamvr-ipc            Disable SteamVR driver IPC server\n"
+      << "  --enable-vrcft-osc          Enable built-in VRCFaceTracking OSC/OSCQuery server\n"
+      << "  --vrcft-osc-port <port>     VRCFT OSC loopback UDP port (default: 9000)\n"
+      << "  --dpvr-direct-mode          Skip video encode when running in DP-VR direct mode\n"
       << "  --log-level <level>         Log verbosity: trace|debug|info|warn|error\n"
       << "  --version, -V               Print version and protocol target\n"
       << "  --help, -h                  Print this help message\n";

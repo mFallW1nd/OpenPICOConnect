@@ -28,10 +28,38 @@
 #include "openpico/server/control_shim_server.h"
 #include "openpico/server/server_cli.h"
 #include "openpico/server/streaming_session_runtime.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/eye_tracking_processor.h"
+#include "openpico/vr/hand_gesture_engine.h"
+#include "openpico/vr/steamvr_ipc.h"
+#include "openpico/vr/steamvr_manager.h"
+#include "openpico/vr/vrcft_osc_server.h"
 #include "ps_rpc/event/event.pb.h"
 #include "ps_rpc/pico_connect/pico_connect.pb.h"
+#include "ps_rpc/pico_connect/steamvr.pb.h"
+#include "ps_rpc/streaming/face_tracking.pb.h"
 
 namespace openpico::server {
+
+struct VrRuntimeConfig {
+  bool enable_steamvr_ipc = true;
+  std::string steamvr_socket_path = vr::DefaultSteamVrSocketPath();
+
+  vr::SteamVrDiscoveryOptions steamvr_discovery_options{};
+  bool probe_steamvr_on_start = true;
+  bool allow_steamvr_launch = true;
+  std::function<common::Result(const vr::SteamVrInstallation&)> custom_steamvr_launcher;
+
+  bool enable_vrcft_osc = false;
+  vr::VrcftOscConfig vrcft_osc_config{};
+
+  bool probe_dpvr_on_start = true;
+  vr::DpVrDiscoveryOptions dpvr_discovery_options{};
+  bool dpvr_direct_mode = false;
+
+  vr::HandGestureConfig hand_gesture_config{};
+  vr::EyeTrackingConfig eye_tracking_config{};
+};
 
 struct StreamingServiceDaemonConfig {
   std::string pipe_path = std::string(protocol::ipc_constants::kLocalStreamPath);
@@ -47,6 +75,7 @@ struct StreamingServiceDaemonConfig {
   protocol::PeerServiceManagerConfig peer_config{};
   protocol::RemoteConfigManagerConfig remote_config{};
   SessionRuntimeConfig session_config{};
+  VrRuntimeConfig vr_config{};
 
   [[nodiscard]] static StreamingServiceDaemonConfig FromCliOptions(
       const ServerCliOptions& opts);
@@ -80,6 +109,13 @@ class StreamingServiceDaemon {
   // Runtime endpoints & status inspection.
   [[nodiscard]] std::string ResolvedPipePath() const;
   [[nodiscard]] std::string ResolvedFrameSocketPath() const;
+  [[nodiscard]] std::string ResolvedSteamVrSocketPath() const;
+  [[nodiscard]] ps_rpc::pico_connect::SteamVRState CurrentSteamVrState() const noexcept;
+  [[nodiscard]] uint16_t BoundVrcftOscQueryPort() const noexcept;
+  [[nodiscard]] bool IsDpVrDetected() const noexcept;
+  [[nodiscard]] uint64_t DpVrSkippedEncodeFrames() const noexcept;
+  [[nodiscard]] vr::VrcftOscStats VrcftStats() const noexcept;
+  [[nodiscard]] std::shared_ptr<vr::SteamVrIpcServer> SteamVrIpc() const;
   [[nodiscard]] uint16_t BoundTcpIpcPort() const noexcept;
   [[nodiscard]] uint16_t MajorServicePort() const noexcept;
   [[nodiscard]] uint16_t ManualDetectPort() const noexcept;
@@ -137,9 +173,68 @@ class StreamingServiceDaemon {
     bool desktop_stats_running = false;
   };
 
+  struct PoseAdjustmentKey {
+    common::DeviceType device_type = common::DeviceType::kUndefined;
+    common::SideType side_type = common::SideType::kUndefined;
+
+    friend bool operator==(const PoseAdjustmentKey&, const PoseAdjustmentKey&) noexcept = default;
+  };
+
+  struct PoseAdjustmentOffset {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double pitch = 0.0;
+    double yaw = 0.0;
+    double roll = 0.0;
+  };
+
+  struct VrState {
+    mutable std::mutex mutex;
+    std::shared_ptr<vr::SteamVrIpcServer> steamvr_ipc;
+    std::shared_ptr<vr::VrcftOscServer> vrcft_osc;
+    std::string resolved_steamvr_socket_path;
+
+    ps_rpc::pico_connect::SteamVRState steamvr_state =
+        ps_rpc::pico_connect::kSteamVRStateUndef;
+    bool steamvr_installed = false;
+    bool dpvr_detected = false;
+    bool dpvr_direct_mode = false;
+    std::string dpvr_connector_name;
+
+    float base_frame_rate_hz = 90.0F;
+    bool half_frame_rate_flag = false;
+    bool hand_interactive_enabled = true;
+
+    vr::SteamVrDisplayConfig display_config{};
+    vr::SteamVrTrackingSnapshot tracking_snapshot{};
+    vr::HandGestureEngine hand_gesture_engine{};
+    vr::EyeTrackingProcessor eye_tracking_processor{};
+    vr::EyeTrackingState latest_eye_state{};
+    bool has_latest_eye = false;
+    ps_rpc::FacialSimulationDataEvent latest_face_event{};
+    bool has_latest_face = false;
+
+    std::vector<std::pair<PoseAdjustmentKey, PoseAdjustmentOffset>> pose_adjustments;
+    std::unordered_map<uint32_t, PoseAdjustmentOffset> tracker_adjustments;
+    std::unordered_map<int32_t, bool> body_tracker_config;
+  };
+
   common::Result AcquireInstanceLock();
   void ReleaseInstanceLock();
   void StopLocked();
+
+  common::Result EnsureSteamVrIpcStarted();
+  void WireSteamVrIpcCallbacks(const std::shared_ptr<vr::SteamVrIpcServer>& ipc);
+  void EmitSteamVrStateEvent(ps_rpc::pico_connect::SteamVRState state,
+                             std::string_view peer_conn_id = {});
+  bool HandleSteamVrControlEvent(const std::string& source_peer_id, bool from_hmd,
+                                 const ps_rpc::EventMessage& event);
+  bool HandleHmdVrTrackingEvent(const ps_rpc::EventMessage& event, bool* out_forward_to_local);
+  void HandleSteamVrClientHello(const vr::SteamVrClientHello& hello);
+  void HandleSteamVrHaptic(const vr::SteamVrHapticEvent& haptic);
+  void HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&& frame);
+  void ApplyVrConfigFromJson(std::string_view config_json);
 
   void StartDesktopStatsTimer();
   void StopDesktopStatsTimer();
@@ -222,6 +317,7 @@ class StreamingServiceDaemon {
   std::shared_ptr<PeerObserverAdapter> peer_observer_adapter_;
 
   std::shared_ptr<SharedState> state_;
+  std::shared_ptr<VrState> vr_state_;
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> frame_ipc_rx_count_{0U};
   std::atomic<uint64_t> frame_ipc_not_ready_count_{0U};
@@ -229,6 +325,8 @@ class StreamingServiceDaemon {
   std::atomic<uint64_t> input_switch_rx_count_{0U};
   std::atomic<uint64_t> input_eventstream_rx_count_{0U};
   std::atomic<uint64_t> input_no_client_warn_count_{0U};
+  std::atomic<uint64_t> vr_dpvr_skipped_frames_{0U};
+  std::atomic<uint64_t> vr_eye_frame_rx_count_{0U};
 };
 
 }  // namespace openpico::server

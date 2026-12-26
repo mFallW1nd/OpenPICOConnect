@@ -77,6 +77,16 @@ inline constexpr int64_t kAbrStartupGraceMs = 1500;
     common::ConnectionType conn_type, uint32_t max_stream_width = 0U,
     uint32_t max_stream_height = 0U, bool pc_is_wired_lan = true) noexcept;
 
+// Parses optional HDR10 / color-space / full-range / mastering metadata overrides from JSON.
+struct ParsedVideoColorConfig {
+  std::optional<media::video::VideoColorSpace> color_space;
+  std::optional<bool> full_range;
+  std::optional<media::video::HdrMasteringMetadata> hdr_metadata;
+};
+
+[[nodiscard]] ParsedVideoColorConfig ParseVideoColorConfigJson(
+    std::string_view config_json) noexcept;
+
 struct SessionRuntimeConfig {
   bool enable_pipewire = true;
   bool allow_pipewire_default_switch = true;
@@ -103,6 +113,9 @@ struct VideoDisplayRequest {
   common::VideoCodecType codec = common::VideoCodecType::kH264;
   common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
   common::PackageType package_type = common::PackageType::kDynamic;
+  media::video::VideoColorSpace color_space = media::video::VideoColorSpace::kSdrBt709;
+  std::optional<media::video::HdrMasteringMetadata> hdr_metadata = std::nullopt;
+  std::optional<bool> full_range = std::nullopt;
 };
 
 struct SessionStartOptions {
@@ -197,6 +210,7 @@ class StreamingSessionRuntime {
   [[nodiscard]] common::SessionParam LocalSessionParam() const;
   [[nodiscard]] std::string ActiveEncoderDeviceName() const;
   [[nodiscard]] std::string ActiveEncoderBackendName() const;
+  [[nodiscard]] bool IsHdr10Active() const noexcept;
   [[nodiscard]] bool IsAbrEnabled() const noexcept;
   [[nodiscard]] int32_t AbrTargetKbps() const noexcept;
   [[nodiscard]] int32_t AbrCeilingKbps() const noexcept;
@@ -222,6 +236,8 @@ class StreamingSessionRuntime {
     std::string stream_id;
     std::string display_id;
     common::VideoCodecType codec = common::VideoCodecType::kH264;
+    common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
+    media::video::VideoColorSpace color_space = media::video::VideoColorSpace::kSdrBt709;
     media::video::EncoderBackendType backend = media::video::EncoderBackendType::kSoftware;
     uint32_t requested_kbps = 0U;
     int32_t ceiling_kbps = 0;
@@ -298,7 +314,7 @@ class StreamingSessionRuntime {
   [[nodiscard]] std::expected<BuiltVideoStreams, common::Result> BuildVideoStreams(
       const std::shared_ptr<protocol::ChannelMultiplexer>& mux,
       common::ConnectionType conn_type, const std::vector<VideoDisplayRequest>& displays,
-      std::string_view config_json, bool pc_is_wired_lan);
+      std::string_view config_json, bool pc_is_wired_lan, bool is_vr_session = false);
 
   static void ScheduleAbrTick(const std::weak_ptr<SharedState>& weak_state,
                               const std::shared_ptr<base::TaskQueue>& task_queue,

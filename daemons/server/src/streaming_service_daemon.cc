@@ -3,8 +3,10 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,8 +35,14 @@
 #include "openpico/protocol/rpc_framing.h"
 #include "ps_rpc/client.pb.h"
 #include "ps_rpc/pico_connect/desktop.pb.h"
+#include "ps_rpc/pico_connect/steamvr.pb.h"
 #include "ps_rpc/service.pb.h"
 #include "ps_rpc/session.pb.h"
+#include "ps_rpc/streaming/common.pb.h"
+#include "ps_rpc/streaming/eye_tracking.pb.h"
+#include "ps_rpc/streaming/face_tracking.pb.h"
+#include "ps_rpc/streaming/hand_tracking.pb.h"
+#include "ps_rpc/streaming/motion_tracking.pb.h"
 
 namespace openpico::server {
 
@@ -196,6 +204,160 @@ std::string_view ConnectStateToString(ps_rpc::pico_connect::PICOConnectStateType
   }
 }
 
+std::string_view SteamVrStateToString(ps_rpc::pico_connect::SteamVRState st) noexcept {
+  switch (st) {
+    case ps_rpc::pico_connect::kSteamVRStateInstalled:
+      return "installed";
+    case ps_rpc::pico_connect::kSteamVRStateConnected:
+      return "connected";
+    case ps_rpc::pico_connect::kSteamVRStateStreaming:
+      return "streaming";
+    default:
+      return "undef";
+  }
+}
+
+template <size_t N>
+void CopyCStringTruncated(char (&dst)[N], std::string_view src) noexcept {
+  static_assert(N > 0U);
+  const size_t copy_len = std::min(src.size(), N - 1U);
+  if (copy_len > 0U) {
+    std::memcpy(dst, src.data(), copy_len);
+  }
+  dst[copy_len] = '\0';
+}
+
+float SanitizeFiniteFloat(float v, float fallback = 0.0F) noexcept {
+  return std::isfinite(v) ? v : fallback;
+}
+
+vr::Quaternion EulerPitchYawRollToQuat(double pitch, double yaw, double roll) noexcept {
+  if (!std::isfinite(pitch)) pitch = 0.0;
+  if (!std::isfinite(yaw)) yaw = 0.0;
+  if (!std::isfinite(roll)) roll = 0.0;
+  const double cy = std::cos(yaw * 0.5);
+  const double sy = std::sin(yaw * 0.5);
+  const double cp = std::cos(pitch * 0.5);
+  const double sp = std::sin(pitch * 0.5);
+  const double cr = std::cos(roll * 0.5);
+  const double sr = std::sin(roll * 0.5);
+  vr::Quaternion q{};
+  q.w = static_cast<float>(cy * cp * cr + sy * sp * sr);
+  q.x = static_cast<float>(cy * sp * cr + sy * cp * sr);
+  q.y = static_cast<float>(sy * cp * cr - cy * sp * sr);
+  q.z = static_cast<float>(cy * cp * sr - sy * sp * cr);
+  return vr::NormalizeOrIdentity(q);
+}
+
+vr::Quaternion MultiplyQuat(const vr::Quaternion& a, const vr::Quaternion& b) noexcept {
+  return vr::NormalizeOrIdentity({
+      a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+      a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  });
+}
+
+vr::Vec3 RotateVecByQuat(const vr::Quaternion& q, const vr::Vec3& v) noexcept {
+  const vr::Vec3 u{q.x, q.y, q.z};
+  const vr::Vec3 t{
+      2.0F * (u.y * v.z - u.z * v.y),
+      2.0F * (u.z * v.x - u.x * v.z),
+      2.0F * (u.x * v.y - u.y * v.x),
+  };
+  return {
+      v.x + q.w * t.x + (u.y * t.z - u.z * t.y),
+      v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+      v.z + q.w * t.z + (u.x * t.y - u.y * t.x),
+  };
+}
+
+vr::SteamVrControllerSample HandEmulationToControllerSample(
+    const vr::HandControllerEmulation& hand) noexcept {
+  vr::SteamVrControllerSample out{};
+  out.is_hand_emulated = 1U;
+  out.battery_percent = 100U;
+  out.pose.connected = hand.active ? 1U : 0U;
+  out.pose.pose_valid = hand.valid ? 1U : 0U;
+  const vr::Pose& p =
+      hand.aim_pose_valid ? hand.aim_pose
+                          : (hand.wrist_pose_valid ? hand.wrist_pose : hand.pinch_pose);
+  out.pose.pos[0] = SanitizeFiniteFloat(p.position.x);
+  out.pose.pos[1] = SanitizeFiniteFloat(p.position.y);
+  out.pose.pos[2] = SanitizeFiniteFloat(p.position.z);
+  const vr::Quaternion q = vr::NormalizeOrIdentity(p.orientation);
+  out.pose.rot[0] = q.x;
+  out.pose.rot[1] = q.y;
+  out.pose.rot[2] = q.z;
+  out.pose.rot[3] = q.w;
+  out.trigger_value = std::clamp(SanitizeFiniteFloat(hand.trigger_value), 0.0F, 1.0F);
+  out.grip_value = std::clamp(SanitizeFiniteFloat(hand.grip_value), 0.0F, 1.0F);
+  uint32_t mask = 0U;
+  if (hand.click_active) {
+    mask |= vr::kVrButtonTriggerClick;
+  }
+  if (hand.grip_active) {
+    mask |= vr::kVrButtonGripClick;
+  }
+  if (hand.menu_gesture) {
+    mask |= vr::kVrButtonMenu;
+  }
+  out.buttons_mask = mask;
+  return out;
+}
+
+media::video::RawVideoSurface::Storage ResolveSurfaceStorageFromFourcc(
+    uint32_t fourcc, uint32_t width, uint32_t* out_default_stride,
+    const char** out_name) noexcept {
+  constexpr uint32_t kFourccAbgr2101010 = common::MakeFrameFourcc('A', 'B', '3', '0');
+  constexpr uint32_t kFourccXbgr2101010 = common::MakeFrameFourcc('X', 'B', '3', '0');
+  constexpr uint32_t kFourccAbgr16161616F = common::MakeFrameFourcc('A', 'B', '4', 'H');
+  constexpr uint32_t kFourccXbgr16161616F = common::MakeFrameFourcc('X', 'B', '4', 'H');
+  constexpr uint32_t kFourccP010 = common::MakeFrameFourcc('P', '0', '1', '0');
+
+  if (fourcc == kFourccAbgr2101010 || fourcc == kFourccXbgr2101010) {
+    if (out_default_stride != nullptr) *out_default_stride = width * 4U;
+    if (out_name != nullptr) *out_name = "ABGR2101010";
+    return media::video::RawVideoSurface::Storage::kCpuAbgr2101010;
+  }
+  if (fourcc == kFourccAbgr16161616F || fourcc == kFourccXbgr16161616F) {
+    if (out_default_stride != nullptr) *out_default_stride = width * 8U;
+    if (out_name != nullptr) *out_name = "RGBA16F";
+    return media::video::RawVideoSurface::Storage::kCpuRgba16F;
+  }
+  if (fourcc == kFourccP010) {
+    if (out_default_stride != nullptr) *out_default_stride = width * 2U;
+    if (out_name != nullptr) *out_name = "P010";
+    return media::video::RawVideoSurface::Storage::kCpuP010;
+  }
+  if (out_default_stride != nullptr) *out_default_stride = width * 4U;
+  if (out_name != nullptr) *out_name = "BGRA";
+  return media::video::RawVideoSurface::Storage::kCpuBgra;
+}
+
+common::Result LaunchSteamVrScriptDetached(const std::filesystem::path& script_path) {
+  std::error_code ec;
+  if (!std::filesystem::exists(script_path, ec)) {
+    return common::errors::service::kInitDriverClientFailed.ToResult();
+  }
+  std::string path_str = script_path.string();
+  std::string cmd = "\"$1\" >/dev/null 2>&1 &";
+  char sh_arg0[] = "/bin/sh";
+  char sh_arg1[] = "-c";
+  char sh_arg3[] = "sh";
+  char* argv[] = {sh_arg0, sh_arg1, cmd.data(), sh_arg3, path_str.data(), nullptr};
+  pid_t pid = -1;
+  const int rc = ::posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, ::environ);
+  if (rc != 0) {
+    OPENPICO_LOG_WARN("Failed to launch SteamVR script '{}': errno={}", path_str, rc);
+    return common::errors::service::kInitDriverClientFailed.ToResult();
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  return common::Result::Ok();
+}
+
 bool IsHmdInputEventType(std::string_view type) noexcept {
   return type == "MotionEvent" || type == "MultiMotionEvent" || type == "MultipleTouchEvent" ||
          type == "InputDeviceEvent" || type == "XRShellInputButtonEvent" ||
@@ -333,6 +495,13 @@ std::vector<VideoDisplayRequest> BuildDisplayRequests(
   common::VideoCodecType codec = common::VideoCodecType::kH264;
   common::VideoBitDepth bit_depth = common::VideoBitDepth::k8Bit;
   ResolveCodecFromConfigJson(config_json, &codec, &bit_depth);
+  const ParsedVideoColorConfig color_cfg = ParseVideoColorConfigJson(config_json);
+  media::video::VideoColorSpace color_space = media::video::VideoColorSpace::kSdrBt709;
+  if (color_cfg.color_space == media::video::VideoColorSpace::kHdr10PqBt2020 &&
+      (codec == common::VideoCodecType::kH265 || codec == common::VideoCodecType::kAv1)) {
+    bit_depth = common::VideoBitDepth::k10Bit;
+    color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+  }
 
   std::vector<VideoDisplayRequest> displays;
   displays.reserve(static_cast<size_t>(params.size()));
@@ -346,6 +515,9 @@ std::vector<VideoDisplayRequest> BuildDisplayRequests(
     req.codec = codec;
     req.bit_depth = bit_depth;
     req.package_type = common::PackageType::kDynamic;
+    req.color_space = color_space;
+    req.hdr_metadata = color_cfg.hdr_metadata;
+    req.full_range = color_cfg.full_range;
 
     uint32_t res_w = 0U;
     uint32_t res_h = 0U;
@@ -402,6 +574,9 @@ std::vector<VideoDisplayRequest> BuildDisplayRequests(
     def.codec = codec;
     def.bit_depth = bit_depth;
     def.package_type = common::PackageType::kDynamic;
+    def.color_space = color_space;
+    def.hdr_metadata = color_cfg.hdr_metadata;
+    def.full_range = color_cfg.full_range;
     displays.push_back(std::move(def));
   }
   return displays;
@@ -635,11 +810,19 @@ StreamingServiceDaemonConfig StreamingServiceDaemonConfig::FromCliOptions(
 
   cfg.session_config.enable_pipewire = opts.enable_pipewire;
   cfg.session_config.allow_software_fallback = opts.allow_software_fallback;
+
+  cfg.vr_config.enable_steamvr_ipc = opts.enable_steamvr_ipc;
+  cfg.vr_config.steamvr_socket_path = opts.steamvr_socket_path;
+  cfg.vr_config.enable_vrcft_osc = opts.enable_vrcft_osc;
+  cfg.vr_config.vrcft_osc_config.target_port = opts.vrcft_osc_port;
+  cfg.vr_config.dpvr_direct_mode = opts.dpvr_direct_mode;
   return cfg;
 }
 
 StreamingServiceDaemon::StreamingServiceDaemon(StreamingServiceDaemonConfig config)
-    : config_(std::move(config)), state_(std::make_shared<SharedState>()) {
+    : config_(std::move(config)),
+      state_(std::make_shared<SharedState>()),
+      vr_state_(std::make_shared<VrState>()) {
   if (config_.peer_config.local_service_info.service_id.empty()) {
     config_.peer_config.local_service_info.service_id =
         "xre_" + protocol::GenerateRandomId(kDefaultServiceSuffixLen);
@@ -681,6 +864,10 @@ StreamingServiceDaemon::StreamingServiceDaemon(StreamingServiceDaemonConfig conf
       config_.peer_config, task_queue_, remote_config_manager_.get());
   session_runtime_ =
       std::make_shared<StreamingSessionRuntime>(config_.session_config, task_queue_);
+
+  vr_state_->hand_gesture_engine.SetConfig(config_.vr_config.hand_gesture_config);
+  vr_state_->eye_tracking_processor.SetConfig(config_.vr_config.eye_tracking_config);
+  vr_state_->dpvr_direct_mode = config_.vr_config.dpvr_direct_mode;
 }
 
 StreamingServiceDaemon::~StreamingServiceDaemon() {
@@ -865,6 +1052,62 @@ common::Result StreamingServiceDaemon::Start() {
     }
   }
 
+  // Probe SteamVR installation and PICO Space Pro DP-VR connector (opt-in/configurable for tests).
+  vr_dpvr_skipped_frames_.store(0U, std::memory_order_relaxed);
+  vr_eye_frame_rx_count_.store(0U, std::memory_order_relaxed);
+  {
+    bool steamvr_found = false;
+    if (config_.vr_config.probe_steamvr_on_start) {
+      const auto install =
+          vr::SteamVrManager::DiscoverInstallation(config_.vr_config.steamvr_discovery_options);
+      steamvr_found = install.found;
+    }
+    bool dpvr_found = false;
+    std::string dpvr_conn;
+    if (config_.vr_config.probe_dpvr_on_start) {
+      const auto connectors = vr::DiscoverDpVrDisplays(config_.vr_config.dpvr_discovery_options);
+      for (const auto& c : connectors) {
+        if (c.connected && (c.is_pico_hmd || c.matched_override)) {
+          dpvr_found = true;
+          dpvr_conn = c.connector_name;
+          break;
+        }
+      }
+    }
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    vr_state_->steamvr_installed = steamvr_found;
+    vr_state_->steamvr_state = steamvr_found ? ps_rpc::pico_connect::kSteamVRStateInstalled
+                                             : ps_rpc::pico_connect::kSteamVRStateUndef;
+    vr_state_->dpvr_detected = dpvr_found;
+    vr_state_->dpvr_direct_mode = config_.vr_config.dpvr_direct_mode;
+    vr_state_->dpvr_connector_name = std::move(dpvr_conn);
+    vr_state_->hand_gesture_engine.Reset();
+    vr_state_->eye_tracking_processor.Reset();
+    vr_state_->has_latest_eye = false;
+    vr_state_->has_latest_face = false;
+    vr_state_->tracking_snapshot = {};
+  }
+
+  if (config_.vr_config.enable_steamvr_ipc && !config_.vr_config.steamvr_socket_path.empty()) {
+    const auto ipc_res = EnsureSteamVrIpcStarted();
+    if (!ipc_res.ok()) {
+      OPENPICO_LOG_WARN("SteamVrIpcServer failed on '{}': {}; continuing without SteamVR IPC",
+                        config_.vr_config.steamvr_socket_path, ipc_res.ToString());
+    }
+  }
+
+  if (config_.vr_config.enable_vrcft_osc) {
+    auto osc = std::make_shared<vr::VrcftOscServer>(config_.vr_config.vrcft_osc_config);
+    const auto osc_res = osc->Start();
+    if (osc_res.ok()) {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->vrcft_osc = std::move(osc);
+    } else {
+      OPENPICO_LOG_WARN("VrcftOscServer failed to start: {}; continuing without VRCFT OSC",
+                        osc_res.ToString());
+    }
+  }
+
   running_.store(true, std::memory_order_release);
   return common::Result::Ok();
 }
@@ -885,10 +1128,18 @@ void StreamingServiceDaemon::StopLocked() {
   };
   std::vector<ClientStopSnapshot> active_clients;
   std::string pipe_to_unlink;
+  std::shared_ptr<vr::SteamVrIpcServer> steamvr_ipc_to_stop;
+  std::shared_ptr<vr::VrcftOscServer> vrcft_osc_to_stop;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    steamvr_ipc_to_stop = vr_state_->steamvr_ipc;
+    vrcft_osc_to_stop = vr_state_->vrcft_osc;
+  }
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->stopping && !was_running && state_->clients.empty() && !local_stream_server_ &&
-        !tcp_ipc_server_ && !control_shim_ && !frame_ipc_server_) {
+        !tcp_ipc_server_ && !control_shim_ && !frame_ipc_server_ && !steamvr_ipc_to_stop &&
+        !vrcft_osc_to_stop) {
       ReleaseInstanceLock();
       return;
     }
@@ -942,6 +1193,12 @@ void StreamingServiceDaemon::StopLocked() {
     (void)fut.wait_for(kDisconnectClientWaitLimit);
   }
 
+  if (steamvr_ipc_to_stop) {
+    steamvr_ipc_to_stop->SetClientHelloCallback(nullptr);
+    steamvr_ipc_to_stop->SetHapticCallback(nullptr);
+    steamvr_ipc_to_stop->SetEyeFrameCallback(nullptr);
+    steamvr_ipc_to_stop->Stop();
+  }
   if (frame_ipc_server_) {
     frame_ipc_server_->Stop();
     frame_ipc_server_.reset();
@@ -1007,6 +1264,21 @@ void StreamingServiceDaemon::StopLocked() {
     task_queue_->Stop();
   }
 
+  if (vrcft_osc_to_stop) {
+    vrcft_osc_to_stop->Stop();
+  }
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    vr_state_->steamvr_ipc.reset();
+    vr_state_->vrcft_osc.reset();
+    vr_state_->resolved_steamvr_socket_path.clear();
+    vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    vr_state_->hand_gesture_engine.Reset();
+    vr_state_->eye_tracking_processor.Reset();
+    vr_state_->has_latest_eye = false;
+    vr_state_->has_latest_face = false;
+  }
+
   if (session_runtime_) {
     session_runtime_->SetEventStreamNotifyCallback(nullptr);
     session_runtime_->Shutdown();
@@ -1030,6 +1302,48 @@ std::string StreamingServiceDaemon::ResolvedPipePath() const {
 std::string StreamingServiceDaemon::ResolvedFrameSocketPath() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->resolved_frame_socket_path;
+}
+
+std::string StreamingServiceDaemon::ResolvedSteamVrSocketPath() const {
+  std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+  return vr_state_->resolved_steamvr_socket_path;
+}
+
+ps_rpc::pico_connect::SteamVRState StreamingServiceDaemon::CurrentSteamVrState() const noexcept {
+  std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+  return vr_state_->steamvr_state;
+}
+
+uint16_t StreamingServiceDaemon::BoundVrcftOscQueryPort() const noexcept {
+  std::shared_ptr<vr::VrcftOscServer> osc;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    osc = vr_state_->vrcft_osc;
+  }
+  return osc ? osc->OscQueryPort() : 0U;
+}
+
+bool StreamingServiceDaemon::IsDpVrDetected() const noexcept {
+  std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+  return vr_state_->dpvr_detected;
+}
+
+uint64_t StreamingServiceDaemon::DpVrSkippedEncodeFrames() const noexcept {
+  return vr_dpvr_skipped_frames_.load(std::memory_order_acquire);
+}
+
+vr::VrcftOscStats StreamingServiceDaemon::VrcftStats() const noexcept {
+  std::shared_ptr<vr::VrcftOscServer> osc;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    osc = vr_state_->vrcft_osc;
+  }
+  return osc ? osc->Stats() : vr::VrcftOscStats{};
+}
+
+std::shared_ptr<vr::SteamVrIpcServer> StreamingServiceDaemon::SteamVrIpc() const {
+  std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+  return vr_state_->steamvr_ipc;
 }
 
 uint16_t StreamingServiceDaemon::BoundTcpIpcPort() const noexcept {
@@ -1084,11 +1398,20 @@ std::string StreamingServiceDaemon::StatusJson() const {
   j["frame_ipc_rx_frames"] = frame_ipc_rx_count_.load(std::memory_order_relaxed);
 
   nlohmann::json peers_arr = nlohmann::json::array();
+  protocol::HeadsetProtocolGeneration active_proto_gen =
+      protocol::HeadsetProtocolGeneration::kAuto;
   if (peer_manager_) {
+    const std::string target_id = peer_manager_->ActiveTargetConnectionId();
+    if (!target_id.empty()) {
+      active_proto_gen = peer_manager_->PeerProtocolGeneration(target_id);
+    }
     const auto peers = peer_manager_->ConnectedPeers();
     for (const auto& conn : peers) {
       if (!conn) {
         continue;
+      }
+      if (active_proto_gen == protocol::HeadsetProtocolGeneration::kAuto) {
+        active_proto_gen = conn->ProtocolGeneration();
       }
       const auto dev = conn->RemoteDeviceInfo();
       const auto svc = conn->RemoteServiceInfo();
@@ -1102,11 +1425,44 @@ std::string StreamingServiceDaemon::StatusJson() const {
           {"connection_type", static_cast<int>(conn->ConnectionType())},
           {"remote_ip", ep.host},
           {"keepalive_rtt_ms", conn->LatestKeepAliveRttMs()},
+          {"protocol_generation", std::string(protocol::ToString(conn->ProtocolGeneration()))},
       });
     }
   }
   j["connected_peers"] = peers_arr.size();
   j["peers"] = std::move(peers_arr);
+
+  // Strictly additive VR runtime telemetry object (Wave 2A).
+  std::shared_ptr<vr::SteamVrIpcServer> steamvr_ipc;
+  std::shared_ptr<vr::VrcftOscServer> vrcft_osc;
+  ps_rpc::pico_connect::SteamVRState steamvr_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+  std::string steamvr_socket_path;
+  bool dpvr_detected = false;
+  bool dpvr_direct_mode = false;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    steamvr_ipc = vr_state_->steamvr_ipc;
+    vrcft_osc = vr_state_->vrcft_osc;
+    steamvr_state = vr_state_->steamvr_state;
+    steamvr_socket_path = vr_state_->resolved_steamvr_socket_path;
+    dpvr_detected = vr_state_->dpvr_detected;
+    dpvr_direct_mode = vr_state_->dpvr_direct_mode;
+  }
+  const bool vrcft_running = vrcft_osc && vrcft_osc->IsRunning();
+  const uint16_t vrcft_port =
+      vrcft_osc ? vrcft_osc->Config().target_port : config_.vr_config.vrcft_osc_config.target_port;
+  j["vr"] = {
+      {"steamvr_state", std::string(SteamVrStateToString(steamvr_state))},
+      {"steamvr_ipc_connected", steamvr_ipc && steamvr_ipc->ConnectedClientCount() > 0U},
+      {"steamvr_socket_path", steamvr_socket_path},
+      {"vrcft_osc_enabled", vrcft_running},
+      {"vrcft_osc_port", vrcft_port},
+      {"vrcft_oscquery_port", vrcft_osc ? vrcft_osc->OscQueryPort() : 0U},
+      {"dpvr_detected", dpvr_detected},
+      {"dpvr_direct_mode", dpvr_direct_mode},
+      {"hdr10_active", session_runtime_ && session_runtime_->IsHdr10Active()},
+      {"protocol_generation", std::string(protocol::ToString(active_proto_gen))},
+  };
   return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
@@ -2344,6 +2700,17 @@ void StreamingServiceDaemon::HandleHmdPicoConnectEvent(const std::string& connec
     return;
   }
 
+  // 3b. SteamVR driver & control RPC/events on "PICOConnect" Switch.
+  if (HandleSteamVrControlEvent(connection_id, /*from_hmd=*/true, event)) {
+    return;
+  }
+
+  // 3c. Incoming HMD VR tracking events (poses, hands, eyes, face, FOV, IPD, controller buttons).
+  bool forward_vr_to_local = false;
+  if (HandleHmdVrTrackingEvent(event, &forward_vr_to_local) && !forward_vr_to_local) {
+    return;
+  }
+
   if (IsHmdInputEventType(type)) {
     const bool has_primary = HasPrimaryLocalClient();
     const uint64_t n = input_switch_rx_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -2384,6 +2751,9 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
       if (session_runtime_ && !parsed->config_json_string().empty()) {
         (void)session_runtime_->ApplyAudioConfigJson(parsed->config_json_string());
       }
+      if (!parsed->config_json_string().empty()) {
+        ApplyVrConfigFromJson(parsed->config_json_string());
+      }
     }
     return;
   }
@@ -2403,6 +2773,7 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
         (void)session_runtime_->ApplyAudioConfigJson(parsed->contents());
         session_runtime_->UpdateLiveVideoConfig(merged_json);
       }
+      ApplyVrConfigFromJson(parsed->contents());
       const std::string active_peer = peer_manager_->ActiveTargetConnectionId();
       if (!active_peer.empty()) {
         (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(active_peer, event);
@@ -2797,6 +3168,10 @@ void StreamingServiceDaemon::HandleLocalPicoConnectEvent(const std::string& /*cl
     return;
   }
 
+  if (HandleSteamVrControlEvent("", /*from_hmd=*/false, event)) {
+    return;
+  }
+
   // Upstream SendUnConnectJsonCommandEvent broadcasts to ALL prepared peers, even while idle.
   if (type == "UnConnectJsonCommandEvent" && peer_manager_) {
     const auto prepared = peer_manager_->PicoConnectSwitch()->PreparedPeers();
@@ -2838,6 +3213,10 @@ void StreamingServiceDaemon::HandleEventStreamNotifyFromHmd(const ps_rpc::EventM
     }
   }
   const std::string_view type = event.event_type();
+  bool forward_vr_to_local = false;
+  if (HandleHmdVrTrackingEvent(event, &forward_vr_to_local) && !forward_vr_to_local) {
+    return;
+  }
   if (IsHmdInputEventType(type)) {
     const bool has_primary = HasPrimaryLocalClient();
     const uint64_t n = input_eventstream_rx_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -2891,9 +3270,19 @@ void StreamingServiceDaemon::HandleIncomingDesktopFrame(
   media::video::RawVideoSurface surface{};
   const char* storage_name = "BGRA";
   if (!frame.bgra_view.empty()) {
-    surface.storage = media::video::RawVideoSurface::Storage::kCpuBgra;
+    uint32_t default_stride = frame.width * 4U;
+    surface.storage = ResolveSurfaceStorageFromFourcc(frame.fourcc, frame.width, &default_stride,
+                                                      &storage_name);
     surface.plane_data[0] = frame.bgra_view.data();
-    surface.stride[0] = (frame.stride > 0U) ? frame.stride : (frame.width * 4U);
+    surface.stride[0] = (frame.stride > 0U) ? frame.stride : default_stride;
+    if (surface.storage == media::video::RawVideoSurface::Storage::kCpuP010) {
+      const size_t y_bytes = static_cast<size_t>(surface.stride[0]) * frame.height;
+      const size_t uv_bytes = static_cast<size_t>(surface.stride[0]) * ((frame.height + 1U) / 2U);
+      if (frame.bgra_view.size() >= y_bytes + uv_bytes) {
+        surface.plane_data[1] = frame.bgra_view.data() + y_bytes;
+        surface.stride[1] = surface.stride[0];
+      }
+    }
   } else if (frame.IsDmaBuf()) {
     storage_name = "DMABUF";
     surface.storage = media::video::RawVideoSurface::Storage::kDmaBufFd;
@@ -2988,6 +3377,29 @@ void StreamingServiceDaemon::HandlePeerDisconnected(
     StopDesktopStatsTimer();
     session_runtime_->Reset();
   }
+  if (was_target_peer || was_streaming_peer) {
+    ps_rpc::pico_connect::SteamVRState next_vr_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    bool emit_vr_reset = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      if (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateStreaming) {
+        const bool ipc_connected =
+            vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->ConnectedClientCount() > 0U;
+        next_vr_state = ipc_connected
+                            ? ps_rpc::pico_connect::kSteamVRStateConnected
+                            : (vr_state_->steamvr_installed
+                                   ? ps_rpc::pico_connect::kSteamVRStateInstalled
+                                   : ps_rpc::pico_connect::kSteamVRStateUndef);
+        vr_state_->steamvr_state = next_vr_state;
+        vr_state_->hand_gesture_engine.Reset();
+        vr_state_->eye_tracking_processor.Reset();
+        emit_vr_reset = true;
+      }
+    }
+    if (emit_vr_reset) {
+      EmitSteamVrStateEvent(next_vr_state);
+    }
+  }
   if (!was_target_peer && !was_streaming_peer) {
     return;
   }
@@ -3059,6 +3471,1288 @@ void StreamingServiceDaemon::HandleUsbFaultJson(const std::string& json_payload)
   ps_rpc::pico_connect::UsbFaultEvent ev;
   ev.set_payload(json_payload);
   SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, ev);
+}
+
+// -----------------------------------------------------------------------------
+// VR / SteamVR / Tracking / VRCFT OSC / DP-VR Runtime Integration (Wave 2A)
+// -----------------------------------------------------------------------------
+
+common::Result StreamingServiceDaemon::EnsureSteamVrIpcStarted() {
+  if (!config_.vr_config.enable_steamvr_ipc || config_.vr_config.steamvr_socket_path.empty()) {
+    return common::Result::Ok();
+  }
+  std::shared_ptr<vr::SteamVrIpcServer> ipc;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    if (vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->IsRunning()) {
+      return common::Result::Ok();
+    }
+    ipc = std::make_shared<vr::SteamVrIpcServer>(config_.vr_config.steamvr_socket_path);
+  }
+  WireSteamVrIpcCallbacks(ipc);
+  const auto start_res = ipc->Start();
+  if (!start_res.ok()) {
+    ipc->SetClientHelloCallback(nullptr);
+    ipc->SetHapticCallback(nullptr);
+    ipc->SetEyeFrameCallback(nullptr);
+    return start_res;
+  }
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    if (vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->IsRunning()) {
+      // Another caller raced and started first.
+      ipc->SetClientHelloCallback(nullptr);
+      ipc->SetHapticCallback(nullptr);
+      ipc->SetEyeFrameCallback(nullptr);
+      ipc->Stop();
+      return common::Result::Ok();
+    }
+    vr_state_->resolved_steamvr_socket_path = ipc->SocketPath();
+    vr_state_->steamvr_ipc = std::move(ipc);
+  }
+  OPENPICO_LOG_INFO("SteamVrIpcServer listening on '{}'", ResolvedSteamVrSocketPath());
+  return common::Result::Ok();
+}
+
+void StreamingServiceDaemon::WireSteamVrIpcCallbacks(
+    const std::shared_ptr<vr::SteamVrIpcServer>& ipc) {
+  if (!ipc) {
+    return;
+  }
+  std::weak_ptr<SharedState> weak_state = state_;
+  ipc->SetClientHelloCallback([this, weak_state](const vr::SteamVrClientHello& hello) {
+    auto st = weak_state.lock();
+    if (!st) return;
+    {
+      std::lock_guard<std::mutex> lock(st->mutex);
+      if (st->stopping) return;
+    }
+    HandleSteamVrClientHello(hello);
+  });
+  ipc->SetHapticCallback([this, weak_state](const vr::SteamVrHapticEvent& haptic) {
+    auto st = weak_state.lock();
+    if (!st) return;
+    {
+      std::lock_guard<std::mutex> lock(st->mutex);
+      if (st->stopping) return;
+    }
+    HandleSteamVrHaptic(haptic);
+  });
+  ipc->SetEyeFrameCallback([this, weak_state](vr::ReceivedSteamVrEyeFrame&& frame) {
+    auto st = weak_state.lock();
+    if (!st) return;
+    {
+      std::lock_guard<std::mutex> lock(st->mutex);
+      if (st->stopping) return;
+    }
+    HandleSteamVrEyeFrame(std::move(frame));
+  });
+}
+
+void StreamingServiceDaemon::EmitSteamVrStateEvent(ps_rpc::pico_connect::SteamVRState state,
+                                                   std::string_view peer_conn_id) {
+  ps_rpc::pico_connect::UpdateSteamVRStateEvent ev;
+  ev.set_steamvr_state(state);
+  SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, ev);
+  if (peer_manager_) {
+    std::string target_peer(peer_conn_id);
+    if (target_peer.empty()) {
+      target_peer = peer_manager_->ActiveTargetConnectionId();
+    }
+    if (target_peer.empty()) {
+      target_peer = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+    }
+    if (!target_peer.empty()) {
+      (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(target_peer, ev);
+    }
+  }
+}
+
+void StreamingServiceDaemon::ApplyVrConfigFromJson(std::string_view config_json) {
+  if (config_json.empty()) {
+    return;
+  }
+  const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return;
+  }
+  std::optional<bool> want_vrcft;
+  std::optional<uint16_t> want_vrcft_port;
+  std::optional<bool> want_dpvr_direct;
+
+  auto scan_obj = [&](const nlohmann::json& obj) {
+    if (auto it = obj.find("vrcftOsc"); it != obj.end() && it->is_boolean()) {
+      want_vrcft = it->get<bool>();
+    }
+    if (auto it = obj.find("vrcft_osc"); it != obj.end() && it->is_boolean()) {
+      want_vrcft = it->get<bool>();
+    }
+    for (const char* pkey : {"vrcftOscPort", "vrcft_osc_port"}) {
+      if (auto it = obj.find(pkey); it != obj.end() && it->is_number_integer()) {
+        const int64_t p = it->get<int64_t>();
+        if (p > 0 && p <= 65535) {
+          want_vrcft_port = static_cast<uint16_t>(p);
+        }
+      }
+    }
+    for (const char* dkey : {"dpvrDirectMode", "dpvr_direct_mode"}) {
+      if (auto it = obj.find(dkey); it != obj.end() && it->is_boolean()) {
+        want_dpvr_direct = it->get<bool>();
+      }
+    }
+  };
+
+  scan_obj(parsed);
+  if (auto it = parsed.find("vr"); it != parsed.end() && it->is_object()) {
+    scan_obj(*it);
+  }
+  if (auto it = parsed.find("game"); it != parsed.end() && it->is_object()) {
+    scan_obj(*it);
+  }
+
+  if (want_dpvr_direct.has_value()) {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    vr_state_->dpvr_direct_mode = *want_dpvr_direct;
+  }
+
+  if (!want_vrcft.has_value() && !want_vrcft_port.has_value()) {
+    return;
+  }
+
+  std::shared_ptr<vr::VrcftOscServer> old_osc;
+  std::shared_ptr<vr::VrcftOscServer> new_osc;
+  bool should_start_new = false;
+  vr::VrcftOscConfig next_cfg = config_.vr_config.vrcft_osc_config;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    const bool currently_running = vr_state_->vrcft_osc && vr_state_->vrcft_osc->IsRunning();
+    const bool target_enabled = want_vrcft.value_or(currently_running);
+    if (vr_state_->vrcft_osc) {
+      next_cfg = vr_state_->vrcft_osc->Config();
+    }
+    if (want_vrcft_port.has_value()) {
+      next_cfg.target_port = *want_vrcft_port;
+    }
+    if (!target_enabled) {
+      old_osc = std::move(vr_state_->vrcft_osc);
+    } else if (!currently_running ||
+               (want_vrcft_port.has_value() &&
+                vr_state_->vrcft_osc->Config().target_port != next_cfg.target_port)) {
+      old_osc = std::move(vr_state_->vrcft_osc);
+      should_start_new = true;
+    }
+  }
+  if (old_osc) {
+    old_osc->Stop();
+  }
+  if (should_start_new) {
+    new_osc = std::make_shared<vr::VrcftOscServer>(next_cfg);
+    if (new_osc->Start().ok()) {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->vrcft_osc = std::move(new_osc);
+    } else {
+      OPENPICO_LOG_WARN("Failed to reconfigure VrcftOscServer on port {}", next_cfg.target_port);
+    }
+  }
+}
+
+bool StreamingServiceDaemon::HandleSteamVrControlEvent(const std::string& source_peer_id,
+                                                       bool from_hmd,
+                                                       const ps_rpc::EventMessage& event) {
+  const std::string_view type = event.event_type();
+
+  auto send_reply = [&](const google::protobuf::Message& msg) {
+    if (from_hmd) {
+      if (peer_manager_ && !source_peer_id.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendProtoToPeer(source_peer_id, msg);
+      }
+    } else {
+      SendProtoToPrimaryLocalClient(protocol::switch_types::kPicoConnect, msg);
+    }
+  };
+
+  auto forward_if_from_local = [&]() {
+    if (!from_hmd && peer_manager_) {
+      std::string target = peer_manager_->ActiveTargetConnectionId();
+      if (target.empty()) {
+        target = peer_manager_->PicoConnectSwitch()->ActivePeerId();
+      }
+      if (!target.empty()) {
+        (void)peer_manager_->PicoConnectSwitch()->SendEventToPeer(target, event);
+      }
+    }
+  };
+
+  if (type == "GetSteamVRStateRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::GetSteamVRStateRequest>(event);
+    ps_rpc::pico_connect::GetSteamVRStateResponse resp;
+    if (parsed.has_value()) {
+      resp.set_request_id(parsed->request_id());
+    }
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    resp.set_state(CurrentSteamVrState());
+    send_reply(resp);
+    return true;
+  }
+
+  if (type == "InitializeSteamVRDriverRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::InitializeSteamVRDriverRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    const common::Result ipc_res = EnsureSteamVrIpcStarted();
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    ps_rpc::pico_connect::SteamVRState new_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    bool state_changed = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      if (parsed->width() > 0) {
+        vr_state_->display_config.render_eye_width =
+            std::clamp<uint32_t>(static_cast<uint32_t>(parsed->width()), 64U, 8192U);
+      }
+      if (parsed->height() > 0) {
+        vr_state_->display_config.render_eye_height =
+            std::clamp<uint32_t>(static_cast<uint32_t>(parsed->height()), 64U, 8192U);
+      }
+      if (parsed->frame_rate() > 0) {
+        vr_state_->base_frame_rate_hz =
+            static_cast<float>(NormalizeDesktopFps(parsed->frame_rate()));
+      }
+      vr_state_->half_frame_rate_flag = parsed->half_frame_rate_flag();
+      vr_state_->display_config.refresh_rate_hz = vr_state_->half_frame_rate_flag
+                                                      ? (vr_state_->base_frame_rate_hz * 0.5F)
+                                                      : vr_state_->base_frame_rate_hz;
+      if (parsed->has_hmd_device_info()) {
+        if (!parsed->hmd_device_info().device_name().empty()) {
+          CopyCStringTruncated(vr_state_->display_config.model_name,
+                               parsed->hmd_device_info().device_name());
+        }
+        if (!parsed->hmd_device_info().device_id().empty()) {
+          CopyCStringTruncated(vr_state_->display_config.serial_number,
+                               parsed->hmd_device_info().device_id());
+        }
+      }
+      if (ipc_res.ok() &&
+          (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef ||
+           vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateInstalled)) {
+        vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateConnected;
+        state_changed = true;
+      }
+      new_state = vr_state_->steamvr_state;
+      cfg_to_send = vr_state_->display_config;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc_res.ok() && ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+
+    ps_rpc::pico_connect::InitializeSteamVRDriverResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
+                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+                         resp.mutable_result());
+    resp.set_width(static_cast<int32_t>(cfg_to_send.render_eye_width));
+    resp.set_height(static_cast<int32_t>(cfg_to_send.render_eye_height));
+    resp.set_frame_rate(static_cast<int32_t>(std::lround(cfg_to_send.refresh_rate_hz)));
+    resp.set_half_frame_rate_flag(parsed->half_frame_rate_flag());
+    send_reply(resp);
+    if (state_changed) {
+      EmitSteamVrStateEvent(new_state, source_peer_id);
+    }
+    return true;
+  }
+
+  if (type == "StartSteamVRDriverRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StartSteamVRDriverRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    const common::Result ipc_res = EnsureSteamVrIpcStarted();
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      if (parsed->has_hmd_device_info()) {
+        if (!parsed->hmd_device_info().device_name().empty()) {
+          CopyCStringTruncated(vr_state_->display_config.model_name,
+                               parsed->hmd_device_info().device_name());
+        }
+        if (!parsed->hmd_device_info().device_id().empty()) {
+          CopyCStringTruncated(vr_state_->display_config.serial_number,
+                               parsed->hmd_device_info().device_id());
+        }
+      }
+      if (ipc_res.ok()) {
+        vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
+      }
+      cfg_to_send = vr_state_->display_config;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc_res.ok() && ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+
+    ps_rpc::pico_connect::StartSteamVRDriverResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
+                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+                         resp.mutable_result());
+    send_reply(resp);
+    if (ipc_res.ok()) {
+      EmitSteamVrStateEvent(ps_rpc::pico_connect::kSteamVRStateStreaming, source_peer_id);
+    }
+    return true;
+  }
+
+  if (type == "StopSteamVRDriverRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StopSteamVRDriverRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    ps_rpc::pico_connect::SteamVRState next_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      const bool ipc_connected =
+          vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->ConnectedClientCount() > 0U;
+      next_state = ipc_connected
+                       ? ps_rpc::pico_connect::kSteamVRStateConnected
+                       : (vr_state_->steamvr_installed
+                              ? ps_rpc::pico_connect::kSteamVRStateInstalled
+                              : ps_rpc::pico_connect::kSteamVRStateUndef);
+      vr_state_->steamvr_state = next_state;
+      vr_state_->hand_gesture_engine.Reset();
+      vr_state_->eye_tracking_processor.Reset();
+    }
+    if (session_runtime_ && session_runtime_->IsActive() &&
+        session_runtime_->LocalSessionParam().description == "steamvr") {
+      session_runtime_->Reset();
+    }
+
+    ps_rpc::pico_connect::StopSteamVRDriverResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    send_reply(resp);
+    EmitSteamVrStateEvent(next_state, source_peer_id);
+    return true;
+  }
+
+  if (type == "StartSteamVRStreamingRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StartSteamVRStreamingRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    const common::Result ipc_res = EnsureSteamVrIpcStarted();
+    if (ipc_res.ok()) {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateStreaming;
+    }
+    ps_rpc::pico_connect::StartSteamVRStreamingResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(ipc_res.ok() ? common::Result::Ok()
+                                      : common::errors::service::kInitDriverClientFailed.ToResult(),
+                         resp.mutable_result());
+    send_reply(resp);
+    if (ipc_res.ok()) {
+      EmitSteamVrStateEvent(ps_rpc::pico_connect::kSteamVRStateStreaming, source_peer_id);
+    }
+    return true;
+  }
+
+  if (type == "StopSteamVRStreamingRequest") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::StopSteamVRStreamingRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    ps_rpc::pico_connect::SteamVRState next_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      const bool ipc_connected =
+          vr_state_->steamvr_ipc && vr_state_->steamvr_ipc->ConnectedClientCount() > 0U;
+      next_state = ipc_connected
+                       ? ps_rpc::pico_connect::kSteamVRStateConnected
+                       : (vr_state_->steamvr_installed
+                              ? ps_rpc::pico_connect::kSteamVRStateInstalled
+                              : ps_rpc::pico_connect::kSteamVRStateUndef);
+      vr_state_->steamvr_state = next_state;
+    }
+    ps_rpc::pico_connect::StopSteamVRStreamingResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(common::Result::Ok(), resp.mutable_result());
+    send_reply(resp);
+    EmitSteamVrStateEvent(next_state, source_peer_id);
+    return true;
+  }
+
+  if (type == "LaunchSteamVRRequest") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::pico_connect::LaunchSteamVRRequest>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    const auto install =
+        vr::SteamVrManager::DiscoverInstallation(config_.vr_config.steamvr_discovery_options);
+    common::Result launch_res = common::Result::Ok();
+    if (config_.vr_config.custom_steamvr_launcher) {
+      launch_res = config_.vr_config.custom_steamvr_launcher(install);
+    } else if (!install.found) {
+      launch_res = common::errors::service::kInitDriverClientFailed.ToResult();
+    } else if (config_.vr_config.allow_steamvr_launch) {
+      const std::filesystem::path script = install.steamvr_root / "bin" / "vrstartup.sh";
+      std::error_code ec;
+      if (std::filesystem::exists(script, ec)) {
+        launch_res = LaunchSteamVrScriptDetached(script);
+      }
+    }
+
+    ps_rpc::pico_connect::SteamVRState next_state = ps_rpc::pico_connect::kSteamVRStateUndef;
+    bool state_changed = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      if (install.found) {
+        vr_state_->steamvr_installed = true;
+        if (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef) {
+          vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateInstalled;
+          state_changed = true;
+        }
+      }
+      next_state = vr_state_->steamvr_state;
+    }
+
+    ps_rpc::pico_connect::LaunchSteamVRResponse resp;
+    resp.set_request_id(parsed->request_id());
+    common::cvt::ToProto(launch_res, resp.mutable_result());
+    send_reply(resp);
+    if (state_changed) {
+      EmitSteamVrStateEvent(next_state, source_peer_id);
+    }
+    return true;
+  }
+
+  if (type == "ChangeFrameRateEvent" || type == "ChangeDriverFrameRateEvent") {
+    int32_t raw_fps = 0;
+    if (type == "ChangeFrameRateEvent") {
+      auto parsed = protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeFrameRateEvent>(event);
+      if (!parsed.has_value()) return true;
+      raw_fps = parsed->frame_rate();
+    } else {
+      auto parsed =
+          protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeDriverFrameRateEvent>(event);
+      if (!parsed.has_value()) return true;
+      raw_fps = parsed->frame_rate();
+    }
+    const float norm_fps = static_cast<float>(NormalizeDesktopFps(raw_fps));
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->base_frame_rate_hz = norm_fps;
+      vr_state_->display_config.refresh_rate_hz =
+          vr_state_->half_frame_rate_flag ? (norm_fps * 0.5F) : norm_fps;
+      cfg_to_send = vr_state_->display_config;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  if (type == "ChangeHalfFrameRateFlagEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeHalfFrameRateFlagEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->half_frame_rate_flag = parsed->half_frame_rate_flag();
+      vr_state_->display_config.refresh_rate_hz = vr_state_->half_frame_rate_flag
+                                                      ? (vr_state_->base_frame_rate_hz * 0.5F)
+                                                      : vr_state_->base_frame_rate_hz;
+      cfg_to_send = vr_state_->display_config;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  if (type == "ChangeHandInteractiveFlagEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeHandInteractiveFlagEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool publish_clear = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->hand_interactive_enabled = parsed->enable_flag();
+      if (!vr_state_->hand_interactive_enabled) {
+        vr_state_->hand_gesture_engine.Reset();
+        vr_state_->tracking_snapshot.left_hand_emulation = {};
+        vr_state_->tracking_snapshot.right_hand_emulation = {};
+        vr_state_->tracking_snapshot.left_hand_emulation.is_hand_emulated = 1U;
+        vr_state_->tracking_snapshot.right_hand_emulation.is_hand_emulated = 1U;
+        ++vr_state_->tracking_snapshot.sequence;
+        snap = vr_state_->tracking_snapshot;
+        ipc = vr_state_->steamvr_ipc;
+        publish_clear = true;
+      }
+    }
+    if (publish_clear && ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  if (type == "DevicePoseAdjustmentEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::DevicePoseAdjustmentEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      for (const auto& adj : parsed->data_arr()) {
+        const PoseAdjustmentKey key{
+            .device_type = common::cvt::FromProto(adj.device_type()),
+            .side_type = adj.has_hand_side() ? common::cvt::FromProto(adj.hand_side())
+                                             : common::SideType::kUndefined,
+        };
+        const PoseAdjustmentOffset offset{
+            .x = std::isfinite(adj.x()) ? adj.x() : 0.0,
+            .y = std::isfinite(adj.y()) ? adj.y() : 0.0,
+            .z = std::isfinite(adj.z()) ? adj.z() : 0.0,
+            .pitch = std::isfinite(adj.pitch()) ? adj.pitch() : 0.0,
+            .yaw = std::isfinite(adj.yaw()) ? adj.yaw() : 0.0,
+            .roll = std::isfinite(adj.roll()) ? adj.roll() : 0.0,
+        };
+        auto it = std::find_if(vr_state_->pose_adjustments.begin(),
+                               vr_state_->pose_adjustments.end(),
+                               [&](const auto& entry) { return entry.first == key; });
+        if (it != vr_state_->pose_adjustments.end()) {
+          it->second = offset;
+        } else {
+          vr_state_->pose_adjustments.emplace_back(key, offset);
+        }
+      }
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  if (type == "MotionTrackerAdjustmentEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::MotionTrackerAdjustmentEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      for (const auto& adj : parsed->data_arr()) {
+        vr_state_->tracker_adjustments[adj.tracker_id()] = PoseAdjustmentOffset{
+            .x = std::isfinite(adj.x()) ? adj.x() : 0.0,
+            .y = std::isfinite(adj.y()) ? adj.y() : 0.0,
+            .z = std::isfinite(adj.z()) ? adj.z() : 0.0,
+            .pitch = std::isfinite(adj.pitch()) ? adj.pitch() : 0.0,
+            .yaw = std::isfinite(adj.yaw()) ? adj.yaw() : 0.0,
+            .roll = std::isfinite(adj.roll()) ? adj.roll() : 0.0,
+        };
+      }
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  if (type == "ChangeBodyTrackerConfigEvent") {
+    auto parsed =
+        protocol::ParseEventMessage<ps_rpc::pico_connect::ChangeBodyTrackerConfigEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      for (const auto& entry : parsed->config()) {
+        vr_state_->body_tracker_config[entry.joint_type()] = entry.enable_flag();
+      }
+    }
+    forward_if_from_local();
+    return true;
+  }
+
+  return false;
+}
+
+bool StreamingServiceDaemon::HandleHmdVrTrackingEvent(const ps_rpc::EventMessage& event,
+                                                      bool* out_forward_to_local) {
+  if (out_forward_to_local != nullptr) {
+    *out_forward_to_local = false;
+  }
+  const std::string_view type = event.event_type();
+
+  auto find_adjustment_locked = [&](common::DeviceType dev,
+                                    common::SideType side) -> const PoseAdjustmentOffset* {
+    const PoseAdjustmentKey exact{.device_type = dev, .side_type = side};
+    for (const auto& entry : vr_state_->pose_adjustments) {
+      if (entry.first == exact) {
+        return &entry.second;
+      }
+    }
+    if (side != common::SideType::kUndefined) {
+      const PoseAdjustmentKey fallback{.device_type = dev,
+                                       .side_type = common::SideType::kUndefined};
+      for (const auto& entry : vr_state_->pose_adjustments) {
+        if (entry.first == fallback) {
+          return &entry.second;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  auto convert_device_pose = [](const ps_rpc::DevicePose& p,
+                                const PoseAdjustmentOffset* adj) -> vr::SteamVrPoseSample {
+    vr::SteamVrPoseSample out{};
+    out.connected = p.active() ? 1U : 0U;
+    const bool flags_ok = (p.location_flags() == 0ULL) ||
+                          ((p.location_flags() & vr::kJointPoseValidMask) ==
+                           vr::kJointPoseValidMask);
+    vr::Vec3 pos{SanitizeFiniteFloat(p.position().x()), SanitizeFiniteFloat(p.position().y()),
+                 SanitizeFiniteFloat(p.position().z())};
+    vr::Quaternion rot = vr::NormalizeOrIdentity(
+        {SanitizeFiniteFloat(p.rotation().x()), SanitizeFiniteFloat(p.rotation().y()),
+         SanitizeFiniteFloat(p.rotation().z()), SanitizeFiniteFloat(p.rotation().w(), 1.0F)});
+    if (adj != nullptr) {
+      const vr::Vec3 delta = RotateVecByQuat(
+          rot, {static_cast<float>(adj->x), static_cast<float>(adj->y),
+                static_cast<float>(adj->z)});
+      pos = pos + delta;
+      rot = MultiplyQuat(rot, EulerPitchYawRollToQuat(adj->pitch, adj->yaw, adj->roll));
+    }
+    out.pos[0] = pos.x;
+    out.pos[1] = pos.y;
+    out.pos[2] = pos.z;
+    out.rot[0] = rot.x;
+    out.rot[1] = rot.y;
+    out.rot[2] = rot.z;
+    out.rot[3] = rot.w;
+    if (p.has_linear() && p.linear().has_velocity()) {
+      out.lin_vel[0] = SanitizeFiniteFloat(p.linear().velocity().x());
+      out.lin_vel[1] = SanitizeFiniteFloat(p.linear().velocity().y());
+      out.lin_vel[2] = SanitizeFiniteFloat(p.linear().velocity().z());
+    }
+    if (p.has_angular() && p.angular().has_velocity()) {
+      out.ang_vel[0] = SanitizeFiniteFloat(p.angular().velocity().x());
+      out.ang_vel[1] = SanitizeFiniteFloat(p.angular().velocity().y());
+      out.ang_vel[2] = SanitizeFiniteFloat(p.angular().velocity().z());
+    }
+    out.pose_valid = (p.active() && flags_ok) ? 1U : 0U;
+    return out;
+  };
+
+  if (type == "DevicePoseEvent" || type == "ViewLocationsEvent") {
+    google::protobuf::RepeatedPtrField<ps_rpc::DevicePose> poses;
+    int64_t ts_ns = 0;
+    if (type == "DevicePoseEvent") {
+      auto parsed = protocol::ParseEventMessage<ps_rpc::DevicePoseEvent>(event);
+      if (!parsed.has_value()) return true;
+      poses = parsed->pose_arr();
+      ts_ns = parsed->timestamp_ns();
+    } else {
+      auto parsed = protocol::ParseEventMessage<ps_rpc::ViewLocationsEvent>(event);
+      if (!parsed.has_value()) return true;
+      poses = parsed->pose_arr();
+      ts_ns = parsed->timestamp_ns();
+    }
+
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool updated = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      bool saw_head = false;
+      bool saw_left_view = false;
+      bool saw_right_view = false;
+      vr::SteamVrPoseSample left_view{};
+      vr::SteamVrPoseSample right_view{};
+      for (const auto& p : poses) {
+        const common::DeviceType dev = common::cvt::FromProto(p.device_type());
+        const common::SideType side = p.has_hand_side() ? common::cvt::FromProto(p.hand_side())
+                                                        : common::SideType::kUndefined;
+        const PoseAdjustmentOffset* adj = find_adjustment_locked(dev, side);
+        const vr::SteamVrPoseSample sample = convert_device_pose(p, adj);
+        if (ts_ns <= 0 && p.timestamp_ns() > 0) {
+          ts_ns = p.timestamp_ns();
+        }
+        if (dev == common::DeviceType::kHead || dev == common::DeviceType::kHeadBackup) {
+          vr_state_->tracking_snapshot.hmd = sample;
+          saw_head = true;
+          updated = true;
+        } else if (dev == common::DeviceType::kHandController) {
+          if (side == common::SideType::kLeft) {
+            vr_state_->tracking_snapshot.left_controller.pose = sample;
+            vr_state_->tracking_snapshot.left_controller.is_hand_emulated = 0U;
+            updated = true;
+          } else if (side == common::SideType::kRight) {
+            vr_state_->tracking_snapshot.right_controller.pose = sample;
+            vr_state_->tracking_snapshot.right_controller.is_hand_emulated = 0U;
+            updated = true;
+          }
+        } else if (dev == common::DeviceType::kView) {
+          if (side == common::SideType::kLeft) {
+            left_view = sample;
+            saw_left_view = true;
+          } else if (side == common::SideType::kRight) {
+            right_view = sample;
+            saw_right_view = true;
+          } else if (!saw_head) {
+            vr_state_->tracking_snapshot.hmd = sample;
+            updated = true;
+          }
+        }
+      }
+      if (!saw_head && (saw_left_view || saw_right_view)) {
+        if (saw_left_view && saw_right_view) {
+          vr::SteamVrPoseSample mid = left_view;
+          mid.pos[0] = 0.5F * (left_view.pos[0] + right_view.pos[0]);
+          mid.pos[1] = 0.5F * (left_view.pos[1] + right_view.pos[1]);
+          mid.pos[2] = 0.5F * (left_view.pos[2] + right_view.pos[2]);
+          mid.connected = (left_view.connected != 0U || right_view.connected != 0U) ? 1U : 0U;
+          mid.pose_valid = (left_view.pose_valid != 0U || right_view.pose_valid != 0U) ? 1U : 0U;
+          vr_state_->tracking_snapshot.hmd = mid;
+        } else {
+          vr_state_->tracking_snapshot.hmd = saw_left_view ? left_view : right_view;
+        }
+        updated = true;
+      }
+      if (updated) {
+        vr_state_->tracking_snapshot.timestamp_ns =
+            (ts_ns > 0) ? ts_ns : (base::TimestampMs() * 1'000'000LL);
+        ++vr_state_->tracking_snapshot.sequence;
+        snap = vr_state_->tracking_snapshot;
+        ipc = vr_state_->steamvr_ipc;
+      }
+    }
+    if (updated && ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    return true;
+  }
+
+  if (type == "ControllerButtonEvent") {
+    if (out_forward_to_local != nullptr) {
+      // Preserve desktop ray/controller forwarding to PICOConnectExternal.
+      *out_forward_to_local = true;
+    }
+    auto parsed = protocol::ParseEventMessage<ps_rpc::ControllerButtonEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    const common::SideType side = common::cvt::FromProto(parsed->hand_side());
+    if (side != common::SideType::kLeft && side != common::SideType::kRight) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr::SteamVrControllerSample& ctrl = (side == common::SideType::kLeft)
+                                              ? vr_state_->tracking_snapshot.left_controller
+                                              : vr_state_->tracking_snapshot.right_controller;
+      ctrl.pose.connected = parsed->active() ? 1U : 0U;
+      ctrl.buttons_mask = parsed->state();
+      ctrl.trigger_value = std::clamp(SanitizeFiniteFloat(parsed->trigger_value()), 0.0F, 1.0F);
+      ctrl.grip_value = std::clamp(SanitizeFiniteFloat(parsed->grip_value()), 0.0F, 1.0F);
+      ctrl.joystick_x = std::clamp(SanitizeFiniteFloat(parsed->joystick_x()), -1.0F, 1.0F);
+      ctrl.joystick_y = std::clamp(SanitizeFiniteFloat(parsed->joystick_y()), -1.0F, 1.0F);
+      ctrl.is_hand_emulated = 0U;
+      vr_state_->tracking_snapshot.timestamp_ns =
+          (parsed->timestamp_ms() > 0) ? (parsed->timestamp_ms() * 1'000'000LL)
+                                       : (base::TimestampMs() * 1'000'000LL);
+      ++vr_state_->tracking_snapshot.sequence;
+      snap = vr_state_->tracking_snapshot;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    return true;
+  }
+
+  if (type == "ControllerStateEvent") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::ControllerStateEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool updated = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      for (const auto& cs : parsed->states()) {
+        const common::SideType side = common::cvt::FromProto(cs.side_type());
+        if (side == common::SideType::kLeft || side == common::SideType::kRight) {
+          vr::SteamVrControllerSample& ctrl = (side == common::SideType::kLeft)
+                                                  ? vr_state_->tracking_snapshot.left_controller
+                                                  : vr_state_->tracking_snapshot.right_controller;
+          ctrl.pose.connected = cs.active() ? 1U : 0U;
+          ctrl.battery_percent =
+              static_cast<uint8_t>(std::clamp(cs.battery_percent(), 0, 100));
+          updated = true;
+        }
+      }
+      if (updated) {
+        ++vr_state_->tracking_snapshot.sequence;
+        snap = vr_state_->tracking_snapshot;
+        ipc = vr_state_->steamvr_ipc;
+      }
+    }
+    if (updated && ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    return true;
+  }
+
+  if (type == "HandJointLocationsEvent") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::HandJointLocationsEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool publish = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      if (vr_state_->hand_interactive_enabled) {
+        const vr::HandEmulationPair pair = vr_state_->hand_gesture_engine.ProcessEvent(*parsed);
+        bool saw_left = false;
+        bool saw_right = false;
+        int64_t ts_ns = 0;
+        for (const auto& h : parsed->hand_joints()) {
+          const common::SideType s = common::cvt::FromProto(h.side_type());
+          if (s == common::SideType::kLeft) saw_left = true;
+          if (s == common::SideType::kRight) saw_right = true;
+          if (h.timestamp_ns() > ts_ns) ts_ns = h.timestamp_ns();
+        }
+        if (saw_left) {
+          vr_state_->tracking_snapshot.left_hand_emulation =
+              HandEmulationToControllerSample(pair.left);
+        }
+        if (saw_right) {
+          vr_state_->tracking_snapshot.right_hand_emulation =
+              HandEmulationToControllerSample(pair.right);
+        }
+        if (saw_left || saw_right) {
+          vr_state_->tracking_snapshot.timestamp_ns =
+              (ts_ns > 0) ? ts_ns : (base::TimestampMs() * 1'000'000LL);
+          ++vr_state_->tracking_snapshot.sequence;
+          snap = vr_state_->tracking_snapshot;
+          ipc = vr_state_->steamvr_ipc;
+          publish = true;
+        }
+      }
+    }
+    if (publish && ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    return true;
+  }
+
+  if (type == "EyeTrackingDataEvent") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::EyeTrackingDataEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    std::shared_ptr<vr::VrcftOscServer> osc;
+    vr::EyeTrackingState eye_state{};
+    ps_rpc::FacialSimulationDataEvent face_copy{};
+    bool has_face = false;
+    bool first_eye = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      first_eye = !vr_state_->has_latest_eye;
+      eye_state = vr_state_->eye_tracking_processor.Process(*parsed);
+      vr_state_->latest_eye_state = eye_state;
+      vr_state_->has_latest_eye = eye_state.valid;
+      vr_state_->tracking_snapshot.eye_gaze_valid = eye_state.valid ? 1U : 0U;
+      vr_state_->tracking_snapshot.eye_gaze_x = SanitizeFiniteFloat(eye_state.foveation_x);
+      vr_state_->tracking_snapshot.eye_gaze_y = SanitizeFiniteFloat(eye_state.foveation_y);
+      vr_state_->tracking_snapshot.timestamp_ns =
+          (eye_state.timestamp_ns > 0) ? eye_state.timestamp_ns
+                                       : (base::TimestampMs() * 1'000'000LL);
+      ++vr_state_->tracking_snapshot.sequence;
+      snap = vr_state_->tracking_snapshot;
+      ipc = vr_state_->steamvr_ipc;
+      osc = vr_state_->vrcft_osc;
+      has_face = vr_state_->has_latest_face;
+      if (has_face) {
+        face_copy = vr_state_->latest_face_event;
+      }
+    }
+    if (ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    if (osc && osc->IsRunning()) {
+      (void)osc->Update(has_face ? &face_copy : nullptr, &eye_state,
+                        std::chrono::steady_clock::now(), /*force_flush=*/first_eye);
+    }
+    return true;
+  }
+
+  if (type == "FacialSimulationDataEvent") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::FacialSimulationDataEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    std::shared_ptr<vr::VrcftOscServer> osc;
+    vr::EyeTrackingState eye_copy{};
+    bool has_eye = false;
+    bool first_face = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      first_face = !vr_state_->has_latest_face;
+      vr_state_->latest_face_event = *parsed;
+      vr_state_->has_latest_face = true;
+      osc = vr_state_->vrcft_osc;
+      has_eye = vr_state_->has_latest_eye;
+      if (has_eye) {
+        eye_copy = vr_state_->latest_eye_state;
+      }
+    }
+    if (osc && osc->IsRunning()) {
+      (void)osc->Update(&(*parsed), has_eye ? &eye_copy : nullptr,
+                        std::chrono::steady_clock::now(), /*force_flush=*/first_face);
+    }
+    return true;
+  }
+
+  if (type == "FovChangedEvent") {
+    if (out_forward_to_local != nullptr) {
+      *out_forward_to_local = true;
+    }
+    auto parsed = protocol::ParseEventMessage<ps_rpc::FovChangedEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    bool updated = false;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      for (const auto& fi : parsed->fov_infos()) {
+        if (!std::isfinite(fi.left()) || !std::isfinite(fi.right()) || !std::isfinite(fi.up()) ||
+            !std::isfinite(fi.down())) {
+          continue;
+        }
+        const vr::SteamVrEyeFov fov{fi.left(), fi.right(), fi.up(), fi.down()};
+        const common::SideType side = common::cvt::FromProto(fi.eye_side());
+        if (side == common::SideType::kLeft || side == common::SideType::kBoth) {
+          vr_state_->display_config.left_fov = fov;
+          updated = true;
+        }
+        if (side == common::SideType::kRight || side == common::SideType::kBoth) {
+          vr_state_->display_config.right_fov = fov;
+          updated = true;
+        }
+      }
+      if (updated) {
+        cfg_to_send = vr_state_->display_config;
+        ipc = vr_state_->steamvr_ipc;
+      }
+    }
+    if (updated && ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+    return true;
+  }
+
+  if (type == "IpdChangedEvent") {
+    if (out_forward_to_local != nullptr) {
+      *out_forward_to_local = true;
+    }
+    auto parsed = protocol::ParseEventMessage<ps_rpc::IpdChangedEvent>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    float ipd_m = parsed->ipd();
+    if (!std::isfinite(ipd_m) || ipd_m <= 0.0F) {
+      return true;
+    }
+    if (ipd_m > 1.0F && ipd_m <= 120.0F) {
+      ipd_m *= 0.001F;
+    }
+    if (ipd_m < 0.04F || ipd_m > 0.12F) {
+      return true;
+    }
+    vr::SteamVrDisplayConfig cfg_to_send{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      vr_state_->display_config.ipd_meters = ipd_m;
+      cfg_to_send = vr_state_->display_config;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc) {
+      (void)ipc->BroadcastConfig(cfg_to_send);
+    }
+    return true;
+  }
+
+  if (type == "LocateMotionTrackerData") {
+    auto parsed = protocol::ParseEventMessage<ps_rpc::LocateMotionTrackerData>(event);
+    if (!parsed.has_value()) {
+      return true;
+    }
+    vr::SteamVrTrackingSnapshot snap{};
+    std::shared_ptr<vr::SteamVrIpcServer> ipc;
+    {
+      std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+      uint8_t count = 0U;
+      for (const auto& loc : parsed->tracker_locations()) {
+        if (count >= vr::kMaxSteamVrTrackers) {
+          break;
+        }
+        auto cfg_it = vr_state_->body_tracker_config.find(static_cast<int32_t>(loc.tracker_id()));
+        if (cfg_it != vr_state_->body_tracker_config.end() && !cfg_it->second) {
+          continue;
+        }
+        auto& dst = vr_state_->tracking_snapshot.trackers[count];
+        dst.tracker_id = loc.tracker_id();
+        dst.pose = {};
+        dst.pose.connected = 1U;
+        const bool flags_ok = (loc.location_flags() == 0ULL) ||
+                              ((loc.location_flags() & vr::kJointPoseValidMask) ==
+                               vr::kJointPoseValidMask);
+        dst.pose.pose_valid = flags_ok ? 1U : 0U;
+        vr::Vec3 pos{SanitizeFiniteFloat(loc.pose().position().x()),
+                     SanitizeFiniteFloat(loc.pose().position().y()),
+                     SanitizeFiniteFloat(loc.pose().position().z())};
+        vr::Quaternion rot = vr::NormalizeOrIdentity(
+            {SanitizeFiniteFloat(loc.pose().orientation().x()),
+             SanitizeFiniteFloat(loc.pose().orientation().y()),
+             SanitizeFiniteFloat(loc.pose().orientation().z()),
+             SanitizeFiniteFloat(loc.pose().orientation().w(), 1.0F)});
+        if (auto adj_it = vr_state_->tracker_adjustments.find(loc.tracker_id());
+            adj_it != vr_state_->tracker_adjustments.end()) {
+          const auto& adj = adj_it->second;
+          pos = pos + RotateVecByQuat(rot, {static_cast<float>(adj.x), static_cast<float>(adj.y),
+                                            static_cast<float>(adj.z)});
+          rot = MultiplyQuat(rot, EulerPitchYawRollToQuat(adj.pitch, adj.yaw, adj.roll));
+        }
+        dst.pose.pos[0] = pos.x;
+        dst.pose.pos[1] = pos.y;
+        dst.pose.pos[2] = pos.z;
+        dst.pose.rot[0] = rot.x;
+        dst.pose.rot[1] = rot.y;
+        dst.pose.rot[2] = rot.z;
+        dst.pose.rot[3] = rot.w;
+        ++count;
+      }
+      vr_state_->tracking_snapshot.tracker_count = count;
+      vr_state_->tracking_snapshot.timestamp_ns =
+          (parsed->timestamp_ns() > 0) ? parsed->timestamp_ns()
+                                       : (base::TimestampMs() * 1'000'000LL);
+      ++vr_state_->tracking_snapshot.sequence;
+      snap = vr_state_->tracking_snapshot;
+      ipc = vr_state_->steamvr_ipc;
+    }
+    if (ipc) {
+      (void)ipc->BroadcastTracking(snap);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void StreamingServiceDaemon::HandleSteamVrClientHello(const vr::SteamVrClientHello& hello) {
+  OPENPICO_LOG_INFO("SteamVR driver connected (pid={}, abi={}, version='{}')", hello.pid,
+                    hello.driver_abi_version, hello.driver_version);
+  vr::SteamVrDisplayConfig cfg_to_send{};
+  std::shared_ptr<vr::SteamVrIpcServer> ipc;
+  ps_rpc::pico_connect::SteamVRState new_state = ps_rpc::pico_connect::kSteamVRStateConnected;
+  bool state_changed = false;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    if (vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateUndef ||
+        vr_state_->steamvr_state == ps_rpc::pico_connect::kSteamVRStateInstalled) {
+      vr_state_->steamvr_state = ps_rpc::pico_connect::kSteamVRStateConnected;
+      state_changed = true;
+    }
+    new_state = vr_state_->steamvr_state;
+    cfg_to_send = vr_state_->display_config;
+    ipc = vr_state_->steamvr_ipc;
+  }
+  if (ipc) {
+    (void)ipc->BroadcastConfig(cfg_to_send);
+  }
+  if (state_changed && task_queue_ && task_queue_->IsRunning()) {
+    std::weak_ptr<SharedState> weak_state = state_;
+    task_queue_->Post([this, weak_state, new_state]() {
+      auto st = weak_state.lock();
+      if (!st) return;
+      {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        if (st->stopping) return;
+      }
+      EmitSteamVrStateEvent(new_state);
+    });
+  }
+}
+
+void StreamingServiceDaemon::HandleSteamVrHaptic(const vr::SteamVrHapticEvent& haptic) {
+  if (!session_runtime_ || !session_runtime_->IsActive()) {
+    return;
+  }
+  ps_rpc::ControllerVibrationEvent vib;
+  vib.set_side_type(common::cvt::ToProto(haptic.side == 0U ? common::SideType::kLeft
+                                                           : common::SideType::kRight));
+  vib.set_amplitude(std::clamp(SanitizeFiniteFloat(haptic.amplitude), 0.0F, 1.0F));
+  vib.set_duration(std::max(SanitizeFiniteFloat(haptic.duration_sec), 0.0F));
+  vib.set_frequency(std::max(SanitizeFiniteFloat(haptic.frequency_hz), 0.0F));
+  const auto res = session_runtime_->SendEventStreamProto(vib);
+  if (!res.ok()) {
+    OPENPICO_LOG_DEBUG("Failed to relay SteamVR haptic to HMD EventStream: {}", res.ToString());
+  }
+}
+
+void StreamingServiceDaemon::HandleSteamVrEyeFrame(vr::ReceivedSteamVrEyeFrame&& frame) {
+  std::shared_ptr<vr::SteamVrIpcServer> ipc;
+  bool dpvr_direct_mode = false;
+  {
+    std::lock_guard<std::mutex> vlock(vr_state_->mutex);
+    ipc = vr_state_->steamvr_ipc;
+    dpvr_direct_mode = vr_state_->dpvr_direct_mode;
+  }
+
+  vr::SteamVrFrameAck ack{};
+  ack.frame_index = frame.desc.frame_index;
+  ack.predicted_display_time_ns =
+      (frame.desc.timestamp_ns > 0) ? frame.desc.timestamp_ns : (base::TimestampMs() * 1'000'000LL);
+
+  // In DP-VR direct-display mode, eye frames are presented directly over DisplayPort DSC
+  // without NVENC/VA-API video encoding; acknowledge immediately so the driver never stalls.
+  if (dpvr_direct_mode) {
+    vr_dpvr_skipped_frames_.fetch_add(1U, std::memory_order_relaxed);
+    ack.status = 0U;
+    if (ipc) {
+      (void)ipc->BroadcastFrameAck(ack);
+    }
+    return;
+  }
+
+  if (!session_runtime_ || !session_runtime_->IsMediaReady()) {
+    ack.status = common::errors::service::kInvalidStreamingSession.Code();
+    if (ipc) {
+      (void)ipc->BroadcastFrameAck(ack);
+    }
+    return;
+  }
+
+  if (frame.desc.width == 0U || frame.desc.height == 0U) {
+    ack.status = common::errors::service::kInvalidParam.Code();
+    if (ipc) {
+      (void)ipc->BroadcastFrameAck(ack);
+    }
+    return;
+  }
+
+  media::video::RawVideoSurface surface{};
+  const char* storage_name = "BGRA";
+  if (frame.desc.is_dmabuf != 0U && frame.fd.Valid()) {
+    storage_name = "DMABUF";
+    surface.storage = media::video::RawVideoSurface::Storage::kDmaBufFd;
+    surface.dma_buf_fd = frame.fd.Get();
+    surface.drm_modifier = frame.desc.drm_modifier;
+    surface.drm_fourcc = frame.desc.format;
+    surface.stride[0] = frame.desc.stride;
+  } else if (!frame.cpu_pixels.empty()) {
+    uint32_t default_stride = frame.desc.width * 4U;
+    surface.storage = ResolveSurfaceStorageFromFourcc(frame.desc.format, frame.desc.width,
+                                                      &default_stride, &storage_name);
+    surface.plane_data[0] = frame.cpu_pixels.data();
+    surface.stride[0] = (frame.desc.stride > 0U) ? frame.desc.stride : default_stride;
+    surface.drm_fourcc = frame.desc.format;
+    if (surface.storage == media::video::RawVideoSurface::Storage::kCpuP010) {
+      const size_t y_bytes = static_cast<size_t>(surface.stride[0]) * frame.desc.height;
+      const size_t uv_bytes =
+          static_cast<size_t>(surface.stride[0]) * ((frame.desc.height + 1U) / 2U);
+      if (frame.cpu_pixels.size() >= y_bytes + uv_bytes) {
+        surface.plane_data[1] = frame.cpu_pixels.data() + y_bytes;
+        surface.stride[1] = surface.stride[0];
+      }
+    }
+  } else {
+    ack.status = common::errors::service::kInvalidParam.Code();
+    if (ipc) {
+      (void)ipc->BroadcastFrameAck(ack);
+    }
+    return;
+  }
+
+  surface.width = frame.desc.width;
+  surface.height = frame.desc.height;
+  surface.timestamp_ns = ack.predicted_display_time_ns;
+  surface.frame_index = frame.desc.frame_index;
+
+  common::VideoFrameExtensionList extensions;
+  auto layer_ext = std::make_unique<common::VideoFrameExtensionLayerInfo>();
+  layer_ext->layer_index = (frame.desc.eye == 1U) ? 1 : 0;
+  layer_ext->pose.position = {frame.desc.pose.pos[0], frame.desc.pose.pos[1],
+                              frame.desc.pose.pos[2]};
+  layer_ext->pose.orientation = {frame.desc.pose.rot[0], frame.desc.pose.rot[1],
+                                 frame.desc.pose.rot[2], frame.desc.pose.rot[3]};
+  const auto& b = frame.desc.bounds[(frame.desc.eye == 1U) ? 1U : 0U];
+  layer_ext->bounds = {.u_min = b.u_min, .u_max = b.u_max, .v_min = b.v_min, .v_max = b.v_max};
+  extensions.Set(std::move(layer_ext));
+
+  auto time_ext = std::make_unique<common::VideoFrameExtensionTimeStatics>();
+  time_ext->pose_generated_timestamp_ns = ack.predicted_display_time_ns;
+  time_ext->capture_start_timestamp_ns = ack.predicted_display_time_ns;
+  extensions.Set(std::move(time_ext));
+
+  if (frame.desc.eye_gaze_valid != 0U) {
+    auto gaze_ext = std::make_unique<common::VideoFrameExtensionGazePoint2D>();
+    gaze_ext->x = SanitizeFiniteFloat(frame.desc.eye_gaze_x);
+    gaze_ext->y = SanitizeFiniteFloat(frame.desc.eye_gaze_y);
+    extensions.Set(std::move(gaze_ext));
+  }
+
+  const uint64_t rx_n = vr_eye_frame_rx_count_.fetch_add(1U, std::memory_order_relaxed);
+  if (rx_n < 3U) {
+    OPENPICO_LOG_INFO("SteamVR eye frame RX #{}: eye={} {}x{} frame={} storage={}", rx_n + 1U,
+                      frame.desc.eye, frame.desc.width, frame.desc.height, frame.desc.frame_index,
+                      storage_name);
+  }
+
+  std::string_view stream_target = "stereo_eye";
+  if (frame.desc.eye == 0U) {
+    stream_target = "left_eye";
+  } else if (frame.desc.eye == 1U) {
+    stream_target = "right_eye";
+  }
+  const common::Result sub_res =
+      session_runtime_->SubmitVideoFrame(stream_target, surface, extensions);
+  ack.status = sub_res.ok() ? 0U : sub_res.code();
+  if (ipc) {
+    (void)ipc->BroadcastFrameAck(ack);
+  }
 }
 
 }  // namespace openpico::server

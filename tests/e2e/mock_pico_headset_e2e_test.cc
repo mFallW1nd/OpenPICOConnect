@@ -1,3 +1,6 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -26,6 +29,7 @@
 
 #include "mock_pico_headset.h"
 #include "openpico/base/time_util.h"
+#include "openpico/base/unique_handle.h"
 #include "openpico/client/pico_connect_external.h"
 #include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/common/error_codes.h"
@@ -37,9 +41,16 @@
 #include "openpico/protocol/broadcast_server.h"
 #include "openpico/protocol/rpc_framing.h"
 #include "openpico/server/streaming_service_daemon.h"
+#include "openpico/vr/hand_gesture_engine.h"
+#include "openpico/vr/steamvr_ipc.h"
+#include "openpico/vr/vrcft_osc_server.h"
 #include "ps_rpc/pico_connect/desktop.pb.h"
 #include "ps_rpc/pico_connect/pico_connect.pb.h"
+#include "ps_rpc/pico_connect/steamvr.pb.h"
 #include "ps_rpc/streaming/common.pb.h"
+#include "ps_rpc/streaming/eye_tracking.pb.h"
+#include "ps_rpc/streaming/face_tracking.pb.h"
+#include "ps_rpc/streaming/hand_tracking.pb.h"
 
 namespace openpico::e2e {
 namespace {
@@ -125,6 +136,14 @@ server::StreamingServiceDaemonConfig MakeE2eDaemonConfig(
       [](const media::video::VideoEncoderParams& /*params*/) {
         return media::video::CreateSoftwareFallbackEncoder();
       };
+
+  cfg.vr_config.enable_steamvr_ipc = false;
+  cfg.vr_config.steamvr_socket_path.clear();
+  cfg.vr_config.probe_steamvr_on_start = false;
+  cfg.vr_config.allow_steamvr_launch = false;
+  cfg.vr_config.enable_vrcft_osc = false;
+  cfg.vr_config.probe_dpvr_on_start = false;
+  cfg.vr_config.dpvr_direct_mode = false;
   return cfg;
 }
 
@@ -2516,6 +2535,430 @@ TEST(MockPICOHeadsetE2E, Rsi2AudioRouteSwitchDecodeMergeScreenSleepWakeAndLiveCo
            daemon.SessionRuntime()->AbrCeilingKbps() == 60000;
   }));
 
+  app.reset();
+  daemon.Stop();
+  hmd.Stop();
+
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// Wave 2A E2E Test: Full VR Tracking Pipeline (HandGestureEngine + EyeTrackingProcessor +
+// SteamVrIpcServer + Real Loopback UDP VRCFT OSC + Driver Haptics -> HMD EventStream +
+// SteamVR RPC Lifecycle + protocol_generation)
+// -----------------------------------------------------------------------------
+
+TEST(MockPICOHeadsetE2E, VrTrackingHandEyeVrcftOscHapticsAndSteamVrLifecycle) {
+  // Bind real loopback UDP receiver socket for VRCFT OSC datagrams.
+  base::UniqueFd osc_rx_fd(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(osc_rx_fd.Valid());
+  sockaddr_in osc_addr{};
+  osc_addr.sin_family = AF_INET;
+  osc_addr.sin_port = 0;
+  ::inet_pton(AF_INET, "127.0.0.1", &osc_addr.sin_addr);
+  ASSERT_EQ(
+      ::bind(osc_rx_fd.Get(), reinterpret_cast<const sockaddr*>(&osc_addr), sizeof(osc_addr)), 0);
+  socklen_t osc_addr_len = sizeof(osc_addr);
+  ASSERT_EQ(::getsockname(osc_rx_fd.Get(), reinterpret_cast<sockaddr*>(&osc_addr), &osc_addr_len),
+            0);
+  const uint16_t osc_rx_port = ntohs(osc_addr.sin_port);
+  ASSERT_GT(osc_rx_port, 0U);
+
+  const std::string pipe_path = UniqueTempPath("openpico_e2e_vr_pipe", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_e2e_vr_svr", ".sock");
+  auto audio_backend = std::make_shared<media::audio::NullTestAudioBackend>();
+  auto cfg = MakeE2eDaemonConfig(pipe_path, audio_backend, nullptr,
+                                 /*enable_manual=*/true, /*enable_udp_probe=*/false);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.vr_config.enable_vrcft_osc = true;
+  cfg.vr_config.vrcft_osc_config.target_host = "127.0.0.1";
+  cfg.vr_config.vrcft_osc_config.target_port = osc_rx_port;
+  cfg.vr_config.vrcft_osc_config.oscquery_http_port = 0U;
+  cfg.vr_config.vrcft_osc_config.delta_epsilon = 0.005F;
+  cfg.vr_config.vrcft_osc_config.max_send_hz = 120U;
+  cfg.vr_config.vrcft_osc_config.use_bundles = true;
+
+  server::StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  // Connect SteamVR driver IPC client before headset connects.
+  vr::SteamVrIpcClient driver(svr_sock);
+  ASSERT_TRUE(driver.Connect());
+  vr::SteamVrClientHello hello{};
+  hello.pid = static_cast<uint32_t>(::getpid());
+  std::strncpy(hello.driver_version, "2.0.0", sizeof(hello.driver_version) - 1U);
+  ASSERT_TRUE(driver.SendHello(hello));
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.CurrentSteamVrState() == ps_rpc::pico_connect::kSteamVRStateConnected;
+  }));
+
+  // Attach primary local PICOConnectExternal client and initialize connect config.
+  std::mutex cb_mutex;
+  std::optional<client::WirelessConfirmRequest> confirm_req;
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_wireless_confirm_request = [&](const client::WirelessConfirmRequest& req) {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    confirm_req = req;
+  };
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+  ASSERT_TRUE(
+      app->InitializeAppInfo(MakeHostAppInfo(), R"({"connect":{"verification":false}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return daemon.PeerManager()->IsConnectClientInitialized(); }));
+
+  // Connect MockPICOHeadset ("PICO Space Pro", service_version 2.5.6.7 -> v20.6).
+  MockPICOHeadsetConfig hmd_cfg{};
+  hmd_cfg.service_id = "hmd_" + protocol::GenerateRandomId(8U);
+  hmd_cfg.device_id = "swan_vr_e2e_01";
+  hmd_cfg.device_name = "PICO Space Pro";
+  MockPICOHeadset hmd(hmd_cfg);
+  ASSERT_TRUE(hmd.Start());
+  ASSERT_TRUE(hmd.SendManualTcpAnnouncement("127.0.0.1", daemon.ManualDetectPort()));
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.IsPeerConnected() && hmd.IsSwitchPrepared(); }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto peers = daemon.PeerManager()->ConnectedPeers();
+    if (peers.empty()) return false;
+    auto st =
+        daemon.PeerManager()->PicoConnectSwitch()->GetPeerState(peers.front()->ConnectionId());
+    return st.has_value() && st->IsPrepared();
+  }));
+
+  // Pair & start an active streaming session so EventStream 0x20C9 is negotiated.
+  ASSERT_TRUE(hmd.SendApplyConnectPermission("").ok());
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ApplyPermissionResponses().size() >= 1U; }));
+  ASSERT_TRUE(hmd.SendConnectToExternalDevice(cfg.peer_config.local_device_info).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    return confirm_req.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(app->RespondWirelessConfirm(confirm_req->hmd_device_info,
+                                            confirm_req->external_device_info,
+                                            confirm_req->connection_type, true)
+                    .ok());
+  }
+  ASSERT_TRUE(WaitUntil([&]() { return hmd.ConnectExternalResponses().size() >= 1U; }));
+
+  {
+    const auto status_j = nlohmann::json::parse(daemon.StatusJson());
+    EXPECT_EQ(status_j["vr"]["protocol_generation"].get<std::string>(), "v20.6");
+    EXPECT_TRUE(status_j["vr"]["steamvr_ipc_connected"].get<bool>());
+    EXPECT_TRUE(status_j["vr"]["vrcft_osc_enabled"].get<bool>());
+    EXPECT_EQ(status_j["vr"]["vrcft_osc_port"].get<int>(), static_cast<int>(osc_rx_port));
+  }
+
+  client::DesktopDisplayStreamParam disp_param{};
+  disp_param.display_id = "display_0";
+  disp_param.width = 320.0F;
+  disp_param.height = 180.0F;
+  disp_param.scale = 1.0;
+  disp_param.frame_rate = 60;
+  disp_param.bitrate_kbps = 15000;
+  std::vector<client::DesktopDisplayStreamParam> disp_list{disp_param};
+  ASSERT_TRUE(app->StartDesktopStreaming("vr_es_sess", disp_list).ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return hmd.SessionParamNegotiated() && daemon.SessionRuntime()->IsMediaReady();
+  }));
+
+  // 1. SteamVR RPC lifecycle from HMD over "PICOConnect" Switch.
+  {
+    ps_rpc::pico_connect::InitializeSteamVRDriverRequest init_req;
+    init_req.set_request_id("hmd_init_1");
+    init_req.mutable_hmd_device_info()->set_device_name("PICO Space Pro");
+    init_req.set_width(2800);
+    init_req.set_height(2588);
+    init_req.set_frame_rate(90);
+    ASSERT_TRUE(hmd.SendSwitchProto(init_req).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      for (const auto& ev : hmd.ReceivedSwitchEvents()) {
+        if (ev.event_type() == "InitializeSteamVRDriverResponse") return true;
+      }
+      return false;
+    }));
+
+    ps_rpc::pico_connect::StartSteamVRDriverRequest start_req;
+    start_req.set_request_id("hmd_start_1");
+    start_req.set_connect_type(ps_rpc::kConnectionTcp);
+    ASSERT_TRUE(hmd.SendSwitchProto(start_req).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      bool saw_resp = false;
+      bool saw_state = false;
+      for (const auto& ev : hmd.ReceivedSwitchEvents()) {
+        if (ev.event_type() == "StartSteamVRDriverResponse") saw_resp = true;
+        if (ev.event_type() == "UpdateSteamVRStateEvent") {
+          auto p = protocol::ParseEventMessage<ps_rpc::pico_connect::UpdateSteamVRStateEvent>(ev);
+          if (p.has_value() && p->steamvr_state() == ps_rpc::pico_connect::kSteamVRStateStreaming) {
+            saw_state = true;
+          }
+        }
+      }
+      return saw_resp && saw_state;
+    }));
+  }
+
+  // 2. Apply DevicePoseAdjustmentEvent, FOV & IPD changes from HMD.
+  {
+    ps_rpc::pico_connect::DevicePoseAdjustmentEvent adj_ev;
+    auto* a = adj_ev.add_data_arr();
+    a->set_device_type(ps_rpc::kDeviceTypeHead);
+    a->set_x(0.05);
+    a->set_y(0.10);
+    a->set_z(-0.02);
+    ASSERT_TRUE(hmd.SendSwitchProto(adj_ev).ok());
+
+    ps_rpc::IpdChangedEvent ipd_ev;
+    ipd_ev.set_ipd(65.0F);  // millimeters -> auto-converted to 0.065 m
+    ASSERT_TRUE(hmd.SendEventStreamProto(ipd_ev).ok());
+
+    ps_rpc::FovChangedEvent fov_ev;
+    auto* lf = fov_ev.add_fov_infos();
+    lf->set_eye_side(ps_rpc::kSideLeft);
+    lf->set_left(-1.20F);
+    lf->set_right(1.00F);
+    lf->set_up(-1.12F);
+    lf->set_down(1.12F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(fov_ev).ok());
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.HasConfig() && std::fabs(driver.LatestConfig().ipd_meters - 0.065F) < 1e-4F &&
+             std::fabs(driver.LatestConfig().left_fov.left - (-1.20F)) < 1e-4F;
+    }));
+  }
+
+  // 3. Send HMD DevicePoseEvent + ControllerButtonEvent + HandJointLocationsEvent (left palm-up
+  //    steady pinch -> trigger click + menu gesture) + EyeTrackingDataEvent +
+  //    FacialSimulationDataEvent over real EventStream 0x20C9!
+  {
+    ps_rpc::DevicePoseEvent pose_ev;
+    pose_ev.set_timestamp_ns(1'000'000'000LL);
+    auto* hmd_p = pose_ev.add_pose_arr();
+    hmd_p->set_device_type(ps_rpc::kDeviceTypeHead);
+    hmd_p->set_active(true);
+    hmd_p->set_location_flags(vr::kJointPoseValidMask);
+    hmd_p->mutable_position()->set_x(0.10F);
+    hmd_p->mutable_position()->set_y(1.60F);
+    hmd_p->mutable_position()->set_z(-0.20F);
+    hmd_p->mutable_rotation()->set_w(1.0F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(pose_ev).ok());
+
+    ps_rpc::ControllerButtonEvent btn_ev;
+    btn_ev.set_timestamp_ms(1000);
+    btn_ev.set_hand_side(ps_rpc::kSideRight);
+    btn_ev.set_active(true);
+    btn_ev.set_state(vr::kVrButtonAX | vr::kVrButtonTriggerClick);
+    btn_ev.set_trigger_value(0.95F);
+    btn_ev.set_grip_value(0.40F);
+    btn_ev.set_joystick_x(0.25F);
+    btn_ev.set_joystick_y(-0.50F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(btn_ev).ok());
+
+    // Left bare hand: palm-up (180 deg around X -> quat (1, 0, 0, 0)) + strong index pinch!
+    ps_rpc::HandJointLocationsEvent hand_ev;
+    auto* lh = hand_ev.add_hand_joints();
+    lh->set_side_type(ps_rpc::kSideLeft);
+    lh->set_timestamp_ns(1'011'111'111LL);
+    lh->set_is_active(true);
+    for (size_t i = 0U; i < static_cast<size_t>(vr::HandJointIndex::kPicoJointCount); ++i) {
+      auto* j = lh->add_joint_locations();
+      j->set_location_flags(vr::kJointPoseValidMask);
+      j->mutable_pose()->mutable_position()->set_x(-0.25F);
+      j->mutable_pose()->mutable_position()->set_y(1.25F);
+      j->mutable_pose()->mutable_position()->set_z(-0.40F);
+      j->mutable_pose()->mutable_orientation()->set_x(1.0F);
+      j->mutable_pose()->mutable_orientation()->set_w(0.0F);
+      j->set_radius(0.01F);
+    }
+    auto* aim = lh->mutable_aim_state();
+    aim->set_status(vr::kHandAimComputedBit | vr::kHandAimValidBit);
+    aim->mutable_aim_pose()->mutable_position()->set_x(-0.25F);
+    aim->mutable_aim_pose()->mutable_position()->set_y(1.25F);
+    aim->mutable_aim_pose()->mutable_position()->set_z(-0.40F);
+    aim->mutable_aim_pose()->mutable_orientation()->set_w(1.0F);
+    aim->set_pinch_strength_index(0.92F);
+    aim->set_click_strength(0.92F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(hand_ev).ok());
+
+    // EyeTrackingDataEvent -> SteamVR gaze + VRCFT OSC eye parameters.
+    ps_rpc::EyeTrackingDataEvent eye_ev;
+    eye_ev.set_timestamp_ns(1'022'222'222LL);
+    eye_ev.set_et_pico_available(true);
+    auto* pico_et = eye_ev.mutable_et_pico();
+    pico_et->set_left_eye_pose_status(1);
+    pico_et->set_right_eye_pose_status(1);
+    pico_et->set_combined_eye_pose_status(1);
+    pico_et->mutable_left_eye_gaze_vector()->set_x(0.30F);
+    pico_et->mutable_left_eye_gaze_vector()->set_y(0.15F);
+    pico_et->mutable_left_eye_gaze_vector()->set_z(-1.0F);
+    pico_et->mutable_right_eye_gaze_vector()->set_x(0.30F);
+    pico_et->mutable_right_eye_gaze_vector()->set_y(0.15F);
+    pico_et->mutable_right_eye_gaze_vector()->set_z(-1.0F);
+    pico_et->mutable_combined_eye_gaze_vector()->set_x(0.30F);
+    pico_et->mutable_combined_eye_gaze_vector()->set_y(0.15F);
+    pico_et->mutable_combined_eye_gaze_vector()->set_z(-1.0F);
+    pico_et->set_left_eye_openness(0.90F);
+    pico_et->set_right_eye_openness(0.90F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(eye_ev).ok());
+
+    // FacialSimulationDataEvent (52 blendshapes) -> VRCFT OSC avatar parameters.
+    ps_rpc::FacialSimulationDataEvent face_ev;
+    face_ev.set_timestamp_ns(1'033'333'333LL);
+    face_ev.set_is_active(true);
+    face_ev.set_upper_face_data_valid(true);
+    face_ev.set_lower_face_data_valid(true);
+    for (size_t i = 0U; i < static_cast<size_t>(vr::PicoFaceBlendShape::kCount); ++i) {
+      face_ev.add_face_expression_weight(0.0F);
+    }
+    face_ev.set_face_expression_weight(static_cast<int>(vr::PicoFaceBlendShape::kJawOpen), 0.78F);
+    face_ev.set_face_expression_weight(static_cast<int>(vr::PicoFaceBlendShape::kTongueOut), 0.65F);
+    ASSERT_TRUE(hmd.SendEventStreamProto(face_ev).ok());
+
+    // Verify SteamVrIpcClient receives adjusted HMD pose, controller buttons, filtered hand
+    // gestures (click + palm-up menu), and smoothed eye gaze!
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      if (!driver.HasTracking()) return false;
+      const auto t = driver.LatestTracking();
+      return t.hmd.pose_valid != 0U && t.eye_gaze_valid != 0U &&
+             t.left_hand_emulation.pose.pose_valid != 0U &&
+             (t.right_controller.buttons_mask & vr::kVrButtonAX) != 0U;
+    }));
+    const auto snap = driver.LatestTracking();
+    // HMD pose includes DevicePoseAdjustment (+0.05, +0.10, -0.02).
+    EXPECT_NEAR(snap.hmd.pos[0], 0.15F, 1e-3F);
+    EXPECT_NEAR(snap.hmd.pos[1], 1.70F, 1e-3F);
+    EXPECT_NEAR(snap.hmd.pos[2], -0.22F, 1e-3F);
+    EXPECT_NEAR(snap.right_controller.trigger_value, 0.95F, 1e-3F);
+    EXPECT_NEAR(snap.right_controller.joystick_x, 0.25F, 1e-3F);
+    EXPECT_EQ(snap.left_hand_emulation.is_hand_emulated, 1U);
+    EXPECT_NE(snap.left_hand_emulation.buttons_mask & vr::kVrButtonTriggerClick, 0U);
+    EXPECT_NE(snap.left_hand_emulation.buttons_mask & vr::kVrButtonMenu, 0U);
+    EXPECT_NEAR(snap.eye_gaze_x, 0.30F, 0.05F);
+    EXPECT_NEAR(snap.eye_gaze_y, 0.15F, 0.05F);
+
+    // Verify real loopback UDP socket receives VRCFT OSC packets for BOTH eye & face params!
+    bool got_eye_x = false;
+    bool got_jaw_open = false;
+    bool got_tongue_out = false;
+    std::array<uint8_t, 4096> udp_buf{};
+    ASSERT_TRUE(WaitUntil([&]() {
+      struct pollfd pfd {};
+      pfd.fd = osc_rx_fd.Get();
+      pfd.events = POLLIN;
+      while (::poll(&pfd, 1U, 20) > 0) {
+        const ssize_t n = ::recv(osc_rx_fd.Get(), udp_buf.data(), udp_buf.size(), 0);
+        if (n <= 0) break;
+        const auto msgs =
+            vr::DecodeOscPacket(std::span<const uint8_t>(udp_buf.data(), static_cast<size_t>(n)));
+        if (!msgs.has_value()) continue;
+        for (const auto& m : *msgs) {
+          if (m.arguments.empty()) continue;
+          const auto* fv = std::get_if<float>(&m.arguments[0]);
+          if (fv == nullptr) continue;
+          if (m.address == "/avatar/parameters/FT/v2/EyeLeftX" && *fv > 0.1F) {
+            got_eye_x = true;
+          } else if (m.address == "/avatar/parameters/FT/v2/JawOpen" &&
+                     std::fabs(*fv - 0.78F) < 1e-3F) {
+            got_jaw_open = true;
+          } else if (m.address == "/avatar/parameters/FT/v2/TongueOut" &&
+                     std::fabs(*fv - 0.65F) < 1e-3F) {
+            got_tongue_out = true;
+          }
+        }
+      }
+      return got_eye_x && got_jaw_open && got_tongue_out;
+    }));
+  }
+
+  // 4. Driver haptic vibration -> HMD receives ControllerVibrationEvent over EventStream 0x20C9!
+  {
+    vr::SteamVrHapticEvent haptic{};
+    haptic.side = 1U;  // right controller
+    haptic.amplitude = 0.75F;
+    haptic.duration_sec = 0.12F;
+    haptic.frequency_hz = 180.0F;
+    ASSERT_TRUE(driver.SendHaptic(haptic));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      for (const auto& ev : hmd.ReceivedEventStreamEvents()) {
+        if (ev.event_type() == "ControllerVibrationEvent") {
+          return true;
+        }
+      }
+      return false;
+    }));
+
+    bool verified_vib = false;
+    for (const auto& ev : hmd.ReceivedEventStreamEvents()) {
+      if (ev.event_type() == "ControllerVibrationEvent") {
+        auto parsed = protocol::ParseEventMessage<ps_rpc::ControllerVibrationEvent>(ev);
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->side_type(), ps_rpc::kSideRight);
+        EXPECT_NEAR(parsed->amplitude(), 0.75F, 1e-4F);
+        EXPECT_NEAR(parsed->duration(), 0.12F, 1e-4F);
+        EXPECT_NEAR(parsed->frequency(), 180.0F, 1e-2F);
+        verified_vib = true;
+      }
+    }
+    EXPECT_TRUE(verified_vib);
+  }
+
+  // 5. ViewLocationsEvent (left + right view poses) updates HMD midpoint pose cleanly.
+  {
+    const uint64_t seq_before = driver.LatestTracking().sequence;
+    ps_rpc::ViewLocationsEvent view_ev;
+    view_ev.set_timestamp_ns(1'044'444'444LL);
+    auto* lv = view_ev.add_pose_arr();
+    lv->set_device_type(ps_rpc::kDeviceTypeView);
+    lv->set_hand_side(ps_rpc::kSideLeft);
+    lv->set_active(true);
+    lv->set_location_flags(vr::kJointPoseValidMask);
+    lv->mutable_position()->set_x(-0.032F);
+    lv->mutable_position()->set_y(1.65F);
+    lv->mutable_position()->set_z(-0.10F);
+    lv->mutable_rotation()->set_w(1.0F);
+    auto* rv = view_ev.add_pose_arr();
+    rv->set_device_type(ps_rpc::kDeviceTypeView);
+    rv->set_hand_side(ps_rpc::kSideRight);
+    rv->set_active(true);
+    rv->set_location_flags(vr::kJointPoseValidMask);
+    rv->mutable_position()->set_x(0.032F);
+    rv->mutable_position()->set_y(1.65F);
+    rv->mutable_position()->set_z(-0.10F);
+    rv->mutable_rotation()->set_w(1.0F);
+    ASSERT_TRUE(hmd.SendSwitchProto(view_ev).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.HasTracking() && driver.LatestTracking().sequence > seq_before;
+    }));
+    const auto vsnap = driver.LatestTracking();
+    EXPECT_NEAR(vsnap.hmd.pos[0], 0.0F, 1e-3F);
+    EXPECT_NEAR(vsnap.hmd.pos[1], 1.65F, 1e-3F);
+    EXPECT_NEAR(vsnap.hmd.pos[2], -0.10F, 1e-3F);
+  }
+
+  // 6. StopSteamVRDriverRequest from HMD cleanly exits streaming state.
+  {
+    ps_rpc::pico_connect::StopSteamVRDriverRequest stop_req;
+    stop_req.set_request_id("hmd_stop_1");
+    ASSERT_TRUE(hmd.SendSwitchProto(stop_req).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      for (const auto& ev : hmd.ReceivedSwitchEvents()) {
+        if (ev.event_type() == "StopSteamVRDriverResponse") return true;
+      }
+      return false;
+    }));
+    EXPECT_EQ(daemon.CurrentSteamVrState(), ps_rpc::pico_connect::kSteamVRStateConnected);
+  }
+
+  driver.Disconnect();
   app.reset();
   daemon.Stop();
   hmd.Stop();

@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -84,7 +86,140 @@ void DownscaleBgraNearest(const uint8_t* src, uint32_t src_stride, uint32_t src_
   }
 }
 
+void DownscalePacked64Nearest(const uint8_t* src, uint32_t src_stride, uint32_t src_w,
+                              uint32_t src_h, uint8_t* dst, uint32_t dst_w,
+                              uint32_t dst_h) noexcept {
+  if (src == nullptr || dst == nullptr || src_w == 0U || src_h == 0U || dst_w == 0U ||
+      dst_h == 0U) {
+    return;
+  }
+  const uint32_t eff_stride = (src_stride >= src_w * 8U) ? src_stride : (src_w * 8U);
+
+  std::array<uint32_t, 4096> stack_lut{};
+  std::vector<uint32_t> heap_lut;
+  uint32_t* x_lut = stack_lut.data();
+  if (dst_w > stack_lut.size()) {
+    heap_lut.resize(dst_w);
+    x_lut = heap_lut.data();
+  }
+  for (uint32_t x = 0U; x < dst_w; ++x) {
+    x_lut[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
+  }
+
+  for (uint32_t y = 0U; y < dst_h; ++y) {
+    const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / dst_h);
+    const uint8_t* src_row = src + static_cast<size_t>(sy) * eff_stride;
+    uint8_t* dst_row = dst + static_cast<size_t>(y) * dst_w * 8U;
+    for (uint32_t x = 0U; x < dst_w; ++x) {
+      std::memcpy(dst_row + static_cast<size_t>(x) * 8U,
+                  src_row + static_cast<size_t>(x_lut[x]) * 8U, 8U);
+    }
+  }
+}
+
+std::string ToLowerAsciiRuntime(std::string_view raw) {
+  std::string out(raw);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+bool IsVrSessionDescription(std::string_view desc) noexcept {
+  return desc == "steamvr" || desc == "vr" || desc == "openxr" ||
+         desc.find("eye") != std::string_view::npos;
+}
+
+std::pair<uint32_t, uint32_t> NormalizeVrResolution(uint32_t width, uint32_t height) noexcept {
+  constexpr uint32_t kMaxVrDim = 8192U;
+  uint32_t w = (width == 0U) ? 2800U : std::clamp<uint32_t>(width, 64U, kMaxVrDim);
+  uint32_t h = (height == 0U) ? 2588U : std::clamp<uint32_t>(height, 64U, kMaxVrDim);
+  w &= ~1U;
+  h &= ~1U;
+  return {std::max<uint32_t>(64U, w), std::max<uint32_t>(64U, h)};
+}
+
 }  // namespace
+
+ParsedVideoColorConfig ParseVideoColorConfigJson(std::string_view config_json) noexcept {
+  ParsedVideoColorConfig out{};
+  if (config_json.empty()) {
+    return out;
+  }
+  try {
+    const auto parsed = nlohmann::json::parse(config_json, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+      return out;
+    }
+
+    auto read_u32_field = [](const nlohmann::json& obj, const char* k1, const char* k2,
+                             uint32_t* dst) -> bool {
+      for (const char* key : {k1, k2}) {
+        if (auto it = obj.find(key); it != obj.end() && it->is_number()) {
+          const double v = it->get<double>();
+          if (std::isfinite(v) && v >= 0.0) {
+            const double clamped =
+                std::min(v, static_cast<double>(std::numeric_limits<uint32_t>::max()));
+            *dst = static_cast<uint32_t>(std::llround(clamped));
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    auto apply_section = [&](const nlohmann::json& sec) {
+      for (const char* key : {"hdr", "hdr10"}) {
+        if (auto it = sec.find(key); it != sec.end() && it->is_boolean()) {
+          out.color_space = it->get<bool>() ? media::video::VideoColorSpace::kHdr10PqBt2020
+                                            : media::video::VideoColorSpace::kSdrBt709;
+        }
+      }
+      for (const char* key : {"colorSpace", "color_space"}) {
+        if (auto it = sec.find(key); it != sec.end() && it->is_string()) {
+          const std::string cs = ToLowerAsciiRuntime(it->get<std::string>());
+          if (cs == "hdr10" || cs == "hdr" || cs == "hdr10_pq_bt2020" ||
+              cs == "hdr10pqbt2020" || cs == "pq" || cs == "bt2020_pq" ||
+              cs == "rec2020_pq") {
+            out.color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+          } else if (cs == "sdr" || cs == "bt709" || cs == "sdr_bt709" || cs == "rec709") {
+            out.color_space = media::video::VideoColorSpace::kSdrBt709;
+          }
+        }
+      }
+      for (const char* key : {"fullRange", "full_range"}) {
+        if (auto it = sec.find(key); it != sec.end() && it->is_boolean()) {
+          out.full_range = it->get<bool>();
+        }
+      }
+      for (const char* key : {"hdrMetadata", "hdr_metadata"}) {
+        if (auto it = sec.find(key); it != sec.end() && it->is_object()) {
+          media::video::HdrMasteringMetadata meta =
+              out.hdr_metadata.value_or(media::video::HdrMasteringMetadata{});
+          bool any_field = false;
+          any_field |= read_u32_field(*it, "maxCllNits", "max_cll_nits", &meta.max_cll_nits);
+          any_field |= read_u32_field(*it, "maxFallNits", "max_fall_nits", &meta.max_fall_nits);
+          any_field |= read_u32_field(*it, "maxLuminanceNits", "max_luminance_nits",
+                                      &meta.max_luminance_nits);
+          any_field |= read_u32_field(*it, "minLuminance10000th", "min_luminance_10000th",
+                                      &meta.min_luminance_10000th);
+          if (any_field) {
+            out.hdr_metadata = meta;
+          }
+        }
+      }
+    };
+
+    apply_section(parsed);
+    for (const char* nested : {"game", "desktop", "vr"}) {
+      if (auto it = parsed.find(nested); it != parsed.end() && it->is_object()) {
+        apply_section(*it);
+      }
+    }
+  } catch (...) {
+    return ParsedVideoColorConfig{};
+  }
+  return out;
+}
 
 bool IsPcWiredLan(std::string_view local_ip) noexcept {
   try {
@@ -386,8 +521,9 @@ std::expected<StreamingSessionRuntime::BuiltVideoStreams, common::Result>
 StreamingSessionRuntime::BuildVideoStreams(
     const std::shared_ptr<protocol::ChannelMultiplexer>& mux, common::ConnectionType conn_type,
     const std::vector<VideoDisplayRequest>& displays, std::string_view config_json,
-    bool pc_is_wired_lan) {
+    bool pc_is_wired_lan, bool is_vr_session) {
   BuiltVideoStreams built{};
+  const ParsedVideoColorConfig json_color = ParseVideoColorConfigJson(config_json);
   auto rollback_videos = [&]() {
     for (auto& ve : built.entries) {
       if (ve.channel) {
@@ -522,7 +658,9 @@ StreamingSessionRuntime::BuildVideoStreams(
     auto bound_ch = *ch_res;
     built.allocated_channels.push_back(bound_ch->LocalChannelId());
 
-    const auto [raw_w, raw_h] = ClampDesktopResolution(disp.width, disp.height);
+    const auto [raw_w, raw_h] = is_vr_session
+                                    ? NormalizeVrResolution(disp.width, disp.height)
+                                    : ClampDesktopResolution(disp.width, disp.height);
     const uint32_t aligned_w = static_cast<uint32_t>(
         media::video::AADTProcessorHelper::AlignValue(
             static_cast<int32_t>(raw_w),
@@ -567,8 +705,33 @@ StreamingSessionRuntime::BuildVideoStreams(
     effective_params.fps = effective_fps;
     effective_params.target_kbps = effective_kbps;
     effective_params.low_latency = true;
-    effective_params.full_range = true;
+    effective_params.full_range = disp.full_range.value_or(json_color.full_range.value_or(true));
     effective_params.allow_software_fallback = config_.allow_software_fallback;
+
+    // Resolve HDR10 PQ BT.2020 colorimetry (strictly preserving SDR BT.709 Full-Range default).
+    if (disp.color_space == media::video::VideoColorSpace::kHdr10PqBt2020) {
+      if (effective_params.bit_depth == common::VideoBitDepth::k10Bit) {
+        effective_params.color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+      } else if (effective_params.codec == common::VideoCodecType::kH265 ||
+                 effective_params.codec == common::VideoCodecType::kAv1) {
+        effective_params.bit_depth = common::VideoBitDepth::k10Bit;
+        effective_params.color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+      } else {
+        effective_params.color_space = media::video::VideoColorSpace::kSdrBt709;
+      }
+    } else if (json_color.color_space == media::video::VideoColorSpace::kHdr10PqBt2020 &&
+               effective_params.bit_depth == common::VideoBitDepth::k10Bit &&
+               effective_params.codec != common::VideoCodecType::kH264) {
+      effective_params.color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+    } else {
+      effective_params.color_space = media::video::VideoColorSpace::kSdrBt709;
+    }
+
+    if (disp.hdr_metadata.has_value()) {
+      effective_params.hdr_metadata = *disp.hdr_metadata;
+    } else if (json_color.hdr_metadata.has_value()) {
+      effective_params.hdr_metadata = *json_color.hdr_metadata;
+    }
 
     std::shared_ptr<media::video::VideoSendStream> sender;
     std::string dev_name;
@@ -582,6 +745,9 @@ StreamingSessionRuntime::BuildVideoStreams(
           vs_res.ToString());
       effective_params.codec = common::VideoCodecType::kH264;
       effective_params.bit_depth = common::VideoBitDepth::k8Bit;
+      effective_params.color_space = media::video::VideoColorSpace::kSdrBt709;
+      effective_params.full_range = disp.full_range.value_or(json_color.full_range.value_or(true));
+      effective_params.hdr_metadata = {};
       vs_res = try_create_video_stream(effective_params, sid, desc, disp.package_type, bound_ch,
                                        &sender, &dev_name);
       if (vs_res.ok()) {
@@ -649,6 +815,8 @@ StreamingSessionRuntime::BuildVideoStreams(
         .stream_id = sid,
         .display_id = desc,
         .codec = effective_params.codec,
+        .bit_depth = effective_params.bit_depth,
+        .color_space = effective_params.color_space,
         .backend = backend,
         .requested_kbps = disp.bitrate_kbps,
         .ceiling_kbps = static_cast<int32_t>(effective_kbps),
@@ -703,8 +871,9 @@ std::expected<common::SessionParam, common::Result> StreamingSessionRuntime::Sta
     displays.push_back(VideoDisplayRequest{.display_id = "display_0"});
   }
 
-  auto built_videos =
-      BuildVideoStreams(mux, conn_type, displays, options.config_json, pc_is_wired_lan);
+  const bool is_vr_session = IsVrSessionDescription(options.description);
+  auto built_videos = BuildVideoStreams(mux, conn_type, displays, options.config_json,
+                                        pc_is_wired_lan, is_vr_session);
   if (!built_videos.has_value()) {
     return std::unexpected(built_videos.error());
   }
@@ -1002,7 +1171,9 @@ StreamingSessionRuntime::ReconfigureVideoStreams(
   auto mux = conn->Multiplexer();
   const bool pc_is_wired_lan = config_.pc_is_wired_lan_override.value_or(
       IsPcWiredLan(conn->LocalEndpoint().host));
-  auto built = BuildVideoStreams(mux, conn_type, displays, config_json, pc_is_wired_lan);
+  const bool is_vr_session = IsVrSessionDescription(session_desc);
+  auto built = BuildVideoStreams(mux, conn_type, displays, config_json, pc_is_wired_lan,
+                                 is_vr_session);
   if (!built.has_value()) {
     return std::unexpected(built.error());
   }
@@ -1471,31 +1642,41 @@ common::Result StreamingSessionRuntime::SubmitVideoFrame(
     return common::errors::service::kInvalidVideoSource.ToResult();
   }
 
-  // Safety net: if an incoming CPU BGRA frame exceeds the hardware encoder's aligned surface
-  // dimensions, downscale cleanly to (render_w, render_h) instead of failing Encode() with
-  // kInvalidParam (preventing black screen on capture/stream dimension mismatch).
-  if (surface.storage == media::video::RawVideoSurface::Storage::kCpuBgra &&
-      surface.plane_data[0] != nullptr && aligned_w > 0U && aligned_h > 0U && render_w > 0U &&
-      render_h > 0U && (surface.width > aligned_w || surface.height > aligned_h) &&
-      scale_mutex && scale_scratch) {
+  // Safety net: if an incoming packed CPU surface exceeds the hardware encoder's aligned surface
+  // dimensions, downscale cleanly to (render_w, render_h) preserving exact pixel format (never
+  // downconverting 10-bit ABGR2101010 or FP16 RGBA16F surfaces into 8-bit BGRA!).
+  const bool is_packed_32 =
+      (surface.storage == media::video::RawVideoSurface::Storage::kCpuBgra ||
+       surface.storage == media::video::RawVideoSurface::Storage::kCpuAbgr2101010);
+  const bool is_packed_64 =
+      (surface.storage == media::video::RawVideoSurface::Storage::kCpuRgba16F);
+  if ((is_packed_32 || is_packed_64) && surface.plane_data[0] != nullptr && aligned_w > 0U &&
+      aligned_h > 0U && render_w > 0U && render_h > 0U &&
+      (surface.width > aligned_w || surface.height > aligned_h) && scale_mutex && scale_scratch) {
     if (mismatch_warn_count) {
       const uint64_t wcount = mismatch_warn_count->fetch_add(1U, std::memory_order_relaxed);
       if (wcount < 3U || (wcount % 120U) == 0U) {
         OPENPICO_LOG_WARN(
-            "Desktop frame {}x{} for display='{}' exceeds encoder surface {}x{}; "
+            "Video frame {}x{} for display='{}' exceeds encoder surface {}x{}; "
             "downscaling to {}x{}",
             surface.width, surface.height, matched_display, aligned_w, aligned_h, render_w,
             render_h);
       }
     }
     std::lock_guard<std::mutex> slock(*scale_mutex);
-    const size_t dst_bytes = static_cast<size_t>(render_w) * render_h * 4U;
+    const uint32_t bpp = is_packed_64 ? 8U : 4U;
+    const size_t dst_bytes = static_cast<size_t>(render_w) * render_h * bpp;
     scale_scratch->resize(dst_bytes);
-    DownscaleBgraNearest(surface.plane_data[0], surface.stride[0], surface.width, surface.height,
-                         scale_scratch->data(), render_w, render_h);
+    if (is_packed_64) {
+      DownscalePacked64Nearest(surface.plane_data[0], surface.stride[0], surface.width,
+                               surface.height, scale_scratch->data(), render_w, render_h);
+    } else {
+      DownscaleBgraNearest(surface.plane_data[0], surface.stride[0], surface.width,
+                           surface.height, scale_scratch->data(), render_w, render_h);
+    }
     media::video::RawVideoSurface scaled = surface;
     scaled.plane_data[0] = scale_scratch->data();
-    scaled.stride[0] = render_w * 4U;
+    scaled.stride[0] = render_w * bpp;
     scaled.width = render_w;
     scaled.height = render_h;
     return sender->SubmitFrame(scaled, extensions, base::TimestampMs());
@@ -1885,6 +2066,20 @@ std::string StreamingSessionRuntime::ActiveEncoderDeviceName() const {
 std::string StreamingSessionRuntime::ActiveEncoderBackendName() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->encoder_backend_name;
+}
+
+bool StreamingSessionRuntime::IsHdr10Active() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (!state_->active) {
+    return false;
+  }
+  for (const auto& ve : state_->video_streams) {
+    if (ve.color_space == media::video::VideoColorSpace::kHdr10PqBt2020 &&
+        ve.bit_depth == common::VideoBitDepth::k10Bit) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool StreamingSessionRuntime::IsAbrEnabled() const noexcept {

@@ -9,6 +9,7 @@
 
 #include "openpico/common/desktop_frame_ipc.h"
 #include "openpico/protocol/rpc_cmd_ids.h"
+#include "openpico/vr/steamvr_ipc.h"
 
 namespace openpico::server {
 
@@ -28,6 +29,11 @@ struct ServerCliOptions {
   bool enable_manual = true;
   bool enable_pipewire = true;
   bool allow_software_fallback = false;
+  bool enable_steamvr_ipc = true;
+  std::string steamvr_socket_path = vr::DefaultSteamVrSocketPath();
+  bool enable_vrcft_osc = false;
+  uint16_t vrcft_osc_port = 9000U;
+  bool dpvr_direct_mode = false;
   spdlog::level::level_enum log_level = spdlog::level::info;
   bool show_help = false;
   bool show_version = false;

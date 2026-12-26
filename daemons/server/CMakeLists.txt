@@ -19,6 +19,7 @@ target_link_libraries(openpico_server_core
     openpico::common
     openpico::protocol
     openpico::media
+    openpico::vr
     openpico::proto
     nlohmann_json::nlohmann_json
 )

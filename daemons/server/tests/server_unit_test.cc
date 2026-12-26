@@ -1,10 +1,15 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,8 +33,17 @@
 #include "openpico/server/control_shim_server.h"
 #include "openpico/server/server_cli.h"
 #include "openpico/server/streaming_service_daemon.h"
+#include "openpico/vr/dp_vr_display.h"
+#include "openpico/vr/hand_gesture_engine.h"
+#include "openpico/vr/steamvr_ipc.h"
+#include "openpico/vr/vrcft_osc_server.h"
 #include "ps_rpc/client.pb.h"
+#include "ps_rpc/pico_connect/steamvr.pb.h"
 #include "ps_rpc/session.pb.h"
+#include "ps_rpc/streaming/common.pb.h"
+#include "ps_rpc/streaming/eye_tracking.pb.h"
+#include "ps_rpc/streaming/face_tracking.pb.h"
+#include "ps_rpc/streaming/hand_tracking.pb.h"
 
 namespace openpico::server {
 namespace {
@@ -122,6 +136,14 @@ StreamingServiceDaemonConfig MakeIsolatedDaemonConfig(const std::string& pipe_pa
       std::make_shared<media::audio::NullTestAudioBackend>();
   cfg.session_config.audio_device_options.restore_state_path =
       UniqueTempPath("openpico_audio_restore", ".json");
+
+  cfg.vr_config.enable_steamvr_ipc = false;
+  cfg.vr_config.steamvr_socket_path.clear();
+  cfg.vr_config.probe_steamvr_on_start = false;
+  cfg.vr_config.allow_steamvr_launch = false;
+  cfg.vr_config.enable_vrcft_osc = false;
+  cfg.vr_config.probe_dpvr_on_start = false;
+  cfg.vr_config.dpvr_direct_mode = false;
   return cfg;
 }
 
@@ -208,6 +230,26 @@ TEST(ServerCliTest, ExplicitFlagsHelpVersionAndValidation) {
   {
     const char* argv[] = {"openpico-server", "--unknown-flag"};
     EXPECT_FALSE(ParseServerCliArgs(2, argv).has_value());
+  }
+  {
+    const char* argv[] = {
+        "openpico-server",      "--steamvr-socket-path", "/tmp/svr_custom.sock",
+        "--enable-vrcft-osc",   "--vrcft-osc-port",      "9123",
+        "--dpvr-direct-mode",   "--no-steamvr-ipc",
+    };
+    auto parsed = ParseServerCliArgs(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed->enable_steamvr_ipc);
+    EXPECT_EQ(parsed->steamvr_socket_path, "/tmp/svr_custom.sock");
+    EXPECT_TRUE(parsed->enable_vrcft_osc);
+    EXPECT_EQ(parsed->vrcft_osc_port, 9123U);
+    EXPECT_TRUE(parsed->dpvr_direct_mode);
+    const auto dcfg = StreamingServiceDaemonConfig::FromCliOptions(*parsed);
+    EXPECT_FALSE(dcfg.vr_config.enable_steamvr_ipc);
+    EXPECT_EQ(dcfg.vr_config.steamvr_socket_path, "/tmp/svr_custom.sock");
+    EXPECT_TRUE(dcfg.vr_config.enable_vrcft_osc);
+    EXPECT_EQ(dcfg.vr_config.vrcft_osc_config.target_port, 9123U);
+    EXPECT_TRUE(dcfg.vr_config.dpvr_direct_mode);
   }
 }
 
@@ -1548,6 +1590,672 @@ TEST(StreamingSessionRuntimeTest, OversizedBgraDownscaleNearestPreservesExactPix
   tq->Stop();
   std::error_code ec;
   std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
+}
+
+// -----------------------------------------------------------------------------
+// Wave 2A: VR / SteamVR RPC / DP-VR Probe / Eye Frame Relay / HDR10 10-bit Tests
+// -----------------------------------------------------------------------------
+
+std::array<uint8_t, 128> BuildValidPicoSpaceProEdid() {
+  std::array<uint8_t, 128> edid{};
+  // EDID 1.4 magic header
+  const std::array<uint8_t, 8> hdr{0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x00U};
+  std::copy(hdr.begin(), hdr.end(), edid.begin());
+  // Manufacturer PNP "PIR": P=16, I=9, R=18 -> (16<<10)|(9<<5)|18 = 0x4132
+  edid[8] = 0x41U;
+  edid[9] = 0x32U;
+  // Product code 0x3241 (little-endian)
+  edid[10] = 0x41U;
+  edid[11] = 0x32U;
+  edid[18] = 1U;  // EDID version 1.4
+  edid[19] = 4U;
+  // Checksum
+  uint32_t sum = 0U;
+  for (size_t i = 0U; i < 127U; ++i) {
+    sum += edid[i];
+  }
+  edid[127] = static_cast<uint8_t>((256U - (sum & 0xFFU)) & 0xFFU);
+  return edid;
+}
+
+TEST(StreamingServiceDaemonTest, SteamVrRpcLifecycleStatusJsonAndDpVrProbe) {
+  const std::filesystem::path tmp_root =
+      std::filesystem::temp_directory_path() /
+      ("openpico_vr_rpc_test_" + std::to_string(::getpid()) + "_" +
+       protocol::GenerateRandomId(6U));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  // Fake SteamVR root + fake DP-VR sysfs connector with valid PICO Space Pro EDID.
+  const std::filesystem::path fake_svr = tmp_root / "SteamVR";
+  std::filesystem::create_directories(fake_svr / "bin");
+  std::ofstream(fake_svr / "bin" / "vrstartup.sh") << "#!/bin/sh\n";
+
+  const std::filesystem::path fake_sysfs = tmp_root / "sys_drm";
+  const std::filesystem::path dp_conn = fake_sysfs / "card1-DP-1";
+  std::filesystem::create_directories(dp_conn);
+  std::ofstream(dp_conn / "status") << "connected\n";
+  const auto pico_edid = BuildValidPicoSpaceProEdid();
+  {
+    std::ofstream edid_out(dp_conn / "edid", std::ios::binary);
+    edid_out.write(reinterpret_cast<const char*>(pico_edid.data()),
+                   static_cast<std::streamsize>(pico_edid.size()));
+  }
+
+  const std::string pipe_path = UniqueTempPath("openpico_vr_pipe", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_vr_steamvr", ".sock");
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.vr_config.probe_steamvr_on_start = true;
+  cfg.vr_config.steamvr_discovery_options.custom_steamvr_path = fake_svr;
+  cfg.vr_config.steamvr_discovery_options.allow_env_overrides = false;
+  cfg.vr_config.allow_steamvr_launch = false;
+  cfg.vr_config.probe_dpvr_on_start = true;
+  cfg.vr_config.dpvr_discovery_options.sysfs_drm_root = fake_sysfs;
+  cfg.vr_config.dpvr_discovery_options.allow_env_override = false;
+  cfg.vr_config.enable_vrcft_osc = true;
+  cfg.vr_config.vrcft_osc_config.target_host = "127.0.0.1";
+  cfg.vr_config.vrcft_osc_config.target_port = 19000U;
+  cfg.vr_config.vrcft_osc_config.oscquery_http_port = 0U;
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+  EXPECT_EQ(daemon.ResolvedSteamVrSocketPath(), svr_sock);
+  EXPECT_TRUE(daemon.IsDpVrDetected());
+  EXPECT_EQ(daemon.CurrentSteamVrState(), ps_rpc::pico_connect::kSteamVRStateInstalled);
+  EXPECT_GT(daemon.BoundVrcftOscQueryPort(), 0U);
+
+  {
+    const auto st = nlohmann::json::parse(daemon.StatusJson());
+    ASSERT_TRUE(st.contains("vr"));
+    EXPECT_EQ(st["vr"]["steamvr_state"].get<std::string>(), "installed");
+    EXPECT_FALSE(st["vr"]["steamvr_ipc_connected"].get<bool>());
+    EXPECT_TRUE(st["vr"]["vrcft_osc_enabled"].get<bool>());
+    EXPECT_EQ(st["vr"]["vrcft_osc_port"].get<int>(), 19000);
+    EXPECT_TRUE(st["vr"]["dpvr_detected"].get<bool>());
+    EXPECT_FALSE(st["vr"]["hdr10_active"].get<bool>());
+    EXPECT_EQ(st["vr"]["protocol_generation"].get<std::string>(), "auto");
+  }
+
+  // Connect SteamVR driver IPC client and greet.
+  vr::SteamVrIpcClient driver(svr_sock);
+  ASSERT_TRUE(driver.Connect());
+  vr::SteamVrClientHello hello{};
+  hello.pid = static_cast<uint32_t>(::getpid());
+  std::strncpy(hello.driver_version, "2.0.0", sizeof(hello.driver_version) - 1U);
+  ASSERT_TRUE(driver.SendHello(hello));
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.CurrentSteamVrState() == ps_rpc::pico_connect::kSteamVRStateConnected;
+  }));
+  {
+    const auto st = nlohmann::json::parse(daemon.StatusJson());
+    EXPECT_EQ(st["vr"]["steamvr_state"].get<std::string>(), "connected");
+    EXPECT_TRUE(st["vr"]["steamvr_ipc_connected"].get<bool>());
+  }
+
+  // Attach primary local PICOConnectExternal client to drive SteamVR RPC lifecycle.
+  std::mutex ev_mutex;
+  std::vector<std::pair<std::string, nlohmann::json>> rx_events;
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  client::PicoConnectExternalCallbacks ext_cbs{};
+  ext_cbs.on_json_event = [&](std::string_view ev_type, std::string_view json_str) {
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    rx_events.emplace_back(std::string(ev_type), nlohmann::json::parse(json_str, nullptr, false));
+  };
+  auto app = client::PICOConnectExternal::Create(ext_cfg, ext_cbs);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+
+  auto wait_for_event = [&](std::string_view ev_type, size_t min_count = 1U) {
+    return WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(ev_mutex);
+      size_t n = 0U;
+      for (const auto& [t, _] : rx_events) {
+        if (t == ev_type) ++n;
+      }
+      return n >= min_count;
+    });
+  };
+
+  // 1. GetSteamVRStateRequest -> kSteamVRStateConnected.
+  {
+    ps_rpc::pico_connect::GetSteamVRStateRequest req;
+    req.set_request_id("get_1");
+    ASSERT_TRUE(app->SendProtoEvent(req).ok());
+    ASSERT_TRUE(wait_for_event("GetSteamVRStateResponse", 1U));
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    bool verified = false;
+    for (const auto& [t, j] : rx_events) {
+      if (t == "GetSteamVRStateResponse" && j.value("request_id", "") == "get_1") {
+        EXPECT_EQ(j.value("state", ""), "kSteamVRStateConnected");
+        verified = true;
+      }
+    }
+    EXPECT_TRUE(verified);
+  }
+
+  // 2. LaunchSteamVRRequest (verified without spawning real SteamVR process).
+  {
+    ps_rpc::pico_connect::LaunchSteamVRRequest req;
+    req.set_request_id("launch_1");
+    ASSERT_TRUE(app->SendProtoEvent(req).ok());
+    ASSERT_TRUE(wait_for_event("LaunchSteamVRResponse", 1U));
+    std::lock_guard<std::mutex> lock(ev_mutex);
+    bool verified = false;
+    for (const auto& [t, j] : rx_events) {
+      if (t == "LaunchSteamVRResponse" && j.value("request_id", "") == "launch_1") {
+        EXPECT_EQ(j["result"].value("result_code", -1), 0);
+        verified = true;
+      }
+    }
+    EXPECT_TRUE(verified);
+  }
+
+  // 3. InitializeSteamVRDriverRequest -> updates SteamVrDisplayConfig & replies.
+  {
+    ps_rpc::pico_connect::InitializeSteamVRDriverRequest req;
+    req.set_request_id("init_1");
+    req.mutable_hmd_device_info()->set_device_name("PICO Space Pro");
+    req.mutable_hmd_device_info()->set_device_id("SWAN-9999");
+    req.set_width(4200);
+    req.set_height(3882);
+    req.set_frame_rate(90);
+    req.set_half_frame_rate_flag(false);
+    ASSERT_TRUE(app->SendProtoEvent(req).ok());
+    ASSERT_TRUE(wait_for_event("InitializeSteamVRDriverResponse", 1U));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.HasConfig() && driver.LatestConfig().render_eye_width == 4200U;
+    }));
+    const auto dcfg = driver.LatestConfig();
+    EXPECT_EQ(dcfg.render_eye_width, 4200U);
+    EXPECT_EQ(dcfg.render_eye_height, 3882U);
+    EXPECT_FLOAT_EQ(dcfg.refresh_rate_hz, 90.0F);
+    EXPECT_STREQ(dcfg.model_name, "PICO Space Pro");
+    EXPECT_STREQ(dcfg.serial_number, "SWAN-9999");
+  }
+
+  // 4. StartSteamVRDriverRequest -> kSteamVRStateStreaming + UpdateSteamVRStateEvent.
+  {
+    ps_rpc::pico_connect::StartSteamVRDriverRequest req;
+    req.set_request_id("start_1");
+    req.set_connect_type(ps_rpc::kConnectionTcp);
+    ASSERT_TRUE(app->SendProtoEvent(req).ok());
+    ASSERT_TRUE(wait_for_event("StartSteamVRDriverResponse", 1U));
+    ASSERT_TRUE(wait_for_event("UpdateSteamVRStateEvent", 1U));
+    EXPECT_EQ(daemon.CurrentSteamVrState(), ps_rpc::pico_connect::kSteamVRStateStreaming);
+    const auto st = nlohmann::json::parse(daemon.StatusJson());
+    EXPECT_EQ(st["vr"]["steamvr_state"].get<std::string>(), "streaming");
+  }
+
+  // 5. ChangeFrameRateEvent & ChangeHalfFrameRateFlagEvent propagate to SteamVR driver.
+  {
+    ps_rpc::pico_connect::ChangeFrameRateEvent fps_ev;
+    fps_ev.set_frame_rate(120);
+    ASSERT_TRUE(app->SendProtoEvent(fps_ev).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return std::fabs(driver.LatestConfig().refresh_rate_hz - 120.0F) < 0.1F;
+    }));
+
+    ps_rpc::pico_connect::ChangeHalfFrameRateFlagEvent half_ev;
+    half_ev.set_half_frame_rate_flag(true);
+    ASSERT_TRUE(app->SendProtoEvent(half_ev).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return std::fabs(driver.LatestConfig().refresh_rate_hz - 60.0F) < 0.1F;
+    }));
+  }
+
+  // 6. StopSteamVRDriverRequest -> stops streaming state & emits UpdateSteamVRStateEvent.
+  {
+    ps_rpc::pico_connect::StopSteamVRDriverRequest req;
+    req.set_request_id("stop_1");
+    ASSERT_TRUE(app->SendProtoEvent(req).ok());
+    ASSERT_TRUE(wait_for_event("StopSteamVRDriverResponse", 1U));
+    EXPECT_EQ(daemon.CurrentSteamVrState(), ps_rpc::pico_connect::kSteamVRStateConnected);
+    const auto st = nlohmann::json::parse(daemon.StatusJson());
+    EXPECT_EQ(st["vr"]["steamvr_state"].get<std::string>(), "connected");
+  }
+
+  // 7. ChangeHandInteractiveFlagEvent(false) and ChangeBodyTrackerConfigEvent succeed cleanly.
+  {
+    ps_rpc::pico_connect::ChangeHandInteractiveFlagEvent hand_flag;
+    hand_flag.set_enable_flag(false);
+    ASSERT_TRUE(app->SendProtoEvent(hand_flag).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      (void)driver.PollIncoming(20);
+      return driver.HasTracking() &&
+             driver.LatestTracking().left_hand_emulation.pose.connected == 0U;
+    }));
+
+    ps_rpc::pico_connect::ChangeBodyTrackerConfigEvent body_cfg;
+    auto* entry = body_cfg.add_config();
+    entry->set_joint_type(1);
+    entry->set_enable_flag(false);
+    ASSERT_TRUE(app->SendProtoEvent(body_cfg).ok());
+  }
+
+  driver.Disconnect();
+  app.reset();
+  daemon.Stop();
+
+  // 8. LaunchSteamVRRequest without installed SteamVR returns kInitDriverClientFailed.
+  {
+    const std::string pipe_missing = UniqueTempPath("openpico_vr_missing", ".sock");
+    auto missing_cfg = MakeIsolatedDaemonConfig(pipe_missing);
+    missing_cfg.vr_config.probe_steamvr_on_start = true;
+    missing_cfg.vr_config.steamvr_discovery_options.home_dir = tmp_root / "empty_home";
+    missing_cfg.vr_config.steamvr_discovery_options.allow_env_overrides = false;
+    missing_cfg.vr_config.allow_steamvr_launch = false;
+    StreamingServiceDaemon missing_daemon(missing_cfg);
+    ASSERT_TRUE(missing_daemon.Start().ok());
+    EXPECT_EQ(missing_daemon.CurrentSteamVrState(), ps_rpc::pico_connect::kSteamVRStateUndef);
+
+    std::mutex m_mutex;
+    std::optional<int32_t> launch_code;
+    client::PicoConnectExternalConfig m_cfg{};
+    m_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+    m_cfg.client_config.endpoint_host = pipe_missing;
+    client::PicoConnectExternalCallbacks m_cbs{};
+    m_cbs.on_json_event = [&](std::string_view ev_type, std::string_view json_str) {
+      if (ev_type == "LaunchSteamVRResponse") {
+        const auto j = nlohmann::json::parse(json_str, nullptr, false);
+        if (!j.is_discarded() && j.contains("result")) {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          launch_code = j["result"].value("result_code", 0);
+        }
+      }
+    };
+    auto m_app = client::PICOConnectExternal::Create(m_cfg, m_cbs);
+    ASSERT_TRUE(m_app->ConnectToServiceSync().ok());
+    ps_rpc::pico_connect::LaunchSteamVRRequest lreq;
+    lreq.set_request_id("launch_missing");
+    ASSERT_TRUE(m_app->SendProtoEvent(lreq).ok());
+    ASSERT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      return launch_code.has_value();
+    }));
+    EXPECT_EQ(static_cast<uint32_t>(*launch_code),
+              common::errors::service::kInitDriverClientFailed.Code());
+    m_app.reset();
+    missing_daemon.Stop();
+    std::filesystem::remove(missing_cfg.remote_config.cache_file_path, ec);
+    std::filesystem::remove(missing_cfg.session_config.audio_device_options.restore_state_path, ec);
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingSessionRuntimeTest, Hdr10TenBitVideoConfigAndSurfacePassThrough) {
+  // Verify JSON color-space parser directly first.
+  {
+    const auto parsed = ParseVideoColorConfigJson(
+        R"({"desktop":{"hdr10":true,"fullRange":false,
+            "hdrMetadata":{"maxCllNits":1000,"maxFallNits":400,
+                           "maxLuminanceNits":1200,"minLuminance10000th":50}}})");
+    ASSERT_TRUE(parsed.color_space.has_value());
+    EXPECT_EQ(*parsed.color_space, media::video::VideoColorSpace::kHdr10PqBt2020);
+    ASSERT_TRUE(parsed.full_range.has_value());
+    EXPECT_FALSE(*parsed.full_range);
+    ASSERT_TRUE(parsed.hdr_metadata.has_value());
+    EXPECT_EQ(parsed.hdr_metadata->max_cll_nits, 1000U);
+    EXPECT_EQ(parsed.hdr_metadata->max_fall_nits, 400U);
+    EXPECT_EQ(parsed.hdr_metadata->max_luminance_nits, 1200U);
+    EXPECT_EQ(parsed.hdr_metadata->min_luminance_10000th, 50U);
+  }
+  {
+    const auto parsed = ParseVideoColorConfigJson(R"({"colorSpace":"hdr10"})");
+    ASSERT_TRUE(parsed.color_space.has_value());
+    EXPECT_EQ(*parsed.color_space, media::video::VideoColorSpace::kHdr10PqBt2020);
+  }
+
+  auto tq = std::make_shared<base::TaskQueue>("hdr10-rt-tq");
+  tq->Start();
+
+  struct ObservedEncode {
+    media::video::VideoEncoderParams init_params{};
+    std::vector<media::video::RawVideoSurface::Storage> seen_storages;
+    std::vector<std::pair<uint32_t, uint32_t>> seen_dims;
+  };
+  auto observed = std::make_shared<ObservedEncode>();
+
+  class HdrInspectEncoder final : public media::video::IVideoEncoder {
+   public:
+    explicit HdrInspectEncoder(std::shared_ptr<ObservedEncode> obs) : obs_(std::move(obs)) {}
+    media::video::EncoderBackendType BackendType() const noexcept override {
+      return media::video::EncoderBackendType::kMock;
+    }
+    std::string DeviceName() const override { return "HdrInspectMock"; }
+    common::Result Initialize(const media::video::VideoEncoderParams& params) override {
+      obs_->init_params = params;
+      return common::Result::Ok();
+    }
+    std::expected<media::video::EncodedVideoFrame, common::Result> Encode(
+        const media::video::RawVideoSurface& input, bool /*force_idr*/) override {
+      obs_->seen_storages.push_back(input.storage);
+      obs_->seen_dims.emplace_back(input.width, input.height);
+      media::video::EncodedVideoFrame out{};
+      out.frame_index = input.frame_index;
+      out.is_closed_rap = true;
+      out.is_keyframe = true;
+      out.nal_flags_verified = true;
+      out.full_range_flag = obs_->init_params.full_range ? 1 : 0;
+      out.bitstream = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                       std::byte{0x65}, std::byte{0x88}};
+      return out;
+    }
+    void RequestKeyframe() override {}
+    common::Result UpdateBitrate(uint32_t, uint32_t) override { return common::Result::Ok(); }
+    void Shutdown() override {}
+
+   private:
+    std::shared_ptr<ObservedEncode> obs_;
+  };
+
+  class NoopSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 10111}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 10112}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver>) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t, std::vector<std::byte>,
+                  const base::TransportMediaMetadata&) override {
+      return true;
+    }
+  };
+
+  auto sess = std::make_shared<NoopSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(sess, pcfg, tq);
+
+  SessionRuntimeConfig rt_cfg{};
+  rt_cfg.enable_pipewire = false;
+  rt_cfg.enable_udp_probe = false;
+  rt_cfg.allow_software_fallback = true;
+  rt_cfg.custom_encoder_factory = [observed](const media::video::VideoEncoderParams&) {
+    return std::make_unique<HdrInspectEncoder>(observed);
+  };
+  rt_cfg.audio_device_options.restore_state_path =
+      UniqueTempPath("openpico_hdr10_restore", ".json");
+
+  StreamingSessionRuntime runtime(rt_cfg, tq);
+  ASSERT_TRUE(runtime.Init().ok());
+
+  // 1. SDR desktop default MUST remain BT.709 Full-Range (zero regression).
+  {
+    SessionStartOptions sdr_opts{};
+    sdr_opts.description = "desktop";
+    sdr_opts.enable_audio_send = false;
+    sdr_opts.enable_audio_recv = false;
+    sdr_opts.enable_event_stream = false;
+    sdr_opts.enable_udp_probe = false;
+    sdr_opts.displays.push_back(
+        VideoDisplayRequest{.display_id = "sdr_0", .width = 1280U, .height = 720U});
+    ASSERT_TRUE(runtime.StartSession(conn, sdr_opts).has_value());
+    EXPECT_EQ(observed->init_params.color_space, media::video::VideoColorSpace::kSdrBt709);
+    EXPECT_EQ(observed->init_params.bit_depth, common::VideoBitDepth::k8Bit);
+    EXPECT_TRUE(observed->init_params.full_range);
+    EXPECT_FALSE(runtime.IsHdr10Active());
+  }
+
+  // 2. Explicit HDR10 10-bit VideoDisplayRequest propagates kHdr10PqBt2020, metadata, and passes
+  //    kCpuAbgr2101010 / kCpuRgba16F / kCpuP010 directly without downconverting to 8-bit BGRA.
+  {
+    observed->seen_storages.clear();
+    observed->seen_dims.clear();
+    SessionStartOptions hdr_opts{};
+    hdr_opts.description = "desktop";
+    hdr_opts.enable_audio_send = false;
+    hdr_opts.enable_audio_recv = false;
+    hdr_opts.enable_event_stream = false;
+    hdr_opts.enable_udp_probe = false;
+    VideoDisplayRequest disp{};
+    disp.display_id = "hdr_0";
+    disp.width = 128U;
+    disp.height = 128U;
+    disp.codec = common::VideoCodecType::kH265;
+    disp.bit_depth = common::VideoBitDepth::k10Bit;
+    disp.color_space = media::video::VideoColorSpace::kHdr10PqBt2020;
+    disp.hdr_metadata = media::video::HdrMasteringMetadata{1000U, 400U, 1000U, 50U};
+    disp.full_range = false;
+    hdr_opts.displays.push_back(disp);
+    ASSERT_TRUE(runtime.StartSession(conn, hdr_opts).has_value());
+    EXPECT_EQ(observed->init_params.codec, common::VideoCodecType::kH265);
+    EXPECT_EQ(observed->init_params.bit_depth, common::VideoBitDepth::k10Bit);
+    EXPECT_EQ(observed->init_params.color_space, media::video::VideoColorSpace::kHdr10PqBt2020);
+    EXPECT_FALSE(observed->init_params.full_range);
+    EXPECT_EQ(observed->init_params.hdr_metadata.max_cll_nits, 1000U);
+    EXPECT_EQ(observed->init_params.hdr_metadata.max_fall_nits, 400U);
+    EXPECT_TRUE(runtime.IsHdr10Active());
+
+    std::vector<uint8_t> abgr10(128U * 128U * 4U, 0x3AU);
+    media::video::RawVideoSurface s1{};
+    s1.storage = media::video::RawVideoSurface::Storage::kCpuAbgr2101010;
+    s1.plane_data[0] = abgr10.data();
+    s1.stride[0] = 128U * 4U;
+    s1.width = 128U;
+    s1.height = 128U;
+    s1.frame_index = 1U;
+    (void)runtime.SubmitVideoFrame("hdr_0", s1, {});
+
+    std::vector<uint8_t> f16(128U * 128U * 8U, 0x11U);
+    media::video::RawVideoSurface s2{};
+    s2.storage = media::video::RawVideoSurface::Storage::kCpuRgba16F;
+    s2.plane_data[0] = f16.data();
+    s2.stride[0] = 128U * 8U;
+    s2.width = 128U;
+    s2.height = 128U;
+    s2.frame_index = 2U;
+    (void)runtime.SubmitVideoFrame("hdr_0", s2, {});
+
+    std::vector<uint8_t> p010_y(128U * 128U * 2U, 0x80U);
+    std::vector<uint8_t> p010_uv(128U * 64U * 2U, 0x80U);
+    media::video::RawVideoSurface s3{};
+    s3.storage = media::video::RawVideoSurface::Storage::kCpuP010;
+    s3.plane_data[0] = p010_y.data();
+    s3.plane_data[1] = p010_uv.data();
+    s3.stride[0] = 128U * 2U;
+    s3.stride[1] = 128U * 2U;
+    s3.width = 128U;
+    s3.height = 128U;
+    s3.frame_index = 3U;
+    (void)runtime.SubmitVideoFrame("hdr_0", s3, {});
+
+    // Oversized RGBA16F must preserve Storage::kCpuRgba16F (never downconvert to 8-bit BGRA).
+    std::vector<uint8_t> big_f16(192U * 192U * 8U, 0x22U);
+    media::video::RawVideoSurface s4{};
+    s4.storage = media::video::RawVideoSurface::Storage::kCpuRgba16F;
+    s4.plane_data[0] = big_f16.data();
+    s4.stride[0] = 192U * 8U;
+    s4.width = 192U;
+    s4.height = 192U;
+    s4.frame_index = 4U;
+    (void)runtime.SubmitVideoFrame("hdr_0", s4, {});
+
+    ASSERT_EQ(observed->seen_storages.size(), 4U);
+    EXPECT_EQ(observed->seen_storages[0],
+              media::video::RawVideoSurface::Storage::kCpuAbgr2101010);
+    EXPECT_EQ(observed->seen_storages[1], media::video::RawVideoSurface::Storage::kCpuRgba16F);
+    EXPECT_EQ(observed->seen_storages[2], media::video::RawVideoSurface::Storage::kCpuP010);
+    EXPECT_EQ(observed->seen_storages[3], media::video::RawVideoSurface::Storage::kCpuRgba16F);
+    EXPECT_EQ(observed->seen_dims[3], (std::pair<uint32_t, uint32_t>{128U, 128U}));
+  }
+
+  // 3. Config-JSON HDR10 activation ("hdr": true) with 10-bit HEVC VideoDisplayRequest.
+  {
+    SessionStartOptions json_hdr_opts{};
+    json_hdr_opts.description = "desktop";
+    json_hdr_opts.config_json = R"({"desktop":{"hdr":true}})";
+    json_hdr_opts.enable_audio_send = false;
+    json_hdr_opts.enable_audio_recv = false;
+    json_hdr_opts.enable_event_stream = false;
+    json_hdr_opts.enable_udp_probe = false;
+    VideoDisplayRequest disp{};
+    disp.display_id = "hdr_json";
+    disp.width = 128U;
+    disp.height = 128U;
+    disp.codec = common::VideoCodecType::kH265;
+    disp.bit_depth = common::VideoBitDepth::k10Bit;
+    json_hdr_opts.displays.push_back(disp);
+    ASSERT_TRUE(runtime.StartSession(conn, json_hdr_opts).has_value());
+    EXPECT_EQ(observed->init_params.color_space, media::video::VideoColorSpace::kHdr10PqBt2020);
+    EXPECT_EQ(observed->init_params.bit_depth, common::VideoBitDepth::k10Bit);
+    EXPECT_TRUE(runtime.IsHdr10Active());
+  }
+
+  runtime.Shutdown();
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(rt_cfg.audio_device_options.restore_state_path, ec);
+}
+
+TEST(StreamingServiceDaemonTest, VrEyeFrameRelayAndDpVrDirectModeSkip) {
+  const std::string pipe_path = UniqueTempPath("openpico_dpvr_pipe", ".sock");
+  const std::string svr_sock = UniqueTempPath("openpico_dpvr_svr", ".sock");
+  auto encoded_frames = std::make_shared<std::atomic<uint32_t>>(0U);
+
+  class CountingEncoder final : public media::video::IVideoEncoder {
+   public:
+    explicit CountingEncoder(std::shared_ptr<std::atomic<uint32_t>> cnt) : cnt_(std::move(cnt)) {}
+    media::video::EncoderBackendType BackendType() const noexcept override {
+      return media::video::EncoderBackendType::kMock;
+    }
+    std::string DeviceName() const override { return "CountingVrMock"; }
+    common::Result Initialize(const media::video::VideoEncoderParams&) override {
+      return common::Result::Ok();
+    }
+    std::expected<media::video::EncodedVideoFrame, common::Result> Encode(
+        const media::video::RawVideoSurface& input, bool /*force_idr*/) override {
+      cnt_->fetch_add(1U, std::memory_order_acq_rel);
+      media::video::EncodedVideoFrame out{};
+      out.frame_index = input.frame_index;
+      out.is_closed_rap = true;
+      out.is_keyframe = true;
+      out.nal_flags_verified = true;
+      out.bitstream = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                       std::byte{0x65}, std::byte{0x88}};
+      return out;
+    }
+    void RequestKeyframe() override {}
+    common::Result UpdateBitrate(uint32_t, uint32_t) override { return common::Result::Ok(); }
+    void Shutdown() override {}
+
+   private:
+    std::shared_ptr<std::atomic<uint32_t>> cnt_;
+  };
+
+  class NoopSession final : public base::ITransportSession {
+   public:
+    base::TransportType Type() const override { return base::TransportType::kTcp; }
+    base::NetworkEndpoint LocalEndpoint() const override { return {"127.0.0.1", 10211}; }
+    base::NetworkEndpoint RemoteEndpoint() const override { return {"127.0.0.1", 10212}; }
+    void SetObserver(std::weak_ptr<base::ITransportSessionObserver>) override {}
+    bool Start() override { return true; }
+    void Close() override {}
+    bool SendData(uint8_t, std::vector<std::byte>,
+                  const base::TransportMediaMetadata&) override {
+      return true;
+    }
+  };
+
+  auto cfg = MakeIsolatedDaemonConfig(pipe_path);
+  cfg.vr_config.enable_steamvr_ipc = true;
+  cfg.vr_config.steamvr_socket_path = svr_sock;
+  cfg.vr_config.dpvr_direct_mode = false;
+  cfg.session_config.custom_encoder_factory =
+      [encoded_frames](const media::video::VideoEncoderParams&) {
+        return std::make_unique<CountingEncoder>(encoded_frames);
+      };
+
+  StreamingServiceDaemon daemon(cfg);
+  ASSERT_TRUE(daemon.Start().ok());
+
+  auto tq = std::make_shared<base::TaskQueue>("vr-eye-tq");
+  tq->Start();
+  auto sess = std::make_shared<NoopSession>();
+  protocol::PeerServiceConnectionConfig pcfg{};
+  pcfg.connection_type = common::ConnectionType::kTcp;
+  pcfg.auto_start_clock_sync = false;
+  pcfg.enable_first_packet_guard = false;
+  auto conn = std::make_shared<protocol::PeerServiceConnection>(sess, pcfg, tq);
+
+  SessionStartOptions start_opts{};
+  start_opts.description = "steamvr";
+  start_opts.enable_audio_send = false;
+  start_opts.enable_audio_recv = false;
+  start_opts.enable_event_stream = false;
+  start_opts.enable_udp_probe = false;
+  start_opts.displays.push_back(
+      VideoDisplayRequest{.display_id = "left_eye", .width = 64U, .height = 64U});
+  auto local_param = daemon.SessionRuntime()->StartSession(conn, start_opts);
+  ASSERT_TRUE(local_param.has_value());
+  common::SessionParam remote_param = *local_param;
+  remote_param.video_streams[0].connection_config.channel = 5U;
+  ASSERT_TRUE(daemon.SessionRuntime()->ApplyRemoteSessionParam(remote_param).ok());
+
+  vr::SteamVrIpcClient driver(svr_sock);
+  ASSERT_TRUE(driver.Connect());
+  ASSERT_TRUE(WaitUntil([&]() {
+    return daemon.SteamVrIpc() && daemon.SteamVrIpc()->ConnectedClientCount() == 1U;
+  }));
+
+  // 1. Wireless/USB mode: eye frame is encoded via VR VideoSendStream and acked.
+  std::vector<uint8_t> pixels(64U * 64U * 4U, 0x44U);
+  vr::SteamVrSubmittedFrameDesc desc{};
+  desc.frame_index = 10U;
+  desc.eye = 0U;
+  desc.width = 64U;
+  desc.height = 64U;
+  desc.stride = 64U * 4U;
+  ASSERT_TRUE(driver.SubmitCpuEyeFrame(desc, pixels));
+  ASSERT_TRUE(WaitUntil([&]() {
+    (void)driver.PollIncoming(20);
+    return driver.LatestFrameAck().frame_index == 10U;
+  }));
+  EXPECT_EQ(driver.LatestFrameAck().status, 0U);
+  EXPECT_EQ(encoded_frames->load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(daemon.DpVrSkippedEncodeFrames(), 0U);
+
+  // 2. Toggle DP-VR direct-display mode via ChangeConfigEvent -> skips encode & still acks!
+  client::PicoConnectExternalConfig ext_cfg{};
+  ext_cfg.client_config.mode = client::StreamingClientMode::kLocalStream;
+  ext_cfg.client_config.endpoint_host = pipe_path;
+  auto app = client::PICOConnectExternal::Create(ext_cfg);
+  ASSERT_TRUE(app->ConnectToServiceSync().ok());
+  ASSERT_TRUE(app->SetConnectConfig(R"({"vr":{"dpvrDirectMode":true}})").ok());
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto st = nlohmann::json::parse(daemon.StatusJson());
+    return st["vr"]["dpvr_direct_mode"].get<bool>();
+  }));
+
+  desc.frame_index = 11U;
+  ASSERT_TRUE(driver.SubmitCpuEyeFrame(desc, pixels));
+  ASSERT_TRUE(WaitUntil([&]() {
+    (void)driver.PollIncoming(20);
+    return driver.LatestFrameAck().frame_index == 11U;
+  }));
+  EXPECT_EQ(driver.LatestFrameAck().status, 0U);
+  EXPECT_EQ(encoded_frames->load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(daemon.DpVrSkippedEncodeFrames(), 1U);
+
+  driver.Disconnect();
+  app.reset();
+  daemon.Stop();
+  tq->Stop();
+  std::error_code ec;
+  std::filesystem::remove(cfg.remote_config.cache_file_path, ec);
+  std::filesystem::remove(cfg.session_config.audio_device_options.restore_state_path, ec);
 }
 
 }  // namespace
