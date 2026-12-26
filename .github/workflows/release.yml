@@ -163,7 +163,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
-          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
+          [[ -s /etc/machine-id ]] || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
@@ -300,7 +300,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
-          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
+          [[ -s /etc/machine-id ]] || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
@@ -443,7 +443,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset release -j"$(nproc)"
           ccache --show-stats
-          [[ -s /etc/machine-id ]] || dbus-uuidgen > /etc/machine-id
+          [[ -s /etc/machine-id ]] || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
           xvfb-run -a ctest --preset release --output-on-failure
       - name: Run headless desktop smoke test
         run: xvfb-run -a ./build/release/apps/desktop_shell/openpico-connect --smoke-test --ui-dir ui/dist
@@ -468,6 +468,7 @@ jobs:
           printf "\noptions=('!debug')\n" >> /tmp/arch-pkg/PKGBUILD
 
           chown -R builder:builder /tmp/arch-pkg /tmp/arch-out
+          chmod -R a+rwX "${GITHUB_WORKSPACE}/.ccache"
           su -s /bin/bash builder -c "
             set -euo pipefail
             export CCACHE_DIR='${GITHUB_WORKSPACE}/.ccache'
