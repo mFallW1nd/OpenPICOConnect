@@ -44,6 +44,8 @@ add_subdirectory(libs/protocol)
 add_subdirectory(libs/media)
 add_subdirectory(libs/client_sdk)
 add_subdirectory(libs/capture)
+add_subdirectory(libs/vr)
+add_subdirectory(steamvr_driver)
 
 add_subdirectory(daemons/server)
 add_subdirectory(apps/cli)

@@ -1,0 +1,11 @@
+{
+  "alwaysActivate": false,
+  "name": "openpico",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": [
+    "2d40.*"
+  ],
+  "binary_directory": "bin",
+  "linux64": "bin/linux64/driver_openpico_linux.so"
+}
