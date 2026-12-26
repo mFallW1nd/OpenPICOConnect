@@ -52,13 +52,11 @@ namespace openpico::shell {
   const char* allow = std::getenv("OPENPICO_WEBKIT_ALLOW_DMABUF");
 
   const std::string_view wayland_sv = (wayland != nullptr) ? std::string_view(wayland) : "";
-  const std::optional<std::string_view> existing_opt =
-      (existing != nullptr) ? std::optional<std::string_view>(existing) : std::nullopt;
-  const std::optional<std::string_view> allow_opt =
-      (allow != nullptr) ? std::optional<std::string_view>(allow) : std::nullopt;
+  const std::string_view existing_sv = (existing != nullptr) ? std::string_view(existing) : "";
+  const std::string_view allow_sv = (allow != nullptr) ? std::string_view(allow) : "";
 
-  if (!ShouldDisableWebkitDmabufRenderer(wayland_sv, HasNvidiaDriverAtPaths(), existing_opt,
-                                         allow_opt)) {
+  if (!ShouldDisableWebkitDmabufRenderer(wayland_sv, HasNvidiaDriverAtPaths(), existing_sv,
+                                         allow_sv)) {
     return false;
   }
   return ::setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0) == 0;

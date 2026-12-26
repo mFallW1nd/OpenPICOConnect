@@ -207,7 +207,7 @@ TEST(AudioRingAndWireTest, RenderRepacketizerArbitraryPipeWireQuanta) {
   auto feed_one_10ms_chunk = [&]() {
     std::vector<int16_t> pkt(kChunkSamples10Ms);
     for (size_t i = 0; i < pkt.size(); ++i) {
-      pkt[i] = static_cast<int16_t>((next_tx_sample++) & 0x7FFFu);
+      pkt[i] = static_cast<int16_t>(static_cast<uint16_t>(next_tx_sample++) & 0x7FFFu);
     }
     ASSERT_TRUE(sink->OnAudioData(std::as_bytes(std::span<const int16_t>(pkt))));
   };
